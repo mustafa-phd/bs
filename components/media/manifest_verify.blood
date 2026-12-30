@@ -63,8 +63,10 @@ pub fn verify_media_manifest(
         })
     }
 
-    // Cache SHA-256 verification per unique (asset_path, sha256) pair to avoid redundant disk hashing
+    // Cache on-disk SHA-256 + PNG chunk verification per unique (asset_path, sha256) pair
     let verified_cache = Map.new<str, str>()
+    let plate_usage = Map.new<str, u64>()
+    let plate_shot_total: u64 = 0u64
     let unique_verified: u64 = 0u64
 
     for sm in m.mappings {
@@ -140,6 +142,9 @@ pub fn verify_media_manifest(
                 })
             }
         } else {
+            plate_shot_total += 1u64
+            let prev_u = plate_usage.lookup(sm.asset_path) ?? 0u64
+            plate_usage.insert(sm.asset_path.clone(), prev_u + 1u64)
             if !sm.asset_path.starts_with("assets/plates/") {
                 diags.push(PreflightDiagnostic {
                     code: "PLATE_PATH_INVALID",
@@ -166,29 +171,39 @@ pub fn verify_media_manifest(
             }
         }
 
-        // On-disk containment, existence, and exact SHA-256 verification (cached per unique path+digest)
-        let cache_key = "${sm.asset_path}|${sm.sha256}"
+        // On-disk containment, existence, exact SHA-256, and PNG chunk verification (cached per unique path+digest)
+        let cache_key = "${sm.asset_path}|${sm.sha256}|${sm.width}x${sm.height}"
         if verified_cache.lookup(cache_key) is .Some(cached_err) {
             if !cached_err.is_empty() {
                 diags.push(PreflightDiagnostic {
                     code: "ON_DISK_VERIFY_FAIL",
                     asset_id: sm.shot_id.clone(),
                     message: cached_err,
-                    remediation: "Re-fetch or restore '${sm.asset_path}' matching sha256",
+                    remediation: "Re-normalize or restore '${sm.asset_path}' with canonical sRGB chunks and matching sha256",
                 })
             }
         } else {
             let err_msg = match verify_asset_file_sha256(repo_root, sm.asset_path, sm.sha256) {
                 .Some(e) => e
                 .None => {
-                    unique_verified += 1u64
-                    ""
+                    if !is_hdri {
+                        verify_plate_png_on_disk(repo_root, sm.asset_path, sm.width, sm.height) ?? ""
+                    } else {
+                        ""
+                    }
                 }
+            }
+            if err_msg.is_empty() {
+                unique_verified += 1u64
             }
             verified_cache.insert(cache_key, err_msg.clone())
             if !err_msg.is_empty() {
                 let code = if err_msg.contains("SHA256_MISMATCH") {
                     "SHA256_MISMATCH"
+                } else if err_msg.contains("PNG_C2PA_DETECTED") {
+                    "PNG_C2PA_DETECTED"
+                } else if err_msg.contains("PNG_") {
+                    "PNG_COLOR_CHUNK_FAIL"
                 } else {
                     "ON_DISK_VERIFY_FAIL"
                 }
@@ -196,7 +211,24 @@ pub fn verify_media_manifest(
                     code,
                     asset_id: sm.shot_id.clone(),
                     message: err_msg,
-                    remediation: "Re-fetch or restore '${sm.asset_path}' matching sha256",
+                    remediation: "Re-normalize '${sm.asset_path}' to sRGB with cICP+iCCP and zero C2PA",
+                })
+            }
+        }
+    }
+
+    // Enforce plate reuse cap on multi-shot episodes (>= 10 plate shots)
+    if plate_shot_total >= 10u64 {
+        let max_allowed = ((plate_shot_total.to_f64() * MAX_PLATE_REUSE_PCT) / 100.0).to_u64()
+        let effective_cap = if max_allowed == 0u64 { 1u64 } else { max_allowed }
+        for path_k in plate_usage.keys_view() {
+            let cnt = plate_usage.lookup(path_k) ?? 0u64
+            if cnt > effective_cap {
+                diags.push(PreflightDiagnostic {
+                    code: "PLATE_REUSE_CAP_EXCEEDED",
+                    asset_id: path_k.clone(),
+                    message: "plate '$path_k' is reused across $cnt of $plate_shot_total shots (cap $effective_cap)",
+                    remediation: "Source additional subject-matched plates so no single plate exceeds ${MAX_PLATE_REUSE_PCT}% reuse",
                 })
             }
         }
@@ -211,6 +243,142 @@ pub fn verify_media_manifest(
         provenance_coverage_pct: m.provenance_coverage_pct,
         diagnostics: diags,
     }
+}
+
+/// Inspects a single on-disk plate PNG under `repo_root` using `bs.png.inspect_png_metadata`
+/// and `bs.security.has_c2pa_jumbf_marker`.
+pub fn verify_plate_png_on_disk(
+    repo_root: str,
+    rel_path: str,
+    expected_w: u64,
+    expected_h: u64,
+) -> Option<str> needs { std.sys.Fs } {
+    let resolved = bs.security.check_contained_path(repo_root, rel_path) catch {
+        e => return .Some("[${e.code}] ${e.message}")
+    }
+    let raw = std.sys.Fs.read(resolved) catch {
+        std.sys.IoError { .. } => return .Some("unable to read plate PNG '$rel_path'")
+    }
+    validate_tagged_plate_png_bytes(raw.view_of(), expected_w, expected_h)
+}
+
+/// Verifies every `.png` plate under `plates_dir` for 16:9 4K/8K dimensions, W3C `cICP` (1/13/0/1),
+/// valid RGB ICC v2 `iCCP`, absence of conflicting `sRGB`, pre-`IDAT` ordering, and zero C2PA.
+pub fn check_plates_directory(plates_dir: str) -> Vec<PreflightDiagnostic> needs { std.sys.Fs } {
+    let diags: Vec<PreflightDiagnostic> = []
+    let entries = std.sys.Fs.list(plates_dir) catch {
+        std.sys.IoError { .. } => {
+            diags.push(PreflightDiagnostic {
+                code: "PLATES_DIR_UNREADABLE",
+                asset_id: plates_dir.clone(),
+                message: "cannot list plates directory '$plates_dir'",
+                remediation: "Ensure assets/plates/ exists and is readable",
+            })
+            return diags
+        }
+    }
+    let checked: u64 = 0u64
+    for e in entries {
+        if !std.text.ascii_lower_str(e.name).ends_with(".png") {
+            continue
+        }
+        checked += 1u64
+        let full = std.path.join(plates_dir, e.name)
+        let raw = std.sys.Fs.read(full) catch {
+            std.sys.IoError { .. } => {
+                diags.push(PreflightDiagnostic {
+                    code: "PLATE_READ_FAIL",
+                    asset_id: full.clone(),
+                    message: "cannot read plate PNG '$full'",
+                    remediation: "Restore readable PNG at '$full'",
+                })
+                continue
+            }
+        }
+        if validate_tagged_plate_png_bytes(raw.view_of(), 0u64, 0u64) is .Some(err) {
+            diags.push(PreflightDiagnostic {
+                code: "PLATE_PNG_NONCOMPLIANT",
+                asset_id: full.clone(),
+                message: err,
+                remediation: "Re-normalize '$full' via bs.media store_normalized_plate (sRGB cICP+iCCP, zero C2PA)",
+            })
+            continue
+        }
+        let info = bs.png.inspect_png_metadata(raw.view_of())
+        let is_4k_or_8k = (info.width == 3840u64 && info.height == 2160u64)
+            || (info.width == 7680u64 && info.height == 4320u64)
+        if !is_4k_or_8k {
+            diags.push(PreflightDiagnostic {
+                code: "PLATE_RESOLUTION_INVALID",
+                asset_id: full.clone(),
+                message: "plate '$full' is ${info.width}x${info.height}, expected 3840x2160 or 7680x4320",
+                remediation: "Normalize plate to 16:9 4K or 8K SDR PNG",
+            })
+        }
+    }
+    if checked == 0u64 {
+        diags.push(PreflightDiagnostic {
+            code: "PLATES_DIR_EMPTY",
+            asset_id: plates_dir.clone(),
+            message: "no PNG plates found under '$plates_dir'",
+            remediation: "Run bs.media fetch-media to populate compliant plates under assets/plates/",
+        })
+    }
+    diags
+}
+
+/// CLI handler for `bs.media check-plates <plates_dir> [--json]`.
+pub fn run_check_plates_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let dir = if args.len() >= 2u64 && !args[1].starts_with("--") { args[1].clone() } else { "assets/plates" }
+    let diags = check_plates_directory(dir)
+    if args.contains("--json") {
+        write_line(std.json.encode(diags))
+    } else {
+        let st = if diags.is_empty() { "CLEAN" } else { "FAIL" }
+        write_line("Plate PNG Check [$st] $dir: defects=${diags.len()}")
+        for d in diags {
+            write_line("  [${d.code}] ${d.asset_id}: ${d.message} -> ${d.remediation}")
+        }
+    }
+    if diags.is_empty() { 0u8 } else { 1u8 }
+}
+
+/// CLI handler for `bs.media verify-provenance [repo_root] [asset_manifest.json]`.
+pub fn run_verify_provenance_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let root = if args.len() >= 2u64 { args[1].clone() } else { "." }
+    let manifest_path = if args.len() >= 3u64 {
+        args[2].clone()
+    } else {
+        std.path.join(root, "videos/iraq-digital-govt/asset_manifest.json")
+    }
+    let raw = std.sys.Fs.read_text(manifest_path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("FAIL: cannot read $manifest_path")
+            return 1u8
+        }
+    }
+    let manifest = std.json.decode<AssetManifest>(raw) catch {
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("FAIL: invalid AssetManifest JSON")
+            return 2u8
+        }
+    }
+    let diags: Vec<PreflightDiagnostic> = []
+    let rep = validate_asset_manifest(manifest)
+    for d in rep.diagnostics { diags.push(d.clone()) }
+    for d in validate_portraits_metadata(root) { diags.push(d.clone()) }
+    for d in validate_brand_manifest(root) { diags.push(d.clone()) }
+    for d in cross_check_catalog_against_manifest(manifest) { diags.push(d.clone()) }
+    for missing_path in verify_catalog_on_disk(root) {
+        diags.push(PreflightDiagnostic {
+            code: "CATALOG_MISSING_ON_DISK",
+            asset_id: missing_path.clone(),
+            message: "catalog path '$missing_path' missing on disk",
+            remediation: "Restore missing asset at '$missing_path'",
+        })
+    }
+    write_line(std.json.encode(diags))
+    if diags.is_empty() { 0u8 } else { 1u8 }
 }
 
 /// CLI handler for `bs.media verify-media-manifest <manifest_path> [--repo-root <dir>] [--allowlist <path>] [--json]`.

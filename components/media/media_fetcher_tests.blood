@@ -102,6 +102,31 @@ test "cache_path_for_candidate is deterministic for plates and HDRIs" {
     assert(cache_path_for_candidate(hdri) == "assets/hdri/poly_haven_abcdef012345.hdr")
 }
 
+priv fn push_u32_be(mut buf: std.bytes.Bytes, v: u32) {
+    buf.push_byte(((v >> 24u32) & 255u32).to_u8())
+    buf.push_byte(((v >> 16u32) & 255u32).to_u8())
+    buf.push_byte(((v >> 8u32) & 255u32).to_u8())
+    buf.push_byte((v & 255u32).to_u8())
+}
+
+priv fn make_test_srgb_png(w: u64, h: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8])
+    let ihdr = std.bytes.Bytes.with_capacity(13u64)
+    push_u32_be(mut ihdr, w.to_u32())
+    push_u32_be(mut ihdr, h.to_u32())
+    ihdr.push_byte(8u8)
+    ihdr.push_byte(2u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    bs.png.push_png_chunk(mut out, "IHDR", ihdr.view_of())
+    bs.png.push_srgb_color_chunks(mut out)
+    bs.png.push_png_chunk(mut out, "IDAT", [120u8, 156u8, 3u8, 0u8, 0u8, 0u8, 0u8, 1u8])
+    bs.png.push_png_chunk(mut out, "IEND", [])
+    out.into_vec()
+}
+
 test "verify_media_manifest passes on compliant on-disk assets and catches tampering, bad license, and policy violations" {
     provide { std.sys.Host } {
         let root_repo = if (std.sys.Fs.exists(DEFAULT_ALLOWLIST_PATH) ?? false) { "." } else { "../.." }
@@ -113,10 +138,10 @@ test "verify_media_manifest passes on compliant on-disk assets and catches tampe
         std.sys.Fs.make_dir_all(std.path.join(troot, "assets/plates"))?
         std.sys.Fs.make_dir_all(std.path.join(troot, "assets/hdri"))?
 
-        let plate_payload = "PNG_4K_TEST_PAYLOAD"
-        let plate_sha = bs.security.sha256_str(plate_payload)
+        let plate_bytes = make_test_srgb_png(3840u64, 2160u64)
+        let plate_sha = bs.security.sha256_bytes(plate_bytes.view_of())
         let plate_rel = "assets/plates/wikimedia_commons_${plate_sha[0..12]}.png"
-        std.sys.write_text(std.path.join(troot, plate_rel), plate_payload)?
+        std.sys.Fs.write(std.path.join(troot, plate_rel), plate_bytes)?
 
         let hdri_payload = "HDRI_2K_CC0_PAYLOAD"
         let hdri_sha = bs.security.sha256_str(hdri_payload)
@@ -195,5 +220,52 @@ test "live videos/iraq-digital-govt/media_manifest.json passes verify_media_mani
         assert(rep.checked_mappings == 149u64)
         assert(rep.resolution_compliance_pct == 100.0)
         assert(rep.provenance_coverage_pct == 100.0)
+
+        let plate_diags = check_plates_directory(std.path.join(root, "assets/plates"))
+        assert(plate_diags.is_empty())
     }
+}
+
+test "wave2 clustering, role matching, reuse cap, and PNG chunk validation" {
+    let plan = ShotPlan {
+        schema_version: "1.0.0",
+        video_slug: "test-ep",
+        shots: [
+            ShotRequest {
+                shot_id: "s1",
+                prompt: "modern datacenter server rack fiber optics",
+                required_tags: ["datacenter", "server"],
+                negative_tags: ["flag"],
+                role: "background_8k",
+                prefer_8k: true,
+            },
+            ShotRequest {
+                shot_id: "s2",
+                prompt: "ancient mesopotamia ziggurat brickwork",
+                required_tags: ["ziggurat", "heritage"],
+                negative_tags: ["flag"],
+                role: "background_8k",
+                prefer_8k: true,
+            },
+            ShotRequest {
+                shot_id: "e1",
+                prompt: "studio environment lighting",
+                required_tags: ["studio"],
+                negative_tags: [],
+                role: "environment_hdri",
+                prefer_8k: false,
+            },
+        ],
+    }
+    let clusters = cluster_shot_plan_queries(plan)
+    assert(clusters.len() == 3u64)
+    assert(candidate_matches_shot_role("background_8k", "background_4k"))
+    assert(!candidate_matches_shot_role("background_8k", "environment_hdri"))
+    assert(candidate_matches_shot_role("environment_hdri", "environment_hdri"))
+    assert(compute_plate_reuse_cap(149u64, 8u64) == 52u64)
+
+    let valid_png = make_test_srgb_png(3840u64, 2160u64)
+    assert(validate_tagged_plate_png_bytes(valid_png.view_of(), 3840u64, 2160u64).is_none())
+    let bad_bytes = std.bytes.of_str("not_a_png")
+    assert(validate_tagged_plate_png_bytes(bad_bytes.view_of(), 3840u64, 2160u64).is_some())
 }

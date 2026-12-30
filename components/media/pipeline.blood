@@ -250,15 +250,63 @@ pub struct MediaManifest {
     pub provenance_coverage_pct: f64
 }
 
-/// Ranks eligible candidates for a `ShotRequest` (preferring 8K when requested, then tag match + sharpness)
-/// and returns the best compliant `ShotMapping`, or `.None` if no candidate passes all filters.
-pub fn select_best_candidate(req: ShotRequest, candidates: Vec<MediaCandidate>) -> Option<ShotMapping> {
+/// Default maximum fraction of `Tex2D` plate shots any single plate may serve when a diverse pool exists.
+pub const MAX_PLATE_REUSE_PCT: f64 = 35.0
+
+/// Checks whether a candidate role strictly matches a shot request role
+/// (`environment_hdri` vs photographic plates).
+pub fn candidate_matches_shot_role(req_role: str, cand_role: str) -> bool {
+    let req_hdri = req_role == "environment_hdri"
+    let cand_hdri = cand_role == "environment_hdri"
+    req_hdri == cand_hdri
+}
+
+/// Computes tag-overlap hit count between `req.required_tags` and `cand.tags`
+/// (case-insensitive exact or substring match for compound tags).
+pub fn count_tag_overlap(required_tags: Vec<str>, cand_tags: Vec<str>) -> u64 {
+    let hits: u64 = 0u64
+    for rt in required_tags {
+        let rt_lo = std.text.ascii_lower_str(rt)
+        let matched = false
+        for t in cand_tags {
+            let t_lo = std.text.ascii_lower_str(t)
+            if t_lo == rt_lo || (rt_lo.len() >= 4u64 && t_lo.contains(rt_lo)) || (t_lo.len() >= 4u64 && rt_lo.contains(t_lo)) {
+                matched = true
+            }
+        }
+        if matched {
+            hits += 1u64
+        }
+    }
+    hits
+}
+
+/// Internal candidate selector supporting exact role matching, minimum tag overlap,
+/// and optional per-plate reuse caps.
+priv fn select_best_candidate_internal(
+    req: ShotRequest,
+    candidates: Vec<MediaCandidate>,
+    usage_counts: Map<str, u64>,
+    max_reuse: u64,
+    require_tag_match: bool,
+) -> Option<ShotMapping> {
     let best_idx: Option<u64> = .None
     let best_score: f64 = -1.0
 
     for i in 0..candidates.len() {
         let c = candidates[i]
+        if !candidate_matches_shot_role(req.role, c.role) {
+            continue
+        }
         if filter_candidate(c) is .Some(_) {
+            continue
+        }
+        if check_candidate_policy(c) is .Some(_) {
+            continue
+        }
+        let path_key = cache_path_for_candidate(c)
+        let used = usage_counts.lookup(path_key) ?? 0u64
+        if max_reuse > 0u64 && c.role != "environment_hdri" && used >= max_reuse {
             continue
         }
         // Check negative exclusion tags
@@ -275,17 +323,9 @@ pub fn select_best_candidate(req: ShotRequest, candidates: Vec<MediaCandidate>) 
         }
 
         // Compute tag overlap ratio
-        let hits: u64 = 0u64
-        for rt in req.required_tags {
-            let matched = false
-            for t in c.tags {
-                if std.text.eq_ignore_ascii_case(t, rt) {
-                    matched = true
-                }
-            }
-            if matched {
-                hits += 1u64
-            }
+        let hits = count_tag_overlap(req.required_tags, c.tags)
+        if require_tag_match && !req.required_tags.is_empty() && hits == 0u64 {
+            continue
         }
         let tag_ratio = if req.required_tags.is_empty() {
             1.0
@@ -293,7 +333,12 @@ pub fn select_best_candidate(req: ShotRequest, candidates: Vec<MediaCandidate>) 
             hits.to_f64() / req.required_tags.len().to_f64()
         }
         let res_bonus = if req.prefer_8k && c.width == 7680u64 && c.height == 4320u64 { 0.25 } else { 0.0 }
-        let score = tag_ratio * 0.60 + c.sharpness_score * 0.15 + res_bonus
+        let diversity_penalty = if max_reuse > 0u64 && c.role != "environment_hdri" {
+            (used.to_f64() / max_reuse.to_f64()) * 0.12
+        } else {
+            0.0
+        }
+        let score = tag_ratio * 0.60 + c.sharpness_score * 0.15 + res_bonus - diversity_penalty
 
         if score > best_score {
             best_score = score
@@ -319,15 +364,48 @@ pub fn select_best_candidate(req: ShotRequest, candidates: Vec<MediaCandidate>) 
     })
 }
 
+/// Ranks eligible candidates for a `ShotRequest` (enforcing exact role match, minimum tag overlap,
+/// 8K preference, and sharpness) and returns the best compliant `ShotMapping`, or `.None`.
+pub fn select_best_candidate(req: ShotRequest, candidates: Vec<MediaCandidate>) -> Option<ShotMapping> {
+    select_best_candidate_internal(req, candidates, Map.new(), 0u64, true)
+}
+
+/// Computes the per-plate reuse cap for an episode shot count and plate pool size.
+pub fn compute_plate_reuse_cap(total_plate_shots: u64, unique_plates: u64) -> u64 {
+    if total_plate_shots < 10u64 || unique_plates <= 1u64 {
+        return total_plate_shots
+    }
+    let pct_cap = ((total_plate_shots.to_f64() * MAX_PLATE_REUSE_PCT) / 100.0).to_u64()
+    let min_needed = (total_plate_shots + unique_plates - 1u64) / unique_plates
+    if pct_cap < min_needed { min_needed } else { pct_cap }
+}
+
 /// Builds a `MediaManifest` from a `ShotPlan` and pool of candidate records,
-/// computing `resolution_compliance_pct` and `provenance_coverage_pct`.
+/// enforcing exact role matching, minimum tag-overlap relevance, and per-plate reuse caps.
 pub fn build_media_manifest(plan: ShotPlan, pool: Vec<MediaCandidate>) -> MediaManifest {
     let mappings: Vec<ShotMapping> = []
     let res_ok: u64 = 0u64
     let prov_ok: u64 = 0u64
+    let usage_counts = Map.new<str, u64>()
+
+    let plate_shots: u64 = 0u64
+    for req in plan.shots {
+        if req.role != "environment_hdri" {
+            plate_shots += 1u64
+        }
+    }
+    let unique_plate_paths = Set.new<str>()
+    for c in pool {
+        if c.role != "environment_hdri" && filter_candidate(c) is .None && check_candidate_policy(c) is .None {
+            unique_plate_paths.insert(cache_path_for_candidate(c))
+        }
+    }
+    let max_reuse = compute_plate_reuse_cap(plate_shots, unique_plate_paths.len())
 
     for req in plan.shots {
-        if select_best_candidate(req, pool) is .Some(m) {
+        if select_best_candidate_internal(req, pool, usage_counts, max_reuse, true) is .Some(m) {
+            let prev = usage_counts.lookup(m.asset_path) ?? 0u64
+            usage_counts.insert(m.asset_path.clone(), prev + 1u64)
             if (m.width >= 3840u64 && m.height >= 2160u64 && is_aspect_16_9(m.width, m.height))
                 || m.bloodshot_interface == "Color2D.upload_env_hdr"
             {

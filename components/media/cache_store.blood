@@ -14,20 +14,30 @@ pub fn is_forbidden_background_text(text: str) -> bool {
     is_forbidden_theme_flag_term(text) || is_forbidden_theme_map_term(text)
 }
 
-/// Enforces studio visual policy on a `MediaCandidate`, rejecting any Iraqi flag or Iraq map background.
-pub fn check_candidate_policy(c: MediaCandidate) -> Option<str> {
-    if is_forbidden_background_text(c.candidate_id)
-        || is_forbidden_background_text(c.source_url)
-        || is_forbidden_background_text(c.creator)
+/// Checks candidate title, description, URL, and tags against Iraqi flag / Iraq map policy.
+pub fn check_candidate_metadata_policy(
+    title: str,
+    description: str,
+    source_url: str,
+    tags: Vec<str>,
+) -> Option<str> {
+    if is_forbidden_background_text(title)
+        || is_forbidden_background_text(description)
+        || is_forbidden_background_text(source_url)
     {
-        return .Some("POLICY_FORBIDDEN_BACKGROUND: candidate '${c.candidate_id}' references forbidden Iraq flag or map")
+        return .Some("POLICY_FORBIDDEN_BACKGROUND: candidate '$title' references forbidden Iraq flag or map")
     }
-    for tag in c.tags {
+    for tag in tags {
         if is_forbidden_background_text(tag) {
-            return .Some("POLICY_FORBIDDEN_BACKGROUND: candidate '${c.candidate_id}' has forbidden tag '$tag'")
+            return .Some("POLICY_FORBIDDEN_BACKGROUND: candidate '$title' has forbidden tag '$tag'")
         }
     }
     .None
+}
+
+/// Enforces studio visual policy on a `MediaCandidate`, rejecting any Iraqi flag or Iraq map background.
+pub fn check_candidate_policy(c: MediaCandidate) -> Option<str> {
+    check_candidate_metadata_policy(c.candidate_id, c.creator, c.source_url, c.tags)
 }
 
 /// Normalizes external provider license strings (e.g. Wikimedia extmetadata) to canonical allowlist tokens.
@@ -81,7 +91,7 @@ pub fn parse_ffprobe_dimensions(raw_out: str) -> Option<ProbeDimensions> {
     .Some(ProbeDimensions { width: w, height: h })
 }
 
-/// Runs `ffprobe` to inspect image width and height.
+/// Runs `ffprobe` (with Pillow fallback when `ffprobe` is unavailable) to inspect image width and height.
 pub fn probe_media_dimensions(file_path: str) -> ProbeDimensions needs { std.sys.Process } fails { bs.security.SecurityError } {
     let cmd = std.sys.command("ffprobe")
     cmd.args.push("-v")
@@ -93,29 +103,54 @@ pub fn probe_media_dimensions(file_path: str) -> ProbeDimensions needs { std.sys
     cmd.args.push("-of")
     cmd.args.push("csv=s=x:p=0")
     cmd.args.push(file_path.clone())
-    let out = std.sys.Process.run(cmd) catch {
-        _ => fail bs.security.SecurityError {
-            code: "FFPROBE_FAIL",
-            message: "ffprobe failed on $file_path",
+    let ff_res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if ff_res is .Some(out) {
+        if parse_ffprobe_dimensions(out.stdout) is .Some(dims) {
+            return dims
         }
     }
-    let .Some(dims) = parse_ffprobe_dimensions(out.stdout) else {
+    let py = std.sys.command("python3")
+    py.args.push("-c")
+    py.args.push("import sys; from PIL import Image; Image.MAX_IMAGE_PIXELS=None; im=Image.open(sys.argv[1]); print(f'{im.width}x{im.height}')")
+    py.args.push(file_path.clone())
+    let py_out = std.sys.Process.run(py) catch {
+        _ => fail bs.security.SecurityError {
+            code: "FFPROBE_FAIL",
+            message: "ffprobe and Pillow dimension probe failed on $file_path",
+        }
+    }
+    let .Some(dims) = parse_ffprobe_dimensions(py_out.stdout) else {
         fail bs.security.SecurityError {
             code: "FFPROBE_PARSE",
-            message: "unable to parse ffprobe dimensions from '${out.stdout.trim()}'",
+            message: "unable to parse image dimensions from '${py_out.stdout.trim()}'",
         }
     }
     dims
 }
 
-/// Normalizes a downloaded photographic image to an exact 16:9 4K or 8K SDR BT.709 PNG
-/// with stripped EXIF/C2PA/side-data metadata (`-map_metadata -1`).
+/// Converts embedded wide-gamut ICC profiles (e.g. Adobe RGB 1998, Display P3) to true sRGB
+/// pixels and normalizes to an exact 16:9 4K or 8K SDR RGB24 PNG with stripped EXIF/C2PA metadata.
 pub fn normalize_plate_to_sdr_png(
     input_path: str,
     out_png_path: str,
     target_w: u64,
     target_h: u64,
 ) needs { std.sys.Process } fails { bs.security.SecurityError } {
+    // Prefer color-managed ICC->sRGB pixel conversion via Pillow ImageCms + Lanczos 16:9 cover crop
+    let py_script = "import io, sys; from PIL import Image, ImageCms, ImageOps; Image.MAX_IMAGE_PIXELS=None; src, dst, tw, th = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]); im = ImageOps.exif_transpose(Image.open(src)); icc = im.info.get('icc_profile'); im = im.convert('RGB'); srgb = ImageCms.createProfile('sRGB'); im = ImageCms.profileToProfile(im, io.BytesIO(icc), srgb, renderingIntent=0, outputMode='RGB') if icc else im; sw, sh = im.size; scale = max(tw / sw, th / sh); rw, rh = max(tw, int(round(sw * scale))), max(th, int(round(sh * scale))); im = im.resize((rw, rh), Image.Resampling.LANCZOS); x0, y0 = (rw - tw) // 2, (rh - th) // 2; im = im.crop((x0, y0, x0 + tw, y0 + th)); im.save(dst, format='PNG', compress_level=6, optimize=False)"
+    let py = std.sys.command("python3")
+    py.args.push("-c")
+    py.args.push(py_script)
+    py.args.push(input_path.clone())
+    py.args.push(out_png_path.clone())
+    py.args.push("${target_w}")
+    py.args.push("${target_h}")
+    let py_res: Option<std.sys.Output> = try std.sys.Process.run(py)
+    if py_res.is_some() {
+        return
+    }
+
+    // Fallback to ffmpeg SDR BT.709 normalization when Python/Pillow is unavailable
     let vf = "scale=${target_w}:${target_h}:force_original_aspect_ratio=increase,crop=${target_w}:${target_h},setsar=1"
     let cmd = std.sys.command("ffmpeg")
     cmd.args.push("-y")
@@ -143,13 +178,49 @@ pub fn normalize_plate_to_sdr_png(
     let _ = std.sys.Process.run(cmd) catch {
         _ => fail bs.security.SecurityError {
             code: "FFMPEG_NORM_FAIL",
-            message: "ffmpeg normalization failed for $input_path",
+            message: "sRGB plate normalization failed for $input_path",
         }
     }
 }
 
-/// Normalizes `temp_raw_path` to a 16:9 4K (`3840x2160`) or 8K (`7680x4320`) SDR BT.709 PNG,
-/// computes its real SHA-256 digest, and stores it at `cache_path_for_candidate()` under `assets/plates/`.
+/// Validates normalized PNG bytes after `bs.png.inject_srgb_png_chunks` against W3C PNG Third Edition
+/// (`cICP 1/13/0/1`, RGB ICC v2 `iCCP`, no conflicting `sRGB`, pre-`IDAT` order, zero C2PA).
+pub fn validate_tagged_plate_png_bytes(
+    png_bytes: [u8],
+    expected_w: u64,
+    expected_h: u64,
+) -> Option<str> {
+    if bs.security.has_c2pa_jumbf_marker(png_bytes) {
+        return .Some("PNG_C2PA_DETECTED: plate contains C2PA/JUMBF marker")
+    }
+    let info = bs.png.inspect_png_metadata(png_bytes)
+    if !info.valid_signature || !info.has_ihdr || info.truncated {
+        return .Some("PNG_INVALID_STRUCTURE: ${info.error}")
+    }
+    if info.has_c2pa {
+        return .Some("PNG_C2PA_DETECTED: plate carries C2PA chunk or text metadata")
+    }
+    if !info.cicp_srgb_bt709 {
+        return .Some("PNG_MISSING_CICP: plate lacks W3C cICP (1/13/0/1) sRGB/BT.709 chunk")
+    }
+    if !info.has_iccp || !info.iccp_valid || !info.iccp_is_rgb || info.iccp_major_version != 2u8 {
+        return .Some("PNG_INVALID_ICCP: plate lacks valid RGB ICC v2 iCCP profile")
+    }
+    if info.has_srgb {
+        return .Some("PNG_CONFLICTING_SRGB: plate co-emits iCCP and legacy sRGB chunks")
+    }
+    if !info.color_before_idat {
+        return .Some("PNG_COLOR_AFTER_IDAT: color chunks must precede IDAT")
+    }
+    if expected_w > 0u64 && expected_h > 0u64 && (info.width != expected_w || info.height != expected_h) {
+        return .Some("PNG_DIMENSION_MISMATCH: expected ${expected_w}x${expected_h}, got ${info.width}x${info.height}")
+    }
+    .None
+}
+
+/// Normalizes `temp_raw_path` to a color-managed 16:9 4K (`3840x2160`) or 8K (`7680x4320`) SDR sRGB PNG,
+/// injects W3C `cICP (1/13/0/1)` + sRGB ICC v2.1.0 `iCCP` chunks via `bs.png`, asserts zero C2PA,
+/// computes its real SHA-256 digest from final tagged bytes, and stores it under `assets/plates/`.
 pub fn store_normalized_plate(
     repo_root: str,
     temp_raw_path: str,
@@ -166,22 +237,31 @@ pub fn store_normalized_plate(
     let out_h = if use_8k { 4320u64 } else { 2160u64 }
     normalize_plate_to_sdr_png(temp_raw_path, temp_png_path, out_w, out_h)?
 
-    let png_bytes = std.sys.Fs.read(temp_png_path) catch {
+    let raw_png = std.sys.Fs.read(temp_png_path) catch {
         std.sys.IoError { .. } => fail bs.security.SecurityError {
             code: "CACHE_READ_FAIL",
             message: "cannot read normalized plate at $temp_png_path",
         }
     }
-    if use_8k && max_bytes > 0u64 && png_bytes.len() > max_bytes {
+    if use_8k && max_bytes > 0u64 && raw_png.len() > max_bytes {
         out_w = 3840u64
         out_h = 2160u64
         normalize_plate_to_sdr_png(temp_raw_path, temp_png_path, out_w, out_h)?
-        png_bytes = std.sys.Fs.read(temp_png_path) catch {
+        raw_png = std.sys.Fs.read(temp_png_path) catch {
             std.sys.IoError { .. } => fail bs.security.SecurityError {
                 code: "CACHE_READ_FAIL",
                 message: "cannot read fallback 4K plate at $temp_png_path",
             }
         }
+    }
+    let png_bytes = bs.png.inject_srgb_png_chunks(raw_png.view_of()) catch {
+        bs.png.PngError { code, message } => fail bs.security.SecurityError {
+            code,
+            message: "PNG sRGB chunk injection failed: $message",
+        }
+    }
+    if validate_tagged_plate_png_bytes(png_bytes.view_of(), out_w, out_h) is .Some(err) {
+        fail bs.security.SecurityError { code: "PNG_VERIFY_FAIL", message: err }
     }
     if png_bytes.is_empty() || (max_bytes > 0u64 && png_bytes.len() > max_bytes) {
         fail bs.security.SecurityError {
