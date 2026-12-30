@@ -238,24 +238,30 @@ pub fn build_ffmpeg_encode_cmd(
         args.push("+cgop")
     }
 
-    // Audio hook: stream-copy pre-mastered AAC-LC or configure AAC-LC 48 kHz stereo
-    if !premastered_audio_path.is_empty() && profile.audio.copy_premastered {
-        args.push("-c:a")
-        args.push("copy")
+    // Audio hook: stream-copy pre-mastered AAC-LC when supplied, or emit -an for video-only encodes
+    if !premastered_audio_path.is_empty() {
+        if profile.audio.copy_premastered {
+            args.push("-c:a")
+            args.push("copy")
+        } else {
+            args.push("-c:a")
+            args.push(profile.audio.codec.clone())
+            args.push("-profile:a")
+            args.push(profile.audio.profile.clone())
+            args.push("-ar")
+            args.push("${profile.audio.sample_rate_hz}")
+            args.push("-ac")
+            args.push("${profile.audio.channels}")
+            args.push("-b:a")
+            args.push(profile.audio.bitrate.clone())
+        }
     } else {
-        args.push("-c:a")
-        args.push(profile.audio.codec.clone())
-        args.push("-profile:a")
-        args.push(profile.audio.profile.clone())
-        args.push("-ar")
-        args.push("${profile.audio.sample_rate_hz}")
-        args.push("-ac")
-        args.push("${profile.audio.channels}")
-        args.push("-b:a")
-        args.push(profile.audio.bitrate.clone())
+        args.push("-an")
     }
 
-    // Container hygiene pass: +faststart+negative_cts_offsets, zero elst, mdhd ara, strip metadata/C2PA
+    // Container hygiene pass: +bitexact, +faststart+negative_cts_offsets, zero elst, mdhd ara, strip metadata/C2PA
+    args.push("-fflags")
+    args.push("+bitexact")
     args.push("-movflags")
     args.push(profile.gop.movflags.clone())
     args.push("-use_editlist")
@@ -266,14 +272,60 @@ pub fn build_ffmpeg_encode_cmd(
     args.push("-1")
     args.push("-metadata:s:v:0")
     args.push("language=${profile.gop.language_tag}")
-    args.push("-metadata:s:a:0")
-    args.push("language=${profile.gop.language_tag}")
+    if !premastered_audio_path.is_empty() {
+        args.push("-metadata:s:a:0")
+        args.push("language=${profile.gop.language_tag}")
+    }
     args.push(output_path.clone())
 
     ExportCommand {
         stage: "ffmpeg_encode_${profile.name}",
         program: ffmpeg_bin.clone(),
         args,
+    }
+}
+
+/// Builds a lossless FFmpeg `-c copy` bitexact remux command that strips `udta`/`meta`/`ilst`,
+/// eliminates `elst`, moves `moov` before `mdat`, and stamps `mdhd=ara`.
+pub fn build_strip_mp4_meta_cmd(
+    ffmpeg_bin: str,
+    input_mp4: str,
+    output_mp4: str,
+) -> ExportCommand fails { ExportError } {
+    let lower = std.text.ascii_lower_str(input_mp4)
+    if lower.starts_with("assets/brand") || lower.starts_with("assets/icons") {
+        fail ExportError {
+            code: "PROTECTED_PATH",
+            message: "refusing to modify protected asset path '$input_mp4'",
+        }
+    }
+    ExportCommand {
+        stage: "ffmpeg_strip_mp4_meta",
+        program: ffmpeg_bin.clone(),
+        args: [
+            "-y",
+            "-i",
+            input_mp4.clone(),
+            "-map",
+            "0",
+            "-c",
+            "copy",
+            "-fflags",
+            "+bitexact",
+            "-map_metadata",
+            "-1",
+            "-map_chapters",
+            "-1",
+            "-metadata:s:v:0",
+            "language=ara",
+            "-metadata:s:a:0",
+            "language=ara",
+            "-movflags",
+            "+faststart+negative_cts_offsets",
+            "-use_editlist",
+            "0",
+            output_mp4.clone(),
+        ],
     }
 }
 
@@ -328,12 +380,32 @@ pub fn execute_export_plan(
     results
 }
 
-/// Builds a full clean-rebuild `ExportPlan` using explicit `ToolchainBins` and `ComplexityTier`.
-pub fn build_episode_export_plan_with_bins(
+/// Optional per-platform pre-mastered AAC audio paths for `build_episode_export_plan_with_audio`.
+@derive(Eq, std.Json)
+pub struct PlatformAudioPaths {
+    pub default_audio: str = ""
+    pub youtube_audio: str = ""
+    pub facebook_audio: str = ""
+}
+
+priv fn resolve_profile_audio(profile_name: str, audio: PlatformAudioPaths) -> str {
+    if profile_name == "youtube_8k60" && !audio.youtube_audio.is_empty() {
+        return audio.youtube_audio.clone()
+    }
+    if profile_name == "facebook_1080p60" && !audio.facebook_audio.is_empty() {
+        return audio.facebook_audio.clone()
+    }
+    audio.default_audio.clone()
+}
+
+/// Builds a full clean-rebuild `ExportPlan` using explicit `ToolchainBins`, `ComplexityTier`,
+/// and per-platform pre-mastered audio paths. Sizes the Bloodshot deep mezzanine to the
+/// highest-resolution requested profile (never rendering 8K when only 1080p/720p is requested).
+pub fn build_episode_export_plan_with_audio(
     episode: str,
     film: str,
     target_profiles: Vec<str>,
-    premastered_audio: str,
+    audio: PlatformAudioPaths,
     force_overwrite: bool,
     bins: ToolchainBins,
     complexity: ComplexityTier,
@@ -344,22 +416,34 @@ pub fn build_episode_export_plan_with_bins(
         "videos/$episode/mezzanine/${episode}_deep_16bit.mkv",
         policy,
     )?
-    let cmds: Vec<ExportCommand> = []
-    cmds.push(build_bloodshot_verify_cmd(bins.bloodshot_bin, film))
-    let yt = youtube_8k60_for_complexity(complexity)
-    cmds.push(build_bloodshot_mezzanine_cmd(bins.bloodshot_bin, film, mezz_path, yt.deep_render))
-
+    let resolved_profiles: Vec<ExportProfile> = []
+    let max_pixels: u64 = 0u64
+    let mezz_spec = youtube_8k60().deep_render
     for pname in target_profiles {
         let prof = profile_for_complexity(pname, complexity)?
         validate_profile(prof)?
+        let px = prof.width * prof.height
+        if px > max_pixels {
+            max_pixels = px
+            mezz_spec = prof.deep_render.clone()
+        }
+        resolved_profiles.push(prof)
+    }
+
+    let cmds: Vec<ExportCommand> = []
+    cmds.push(build_bloodshot_verify_cmd(bins.bloodshot_bin, film))
+    cmds.push(build_bloodshot_mezzanine_cmd(bins.bloodshot_bin, film, mezz_path, mezz_spec))
+
+    for prof in resolved_profiles {
+        let prof_audio = resolve_profile_audio(prof.name, audio)
         let out_path = validate_output_path(
             episode,
             "videos/$episode/exports/${episode}_${prof.name}.mp4",
             policy,
         )?
-        cmds.push(build_ffmpeg_encode_cmd(bins.ffmpeg_bin, prof, mezz_path, premastered_audio, out_path)?)
+        cmds.push(build_ffmpeg_encode_cmd(bins.ffmpeg_bin, prof, mezz_path, prof_audio, out_path)?)
         cmds.push(build_ffprobe_cmd(bins.ffprobe_bin, out_path))
-        cmds.push(build_bloodshot_qa_cmd(bins.bloodshot_bin, out_path, !premastered_audio.is_empty()))
+        cmds.push(build_bloodshot_qa_cmd(bins.bloodshot_bin, out_path, !prof_audio.is_empty()))
     }
 
     ExportPlan {
@@ -368,6 +452,27 @@ pub fn build_episode_export_plan_with_bins(
         mezzanine_path: mezz_path,
         commands: cmds,
     }
+}
+
+/// Builds a full clean-rebuild `ExportPlan` using explicit `ToolchainBins` and `ComplexityTier`.
+pub fn build_episode_export_plan_with_bins(
+    episode: str,
+    film: str,
+    target_profiles: Vec<str>,
+    premastered_audio: str,
+    force_overwrite: bool,
+    bins: ToolchainBins,
+    complexity: ComplexityTier,
+) -> ExportPlan fails { ExportError } {
+    build_episode_export_plan_with_audio(
+        episode,
+        film,
+        target_profiles,
+        PlatformAudioPaths { default_audio: premastered_audio.clone() },
+        force_overwrite,
+        bins,
+        complexity,
+    )?
 }
 
 /// Builds a full clean-rebuild `ExportPlan` for an episode under `videos/<episode>/`
