@@ -99,7 +99,7 @@ pub fn evaluate_visual_gate(
         summary: "status=${lint.status}, frames=${lint.frames_checked}, defects=${lint.defects.len()}",
     })
 
-    // Pillar 2 (25 pts): `measure` (SSIM, DeltaE, zero clipped highlights)
+    // Pillar 2 (25 pts): `measure` (determinism parity + non-tautological multi-frame motion delta + 0 clipped highlights)
     let mid_t = if timestamps_ns.is_empty() { 500000000u64 } else { timestamps_ns[timestamps_ns.len() / 2u64] }
     let ref_frame = render_calibration_preview(preview_w, preview_h, mid_t, params) catch {
         e => {
@@ -114,15 +114,42 @@ pub fn evaluate_visual_gate(
         }
     }
     let meas = measure_frames(ref_frame, cand_frame)
+    let motion_ok = true
+    let motion_de = 0.0
+    if timestamps_ns.len() >= 2u64 && timestamps_ns[0] != timestamps_ns[timestamps_ns.len() - 1u64] {
+        let f_start = render_calibration_preview(preview_w, preview_h, timestamps_ns[0], params) catch {
+            bs.typography.TypographyError { message, .. } => {
+                defects.push("motion start render failed: $message")
+                RgbFrame.new(1u64, 1u64)
+            }
+        }
+        let f_end = render_calibration_preview(preview_w, preview_h, timestamps_ns[timestamps_ns.len() - 1u64], params) catch {
+            bs.typography.TypographyError { message, .. } => {
+                defects.push("motion end render failed: $message")
+                RgbFrame.new(1u64, 1u64)
+            }
+        }
+        let m_delta = measure_frames(f_start, f_end)
+        motion_de = m_delta.mean_delta_e
+        if m_delta.mean_delta_e <= 0.0 && m_delta.ssim >= 0.99999 {
+            motion_ok = false
+            defects.push("motion FAIL: multi-frame preview is static between first and last timestamp")
+        }
+        if m_delta.clipped_pixels > 0u64 {
+            motion_ok = false
+            defects.push("motion FAIL: clipped_pixels=${m_delta.clipped_pixels} across frame range")
+        }
+    }
+    let p2_ok = meas.pass && motion_ok
     if !meas.pass {
         defects.push("measure FAIL: ssim=${meas.ssim}, mean_delta_e=${meas.mean_delta_e}, clipped=${meas.clipped_pixels}")
     }
     pillars.push(GatePillarScore {
         name: "measure_ssim_delta_e",
-        score: if meas.pass { 25u64 } else { 0u64 },
+        score: if p2_ok { 25u64 } else { 0u64 },
         max_score: 25u64,
-        passed: meas.pass,
-        summary: "ssim=${meas.ssim}, mean_de=${meas.mean_delta_e}, clipped=${meas.clipped_pixels}",
+        passed: p2_ok,
+        summary: "ssim=${meas.ssim}, mean_de=${meas.mean_delta_e}, motion_de=$motion_de, clipped=${meas.clipped_pixels}",
     })
 
     // Pillar 3 (25 pts): `qa` WCAG 2.3.1 flash safety (<= 2 flashes/sec over 60fps window)
@@ -186,3 +213,66 @@ pub fn evaluate_visual_gate(
         flash,
     }
 }
+
+/// Real episode PNG still inspection summary for `bs.lookdev gate --episode <dir>`.
+@derive(std.Json)
+pub struct EpisodeClipAudit {
+    pub episode_dir: str
+    pub clips_checked: u64
+    pub cicp_tagged: u64
+    pub srgb_tagged: u64
+    pub passed: bool
+    pub defects: Vec<str>
+}
+
+/// Inspects real rendered PNG stills under `<episode_dir>/clips/` for valid PNG signature,
+/// HD+ dimensions (`>= 1280x720`), non-empty pixel payload, and `cICP`/`sRGB` tagging status.
+pub fn audit_episode_clips_for_lookdev(episode_dir: str) -> EpisodeClipAudit needs { std.sys.Fs } {
+    let clips_dir = std.path.join(episode_dir, "clips")
+    let defects: Vec<str> = []
+    let clips_checked = 0u64
+    let cicp_tagged = 0u64
+    let srgb_tagged = 0u64
+    let entries = std.sys.Fs.list(clips_dir) catch {
+        std.sys.IoError { .. } => {
+            defects.push("unable to read clips directory: $clips_dir")
+            return EpisodeClipAudit { episode_dir: episode_dir.clone(), clips_checked, cicp_tagged, srgb_tagged, passed: false, defects }
+        }
+    }
+    for entry in entries {
+        let name = entry.name
+        if !name.ends_with(".png") { continue }
+        clips_checked += 1u64
+        let full_path = std.path.join(clips_dir, name)
+        let bytes = std.sys.Fs.read(full_path) catch {
+            std.sys.IoError { .. } => {
+                defects.push("unable to read PNG bytes: $full_path")
+                continue
+            }
+        }
+        let info = bs.visuals.inspect_png_color_chunks(bytes.view_of())
+        if !info.valid_signature {
+            defects.push("invalid PNG signature: $full_path")
+        }
+        if info.width < 1280u64 || info.height < 720u64 {
+            defects.push("undersized still ${info.width}x${info.height} (< 1280x720): $full_path")
+        }
+        if !info.has_idat || bytes.len() < 1000u64 {
+            defects.push("empty/corrupt PNG payload (${bytes.len()} B): $full_path")
+        }
+        if info.has_cicp { cicp_tagged += 1u64 }
+        if info.has_srgb { srgb_tagged += 1u64 }
+    }
+    if clips_checked == 0u64 {
+        defects.push("no rendered PNG stills found in $clips_dir")
+    }
+    EpisodeClipAudit {
+        episode_dir: episode_dir.clone(),
+        clips_checked,
+        cicp_tagged,
+        srgb_tagged,
+        passed: defects.is_empty(),
+        defects,
+    }
+}
+

@@ -1,11 +1,6 @@
 /// Episode CLI (`bs.iraq_digital_govt.main`) for Chapter 1 preflight, layout dump,
-/// parameter inspection, pixel picking, and targeted Chapter 1 1280x720 HD PNG still rendering.
-/// Subcommands / Flags:
-///   --lint [--json]                           -> CPU preflight across all 8 Chapter 1 shots
-///   --dump-layout <fN> [--shot 1..8] [--json] -> Bloodshot-compatible DumpLayoutFrame JSON
-///   --params [--json]                         -> ShotControls parameter JSON
-///   --pick <x,y> [--shot 1..8]                -> 3D plate pixel sRGB/luminance inspection
-///   render-ch01 [out_dir] [--shot 1..8]       -> Render Chapter 1 (S01-S08) 1280x720 HD PNG stills
+/// Bloodshot parameter tuning (`--set`, `--params-json`, `BLOODSHOT_PARAMS`),
+/// pixel picking (`--pick x,y`), and targeted `1280x720` HD PNG still rendering (`--at f0,f30,f60`).
 namespace bs.iraq_digital_govt
 
 priv fn write_line(msg: str) needs { std.sys.Stdio } {
@@ -25,6 +20,20 @@ priv fn flag_value(args: Vec<str>, flag: str) -> str {
     ""
 }
 
+priv fn collect_flag_values(args: Vec<str>, flag: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == flag {
+            out.push(args[i + 1u64].clone())
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
+
 priv fn parse_frame_arg(raw: str) -> u64 {
     let s = if raw.starts_with("f") { raw[1..raw.len()] } else { raw }
     std.num.parse_u64(s) catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
@@ -39,14 +48,35 @@ priv fn parse_shot_idx(args: Vec<str>, fallback: u64) -> u64 {
     }
 }
 
+/// Loads `bs.params.FilmParams` from `BLOODSHOT_PARAMS`, optional `--params-json`, and `--set k=v`.
+pub fn load_episode_params(args: Vec<str>) -> bs.params.FilmParams needs { std.sys.Env } fails { bs.params.ParamError } {
+    let sets = collect_flag_values(args, "--set")
+    let p = bs.params.FilmParams.from_env_and_sets([])?
+    let pjson = flag_value(args, "--params-json")
+    if !pjson.is_empty() {
+        p.apply_json(pjson)?
+    }
+    for s in sets {
+        p.apply_set(s)?
+    }
+    p
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
-        let controls = bs.params.ShotControls {}
         if args.is_empty() {
-            write_line("Usage: bs.iraq_digital_govt [--lint [--json] | --dump-layout fN [--shot 1..8] [--json] | --params [--json] | --pick x,y [--shot 1..8] | render-ch01 [out_dir] [--shot 1..8]]")
+            write_line("Usage: bs.iraq_digital_govt [--lint [--json] | --dump-layout fN [--shot 1..8] [--json] | --params [--json] | --pick x,y [--shot 1..8] [--at fN] | render-ch01 [out_dir] [--shot 1..8] [--at f0,f30,f60]] [--set k=v] [--params-json JSON]")
             return 0u8
         }
+
+        let film_params = load_episode_params(args) catch {
+            e => {
+                std.sys.Stdio.eprintln("params FAIL: ${e.message}")
+                return 2u8
+            }
+        }
+        let controls = film_params.controls
 
         if args.contains("--lint") {
             let rep = lint_ch01_all(controls)
@@ -55,7 +85,7 @@ pub fn main() -> u8 {
         }
 
         if args.contains("--params") {
-            write_line(std.json.encode(controls))
+            write_line(film_params.to_params_json())
             return 0u8
         }
 
@@ -71,7 +101,13 @@ pub fn main() -> u8 {
             let shot_idx = parse_shot_idx(args, 1u64)
             let specs = ch01_shot_specs()
             let idx = if shot_idx >= 1u64 && shot_idx <= specs.len() { shot_idx - 1u64 } else { 0u64 }
-            let p = pick_ch01_pixel(specs[idx], px, py)
+            let at_arg = flag_value(args, "--at")
+            let t_s = if at_arg.is_empty() {
+                specs[idx].hero_t_s
+            } else {
+                parse_frame_arg(at_arg).to_f64() / RENDER_FPS.to_f64()
+            }
+            let p = pick_ch01_pixel_at(specs[idx], px, py, t_s, controls)
             write_line(std.json.encode(p))
             return 0u8
         }
@@ -90,21 +126,39 @@ pub fn main() -> u8 {
             let out_dir = if args.len() > 1u64 && !args[1].starts_with("--") {
                 args[1]
             } else {
-                "videos/iraq-digital-govt/clips"
+                "/tmp/bs_ch01_preview"
             }
             let shot_filter = parse_shot_idx(args, 0u64)
+            let at_arg = flag_value(args, "--at")
             let specs = ch01_shot_specs()
             for spec in specs {
                 if shot_filter != 0u64 && spec.index != shot_filter {
                     continue
                 }
-                let path = render_ch01_shot_png(spec, out_dir) catch {
-                    std.sys.IoError { .. } | std.sys.Nonzero { .. } => {
-                        std.sys.Stdio.eprintln("render-ch01 FAIL on ${spec.shot_id}")
-                        return 1u8
+                if at_arg.is_empty() {
+                    let path = render_ch01_shot_png_at(spec, out_dir, spec.clip_filename, spec.hero_t_s, controls) catch {
+                        std.sys.IoError { .. } | std.sys.Nonzero { .. } => {
+                            std.sys.Stdio.eprintln("render-ch01 FAIL on ${spec.shot_id}")
+                            return 1u8
+                        }
+                    }
+                    write_line("RENDERED: $path")
+                } else {
+                    for tok in at_arg.split(",") {
+                        let f_tok = tok.trim()
+                        if f_tok.is_empty() { continue }
+                        let f_idx = parse_frame_arg(f_tok)
+                        let t_s = f_idx.to_f64() / RENDER_FPS.to_f64()
+                        let fname = "${spec.shot_id}_f${f_idx}.png"
+                        let path = render_ch01_shot_png_at(spec, out_dir, fname, t_s, controls) catch {
+                            std.sys.IoError { .. } | std.sys.Nonzero { .. } => {
+                                std.sys.Stdio.eprintln("render-ch01 FAIL on ${spec.shot_id}@f${f_idx}")
+                                return 1u8
+                            }
+                        }
+                        write_line("RENDERED: $path")
                     }
                 }
-                write_line("RENDERED: $path")
             }
             return 0u8
         }
