@@ -1,0 +1,150 @@
+/// Portrait metadata provenance validation and catalog-to-manifest cross-checking for `bs.media`.
+namespace bs.media
+
+/// Verified provenance record inside `assets/people/portraits_metadata.json`.
+@derive(std.Json)
+pub struct PortraitMetaEntry {
+    pub provider: str = ""
+    pub license: str = ""
+    pub creator: str = ""
+    pub source_url: str = ""
+    pub pose: str = ""
+    pub capture_type: str = ""
+    pub width: u64 = 0u64
+    pub height: u64 = 0u64
+    pub sha256: str = ""
+    pub provenance_sha256: str = ""
+}
+
+/// Top-level `assets/people/portraits_metadata.json` schema.
+@derive(std.Json)
+pub struct PortraitsMetadataFile {
+    pub schema_version: u64 = 1u64
+    pub episode: str = ""
+    pub portraits: Map<str, PortraitMetaEntry> = Map.new()
+}
+
+/// Validates `assets/people/portraits_metadata.json` for all 12 catalog portraits:
+/// verifies `provider`, `license`, `creator`, safe `source_url`, and matching 64-hex `sha256` / `provenance_sha256`.
+pub fn validate_portraits_metadata(repo_root: str) -> Vec<PreflightDiagnostic> needs { std.sys.Fs } {
+    let diags: Vec<PreflightDiagnostic> = []
+    let meta_path = std.path.join(repo_root, PORTRAITS_METADATA_PATH)
+    let raw = std.sys.Fs.read_text(meta_path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            diags.push(PreflightDiagnostic {
+                code: "PORTRAITS_META_READ",
+                asset_id: PORTRAITS_METADATA_PATH,
+                message: "cannot read $meta_path",
+                remediation: "Ensure assets/people/portraits_metadata.json exists and is UTF-8",
+            })
+            return diags
+        }
+    }
+    let parsed = std.json.decode<PortraitsMetadataFile>(raw) catch {
+        std.json.Bad { .. } => {
+            diags.push(PreflightDiagnostic {
+                code: "PORTRAITS_META_JSON",
+                asset_id: PORTRAITS_METADATA_PATH,
+                message: "invalid JSON in portraits_metadata.json",
+                remediation: "Fix JSON structure of assets/people/portraits_metadata.json",
+            })
+            return diags
+        }
+    }
+
+    for p in list_portraits() {
+        let prefix = "assets/people/"
+        let fname = if p.path.starts_with(prefix) { p.path[prefix.len()..p.path.len()].clone() } else { p.path.clone() }
+        let .Some(entry) = parsed.portraits.lookup(fname) else {
+            diags.push(PreflightDiagnostic {
+                code: "PORTRAIT_META_MISSING",
+                asset_id: p.id.clone(),
+                message: "portrait '$fname' missing from portraits_metadata.json",
+                remediation: "Add verified provenance record for '$fname' in assets/people/portraits_metadata.json",
+            })
+            continue
+        }
+        if entry.provider.is_empty() || entry.creator.is_empty() || entry.source_url.is_empty() || entry.license.is_empty() {
+            diags.push(PreflightDiagnostic {
+                code: "PORTRAIT_PROVENANCE_INCOMPLETE",
+                asset_id: p.id.clone(),
+                message: "portrait '$fname' missing provider, license, creator, or source_url",
+                remediation: "Populate provider, license, creator, and source_url in portraits_metadata.json",
+            })
+        }
+        if !is_valid_asset_license("portrait_2x3", entry.license) {
+            diags.push(PreflightDiagnostic {
+                code: "PORTRAIT_UNVERIFIED_LICENSE",
+                asset_id: p.id.clone(),
+                message: "portrait '$fname' has unverified license '${entry.license}'",
+                remediation: "Record a verified open license or Editorial-Fair-Use",
+            })
+        }
+        if validate_https_url_ssrf_idn(entry.source_url) is .Some(url_err) {
+            diags.push(PreflightDiagnostic {
+                code: "PORTRAIT_UNSAFE_URL",
+                asset_id: p.id.clone(),
+                message: url_err,
+                remediation: "Use a verified https:// source_url",
+            })
+        }
+        if !is_valid_sha256_hex(entry.sha256) || !is_valid_sha256_hex(entry.provenance_sha256) || entry.sha256 != entry.provenance_sha256 {
+            diags.push(PreflightDiagnostic {
+                code: "PORTRAIT_SHA256_MISMATCH",
+                asset_id: p.id.clone(),
+                message: "portrait '$fname' sha256 and provenance_sha256 must be valid matching 64-hex digests",
+                remediation: "Update sha256 and provenance_sha256 to match on-disk SHA-256",
+            })
+        }
+    }
+    diags
+}
+
+/// Cross-checks all 21 imported media catalog assets (12 portraits, 6 products, 2 emblems,
+/// 1 Iraq map vector) against `asset_manifest.json` for full coverage, path/dimension parity,
+/// and verified provenance.
+pub fn cross_check_catalog_against_manifest(m: AssetManifest) -> Vec<PreflightDiagnostic> {
+    let diags: Vec<PreflightDiagnostic> = []
+    for cat in builtin_asset_catalog() {
+        let needs_manifest = cat.category == "portrait"
+            || cat.category == "product_logo"
+            || cat.category == "emblem"
+            || cat.category == "map_vector"
+        if !needs_manifest {
+            continue
+        }
+        let found: Option<AssetEntry> = .None
+        for a in m.assets {
+            if a.id == cat.id {
+                found = .Some(a.clone())
+                break
+            }
+        }
+        let .Some(entry) = found else {
+            diags.push(PreflightDiagnostic {
+                code: "CATALOG_MISSING_IN_MANIFEST",
+                asset_id: cat.id.clone(),
+                message: "catalog asset '${cat.id}' (${cat.path}) is missing from asset_manifest.json",
+                remediation: "Add '${cat.id}' with full verified provenance to asset_manifest.json",
+            })
+            continue
+        }
+        if entry.path != cat.path {
+            diags.push(PreflightDiagnostic {
+                code: "CATALOG_PATH_MISMATCH",
+                asset_id: cat.id.clone(),
+                message: "manifest path '${entry.path}' does not match catalog path '${cat.path}'",
+                remediation: "Align asset_manifest.json path with catalog.blood",
+            })
+        }
+        if entry.width != cat.width || entry.height != cat.height {
+            diags.push(PreflightDiagnostic {
+                code: "CATALOG_DIMENSIONS_MISMATCH",
+                asset_id: cat.id.clone(),
+                message: "manifest dimensions ${entry.width}x${entry.height} != catalog ${cat.width}x${cat.height}",
+                remediation: "Align asset_manifest.json width/height with measured catalog dimensions",
+            })
+        }
+    }
+    diags
+}

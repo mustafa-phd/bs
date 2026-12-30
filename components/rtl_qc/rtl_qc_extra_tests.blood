@@ -1,0 +1,106 @@
+/// Additional RTL/Arabic font resolution, BiDi idempotency, diacritic evasion,
+/// WCAG 2.2 SC 1.4.11 non-text contrast, and ISO 9241/OCR legibility tests.
+namespace bs.rtl_qc
+
+test "resolve_noto_kufi_bold_and_editorial_directory_scan_on_disk" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_rtl_qc_")?
+        let root = tmp.path().clone()
+        defer {
+            let _ = try std.r#test.TempDir.close(move tmp)
+        }
+        let font_path = std.path.join(root, "NotoKufiArabic-Bold.ttf")
+        std.sys.Fs.write(font_path, make_synthetic_sfnt_with_os2(700u16))?
+        let face = resolve_noto_kufi_bold(font_path) catch {
+            _ => {
+                assert false
+                FontFace { family: "", path: "", weight_class: 0u16, is_bold: false }
+            }
+        }
+        assert_true(face.is_bold && face.weight_class == 700u16, "expected resolved bold font on disk")
+
+        let ep_dir = std.path.join(root, "episode_sample")
+        let cap_dir = std.path.join(ep_dir, "captions")
+        std.sys.Fs.make_dir_all(cap_dir)?
+        std.sys.write_text(std.path.join(ep_dir, "metadata_seo.md"), "شرح عملي لمتجر WooCommerce ومحرك كوكل")?
+        std.sys.write_text(std.path.join(cap_dir, "ep.srt"), "نتائج واقعية واضحة للمستخدمين")?
+        let ok_rep = scan_editorial_path(ep_dir)
+        assert_true(ok_rep.status == "PASS" && ok_rep.files_scanned == 2u64, "expected PASS on compliant episode dir")
+
+        std.sys.write_text(std.path.join(ep_dir, "engagement_kit.md"), "تحديث غوغل على المحك")?
+        let bad_rep = scan_editorial_path(ep_dir)
+        assert_true(bad_rep.status == "FAIL" && bad_rep.findings.len() == 2u64, "expected FAIL with 2 findings")
+    }
+}
+
+test "repo_local_kufam_variable_font_resolves_and_validates_fvar_weight_axis" {
+    provide { std.sys.Host } {
+        let root = if (std.sys.Fs.exists(REPO_FONT_KUFAM_PATH) ?? false) { "." } else { "../.." }
+        let full = std.path.join(root, REPO_FONT_KUFAM_PATH)
+        let bytes: Vec<u8> = std.sys.Fs.read(full) catch {
+            _ => {
+                assert false
+                []
+            }
+        }
+        let rng = parse_fvar_weight_range(bytes.view_of())
+        let .Some(r) = rng else {
+            assert false
+            return
+        }
+        assert_true(r.min_weight == 400u16 && r.max_weight == 900u16, "expected Kufam wght axis 400..900")
+
+        let bold_face = resolve_arabic_font_in_repo(root, "Noto Kufi Arabic", 700u16) catch {
+            _ => {
+                assert false
+                FontFace { family: "", path: "", weight_class: 0u16, is_bold: false }
+            }
+        }
+        assert_true(bold_face.family == "Kufam", "expected fallback to repo-local Kufam")
+        assert_true(bold_face.path == REPO_FONT_KUFAM_PATH, "expected Kufam repo path")
+        assert_true(bold_face.is_bold && bold_face.weight_class == 700u16, "expected bold 700 support")
+
+        let body_face = resolve_arabic_font_in_repo(root, "Cairo", 400u16) catch {
+            _ => {
+                assert false
+                FontFace { family: "", path: "", weight_class: 0u16, is_bold: false }
+            }
+        }
+        assert_true(body_face.path == REPO_FONT_KUFAM_PATH, "expected Cairo fallback to Kufam")
+        assert_true(body_face.weight_class == 400u16, "expected body weight 400")
+    }
+}
+
+test "bidi_isolates_preserve_nbsp_unit_runs_and_are_idempotent" {
+    let nbsp = std.text.from_scalar(CHAR_NBSP)
+    let lri = std.text.from_scalar(CHAR_LRI)
+    let pdi = std.text.from_scalar(CHAR_PDI)
+    let (once, _) = apply_bidi_isolates("معدل 60${nbsp}fps و 25%")
+    assert_true(once.contains("${lri}60${nbsp}fps${pdi}"), "expected 60<NBSP>fps in one LTR isolate")
+    let (twice, _) = apply_bidi_isolates(once)
+    assert_true(twice == once, "expected apply_bidi_isolates to be idempotent")
+}
+
+test "editorial_linter_catches_diacritic_and_tatweel_evasion" {
+    let evaded = lint_editorial_text("captions/ar.ttml", "تحديث غُوغِل على المَحَكّ عبر ووكـومرس")
+    assert_true(evaded.status == "FAIL", "expected FAIL on diacritic/tatweel evasion")
+    assert_true(evaded.findings.len() >= 3u64, "expected at least 3 findings")
+}
+
+test "non_text_contrast_enforces_wcag_1411_3_to_1_threshold" {
+    let bg = SrgbColor.rgb(18u8, 16u8, 30u8)
+    let good_track = SrgbColor.rgb(126u8, 116u8, 153u8)
+    let weak_track = SrgbColor.rgb(42u8, 38u8, 60u8)
+    let pass_rep = evaluate_non_text_contrast("gauge-track", good_track, bg)
+    assert_true(pass_rep.pass_tier && pass_rep.wcag_ratio >= 3.0, "expected >= 3:1 pass")
+    let fail_rep = evaluate_non_text_contrast("weak-track", weak_track, bg)
+    assert_true(!fail_rep.pass_tier && fail_rep.wcag_ratio < 3.0, "expected < 3:1 fail")
+}
+
+test "iso9241_ocr_legibility_requires_95pct_pass_rate" {
+    let compliant = make_compliant_rtl_frame()
+    let ok = evaluate_iso9241_ocr_legibility(compliant, 7.5, 75.0, 98.0)
+    assert_true(ok.passed && ok.ocr_legibility_pct >= 95.0, "expected compliant frame >= 95% OCR legibility")
+    let fail = evaluate_iso9241_ocr_legibility(compliant, 7.5, 75.0, 88.0)
+    assert_true(!fail.passed, "expected < 95% OCR legibility to fail")
+}

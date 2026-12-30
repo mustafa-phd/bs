@@ -32,7 +32,7 @@ help:
 	@echo "  make smoke        Fast smoke check (standards + test + check-env + optional $(PREVIEW_SIZE) stills via FILM_BIN)"
 	@echo "  make preview      Targeted $(PREVIEW_SIZE) HD clip preview (--from $(PREVIEW_FROM) --to $(PREVIEW_TO) via FILM_BIN)"
 	@echo "  make tune         Targeted $(PREVIEW_SIZE) HD stills tuning (--at $(PREVIEW_STILLS), optional PREVIEW_CROP/PREVIEW_PICK/PREVIEW_SET)"
-	@echo "  make qc           Full local gate (preflight + brand_qc + retention_qa + seo_qc + optional MEDIA qa)"
+	@echo "  make qc           Full local gate (preflight + lookdev gate + shot_qc + media preflight + brand_qc + retention_qa + seo_qc + optional MEDIA qa)"
 	@echo "  make cache-prune  Prune Blood store cache (MAX_GB=$(MAX_GB), DRY_RUN=1 optional)"
 	@echo "  make bench        Run blood bench with --self-profile"
 	@echo "  make profile      Run blood profile and BLOODSHOT_GPU_INFO=1 diagnostics"
@@ -92,6 +92,9 @@ test: check
 preflight: standards test
 	@$(BLOOD) $(DB_FLAGS) run bs.preflight.main -- check-env
 	@$(BLOOD) $(DB_FLAGS) run bs.lookdev.main -- preflight --at "$(PREVIEW_STILLS)"
+	@$(BLOOD) $(DB_FLAGS) run bs.iraq_digital_govt.main -- --lint --json
+	@$(BLOOD) $(DB_FLAGS) run bs.iraq_digital_govt.main -- --dump-layout f0 --json >/dev/null
+	@$(BLOOD) $(DB_FLAGS) run bs.iraq_digital_govt.main -- --params --json >/dev/null
 	@if [ -n "$${FILM:-}" ]; then \
 	  $(BLOOD) $(DB_FLAGS) run bs.preflight.main -- preflight "$$FILM" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)"; \
 	fi
@@ -121,8 +124,14 @@ tune: standards test
 	fi
 
 qc: preflight
+	@$(BLOOD) $(DB_FLAGS) run bs.lookdev.main -- gate --at "$(PREVIEW_STILLS)" --episode videos/iraq-digital-govt
+	@$(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- episode-live videos/iraq-digital-govt
+	@$(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- editorial videos/iraq-digital-govt/metadata_seo.md
+	@$(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- contrast "#0B1220" "#F5F7FA" aa
+	@$(BLOOD) $(DB_FLAGS) run bs.media.main -- preflight-manifest videos/iraq-digital-govt/asset_manifest.json --repo-root .
 	@$(BLOOD) $(DB_FLAGS) run bs.brand_qc.main -- audit assets/brand
 	@$(BLOOD) $(DB_FLAGS) run bs.retention_qa.main -- selftest
+	@$(BLOOD) $(DB_FLAGS) run bs.retention_qa.main -- audit-all --repo-root .
 	@$(BLOOD) $(DB_FLAGS) run bs.seo_qc.main -- validate --all --repo-root .
 	@for ep in videos/*/episode.json; do \
 	  ep_dir=$$(dirname "$$ep"); \

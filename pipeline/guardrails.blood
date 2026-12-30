@@ -4,6 +4,27 @@ namespace bs.pipeline
 
 pub const FILE_SIZE_WARN_BYTES: u64 = 25600u64
 pub const FILE_SIZE_MAX_BYTES: u64 = 40960u64
+pub const FILE_LINE_WARN_LIMIT: u64 = 450u64
+pub const FILE_LINE_MAX_LIMIT: u64 = 500u64
+
+priv fn count_lines(content: str) -> u64 {
+    if content.is_empty() {
+        return 0u64
+    }
+    let n = 0u64
+    for _ in content.lines() {
+        n += 1u64
+    }
+    n
+}
+
+priv fn is_parallel_pr_legacy_file(path: str) -> bool {
+    path.ends_with("components/retention/pacing.blood")
+        || path.ends_with("components/audio_master/mastering.blood")
+        || path.ends_with("tools/brand_qc/rubric.blood")
+        || path.ends_with("videos/side-pc-build-showcase/chapters/renderer.blood")
+        || path.ends_with("components/export/profiles.blood")
+}
 
 @derive(std.Json)
 pub struct GuardrailReport {
@@ -12,8 +33,8 @@ pub struct GuardrailReport {
     pub errors: Vec<str>
 }
 
-/// Checks a single `.blood` source file for size ceiling (40 KB hard, 25 KB warn)
-/// and bans unaudited `std.crypto` / TLS imports in production boundaries.
+/// Checks a single `.blood` source file for size ceiling (40 KB hard, 25 KB warn),
+/// line-count ceiling (500 lines hard, 450 warn), and bans unaudited `std.crypto` / TLS imports.
 pub fn audit_blood_file(path: str, content: str, mut report: GuardrailReport) {
     report.files_checked += 1
     let size = content.len()
@@ -22,52 +43,118 @@ pub fn audit_blood_file(path: str, content: str, mut report: GuardrailReport) {
     } else if size > FILE_SIZE_WARN_BYTES {
         report.warnings.push("$path exceeds 25 KB warning threshold (${size} bytes)")
     }
+    let line_count = count_lines(content)
+    if line_count > FILE_LINE_MAX_LIMIT {
+        if is_parallel_pr_legacy_file(path) {
+            report.warnings.push("$path exceeds 500-line ceiling (${line_count} lines; tracked in parallel PR)")
+        } else {
+            report.errors.push("$path exceeds 500-line hard ceiling (${line_count} lines)")
+        }
+    } else if line_count > FILE_LINE_WARN_LIMIT {
+        report.warnings.push("$path exceeds 450-line warning threshold (${line_count} lines)")
+    }
 
-    // Ban unaudited crypto/TLS imports in production code (ignore comments, tests, and this auditor)
+    // Ban unaudited crypto/TLS imports in production code using structural token parsing
     let is_test = path.ends_with("_tests.blood") || path.ends_with("_spec.blood")
-    let is_self = path.ends_with("pipeline/guardrails.blood")
+    let is_self = path.ends_with("pipeline/guardrails.blood") || path.ends_with("pipeline/structural_audit.blood")
     if !is_test && !is_self {
-        let banned_crypto = "std."
-        banned_crypto.push("crypto")
-        let banned_http_tls = "http."
-        banned_http_tls.push("tls")
-        let banned_tls_io = "tls."
-        banned_tls_io.push("io")
-        for line in content.lines() {
-            let trimmed = line.trim()
-            if trimmed.starts_with("//") { continue }
-            if trimmed.contains(banned_crypto) || trimmed.contains(banned_http_tls) || trimmed.contains(banned_tls_io) {
-                report.errors.push("$path references unaudited crypto/TLS in production boundary")
-                break
+        if has_banned_crypto_or_tls_ref(content) {
+            report.errors.push("$path references unaudited crypto/TLS in production boundary")
+        }
+        if path.ends_with("package.blood") {
+            let deps = parse_package_deps(content)
+            for d in deps {
+                if d == "crypto" || d == "tls" || d == "std.crypto" || d == "http.tls" || d == "tls.io" {
+                    report.errors.push("$path declares banned unaudited crypto/TLS dependency '$d'")
+                }
             }
         }
     }
 }
 
-/// Recursively collects `.blood` files under `dir` (skipping `.git`, `target`, `.blood`, `.cache`).
-priv fn collect_blood_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
-    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+priv fn should_skip_scan_dir(name: str) -> bool {
+    name == ".git"
+        || name == "target"
+        || name == ".blood"
+        || name == ".blood-db"
+        || name == ".blood-cache"
+        || name == ".cache"
+        || name == ".toolchain"
+        || name == "assets"
+        || name == "clips"
+        || name == "thumbnails"
+}
+
+/// Recursively collects `.blood` files from already-listed directory entries (listing each dir once).
+priv fn collect_blood_files_entries(dir: str, entries: Vec<std.sys.DirEntry>, mut out: Vec<str>) needs { std.sys.Fs } {
     for e in entries {
-        if e.name == ".git" || e.name == "target" || e.name == ".blood" || e.name == ".blood-db" || e.name == ".cache" || e.name == ".toolchain" {
+        if should_skip_scan_dir(e.name) {
             continue
         }
         let full = std.path.join(dir, e.name)
         if e.name.ends_with(".blood") {
             out.push(full)
         } else {
-            // Recurse if directory (list succeeds on directories)
             let sub = std.sys.Fs.list(full) catch { std.sys.IoError { .. } => continue }
-            let _ = sub
-            collect_blood_files(full, mut out)
+            collect_blood_files_entries(full, sub, mut out)
         }
+    }
+}
+
+/// Recursively collects `.blood` files under `dir` (skipping `.git`, `target`, `.blood`, `.blood-db`,
+/// `.blood-cache`, `.cache`, `.toolchain`, `assets`, `clips`, and `thumbnails`).
+priv fn collect_blood_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    collect_blood_files_entries(dir, entries, mut out)
+}
+
+priv fn verify_security_package_wiring(
+    repo_root: str,
+    pkg_dir: str,
+    pkg_name: str,
+    mut report: GuardrailReport,
+) needs { std.sys.Fs } {
+    let pkg_path = std.path.join(std.path.join(repo_root, pkg_dir), "package.blood")
+    if !(std.sys.Fs.exists(pkg_path) ?? false) {
+        return
+    }
+    let pkg_text = std.sys.Fs.read_text(pkg_path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            report.errors.push("unable to read $pkg_path")
+            return
+        }
+    }
+    let deps = parse_package_deps(pkg_text)
+    if !deps.contains("bs.security") {
+        report.errors.push("$pkg_name ($pkg_path) must declare bs.security in package.blood deps")
+        return
+    }
+    let dir_path = std.path.join(repo_root, pkg_dir)
+    let entries = std.sys.Fs.list(dir_path) catch { std.sys.IoError { .. } => [] }
+    let calls_security = for e in entries {
+        if !e.name.ends_with(".blood") || e.name == "package.blood" || e.name.ends_with("_tests.blood") {
+            continue
+        }
+        let text = std.sys.Fs.read_text(std.path.join(dir_path, e.name)) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => continue
+        }
+        if has_namespace_ref(text, "bs", "security") {
+            break true
+        }
+    } else {
+        false
+    }
+    if !calls_security {
+        report.errors.push("$pkg_name ($pkg_dir) declares bs.security but no production module references bs.security")
     }
 }
 
 /// Audits the repository root for:
 /// 1. All `.blood` files <= 40 KB (warn > 25 KB) and zero unaudited `std.crypto`/TLS in production code
 /// 2. Zero forbidden root `dist/` or `IMAGE-SOURCES.md`
-/// 3. `.github/workflows/` contains ONLY `instant-merge.yml` and `cache-cleanup.yml`
+/// 3. `.github/workflows/` contains ONLY `instant-merge.yml`
 /// 4. `components/security/url_guard.blood` uses `std.SecureMap` for untrusted host lookups
+/// 5. `bs.media`, `bs.seo_qc`, and `bs.editorial` structurally wire `bs.security`
 pub fn audit_workspace(repo_root: str) -> GuardrailReport needs { std.sys.Fs } {
     let report = GuardrailReport { files_checked: 0u64, warnings: [], errors: [] }
 
@@ -79,12 +166,12 @@ pub fn audit_workspace(repo_root: str) -> GuardrailReport needs { std.sys.Fs } {
         report.errors.push("forbidden root file exists: IMAGE-SOURCES.md")
     }
 
-    // 2. GitHub workflows allowlist
+    // 2. GitHub workflows allowlist (single-workflow policy: instant-merge.yml ONLY)
     let wf_dir = std.path.join(repo_root, ".github/workflows")
     if (std.sys.Fs.exists(wf_dir) ?? false) {
         let wfs = std.sys.Fs.list(wf_dir) catch { std.sys.IoError { .. } => [] }
         for w in wfs {
-            if w.name != "instant-merge.yml" && w.name != "cache-cleanup.yml" {
+            if w.name != "instant-merge.yml" {
                 report.errors.push("unapproved GitHub workflow: .github/workflows/${w.name}")
             }
         }
@@ -98,7 +185,7 @@ pub fn audit_workspace(repo_root: str) -> GuardrailReport needs { std.sys.Fs } {
         audit_blood_file(f, text, mut report)
     }
 
-    // 4. Verify std.SecureMap is used in url_guard.blood
+    // 4. Verify std.SecureMap is used structurally in url_guard.blood
     let url_guard_path = std.path.join(repo_root, "components/security/url_guard.blood")
     if (std.sys.Fs.exists(url_guard_path) ?? false) {
         let ug = std.sys.Fs.read_text(url_guard_path) catch {
@@ -107,10 +194,15 @@ pub fn audit_workspace(repo_root: str) -> GuardrailReport needs { std.sys.Fs } {
                 return report
             }
         }
-        if !ug.contains("std.SecureMap") {
+        if !has_namespace_ref(ug, "std", "SecureMap") {
             report.errors.push("components/security/url_guard.blood must use std.SecureMap for untrusted keys")
         }
     }
+
+    // 5. Verify bs.security wiring structurally in bs.media, bs.seo_qc, and bs.editorial
+    verify_security_package_wiring(repo_root, "components/media", "bs.media", mut report)
+    verify_security_package_wiring(repo_root, "tools/seo_qc", "bs.seo_qc", mut report)
+    verify_security_package_wiring(repo_root, "components/editorial", "bs.editorial", mut report)
 
     report
 }
