@@ -1,0 +1,240 @@
+/// Regression tests for fail-closed safety loading, sidecar ingestion, cue validation,
+/// R4 chapter-boundary alignment, and R5 Iraqi-dialect closing cues + mid-roll exemptions.
+namespace bs.retention_qa
+
+priv fn make_minimal_cadence_json(slug: str) -> str {
+    let b = make_compliant_bundle()
+    b.video_slug = slug.clone()
+    b.timeline.video_slug = slug.clone()
+    let tl_json = std.json.encode(b.timeline)
+    "{\"schema_version\":\"1.0.0\",\"video_slug\":\"$slug\",\"duration_ns\":180000000000,\"fps\":60,\"beat_grid_bpm\":120.0,\"timeline\":$tl_json,\"ending_guard_s\":8}"
+}
+
+priv fn has_error_containing(errs: Vec<str>, needle: str) -> bool {
+    for e in errs {
+        if e.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+test "load_episode_bundle fails closed when lint, audio, and contrast are omitted with no sidecars" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/ep_missing")?
+        std.sys.write_text("/ep_missing/retention_cadence.json", make_minimal_cadence_json("ep_missing"))?
+        let bundle = load_episode_bundle("/ep_missing")?
+        assert(!bundle.lint_present)
+        assert(!bundle.audio_present)
+        assert(!bundle.contrast_present)
+
+        let rep = run_retention_qa_gate(bundle)
+        assert(!rep.passed)
+        assert(!rep.lint_clean)
+        assert(!rep.audio_compliant)
+        assert(!rep.contrast_compliant)
+        assert(has_error_containing(rep.safety_errors, "MISSING_LINT_REPORT"))
+        assert(has_error_containing(rep.safety_errors, "MISSING_AUDIO_QA"))
+        assert(has_error_containing(rep.safety_errors, "MISSING_CONTRAST_QA"))
+    }
+}
+
+test "load_episode_bundle ingests lint_report.json, audio_qa.json, and shot_gate_report.json sidecars" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/ep_sidecars")?
+        std.sys.write_text("/ep_sidecars/retention_cadence.json", make_minimal_cadence_json("ep_sidecars"))?
+        std.sys.write_text("/ep_sidecars/lint_report.json", "{\"status\":\"CLEAN\",\"frames_checked\":30,\"defects\":[]}")?
+        std.sys.write_text("/ep_sidecars/audio_qa.json", "{\"integrated_lufs\":-14.0,\"true_peak_dbtp\":-1.5,\"sample_rate_hz\":48000,\"codec\":\"AAC-LC\"}")?
+        std.sys.write_text("/ep_sidecars/shot_gate_report.json", "{\"shots\":[{\"shot_id\":\"s1\",\"categories\":[{\"category\":\"accessibility_contrast\",\"measured\":\"wcag=19.6 apca_lc=107.6\"}]},{\"shot_id\":\"s2\",\"categories\":[{\"category\":\"accessibility_contrast\",\"measured\":\"wcag=14.2 apca_lc=-92.5\"}]}]}")?
+
+        let bundle = load_episode_bundle("/ep_sidecars")?
+        assert(bundle.lint_present && bundle.audio_present && bundle.contrast_present)
+        assert(bundle.contrast.min_wcag22_ratio == 14.2)
+        assert(bundle.contrast.min_apca_abs_lc == 92.5)
+        let rep = run_retention_qa_gate(bundle)
+        assert(rep.passed)
+        assert(rep.cadence_score == 100u64)
+        assert(rep.safety_errors.is_empty())
+
+        // Low-contrast shot_gate_report.json must block the gate
+        std.sys.write_text("/ep_sidecars/shot_gate_report.json", "{\"shots\":[{\"shot_id\":\"s_low\",\"categories\":[{\"category\":\"accessibility_contrast\",\"measured\":\"wcag=3.1 apca_lc=42.0\"}]}]}")?
+        let low_bundle = load_episode_bundle("/ep_sidecars")?
+        assert(low_bundle.contrast_present)
+        let low_rep = run_retention_qa_gate(low_bundle)
+        assert(!low_rep.passed)
+        assert(!low_rep.contrast_compliant)
+    }
+}
+
+test "run_retention_qa_gate rejects invalid open_loops, motion_cues, and camera_lighting_shifts" {
+    // Invalid open loop: payoff before open
+    let b_ol = make_compliant_bundle()
+    b_ol.open_loops = [
+        OpenLoopCue {
+            loop_id: "ol_bad",
+            chapter_id: "ch-01",
+            open_t_ns: 60u64 * NS_PER_SEC,
+            payoff_t_ns: 30u64 * NS_PER_SEC,
+            question_ar: "سؤال اختبار",
+            payoff_summary_ar: "نتيجة اختبار",
+        },
+    ]
+    let r_ol = run_retention_qa_gate(b_ol)
+    assert(!r_ol.passed)
+    assert(has_error_containing(r_ol.safety_errors, "OPEN_LOOP_WINDOW_INVALID"))
+
+    // Invalid motion cue: unknown pattern + empty cue_id
+    let b_mc = make_compliant_bundle()
+    b_mc.motion_cues = [
+        MotionCueContract {
+            cue_id: "",
+            chapter_id: "ch-01",
+            pattern: "strobe_illegal",
+            start_ns: 0u64,
+            duration_ns: 0u64,
+            beat_period_s: 0.0,
+            amplitude: 0.5,
+            causes_flash: false,
+        },
+    ]
+    let r_mc = run_retention_qa_gate(b_mc)
+    assert(!r_mc.passed)
+    assert(has_error_containing(r_mc.safety_errors, "MOTION_CUE_EMPTY_ID"))
+    assert(has_error_containing(r_mc.safety_errors, "UNKNOWN_MOTION_PATTERN"))
+
+    // Invalid camera/lighting shift: flash_rate_hz > 2.0 (WCAG 2.3.1 violation)
+    let b_cs = make_compliant_bundle()
+    b_cs.camera_lighting_shifts = [
+        CameraLightingShiftCue {
+            shift_id: "cam_flash_bad",
+            chapter_id: "ch-01",
+            t_ns: 10u64 * NS_PER_SEC,
+            duration_ns: 2u64 * NS_PER_SEC,
+            camera_move: "push_in",
+            lighting_shift: "accent_rim",
+            flash_rate_hz: 4.0,
+            causes_flash: true,
+        },
+    ]
+    let r_cs = run_retention_qa_gate(b_cs)
+    assert(!r_cs.passed)
+    assert(has_error_containing(r_cs.safety_errors, "WCAG_231_FLASH_LIMIT"))
+}
+
+test "R4 fails with CHAPTER_BOUNDARY_DRIFT on fixed 180s resets and passes when aligned within 10s" {
+    let chapters: Vec<ChapterSpan> = [
+        ChapterSpan { id: "ch-01", start_ns: 0u64, duration_ns: 120u64 * NS_PER_SEC },
+        ChapterSpan { id: "ch-02", start_ns: 120u64 * NS_PER_SEC, duration_ns: 95u64 * NS_PER_SEC },
+        ChapterSpan { id: "ch-03", start_ns: 215u64 * NS_PER_SEC, duration_ns: 145u64 * NS_PER_SEC },
+    ]
+    // Fixed 180s reset drifts 60s from ch-02 (120s) and 35s from ch-03 (215s)
+    let tl_drifted = DumpLayoutTimeline {
+        video_slug: "ep_r4_drifted",
+        duration_ns: 360u64 * NS_PER_SEC,
+        fps: 60u64,
+        beat_grid_bpm: 120.0,
+        events: [
+            DumpLayoutEvent { id: "r1", source: "Seq", kind: "chapter_reset_150_210s", t_ns: 180u64 * NS_PER_SEC, duration_ns: 3u64 * NS_PER_SEC, causes_flash: false },
+        ],
+        chapters: chapters.clone(),
+    }
+    let r4_bad = eval_gate_r4_chapter_reengage(tl_drifted)
+    assert(!r4_bad.passed)
+    assert(r4_bad.points == 0u64)
+    assert(r4_bad.detail.contains("CHAPTER_BOUNDARY_DRIFT"))
+    assert(r4_bad.failing_timestamps_ms.contains(120000u64))
+    assert(r4_bad.failing_timestamps_ms.contains(215000u64))
+
+    // Aligned resets within 10s of each non-initial chapter start pass with 20 points
+    let tl_aligned = DumpLayoutTimeline {
+        video_slug: "ep_r4_aligned",
+        duration_ns: 360u64 * NS_PER_SEC,
+        fps: 60u64,
+        beat_grid_bpm: 120.0,
+        events: [
+            DumpLayoutEvent { id: "r1", source: "Seq", kind: "chapter_reset_150_210s", t_ns: 120u64 * NS_PER_SEC, duration_ns: 3u64 * NS_PER_SEC, causes_flash: false },
+            DumpLayoutEvent { id: "r2", source: "Seq", kind: "chapter_reset_150_210s", t_ns: 220u64 * NS_PER_SEC, duration_ns: 3u64 * NS_PER_SEC, causes_flash: false },
+        ],
+        chapters,
+    }
+    let r4_ok = eval_gate_r4_chapter_reengage(tl_aligned)
+    assert(r4_ok.passed)
+    assert(r4_ok.points == 20u64)
+}
+
+test "R5 catches Iraqi-dialect closing cues and enforces mid-roll subscribe exemption guardrails" {
+    let dur = 1771u64 * NS_PER_SEC
+    // Unexempted seg_0392 (1740.38s) and seg_0397 (1762.25s) before 1763s guard must fail R5
+    let tl_late_wrap = DumpLayoutTimeline {
+        video_slug: "ep_r5_iraqi_wrap",
+        duration_ns: dur,
+        fps: 60u64,
+        beat_grid_bpm: 120.0,
+        events: [],
+        script_cues: [
+            ScriptNarrationCue { segment_id: "seg_0392", t_ns: 1740380000000u64, text_ar: "الحسم: الدفع عليك إذا انتقلت رسوم الطلبات لأسعارك" },
+            ScriptNarrationCue { segment_id: "seg_0397", t_ns: 1762250000000u64, text_ar: "وبالفيديو الجاي نفتح ملف بوابة أور" },
+        ],
+    }
+    let r5_wrap = eval_gate_r5_no_early_ending(tl_late_wrap, 8u64)
+    assert(!r5_wrap.passed)
+    assert(r5_wrap.points == 0u64)
+    assert(r5_wrap.failing_timestamps_ms.len() == 2u64)
+
+    // Unexempted seg_0129 (563.76s) must fail R5
+    let tl_mid_unexempt = DumpLayoutTimeline {
+        video_slug: "ep_r5_mid_unexempt",
+        duration_ns: dur,
+        fps: 60u64,
+        beat_grid_bpm: 120.0,
+        events: [],
+        script_cues: [
+            ScriptNarrationCue { segment_id: "seg_0129", t_ns: 563760000000u64, text_ar: "فاشتركوا من هسه حتى توصلكم المقارنة. خلصنا الحساب:" },
+        ],
+    }
+    let r5_mid_bad = eval_gate_r5_no_early_ending(tl_mid_unexempt, 8u64)
+    assert(!r5_mid_bad.passed)
+    assert(r5_mid_bad.points == 0u64)
+
+    // Explicitly exempted seg_0129 with cta_kind == "mid_roll_subscribe" before final 25% passes R5
+    let tl_mid_exempt = DumpLayoutTimeline {
+        video_slug: "ep_r5_mid_exempt",
+        duration_ns: dur,
+        fps: 60u64,
+        beat_grid_bpm: 120.0,
+        events: [],
+        script_cues: [
+            ScriptNarrationCue {
+                segment_id: "seg_0129",
+                t_ns: 563760000000u64,
+                text_ar: "فاشتركوا من هسه حتى توصلكم المقارنة. خلصنا الحساب:",
+                r5_exempt: true,
+                cta_kind: "mid_roll_subscribe",
+            },
+        ],
+    }
+    let r5_mid_ok = eval_gate_r5_no_early_ending(tl_mid_exempt, 8u64)
+    assert(r5_mid_ok.passed)
+    assert(r5_mid_ok.points == 20u64)
+
+    // Guardrail: r5_exempt inside the final 25% (>= 1328.25s) MUST NOT bypass R5
+    let tl_late_bypass = DumpLayoutTimeline {
+        video_slug: "ep_r5_late_bypass",
+        duration_ns: dur,
+        fps: 60u64,
+        beat_grid_bpm: 120.0,
+        events: [],
+        script_cues: [
+            ScriptNarrationCue {
+                segment_id: "seg_0392",
+                t_ns: 1740380000000u64,
+                text_ar: "الحسم: الخلاصة نلتقيكم بالفيديو الجاي",
+                r5_exempt: true,
+                cta_kind: "mid_roll_subscribe",
+            },
+        ],
+    }
+    let r5_bypass = eval_gate_r5_no_early_ending(tl_late_bypass, 8u64)
+    assert(!r5_bypass.passed)
+    assert(r5_bypass.points == 0u64)
+}
