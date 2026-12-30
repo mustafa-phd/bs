@@ -1,0 +1,313 @@
+/// Structured per-episode source fact-checking manifest (`sources_manifest.json`)
+/// schema, template generator, and offline verifier.
+namespace bs.editorial
+
+@derive(std.Json)
+pub struct SourceClaim {
+    pub claim_id: str
+    pub chapter_id: str
+    pub claim_text: str
+    pub source_title: str
+    pub source_url: str
+    pub source_type: str
+    pub verified_at: str
+    pub status: str
+}
+
+@derive(std.Json)
+pub struct SourcesManifest {
+    pub schema_version: str = "1.0.0"
+    pub episode_slug: str
+    pub claims: Vec<SourceClaim> = []
+}
+
+@derive(std.Json)
+pub struct FactCheckIssue {
+    pub claim_id: str
+    pub rule_id: str
+    pub message: str
+    pub hint: str
+}
+
+@derive(std.Json)
+pub struct FactCheckReport {
+    pub episode_slug: str
+    pub total_claims: u64
+    pub verified_claims: u64
+    pub score: u64
+    pub passed: bool
+    pub issues: Vec<FactCheckIssue>
+}
+
+pub struct FactCheckError {
+    pub message: str
+}
+
+/// Generates a starter template `SourcesManifest` for an episode.
+pub fn template_sources_manifest(episode_slug: str) -> SourcesManifest {
+    SourcesManifest {
+        schema_version: "1.0.0",
+        episode_slug: episode_slug.clone(),
+        claims: [
+            SourceClaim {
+                claim_id: "CLM-001",
+                chapter_id: "ch-01",
+                claim_text: "تتيح خدمات كوكل السحابية والبوابات الرقمية الرسمية توثيق البيانات بوضوح.",
+                source_title: "United Nations E-Government Survey",
+                source_url: "https://publicadministration.un.org/egovkb/en-us/",
+                source_type: "international_org",
+                verified_at: "2026-12-30",
+                status: "verified",
+            },
+        ],
+    }
+}
+
+/// Encodes a `SourcesManifest` as pretty-printed JSON.
+pub fn render_sources_manifest_json(m: SourcesManifest) -> str {
+    let raw = std.json.encode(m)
+    std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw }
+}
+
+/// Parses a `sources_manifest.json` string into `SourcesManifest`.
+pub fn parse_sources_manifest(raw: str) -> SourcesManifest fails { FactCheckError } {
+    std.json.decode<SourcesManifest>(raw) catch {
+        _ => fail FactCheckError { message: "invalid JSON in sources_manifest.json" }
+    }
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+/// Validates ISO 8601 date (`YYYY-MM-DD`) or UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn is_valid_iso8601_date(raw: str) -> bool {
+    let s = raw.trim()
+    if s.len() != 10u64 && s.len() != 20u64 {
+        return false
+    }
+    if s.byte(4) != 45u8 || s.byte(7) != 45u8 {
+        return false
+    }
+    for idx in [0u64, 1u64, 2u64, 3u64, 5u64, 6u64, 8u64, 9u64] {
+        if !is_ascii_digit(s.byte(idx)) { return false }
+    }
+    let year = std.num.parse_u64(s[0..4]) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+    let month = std.num.parse_u64(s[5..7]) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+    let day = std.num.parse_u64(s[8..10]) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+    if year < 1990u64 || year > 2100u64 || month < 1u64 || month > 12u64 || day < 1u64 || day > 31u64 {
+        return false
+    }
+    if s.len() == 10u64 { return true }
+    if s.byte(10) != 84u8 || s.byte(13) != 58u8 || s.byte(16) != 58u8 || s.byte(19) != 90u8 {
+        return false
+    }
+    for idx in [11u64, 12u64, 14u64, 15u64, 17u64, 18u64] {
+        if !is_ascii_digit(s.byte(idx)) { return false }
+    }
+    let hh = std.num.parse_u64(s[11..13]) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+    let mm = std.num.parse_u64(s[14..16]) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+    let ss = std.num.parse_u64(s[17..19]) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+    hh <= 23u64 && mm <= 59u64 && ss <= 59u64
+}
+
+/// Validates that a source URL is a public HTTPS URL without embedded credentials or tracking params.
+pub fn is_valid_https_source_url(raw_url: str) -> bool {
+    let host = bs.security.extract_https_host(raw_url) catch {
+        bs.security.SecurityError { .. } => return false
+    }
+    if bs.security.is_private_or_loopback_host(host) {
+        return false
+    }
+    if !host.contains(".") {
+        return false
+    }
+    let lower = std.text.ascii_lower_str(raw_url)
+    if lower.contains("utm_") || lower.contains("fbclid") || lower.contains("gclid") {
+        return false
+    }
+    true
+}
+
+priv fn is_allowed_status(s: str) -> bool {
+    s == "verified" || s == "pending" || s == "rejected"
+}
+
+/// Validates a parsed `SourcesManifest` against schema, URL, ISO 8601 date, status, and Arabic editorial rules.
+pub fn validate_sources_manifest(m: SourcesManifest, rules: EditorialRules) -> FactCheckReport {
+    let issues: Vec<FactCheckIssue> = []
+    if m.episode_slug.trim().is_empty() {
+        issues.push(FactCheckIssue {
+            claim_id: "_manifest",
+            rule_id: "FC_EMPTY_SLUG",
+            message: "episode_slug must be non-empty",
+            hint: "set episode_slug to the videos/<video-name> slug",
+        })
+    }
+    if m.claims.is_empty() {
+        issues.push(FactCheckIssue {
+            claim_id: "_manifest",
+            rule_id: "FC_NO_CLAIMS",
+            message: "sources_manifest.json must contain at least one verified claim",
+            hint: "add primary verifiable source entries to claims[]",
+        })
+        return FactCheckReport {
+            episode_slug: m.episode_slug.clone(),
+            total_claims: 0u64,
+            verified_claims: 0u64,
+            score: 0u64,
+            passed: false,
+            issues,
+        }
+    }
+
+    let seen_ids: Vec<str> = []
+    let valid_verified: u64 = 0u64
+
+    for c in m.claims {
+        let cid = if c.claim_id.trim().is_empty() { "<missing>" } else { c.claim_id.trim() }
+        let claim_ok = true
+
+        if c.claim_id.trim().is_empty() {
+            claim_ok = false
+            issues.push(FactCheckIssue {
+                claim_id: cid.clone(),
+                rule_id: "FC_MISSING_FIELD",
+                message: "claim_id is empty",
+                hint: "assign a unique ID such as CLM-001",
+            })
+        } else if seen_ids.contains(cid) {
+            claim_ok = false
+            issues.push(FactCheckIssue {
+                claim_id: cid.clone(),
+                rule_id: "FC_DUPLICATE_ID",
+                message: "duplicate claim_id '$cid'",
+                hint: "use a unique claim_id per claim",
+            })
+        } else {
+            seen_ids.push(cid.clone())
+        }
+
+        if c.chapter_id.trim().is_empty() || c.claim_text.trim().is_empty()
+            || c.source_title.trim().is_empty() || c.source_type.trim().is_empty()
+        {
+            claim_ok = false
+            issues.push(FactCheckIssue {
+                claim_id: cid.clone(),
+                rule_id: "FC_MISSING_FIELD",
+                message: "claim '$cid' has empty required fields (chapter_id, claim_text, source_title, or source_type)",
+                hint: "populate all required string fields",
+            })
+        }
+
+        if !is_valid_https_source_url(c.source_url) {
+            claim_ok = false
+            issues.push(FactCheckIssue {
+                claim_id: cid.clone(),
+                rule_id: "FC_INVALID_URL",
+                message: "claim '$cid' has invalid or non-HTTPS source_url '${c.source_url}'",
+                hint: "provide a public https:// primary source URL with no tracking params",
+            })
+        }
+
+        if !is_valid_iso8601_date(c.verified_at) {
+            claim_ok = false
+            issues.push(FactCheckIssue {
+                claim_id: cid.clone(),
+                rule_id: "FC_INVALID_DATE",
+                message: "claim '$cid' has invalid ISO 8601 verified_at '${c.verified_at}'",
+                hint: "format verified_at as YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ",
+            })
+        }
+
+        if !is_allowed_status(c.status) {
+            claim_ok = false
+            issues.push(FactCheckIssue {
+                claim_id: cid.clone(),
+                rule_id: "FC_INVALID_STATUS",
+                message: "claim '$cid' has invalid status '${c.status}'",
+                hint: "status must be one of: verified, pending, rejected",
+            })
+        } else if c.status != "verified" {
+            claim_ok = false
+            issues.push(FactCheckIssue {
+                claim_id: cid.clone(),
+                rule_id: "FC_UNVERIFIED_CLAIM",
+                message: "claim '$cid' status is '${c.status}' (must be 'verified' for 100/100 gate)",
+                hint: "verify against a primary source and update status to 'verified'",
+            })
+        }
+
+        // Arabic editorial check on claim_text and source_title
+        let ed_rep = lint_text(cid, "${c.claim_text}\n${c.source_title}", rules)
+        if !ed_rep.passed {
+            claim_ok = false
+            for v in ed_rep.violations {
+                issues.push(FactCheckIssue {
+                    claim_id: cid.clone(),
+                    rule_id: v.rule_id.clone(),
+                    message: "claim '$cid': ${v.message}",
+                    hint: v.hint.clone(),
+                })
+            }
+        }
+
+        if claim_ok && c.status == "verified" {
+            valid_verified += 1u64
+        }
+    }
+
+    let total = m.claims.len()
+    let score = (valid_verified * 100u64) / total
+    FactCheckReport {
+        episode_slug: m.episode_slug.clone(),
+        total_claims: total,
+        verified_claims: valid_verified,
+        score,
+        passed: score == 100u64 && total > 0u64 && issues.is_empty(),
+        issues,
+    }
+}
+
+/// Reads and validates a `sources_manifest.json` file from disk.
+pub fn validate_sources_manifest_file(path: str, rules: EditorialRules) -> FactCheckReport needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            return FactCheckReport {
+                episode_slug: "",
+                total_claims: 0u64,
+                verified_claims: 0u64,
+                score: 0u64,
+                passed: false,
+                issues: [
+                    FactCheckIssue {
+                        claim_id: "_file",
+                        rule_id: "FC_FILE_READ",
+                        message: "unable to read $path",
+                        hint: "create videos/<video-name>/sources_manifest.json",
+                    },
+                ],
+            }
+        }
+    }
+    let parsed = parse_sources_manifest(raw) catch {
+        e => {
+            return FactCheckReport {
+                episode_slug: "",
+                total_claims: 0u64,
+                verified_claims: 0u64,
+                score: 0u64,
+                passed: false,
+                issues: [
+                    FactCheckIssue {
+                        claim_id: "_json",
+                        rule_id: "FC_JSON_PARSE",
+                        message: e.message,
+                        hint: "fix JSON syntax in sources_manifest.json",
+                    },
+                ],
+            }
+        }
+    }
+    validate_sources_manifest(parsed, rules)
+}

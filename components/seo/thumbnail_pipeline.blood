@@ -1,0 +1,446 @@
+/// Bloodshot-native dual-platform thumbnail pipeline & automated WCAG 2.2 AA/AAA
+/// + WCAG 3.0 APCA Lc contrast and mobile legibility verifier.
+/// Outputs `youtube_4k.png` (3840x2160), `facebook_1080p.png` (1920x1080), and `manifest.json`
+/// inside `videos/<video-name>/thumbnails/` (strictly forbidding JPEG files in `thumbnails/`).
+namespace bs.seo
+
+pub const YT_THUMB_W: u64 = 3840u64
+pub const YT_THUMB_H: u64 = 2160u64
+pub const FB_THUMB_W: u64 = 1920u64
+pub const FB_THUMB_H: u64 = 1080u64
+pub const MOBILE_PREVIEW_W: u64 = 1280u64
+pub const MOBILE_PREVIEW_H: u64 = 720u64
+
+@derive(std.Json)
+pub struct RenderedTextBox {
+    pub role: str
+    pub text: str
+    pub font_pt: f64
+    pub bounds: bs.tokens.Rect
+    pub fg: bs.tokens.Srgb
+    pub bg_mean: bs.tokens.Srgb
+    pub bg_worst: bs.tokens.Srgb
+    pub wcag_contrast: f64
+    pub apca_lc: f64
+    pub pass_wcag_aa: bool
+    pub pass_wcag_aaa: bool
+    pub pass_apca_large: bool
+    pub pass_apca_body: bool
+}
+
+@derive(std.Json)
+pub struct PlatformCoverManifest {
+    pub platform: str
+    pub filename: str
+    pub width: u64
+    pub height: u64
+    pub format: str
+    pub color_space: str
+    pub safe_box: bs.tokens.Rect
+    pub timestamp_exclusion_box: bs.tokens.Rect
+    pub primary_visual_box: bs.tokens.Rect
+    pub rendered_boxes: Vec<RenderedTextBox> = []
+}
+
+@derive(std.Json)
+pub struct ThumbnailManifest {
+    pub schema_version: str = "1.0.0"
+    pub episode_slug: str
+    pub has_channel_logo: bool = false
+    pub rtl_layout: bool = true
+    pub platform_covers: Vec<PlatformCoverManifest> = []
+}
+
+@derive(std.Json)
+pub struct ThumbnailCheckReport {
+    pub passed: bool
+    pub errors: Vec<str>
+    pub manifest: ThumbnailManifest
+}
+
+/// Evaluates text contrast against both mean and worst-case (90th-percentile) background samples.
+pub fn evaluate_region_contrast(
+    fg: bs.tokens.Srgb,
+    bg_mean: bs.tokens.Srgb,
+    bg_worst: bs.tokens.Srgb,
+) -> bs.tokens.ContrastReport {
+    let r_mean = bs.tokens.evaluate_contrast(fg, bg_mean)
+    let r_worst = bs.tokens.evaluate_contrast(fg, bg_worst)
+    let wcag_min = if r_mean.wcag_ratio < r_worst.wcag_ratio { r_mean.wcag_ratio } else { r_worst.wcag_ratio }
+    let abs_mean = if r_mean.apca_lc < 0.0 { -r_mean.apca_lc } else { r_mean.apca_lc }
+    let abs_worst = if r_worst.apca_lc < 0.0 { -r_worst.apca_lc } else { r_worst.apca_lc }
+    let worst_lc = if abs_mean < abs_worst { r_mean.apca_lc } else { r_worst.apca_lc }
+    let abs_lc = if worst_lc < 0.0 { -worst_lc } else { worst_lc }
+    bs.tokens.ContrastReport {
+        wcag_ratio: wcag_min,
+        apca_lc: worst_lc,
+        pass_aa_normal: wcag_min >= bs.tokens.WCAG_AA_NORMAL,
+        pass_aa_large: wcag_min >= bs.tokens.WCAG_AA_LARGE,
+        pass_aaa_normal: wcag_min >= bs.tokens.WCAG_AAA_NORMAL,
+        pass_apca_body: abs_lc >= bs.tokens.APCA_BODY_LC,
+        pass_apca_large: abs_lc >= bs.tokens.APCA_LARGE_LC,
+    }
+}
+
+/// Builds a native RTL platform cover layout: primary 3D visual on the right half,
+/// Arabic headline & subtitle on the left half inside the 10% safe box, clear of the
+/// bottom-right YouTube timestamp exclusion zone.
+pub fn build_platform_cover(
+    platform: str,
+    filename: str,
+    width: u64,
+    height: u64,
+    spec: ThumbnailSpec,
+) -> PlatformCoverManifest {
+    let fw = width.to_f64()
+    let fh = height.to_f64()
+    let safe = bs.tokens.safe_frame(fw, fh)
+    let ts_zone = bs.tokens.youtube_timestamp_zone(fw, fh)
+
+    // Primary visual placed on the right side of the safe box, above the timestamp exclusion zone.
+    let vis_w = safe.w * 0.40
+    let vis_h = safe.h * 0.68
+    let vis_x = safe.right() - vis_w
+    let vis_y = safe.y + safe.h * 0.04
+    let primary_box = bs.tokens.Rect { x: vis_x, y: vis_y, w: vis_w, h: vis_h }
+
+    // Text column on the left side of the safe box (RTL reading order: visual right -> copy left).
+    let text_w = safe.w * 0.54
+    let headline_box = bs.tokens.Rect {
+        x: safe.x,
+        y: safe.y + safe.h * 0.14,
+        w: text_w,
+        h: safe.h * 0.28,
+    }
+    let subtitle_box = bs.tokens.Rect {
+        x: safe.x,
+        y: safe.y + safe.h * 0.48,
+        w: text_w,
+        h: safe.h * 0.20,
+    }
+
+    let head_contrast = evaluate_region_contrast(spec.headline_color, spec.bg_color, spec.panel_color)
+    let sub_contrast = evaluate_region_contrast(spec.subtitle_color, spec.bg_color, spec.panel_color)
+
+    PlatformCoverManifest {
+        platform: platform.clone(),
+        filename: filename.clone(),
+        width,
+        height,
+        format: "png",
+        color_space: "sRGB",
+        safe_box: safe,
+        timestamp_exclusion_box: ts_zone,
+        primary_visual_box: primary_box,
+        rendered_boxes: [
+            RenderedTextBox {
+                role: "headline",
+                text: spec.headline_ar.clone(),
+                font_pt: spec.title_pt,
+                bounds: headline_box,
+                fg: spec.headline_color,
+                bg_mean: spec.bg_color,
+                bg_worst: spec.panel_color,
+                wcag_contrast: head_contrast.wcag_ratio,
+                apca_lc: head_contrast.apca_lc,
+                pass_wcag_aa: head_contrast.pass_aa_normal,
+                pass_wcag_aaa: head_contrast.pass_aaa_normal,
+                pass_apca_large: head_contrast.pass_apca_large,
+                pass_apca_body: head_contrast.pass_apca_body,
+            },
+            RenderedTextBox {
+                role: "subtitle",
+                text: spec.subtitle_ar.clone(),
+                font_pt: spec.subtitle_pt,
+                bounds: subtitle_box,
+                fg: spec.subtitle_color,
+                bg_mean: spec.bg_color,
+                bg_worst: spec.panel_color,
+                wcag_contrast: sub_contrast.wcag_ratio,
+                apca_lc: sub_contrast.apca_lc,
+                pass_wcag_aa: sub_contrast.pass_aa_normal,
+                pass_wcag_aaa: sub_contrast.pass_aaa_normal,
+                pass_apca_large: sub_contrast.pass_apca_large,
+                pass_apca_body: sub_contrast.pass_apca_body,
+            },
+        ],
+    }
+}
+
+/// Generates the dual-platform `ThumbnailManifest` (`youtube_4k.png` + `facebook_1080p.png`).
+pub fn generate_thumbnail_manifest(slug: str, spec: ThumbnailSpec) -> ThumbnailManifest {
+    let yt = build_platform_cover("youtube", "youtube_4k.png", YT_THUMB_W, YT_THUMB_H, spec)
+    let fb = build_platform_cover("facebook", "facebook_1080p.png", FB_THUMB_W, FB_THUMB_H, spec)
+    ThumbnailManifest {
+        schema_version: "1.0.0",
+        episode_slug: slug.clone(),
+        has_channel_logo: spec.has_channel_logo,
+        rtl_layout: true,
+        platform_covers: [yt, fb],
+    }
+}
+
+/// Serializes `ThumbnailManifest` to pretty JSON.
+pub fn render_thumbnail_manifest_json(m: ThumbnailManifest) -> str {
+    let raw = std.json.encode(m)
+    std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw }
+}
+
+/// Validates a `ThumbnailManifest` against all Bloodshot/WCAG/APCA/RTL/editorial rules.
+pub fn validate_thumbnail_manifest(
+    m: ThumbnailManifest,
+    rules: bs.editorial.EditorialRules,
+) -> ThumbnailCheckReport {
+    let errors: Vec<str> = []
+
+    if m.has_channel_logo {
+        errors.push("THUMB_CHANNEL_LOGO: channel logo is forbidden on episode thumbnails (has_channel_logo must be false)")
+    }
+    if !m.rtl_layout {
+        errors.push("THUMB_RTL_REQUIRED: rtl_layout must be true for Arabic covers")
+    }
+    if m.platform_covers.len() != 2u64 {
+        errors.push("THUMB_COVER_COUNT: expected exactly 2 native covers (youtube_4k.png and facebook_1080p.png)")
+    }
+
+    let has_yt = false
+    let has_fb = false
+    for cover in m.platform_covers {
+        if cover.format != "png" || !cover.filename.ends_with(".png") {
+            errors.push("THUMB_PNG_ONLY: cover '${cover.filename}' must be PNG (JPEG forbidden inside thumbnails/)")
+        }
+        if cover.platform == "youtube" && cover.filename == "youtube_4k.png" {
+            has_yt = true
+            if cover.width != YT_THUMB_W || cover.height != YT_THUMB_H {
+                errors.push("THUMB_YT_DIM: youtube_4k.png must be 3840x2160")
+            }
+        }
+        if cover.platform == "facebook" && cover.filename == "facebook_1080p.png" {
+            has_fb = true
+            if cover.width != FB_THUMB_W || cover.height != FB_THUMB_H {
+                errors.push("THUMB_FB_DIM: facebook_1080p.png must be 1920x1080")
+            }
+        }
+
+        // Verify 16:9 aspect ratio
+        if cover.width * 9u64 != cover.height * 16u64 {
+            errors.push("THUMB_ASPECT: cover '${cover.filename}' is not 16:9")
+        }
+
+        // Primary visual inside safe box & outside timestamp exclusion zone & right-side RTL placement
+        if !cover.safe_box.contains(cover.primary_visual_box) {
+            errors.push("THUMB_SAFE_MARGIN: primary visual in '${cover.filename}' exceeds 10% safe margin")
+        }
+        if cover.primary_visual_box.intersects(cover.timestamp_exclusion_box) {
+            errors.push("THUMB_TIMESTAMP_ZONE: primary visual in '${cover.filename}' intrudes on YouTube timestamp zone")
+        }
+        if cover.primary_visual_box.center_x() < cover.safe_box.center_x() {
+            errors.push("THUMB_RTL_VISUAL: primary visual in '${cover.filename}' should sit on the right half for RTL layout")
+        }
+
+        // Validate every rendered text box
+        for tb in cover.rendered_boxes {
+            if !cover.safe_box.contains(tb.bounds) {
+                errors.push("THUMB_SAFE_MARGIN: text '${tb.role}' in '${cover.filename}' exceeds 10% safe margins")
+            }
+            if tb.bounds.intersects(cover.timestamp_exclusion_box) {
+                errors.push("THUMB_TIMESTAMP_ZONE: text '${tb.role}' in '${cover.filename}' enters timestamp exclusion zone")
+            }
+            if tb.role == "headline" && !bs.tokens.is_valid_title_pt(tb.font_pt) {
+                errors.push("THUMB_MOBILE_TITLE_PT: headline font ${tb.font_pt}pt outside 48..54pt mobile legibility range")
+            }
+            if tb.role == "subtitle" && tb.font_pt < bs.tokens.TEXT_MIN_PT {
+                errors.push("THUMB_MOBILE_SUB_PT: subtitle font ${tb.font_pt}pt below 24pt minimum")
+            }
+
+            // Recompute WCAG 2.2 & APCA Lc independently from stored colors so spoofed booleans cannot pass
+            let recomputed = evaluate_region_contrast(tb.fg, tb.bg_mean, tb.bg_worst)
+            if !recomputed.pass_aa_normal || !tb.pass_wcag_aa {
+                errors.push("THUMB_WCAG_FAIL: '${tb.role}' in '${cover.filename}' failed WCAG 2.2 AA (${recomputed.wcag_ratio} < 4.5)")
+            }
+            if !recomputed.pass_apca_large || !tb.pass_apca_large {
+                errors.push("THUMB_APCA_FAIL: '${tb.role}' in '${cover.filename}' failed WCAG 3.0 APCA Lc (|${recomputed.apca_lc}| < 60.0)")
+            }
+            if tb.role == "subtitle" && (!recomputed.pass_apca_body || !tb.pass_apca_body) {
+                errors.push("THUMB_APCA_BODY_FAIL: subtitle in '${cover.filename}' failed APCA body threshold (|${recomputed.apca_lc}| < 75.0)")
+            }
+
+            // Arabic editorial lint on thumbnail text
+            let ed = bs.editorial.lint_text(cover.filename, tb.text, rules)
+            if !ed.passed {
+                for v in ed.violations {
+                    errors.push("THUMB_EDITORIAL [${v.rule_id}]: ${v.message}")
+                }
+            }
+        }
+    }
+
+    if !has_yt {
+        errors.push("THUMB_MISSING_YT: missing youtube_4k.png cover entry")
+    }
+    if !has_fb {
+        errors.push("THUMB_MISSING_FB: missing facebook_1080p.png cover entry")
+    }
+
+    ThumbnailCheckReport {
+        passed: errors.is_empty(),
+        errors,
+        manifest: m.clone(),
+    }
+}
+
+/// Validates a `ThumbnailSpec` directly by generating and checking its dual-platform manifest.
+pub fn verify_thumbnail_spec(
+    slug: str,
+    spec: ThumbnailSpec,
+    rules: bs.editorial.EditorialRules,
+) -> ThumbnailCheckReport {
+    let manifest = generate_thumbnail_manifest(slug, spec)
+    validate_thumbnail_manifest(manifest, rules)
+}
+
+/// CRC-32 (IEEE 802.3) for pure-Blood PNG chunk encoding.
+priv fn crc32_ieee(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFFFFFFu32
+    for b in data {
+        crc = crc ^ b.to_u32()
+        for _ in 0..8u64 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xEDB88320u32
+            } else {
+                crc = crc >> 1u32
+            }
+        }
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+/// Adler-32 checksum for uncompressed zlib stream inside PNG IDAT.
+priv fn adler32(data: [u8]) -> u32 {
+    let s1: u32 = 1u32
+    let s2: u32 = 0u32
+    for b in data {
+        s1 = (s1 + b.to_u32()) % 65521u32
+        s2 = (s2 + s1) % 65521u32
+    }
+    (s2 << 16u32) | s1
+}
+
+priv fn push_png_chunk(mut out: std.bytes.Bytes, chunk_type: str, payload: [u8]) {
+    out.push_u32_be(payload.len().to_u32())
+    let body = std.bytes.Bytes.with_capacity(4u64 + payload.len())
+    body.push_str(chunk_type)
+    body.push_bytes(payload)
+    let crc = crc32_ieee(body.view_of())
+    out.push_bytes(body.view_of())
+    out.push_u32_be(crc)
+}
+
+/// Encodes a pure-Blood 24-bit sRGB PNG preview showing the 10% safe frame,
+/// RTL primary visual box, left text bands, and YouTube timestamp exclusion zone.
+/// Intended for targeted `1280x720` HD mobile preview exports OUTSIDE `thumbnails/`.
+pub fn encode_layout_preview_png(width: u64, height: u64, spec: ThumbnailSpec) -> Vec<u8> {
+    let cover = build_platform_cover("preview", "preview.png", width, height, spec)
+    let safe = cover.safe_box
+    let ts = cover.timestamp_exclusion_box
+    let vis = cover.primary_visual_box
+    let h_box = cover.rendered_boxes[0].bounds
+    let s_box = cover.rendered_boxes[1].bounds
+
+    let row_bytes = 1u64 + width * 3u64
+    let raw = std.bytes.Bytes.with_capacity(row_bytes * height)
+
+    let bg = spec.bg_color
+    let panel = spec.panel_color
+    let head = spec.headline_color
+    let sub = spec.subtitle_color
+    let accent = spec.accent_color
+    let danger = bs.tokens.Srgb.rgb(210u8, 64u8, 64u8)
+
+    for y in 0..height {
+        raw.push_byte(0u8) // PNG filter type 0 (None)
+        let fy = y.to_f64()
+        for x in 0..width {
+            let fx = x.to_f64()
+            let px = bg
+            // Safe frame border (2px cyan/gold)
+            let in_safe = fx >= safe.x && fx < safe.right() && fy >= safe.y && fy < safe.bottom()
+            let on_safe_edge = in_safe && (
+                fx < safe.x + 2.0 || fx >= safe.right() - 2.0
+                || fy < safe.y + 2.0 || fy >= safe.bottom() - 2.0
+            )
+            if in_safe {
+                px = panel
+            }
+            if fx >= vis.x && fx < vis.right() && fy >= vis.y && fy < vis.bottom() {
+                px = accent
+            }
+            if fx >= h_box.x && fx < h_box.right() && fy >= h_box.y && fy < h_box.bottom() {
+                px = head
+            }
+            if fx >= s_box.x && fx < s_box.right() && fy >= s_box.y && fy < s_box.bottom() {
+                px = sub
+            }
+            if fx >= ts.x && fx < ts.right() && fy >= ts.y && fy < ts.bottom() {
+                px = danger
+            }
+            if on_safe_edge {
+                px = bs.tokens.color_accent_cyan()
+            }
+            raw.push_byte(px.r)
+            raw.push_byte(px.g)
+            raw.push_byte(px.b)
+        }
+    }
+
+    // Wrap raw scanlines in valid zlib stored blocks (RFC 1950 + RFC 1951)
+    let raw_slice = raw.view_of()
+    let total = raw_slice.len()
+    let z = std.bytes.Bytes.with_capacity(total + 256u64)
+    z.push_byte(0x78u8)
+    z.push_byte(0x01u8)
+    let pos: u64 = 0u64
+    while pos < total {
+        let rem = total - pos
+        let blk = if rem > 65535u64 { 65535u64 } else { rem }
+        let is_final: u8 = if pos + blk >= total { 1u8 } else { 0u8 }
+        z.push_byte(is_final)
+        let len16 = blk.to_u16()
+        let nlen16 = len16 ^ 0xFFFFu16
+        z.push_u16_le(len16)
+        z.push_u16_le(nlen16)
+        z.push_bytes(raw_slice[pos..(pos + blk)])
+        pos += blk
+    }
+    z.push_u32_be(adler32(raw_slice))
+
+    let png = std.bytes.Bytes.with_capacity(z.len() + 128u64)
+    // PNG signature
+    for sig_b in [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8] {
+        png.push_byte(sig_b)
+    }
+    // IHDR
+    let ihdr = std.bytes.Bytes.with_capacity(13u64)
+    ihdr.push_u32_be(width.to_u32())
+    ihdr.push_u32_be(height.to_u32())
+    ihdr.push_byte(8u8) // bit depth 8
+    ihdr.push_byte(2u8) // color type 2 (Truecolor RGB)
+    ihdr.push_byte(0u8) // compression
+    ihdr.push_byte(0u8) // filter
+    ihdr.push_byte(0u8) // interlace
+    push_png_chunk(mut png, "IHDR", ihdr.view_of())
+
+    // sRGB chunk (Perceptual = 0)
+    let srgb = std.bytes.Bytes.with_capacity(1u64)
+    srgb.push_byte(0u8)
+    push_png_chunk(mut png, "sRGB", srgb.view_of())
+
+    // IDAT
+    push_png_chunk(mut png, "IDAT", z.view_of())
+
+    // IEND
+    let empty = std.bytes.Bytes.new()
+    push_png_chunk(mut png, "IEND", empty.view_of())
+
+    std.bytes.Bytes.into_vec(move png)
+}

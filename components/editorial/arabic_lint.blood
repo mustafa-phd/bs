@@ -1,0 +1,330 @@
+/// Automated Arabic editorial & tone linter.
+/// Enforces:
+/// 1. Standard Arabic letters only (forbids `پ` U+067E, `چ` U+0686, `گ` U+06AF, `ژ` U+0698, `ڤ` U+06A4).
+/// 2. Brand spelling: `كوكل` for Google (forbids `غوغل` and diacritic/tatweel/prefixed variants).
+/// 3. Serious, constructive, realistic tone (forbids sensationalist phrases like `على المحك`, `على هلاك`).
+/// 4. Hygiene: forbids tracking query params (`utm_`, `fbclid`, `gclid`) and leaked internal paths.
+/// 5. Recursive JSON string scanning and read-only episode directory scanning (skipping `assets/`).
+namespace bs.editorial
+
+pub const CP_PEH: u32 = 0x067Eu32
+pub const CP_TCHEH: u32 = 0x0686u32
+pub const CP_GAF: u32 = 0x06AFu32
+pub const CP_JEH: u32 = 0x0698u32
+pub const CP_VEH: u32 = 0x06A4u32
+
+@derive(std.Json)
+pub struct EditorialRules {
+    pub schema_version: str = "1.0.0"
+    pub required_google_spelling: str = "كوكل"
+    pub forbidden_google_spellings: Vec<str> = []
+    pub forbidden_sensationalist_phrases: Vec<str> = []
+    pub forbidden_tracking_params: Vec<str> = []
+    pub forbidden_internal_paths: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct EditorialViolation {
+    pub file: str
+    pub line: u64
+    pub rule_id: str
+    pub matched: str
+    pub message: str
+    pub hint: str
+}
+
+@derive(std.Json)
+pub struct EditorialReport {
+    pub score: u64
+    pub passed: bool
+    pub files_scanned: u64
+    pub violations: Vec<EditorialViolation>
+}
+
+pub struct EditorialLoadError {
+    pub message: str
+}
+
+/// Built-in default ruleset matching `components/editorial/rules.json`.
+pub fn EditorialRules.defaults() -> EditorialRules {
+    EditorialRules {
+        schema_version: "1.0.0",
+        required_google_spelling: "كوكل",
+        forbidden_google_spellings: ["غوغل", "قوغل", "جوجل"],
+        forbidden_sensationalist_phrases: [
+            "على المحك",
+            "على هلاك",
+            "كارثة محققة",
+            "انهيار شامل",
+            "نهاية العالم",
+            "صدمة كبرى",
+            "فضيحة مدوية",
+        ],
+        forbidden_tracking_params: ["utm_", "fbclid", "gclid"],
+        forbidden_internal_paths: ["manim-ref/", "/tmp/", "/Users/", "/home/", "C:\\"],
+    }
+}
+
+/// Loads editorial rules from a JSON file path.
+pub fn load_editorial_rules(path: str) -> EditorialRules needs { std.sys.Fs } fails { EditorialLoadError } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        _ => fail EditorialLoadError { message: "failed to read editorial rules file: $path" }
+    }
+    let parsed = std.json.decode<EditorialRules>(raw) catch {
+        _ => fail EditorialLoadError { message: "invalid JSON in editorial rules file: $path" }
+    }
+    parsed
+}
+
+/// Returns true if `cp` is an Arabic diacritic (U+064B..U+065F, U+0670) or tatweel (U+0640).
+pub fn is_arabic_diacritic_or_tatweel(cp: u32) -> bool {
+    cp == 0x0640u32 || (cp >= 0x064Bu32 && cp <= 0x065Fu32) || cp == 0x0670u32
+}
+
+/// Encodes a single Unicode scalar value `cp` into UTF-8 bytes inside `out`.
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Strips Arabic diacritics (tashkeel) and tatweel (`ـ`) so obfuscated variants cannot evade checks.
+pub fn strip_arabic_diacritics(input: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(input.len())
+    for c in input.chars() {
+        let cp: u32 = c
+        if !is_arabic_diacritic_or_tatweel(cp) {
+            push_utf8_cp(mut buf, cp)
+        }
+    }
+    buf.to_str() catch { std.Malformed { .. } => input.clone() }
+}
+
+/// Returns the descriptive name of a forbidden non-standard Arabic-script letter, or `""` if allowed.
+pub fn forbidden_arabic_letter_name(cp: u32) -> str {
+    if cp == CP_PEH { return "U+067E (پ)" }
+    if cp == CP_TCHEH { return "U+0686 (چ)" }
+    if cp == CP_GAF { return "U+06AF (گ)" }
+    if cp == CP_JEH { return "U+0698 (ژ)" }
+    if cp == CP_VEH { return "U+06A4 (ڤ)" }
+    ""
+}
+
+/// Lints a single line of text and appends any violations to `out`.
+pub fn lint_line(file: str, line_no: u64, line: str, rules: EditorialRules, mut out: Vec<EditorialViolation>) {
+    // 1. Forbidden non-standard Arabic letters
+    for c in line.chars() {
+        let cp: u32 = c
+        let bad_name = forbidden_arabic_letter_name(cp)
+        if !bad_name.is_empty() {
+            out.push(EditorialViolation {
+                file: file.clone(),
+                line: line_no,
+                rule_id: "AR_FORBIDDEN_LETTER",
+                matched: bad_name.clone(),
+                message: "non-standard Arabic-script letter $bad_name is forbidden",
+                hint: "replace with standard Arabic letters or an English technical term (e.g., WooCommerce)",
+            })
+        }
+    }
+
+    // Normalize line by stripping Arabic diacritics & tatweel for phrase/brand checks
+    let normalized = strip_arabic_diacritics(line)
+
+    // 2. Forbidden Google spellings (must use `كوكل`)
+    for bad_google in rules.forbidden_google_spellings {
+        let norm_bad = strip_arabic_diacritics(bad_google)
+        if !norm_bad.is_empty() && normalized.contains(norm_bad) {
+            out.push(EditorialViolation {
+                file: file.clone(),
+                line: line_no,
+                rule_id: "AR_BRAND_GOOGLE",
+                matched: bad_google.clone(),
+                message: "forbidden Google spelling '$bad_google' detected",
+                hint: "always write '${rules.required_google_spelling}' for Google in Arabic copy",
+            })
+        }
+    }
+
+    // 3. Sensationalist / dramatic phrases
+    for phrase in rules.forbidden_sensationalist_phrases {
+        let norm_phrase = strip_arabic_diacritics(phrase)
+        if !norm_phrase.is_empty() && normalized.contains(norm_phrase) {
+            out.push(EditorialViolation {
+                file: file.clone(),
+                line: line_no,
+                rule_id: "AR_SENSATIONALIST_TONE",
+                matched: phrase.clone(),
+                message: "sensationalist or dramatic phrase '$phrase' is forbidden",
+                hint: "rewrite using a serious, constructive, and realistic editorial tone",
+            })
+        }
+    }
+
+    // 4. Tracking query parameters (case-insensitive ASCII)
+    let lower = std.text.ascii_lower_str(line)
+    for param in rules.forbidden_tracking_params {
+        let lp = std.text.ascii_lower_str(param)
+        if !lp.is_empty() && lower.contains(lp) {
+            out.push(EditorialViolation {
+                file: file.clone(),
+                line: line_no,
+                rule_id: "SEO_TRACKING_PARAM",
+                matched: param.clone(),
+                message: "tracking parameter '$param' is forbidden in publishing copy",
+                hint: "remove utm_/fbclid/gclid tracking parameters from URLs",
+            })
+        }
+    }
+
+    // 5. Internal repo path leaks
+    for leaked in rules.forbidden_internal_paths {
+        if !leaked.is_empty() && line.contains(leaked) {
+            out.push(EditorialViolation {
+                file: file.clone(),
+                line: line_no,
+                rule_id: "HYGIENE_INTERNAL_PATH",
+                matched: leaked.clone(),
+                message: "exposed internal path '$leaked' found in deliverable",
+                hint: "remove local filesystem or reference repository paths from episode files",
+            })
+        }
+    }
+}
+
+/// Computes deterministic 0..100 editorial score from violation count.
+pub fn compute_editorial_score(violation_count: u64) -> u64 {
+    if violation_count == 0u64 { return 100u64 }
+    let penalty = violation_count * 10u64
+    if penalty >= 100u64 { 0u64 } else { 100u64 - penalty }
+}
+
+/// Lints an in-memory text document (Markdown, SRT, script, or plain text).
+pub fn lint_text(file: str, content: str, rules: EditorialRules) -> EditorialReport {
+    let violations: Vec<EditorialViolation> = []
+    let line_no: u64 = 1u64
+    for line in content.lines() {
+        lint_line(file, line_no, line, rules, mut violations)
+        line_no += 1u64
+    }
+    let score = compute_editorial_score(violations.len())
+    EditorialReport {
+        score,
+        passed: score == 100u64 && violations.is_empty(),
+        files_scanned: 1u64,
+        violations,
+    }
+}
+
+/// Lints a JSON document by validating JSON syntax with `std.json.format_pretty`
+/// and checking every line/string value recursively.
+pub fn lint_json_text(file: str, content: str, rules: EditorialRules) -> EditorialReport {
+    let violations: Vec<EditorialViolation> = []
+    let formatted = std.json.format_pretty(content) catch {
+        std.json.Bad { .. } => {
+            violations.push(EditorialViolation {
+                file: file.clone(),
+                line: 1u64,
+                rule_id: "JSON_MALFORMED",
+                matched: file.clone(),
+                message: "malformed JSON document in $file",
+                hint: "fix JSON syntax before running editorial validation",
+            })
+            return EditorialReport {
+                score: 0u64,
+                passed: false,
+                files_scanned: 1u64,
+                violations,
+            }
+        }
+    }
+    let _ = formatted
+    // Lint original content line-by-line so reported line numbers match the source file.
+    let line_no: u64 = 1u64
+    for line in content.lines() {
+        lint_line(file, line_no, line, rules, mut violations)
+        line_no += 1u64
+    }
+    let score = compute_editorial_score(violations.len())
+    EditorialReport {
+        score,
+        passed: score == 100u64 && violations.is_empty(),
+        files_scanned: 1u64,
+        violations,
+    }
+}
+
+priv fn is_scannable_file(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    lower.ends_with(".md")
+        || lower.ends_with(".json")
+        || lower.ends_with(".srt")
+        || lower.ends_with(".vtt")
+        || lower.ends_with(".txt")
+}
+
+priv fn collect_scannable_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if e.name == ".git" || e.name == "icons" || e.name == "brand" || e.name == "assets" {
+            continue
+        }
+        let full = std.path.join(dir, e.name)
+        if is_scannable_file(e.name) {
+            out.push(full)
+        } else {
+            let sub = std.sys.Fs.list(full) catch { std.sys.IoError { .. } => continue }
+            let _ = sub
+            collect_scannable_files(full, mut out)
+        }
+    }
+}
+
+/// Read-only recursive editorial scan of an episode directory (`videos/<video-name>/`).
+/// Skips `assets/`, `icons/`, and `brand/`. Makes zero filesystem writes.
+pub fn lint_episode_dir(episode_dir: str, rules: EditorialRules) -> EditorialReport needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    collect_scannable_files(episode_dir, mut files)
+    let all_violations: Vec<EditorialViolation> = []
+    let scanned: u64 = 0u64
+    for f in files {
+        let content = std.sys.Fs.read_text(f) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => continue
+        }
+        scanned += 1u64
+        let rep = if std.text.ascii_lower_str(f).ends_with(".json") {
+            lint_json_text(f, content, rules)
+        } else {
+            lint_text(f, content, rules)
+        }
+        for v in rep.violations {
+            all_violations.push(EditorialViolation {
+                file: v.file.clone(),
+                line: v.line,
+                rule_id: v.rule_id.clone(),
+                matched: v.matched.clone(),
+                message: v.message.clone(),
+                hint: v.hint.clone(),
+            })
+        }
+    }
+    let score = compute_editorial_score(all_violations.len())
+    EditorialReport {
+        score,
+        passed: score == 100u64 && all_violations.is_empty(),
+        files_scanned: scanned,
+        violations: all_violations,
+    }
+}
