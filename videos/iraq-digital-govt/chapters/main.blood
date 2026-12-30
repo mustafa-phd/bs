@@ -1,6 +1,8 @@
-/// Episode CLI (`bs.iraq_digital_govt.main`) for Chapter 1 preflight, layout dump,
-/// Bloodshot parameter tuning (`--set`, `--params-json`, `BLOODSHOT_PARAMS`),
-/// pixel picking (`--pick x,y`), and targeted `1280x720` HD PNG still rendering (`--at f0,f30,f60`).
+/// Episode CLI (`bs.iraq_digital_govt.main`) for all 14 chapters (`ch-01`..`ch-14`, 1771.0s):
+/// preflight linting (`--lint`), live `bs.retention` timeline emission (`--dump-retention-timeline`),
+/// layout dump (`--dump-layout fN`), Bloodshot parameter tuning (`--set`, `--params-json`, `BLOODSHOT_PARAMS`),
+/// hybrid backend selection (`--backend preview|bloodshot`), pixel picking (`--pick x,y`),
+/// and targeted `1280x720` HD PNG still rendering (`render-ch01`, `render-chapter`).
 namespace bs.iraq_digital_govt
 
 priv fn write_line(msg: str) needs { std.sys.Stdio } {
@@ -48,6 +50,25 @@ priv fn parse_shot_idx(args: Vec<str>, fallback: u64) -> u64 {
     }
 }
 
+priv fn parse_render_fps(args: Vec<str>) -> u64 {
+    let fps_str = flag_value(args, "--fps")
+    if fps_str.is_empty() {
+        RENDER_FPS
+    } else {
+        let parsed = std.num.parse_u64(fps_str) catch { std.Malformed { .. } | std.Overflow { .. } => RENDER_FPS }
+        if parsed == 0u64 { RENDER_FPS } else { parsed }
+    }
+}
+
+priv fn parse_backend_arg(args: Vec<str>) -> bs.scene.RenderBackend {
+    let raw = flag_value(args, "--backend")
+    if raw.is_empty() {
+        .PreviewCpu
+    } else {
+        bs.scene.parse_render_backend(raw)
+    }
+}
+
 /// Loads `bs.params.FilmParams` from `BLOODSHOT_PARAMS`, optional `--params-json`, and `--set k=v`.
 pub fn load_episode_params(args: Vec<str>) -> bs.params.FilmParams needs { std.sys.Env } fails { bs.params.ParamError } {
     let sets = collect_flag_values(args, "--set")
@@ -66,7 +87,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
         if args.is_empty() {
-            write_line("Usage: bs.iraq_digital_govt [--lint [--json] | --dump-layout fN [--shot 1..10] [--json] | --params [--json] | --pick x,y [--shot 1..10] [--at fN] | render-ch01 [out_dir] [--shot 1..10] [--at f0,f30,f60]] [--set k=v] [--params-json JSON]")
+            write_line("Usage: bs.iraq_digital_govt [--lint [--chapter ch-01..ch-14] [--json] | --dump-retention-timeline [--out PATH] | --dump-layout fN [--chapter ch-01..ch-14] [--shot N] [--json] | --params [--json] | --pick x,y [--chapter ch-01..ch-14] [--shot N] [--at fN] | render-ch01 [out_dir] [--shot 1..10] [--at f0,f30,f60] | render-chapter [out_dir] --chapter ch-01..ch-14 [--shot N] [--at f0,f30]] [--backend preview|bloodshot] [--set k=v] [--params-json JSON]")
             return 0u8
         }
 
@@ -78,10 +99,46 @@ pub fn main() -> u8 {
         }
         let controls = film_params.controls
 
+        let backend = parse_backend_arg(args)
+        let chapter_arg = flag_value(args, "--chapter")
+
+        if args.contains("--dump-retention-timeline") {
+            let cadence = build_live_retention_cadence(controls, backend)
+            let payload = std.json.encode(cadence)
+            let out_path = flag_value(args, "--out")
+            if !out_path.is_empty() {
+                std.sys.write_text(out_path, payload) catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("dump-retention-timeline FAIL: could not write $out_path")
+                        return 1u8
+                    }
+                }
+                write_line("WROTE: $out_path")
+            } else {
+                write_line(payload)
+            }
+            return if cadence.pacing_passed && cadence.lint.status == "CLEAN" { 0u8 } else { 1u8 }
+        }
+
         if args.contains("--lint") {
-            let rep = lint_ch01_all(controls)
-            write_line(std.json.encode(rep))
-            return if rep.status == "CLEAN" { 0u8 } else { 1u8 }
+            if chapter_arg.is_empty() {
+                let rep = lint_all_chapters(controls, backend)
+                write_line(std.json.encode(rep))
+                return if rep.status == "CLEAN" { 0u8 } else { 1u8 }
+            }
+            if chapter_arg == "ch-01" {
+                let rep = lint_ch01_all(controls)
+                write_line(std.json.encode(rep))
+                return if rep.status == "CLEAN" { 0u8 } else { 1u8 }
+            }
+            let found = find_chapter_spec(chapter_arg)
+            if found is .Some(ch) {
+                let rep = lint_chapter(ch, controls, backend)
+                write_line(std.json.encode(rep))
+                return if rep.status == "CLEAN" { 0u8 } else { 1u8 }
+            }
+            std.sys.Stdio.eprintln("unknown --chapter: $chapter_arg (expected ch-01..ch-14)")
+            return 2u8
         }
 
         if args.contains("--params") {
@@ -99,17 +156,34 @@ pub fn main() -> u8 {
                 std.num.parse_u64(parts[1].trim()) catch { std.Malformed { .. } | std.Overflow { .. } => 360u64 }
             } else { 360u64 }
             let shot_idx = parse_shot_idx(args, 1u64)
-            let specs = ch01_shot_specs()
-            let idx = if shot_idx >= 1u64 && shot_idx <= specs.len() { shot_idx - 1u64 } else { 0u64 }
             let at_arg = flag_value(args, "--at")
-            let t_s = if at_arg.is_empty() {
-                specs[idx].hero_t_s
-            } else {
-                parse_frame_arg(at_arg).to_f64() / RENDER_FPS.to_f64()
+            if chapter_arg.is_empty() || chapter_arg == "ch-01" {
+                let specs = ch01_shot_specs()
+                let idx = if shot_idx >= 1u64 && shot_idx <= specs.len() { shot_idx - 1u64 } else { 0u64 }
+                let t_s = if at_arg.is_empty() {
+                    specs[idx].hero_t_s
+                } else {
+                    parse_frame_arg(at_arg).to_f64() / RENDER_FPS.to_f64()
+                }
+                let p = pick_ch01_pixel_at(specs[idx], px, py, t_s, controls)
+                write_line(std.json.encode(p))
+                return 0u8
             }
-            let p = pick_ch01_pixel_at(specs[idx], px, py, t_s, controls)
-            write_line(std.json.encode(p))
-            return 0u8
+            let found = find_chapter_spec(chapter_arg)
+            if found is .Some(ch) {
+                let idx = if shot_idx >= 1u64 && shot_idx <= ch.shots.len() { shot_idx - 1u64 } else { 0u64 }
+                let spec = ch.shots[idx]
+                let t_s = if at_arg.is_empty() {
+                    spec.hero_t_s
+                } else {
+                    parse_frame_arg(at_arg).to_f64() / RENDER_FPS.to_f64()
+                }
+                let p = pick_chapter_pixel_at(spec, px, py, t_s, controls, backend)
+                write_line(std.json.encode(p))
+                return 0u8
+            }
+            std.sys.Stdio.eprintln("unknown --chapter: $chapter_arg (expected ch-01..ch-14)")
+            return 2u8
         }
 
         let dump_arg = flag_value(args, "--dump-layout")
@@ -117,9 +191,20 @@ pub fn main() -> u8 {
             let frame_idx = parse_frame_arg(dump_arg)
             let shot_idx = parse_shot_idx(args, 1u64)
             let t_ns = (frame_idx * bs.timing.NS_PER_SEC) / RENDER_FPS
-            let fr = eval_ch01_shot(shot_idx, t_ns, controls)
-            write_line(std.json.encode(fr.layout))
-            return if fr.status == "CLEAN" { 0u8 } else { 1u8 }
+            if chapter_arg.is_empty() || chapter_arg == "ch-01" {
+                let fr = eval_ch01_shot(shot_idx, t_ns, controls)
+                write_line(std.json.encode(fr.layout))
+                return if fr.status == "CLEAN" { 0u8 } else { 1u8 }
+            }
+            let found = find_chapter_spec(chapter_arg)
+            if found is .Some(ch) {
+                let idx = if shot_idx >= 1u64 && shot_idx <= ch.shots.len() { shot_idx - 1u64 } else { 0u64 }
+                let fr = eval_chapter_shot(ch.shots[idx], t_ns, controls, backend)
+                write_line(std.json.encode(fr.layout))
+                return if fr.status == "CLEAN" { 0u8 } else { 1u8 }
+            }
+            std.sys.Stdio.eprintln("unknown --chapter: $chapter_arg (expected ch-01..ch-14)")
+            return 2u8
         }
 
         if args[0] == "render-ch01" {
@@ -130,13 +215,7 @@ pub fn main() -> u8 {
             }
             let shot_filter = parse_shot_idx(args, 0u64)
             let at_arg = flag_value(args, "--at")
-            let fps_str = flag_value(args, "--fps")
-            let render_fps = if fps_str.is_empty() {
-                RENDER_FPS
-            } else {
-                let parsed = std.num.parse_u64(fps_str) catch { std.Malformed { .. } | std.Overflow { .. } => RENDER_FPS }
-                if parsed == 0u64 { RENDER_FPS } else { parsed }
-            }
+            let render_fps = parse_render_fps(args)
             let specs = ch01_shot_specs()
             for spec in specs {
                 if shot_filter != 0u64 && spec.index != shot_filter {
@@ -168,6 +247,65 @@ pub fn main() -> u8 {
                 }
             }
             return 0u8
+        }
+
+        if args[0] == "render-chapter" {
+            let out_dir = if args.len() > 1u64 && !args[1].starts_with("--") {
+                args[1]
+            } else {
+                "/tmp/bs_chapter_preview"
+            }
+            let target_ch = if chapter_arg.is_empty() { "ch-02" } else { chapter_arg }
+            let shot_filter = parse_shot_idx(args, 0u64)
+            let at_arg = flag_value(args, "--at")
+            let render_fps = parse_render_fps(args)
+            if target_ch == "ch-01" {
+                let specs = ch01_shot_specs()
+                for spec in specs {
+                    if shot_filter != 0u64 && spec.index != shot_filter { continue }
+                    let path = render_ch01_shot_png_at(spec, out_dir, spec.clip_filename, spec.hero_t_s, controls) catch {
+                        std.sys.IoError { .. } | std.sys.Nonzero { .. } => {
+                            std.sys.Stdio.eprintln("render-chapter FAIL on ${spec.shot_id}")
+                            return 1u8
+                        }
+                    }
+                    write_line("RENDERED: $path")
+                }
+                return 0u8
+            }
+            let found = find_chapter_spec(target_ch)
+            if found is .Some(ch) {
+                for spec in ch.shots {
+                    if shot_filter != 0u64 && spec.index != shot_filter { continue }
+                    if at_arg.is_empty() {
+                        let path = render_chapter_shot_png_at(spec, out_dir, spec.clip_filename, spec.hero_t_s, controls, backend) catch {
+                            std.sys.IoError { .. } | std.sys.Nonzero { .. } => {
+                                std.sys.Stdio.eprintln("render-chapter FAIL on ${spec.shot_id}")
+                                return 1u8
+                            }
+                        }
+                        write_line("RENDERED: $path")
+                    } else {
+                        for tok in at_arg.split(",") {
+                            let f_tok = tok.trim()
+                            if f_tok.is_empty() { continue }
+                            let f_idx = parse_frame_arg(f_tok)
+                            let t_s = f_idx.to_f64() / render_fps.to_f64()
+                            let fname = "${spec.shot_id}_f${f_idx}.png"
+                            let path = render_chapter_shot_png_at(spec, out_dir, fname, t_s, controls, backend) catch {
+                                std.sys.IoError { .. } | std.sys.Nonzero { .. } => {
+                                    std.sys.Stdio.eprintln("render-chapter FAIL on ${spec.shot_id}@f${f_idx}")
+                                    return 1u8
+                                }
+                            }
+                            write_line("RENDERED: $path")
+                        }
+                    }
+                }
+                return 0u8
+            }
+            std.sys.Stdio.eprintln("unknown --chapter: $target_ch (expected ch-01..ch-14)")
+            return 2u8
         }
 
         std.sys.Stdio.eprintln("unknown arguments for bs.iraq_digital_govt")
