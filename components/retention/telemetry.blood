@@ -1,0 +1,307 @@
+/// Solution 6: Episode Retention Telemetry Schema (`analytics_cadence.json`) and Blood Correlator
+/// (`c9c710f2-d34b-44b5-b24c-a14aa2be7bef`).
+/// Defines `@derive(std.Json)` structs for `videos/<video-name>/analytics_cadence.json`,
+/// validates monotonic timestamps, percentage bounds (`0.0..=100.0`), and cadence coverage
+/// (gracefully handling short episodes `< 150s` and sparse ending points without divide-by-zero),
+/// and correlates steep retention drop-offs to nearest Bloodshot `--dump-layout` beat IDs.
+namespace bs.retention
+
+/// Single retention curve measurement point.
+@derive(Copy, std.Json)
+pub struct RetentionPoint {
+    pub t_ns: u64
+    pub retention_pct: f64
+}
+
+/// Typed beat marker inside `analytics_cadence.json`.
+/// Valid `kind`: "hook_0_20s", "interrupt_4_8s", "focus_burst_25_35s", "chapter_reset_150_210s", "ending_window".
+@derive(std.Json)
+pub struct BeatMarker {
+    pub beat_id: str
+    pub kind: str
+    pub t_ns: u64
+}
+
+/// Versioned `videos/<video-name>/analytics_cadence.json` contract.
+@derive(std.Json)
+pub struct AnalyticsCadence {
+    pub schema_version: str
+    pub video_slug: str
+    pub duration_ns: u64
+    pub fps: u64
+    pub beat_grid_bpm: f64
+    pub retention_points: Vec<RetentionPoint>
+    pub beat_markers: Vec<BeatMarker>
+    pub cadence_score: Option<u64> = .None
+}
+
+/// Beat timestamp exported from Bloodshot `--dump-layout --json`.
+@derive(std.Json)
+pub struct DumpLayoutBeat {
+    pub beat_id: str
+    pub seq_label: str
+    pub t_ns: u64
+}
+
+/// Telemetry validation diagnostic (error or non-fatal warning).
+@derive(std.Json)
+pub struct TelemetryDiagnostic {
+    pub severity: str
+    pub code: str
+    pub message: str
+}
+
+/// Validation result for `AnalyticsCadence`.
+@derive(std.Json)
+pub struct TelemetryValidationReport {
+    pub video_slug: str
+    pub passed: bool
+    pub errors: Vec<TelemetryDiagnostic>
+    pub warnings: Vec<TelemetryDiagnostic>
+}
+
+/// Steep retention drop-off correlated to the nearest Bloodshot beat ID.
+@derive(std.Json)
+pub struct DropoffFinding {
+    pub start_ns: u64
+    pub end_ns: u64
+    pub delta_pct: f64
+    pub slope_pct_per_sec: f64
+    pub nearest_beat_id: str
+    pub nearest_beat_ns: u64
+    pub beat_offset_ms: i64
+}
+
+/// Deterministic JSON output of the retention drop-off correlator.
+@derive(std.Json)
+pub struct CorrelationReport {
+    pub video_slug: str
+    pub windows_analyzed: u64
+    pub dropoffs: Vec<DropoffFinding>
+    pub warnings: Vec<TelemetryDiagnostic>
+}
+
+/// Embedded JSON Schema for `videos/<video-name>/analytics_cadence.json`.
+pub fn analytics_cadence_schema_json() -> str {
+    "{\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"title\":\"AnalyticsCadence\",\"type\":\"object\",\"required\":[\"schema_version\",\"video_slug\",\"duration_ns\",\"fps\",\"beat_grid_bpm\",\"retention_points\",\"beat_markers\"],\"properties\":{\"schema_version\":{\"const\":\"1.0.0\"},\"fps\":{\"type\":\"integer\",\"minimum\":1},\"beat_grid_bpm\":{\"type\":\"number\",\"exclusiveMinimum\":0},\"cadence_score\":{\"type\":[\"integer\",\"null\"],\"minimum\":0,\"maximum\":100}}}"
+}
+
+/// Validates `AnalyticsCadence` for schema version, monotonic timestamps, `0.0..=100.0` bounds,
+/// required cadence windows (allowing zero `chapter_reset_150_210s` for short episodes `< 150s`),
+/// and emits a diagnostic warning when `retention_points` are sparse near the ending window.
+pub fn validate_analytics_cadence(c: AnalyticsCadence) -> TelemetryValidationReport {
+    let errors: Vec<TelemetryDiagnostic> = []
+    let warnings: Vec<TelemetryDiagnostic> = []
+
+    if c.schema_version != "1.0.0" {
+        errors.push(TelemetryDiagnostic {
+            severity: "error",
+            code: "SCHEMA_VERSION",
+            message: "unsupported analytics_cadence schema_version '${c.schema_version}'",
+        })
+    }
+    if c.video_slug.is_empty() || c.duration_ns == 0u64 || c.fps == 0u64 || c.beat_grid_bpm <= 0.0 {
+        errors.push(TelemetryDiagnostic {
+            severity: "error",
+            code: "INVALID_HEADER",
+            message: "video_slug, duration_ns, fps, and beat_grid_bpm must be valid positive values",
+        })
+    }
+
+    // Check retention_points monotonic timestamps and 0.0..=100.0 bounds
+    if c.retention_points.is_empty() {
+        warnings.push(TelemetryDiagnostic {
+            severity: "warning",
+            code: "EMPTY_RETENTION_POINTS",
+            message: "retention_points is empty; post-publish slope analysis will be skipped",
+        })
+    } else {
+        let prev_t: u64 = 0u64
+        let first = true
+        for pt in c.retention_points {
+            if !first && pt.t_ns <= prev_t {
+                errors.push(TelemetryDiagnostic {
+                    severity: "error",
+                    code: "NON_MONOTONIC_RETENTION_TS",
+                    message: "retention point timestamp ${pt.t_ns} is not strictly increasing after ${prev_t}",
+                })
+            }
+            if pt.retention_pct < 0.0 || pt.retention_pct > 100.0 || !std.f64.is_finite(pt.retention_pct) {
+                errors.push(TelemetryDiagnostic {
+                    severity: "error",
+                    code: "RETENTION_PCT_OUT_OF_BOUNDS",
+                    message: "retention_pct ${pt.retention_pct} must be within 0.0..=100.0",
+                })
+            }
+            prev_t = pt.t_ns
+            first = false
+        }
+        // Check sparse ending coverage (no point in final 10% of episode)
+        let tail_threshold = (c.duration_ns * 9u64) / 10u64
+        if prev_t < tail_threshold {
+            warnings.push(TelemetryDiagnostic {
+                severity: "warning",
+                code: "SPARSE_ENDING_WINDOW",
+                message: "last retention point (${prev_t / NS_PER_SEC}s) precedes final 10% ending window",
+            })
+        }
+    }
+
+    // Check beat_markers coverage and monotonicity
+    let has_hook = false
+    let has_interrupt = false
+    let has_burst = false
+    let has_chapter = false
+    let has_ending = false
+    let prev_bt: u64 = 0u64
+    let first_b = true
+    for bm in c.beat_markers {
+        if !first_b && bm.t_ns < prev_bt {
+            errors.push(TelemetryDiagnostic {
+                severity: "error",
+                code: "NON_MONOTONIC_BEAT_MARKER",
+                message: "beat_marker '${bm.beat_id}' timestamp ${bm.t_ns} is out of order",
+            })
+        }
+        prev_bt = bm.t_ns
+        first_b = false
+        match bm.kind {
+            "hook_0_20s" => has_hook = true
+            "interrupt_4_8s" => has_interrupt = true
+            "focus_burst_25_35s" => has_burst = true
+            "chapter_reset_150_210s" => has_chapter = true
+            "ending_window" => has_ending = true
+            _ => {
+                errors.push(TelemetryDiagnostic {
+                    severity: "error",
+                    code: "UNKNOWN_BEAT_KIND",
+                    message: "unknown beat_marker kind '${bm.kind}'",
+                })
+            }
+        }
+    }
+
+    if !has_hook {
+        errors.push(TelemetryDiagnostic { severity: "error", code: "MISSING_HOOK_MARKER", message: "missing hook_0_20s beat marker" })
+    }
+    if c.duration_ns > 8u64 * NS_PER_SEC && !has_interrupt {
+        errors.push(TelemetryDiagnostic { severity: "error", code: "MISSING_INTERRUPT_MARKER", message: "missing interrupt_4_8s beat marker" })
+    }
+    if c.duration_ns > 35u64 * NS_PER_SEC && !has_burst {
+        errors.push(TelemetryDiagnostic { severity: "error", code: "MISSING_FOCUS_BURST_MARKER", message: "missing focus_burst_25_35s beat marker" })
+    }
+    // Edge case: short episodes under 150s can have zero chapter_reset_150_210s beats
+    if c.duration_ns >= 150u64 * NS_PER_SEC && !has_chapter {
+        errors.push(TelemetryDiagnostic { severity: "error", code: "MISSING_CHAPTER_RESET_MARKER", message: "episode >= 150s requires chapter_reset_150_210s beat marker" })
+    }
+    if !has_ending {
+        errors.push(TelemetryDiagnostic { severity: "error", code: "MISSING_ENDING_WINDOW_MARKER", message: "missing ending_window beat marker" })
+    }
+
+    if c.cadence_score is .Some(sc) {
+        if sc > 100u64 {
+            errors.push(TelemetryDiagnostic { severity: "error", code: "CADENCE_SCORE_OVER_100", message: "cadence_score ${sc} exceeds 100" })
+        }
+    }
+
+    TelemetryValidationReport {
+        video_slug: c.video_slug.clone(),
+        passed: errors.is_empty(),
+        errors,
+        warnings,
+    }
+}
+
+/// Correlates steep retention drop-offs (`slope <= -slope_threshold_pct_per_sec`)
+/// against Bloodshot `--dump-layout --json` beat timestamps, safely avoiding division by zero.
+pub fn correlate_retention_dropoffs(
+    c: AnalyticsCadence,
+    layout_beats: Vec<DumpLayoutBeat>,
+    slope_threshold_pct_per_sec: f64,
+) -> CorrelationReport {
+    let dropoffs: Vec<DropoffFinding> = []
+    let warnings: Vec<TelemetryDiagnostic> = []
+
+    if c.retention_points.len() < 2u64 {
+        warnings.push(TelemetryDiagnostic {
+            severity: "warning",
+            code: "INSUFFICIENT_RETENTION_POINTS",
+            message: "fewer than 2 retention_points; cannot compute drop-off slope",
+        })
+        return CorrelationReport {
+            video_slug: c.video_slug.clone(),
+            windows_analyzed: 0u64,
+            dropoffs,
+            warnings,
+        }
+    }
+
+    let windows: u64 = 0u64
+    for i in 1..c.retention_points.len() {
+        let a = c.retention_points[i - 1u64]
+        let b = c.retention_points[i]
+        if b.t_ns <= a.t_ns {
+            warnings.push(TelemetryDiagnostic {
+                severity: "warning",
+                code: "ZERO_DURATION_WINDOW",
+                message: "skipped non-positive retention window at t_ns=${b.t_ns} to prevent division by zero",
+            })
+            continue
+        }
+        windows += 1u64
+        let dt_s = (b.t_ns - a.t_ns).to_f64() / 1000000000.0
+        let delta = b.retention_pct - a.retention_pct
+        let slope = delta / dt_s
+
+        if slope <= -slope_threshold_pct_per_sec {
+            // Find nearest beat in `layout_beats` (fallback to `c.beat_markers` if empty)
+            let mid_ns = a.t_ns + (b.t_ns - a.t_ns) / 2u64
+            let nearest_id = "unmapped"
+            let nearest_ns: u64 = 0u64
+            let best_dist: u64 = std.u64.MAX
+
+            if !layout_beats.is_empty() {
+                for lb in layout_beats {
+                    let dist = if lb.t_ns >= mid_ns { lb.t_ns - mid_ns } else { mid_ns - lb.t_ns }
+                    if dist < best_dist {
+                        best_dist = dist
+                        nearest_id = lb.beat_id.clone()
+                        nearest_ns = lb.t_ns
+                    }
+                }
+            } else {
+                for bm in c.beat_markers {
+                    let dist = if bm.t_ns >= mid_ns { bm.t_ns - mid_ns } else { mid_ns - bm.t_ns }
+                    if dist < best_dist {
+                        best_dist = dist
+                        nearest_id = bm.beat_id.clone()
+                        nearest_ns = bm.t_ns
+                    }
+                }
+            }
+
+            let offset_ms: i64 = if mid_ns >= nearest_ns {
+                ((mid_ns - nearest_ns) / 1000000u64).to_i64()
+            } else {
+                -(((nearest_ns - mid_ns) / 1000000u64).to_i64())
+            }
+
+            dropoffs.push(DropoffFinding {
+                start_ns: a.t_ns,
+                end_ns: b.t_ns,
+                delta_pct: delta,
+                slope_pct_per_sec: slope,
+                nearest_beat_id: nearest_id,
+                nearest_beat_ns: nearest_ns,
+                beat_offset_ms: offset_ms,
+            })
+        }
+    }
+
+    CorrelationReport {
+        video_slug: c.video_slug.clone(),
+        windows_analyzed: windows,
+        dropoffs,
+        warnings,
+    }
+}

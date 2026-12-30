@@ -1,0 +1,188 @@
+/// Local Blood CLI entrypoint for `bs.retention_qa`:
+///   audit <bundle.json> [--json] [--out <analytics_cadence.json>]
+///   check-lint <lint.json>
+///   check-flash <dump_layout.json>
+///   selftest
+namespace bs.retention_qa
+
+priv fn write_line(msg: str) needs { std.sys.Stdio } {
+    let line = "$msg\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line)) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout write failed")
+    }
+}
+
+priv fn make_selftest_bundle() -> RetentionQaBundle {
+    let events: Vec<DumpLayoutEvent> = [
+        DumpLayoutEvent { id: "hook_01", source: "Seq", kind: "hook_0_20s", t_ns: 0u64, duration_ns: 20u64 * NS_PER_SEC, causes_flash: false },
+    ]
+    let t: u64 = 6u64 * NS_PER_SEC
+    let idx: u64 = 1u64
+    while t < 180u64 * NS_PER_SEC {
+        events.push(DumpLayoutEvent {
+            id: "int_${idx}",
+            source: "Scene.cuts",
+            kind: "interrupt_4_8s",
+            t_ns: t,
+            duration_ns: 500000000u64,
+            causes_flash: false,
+        })
+        t += 6u64 * NS_PER_SEC
+        idx += 1u64
+    }
+    let bt: u64 = 30u64 * NS_PER_SEC
+    let bidx: u64 = 1u64
+    while bt < 180u64 * NS_PER_SEC {
+        events.push(DumpLayoutEvent {
+            id: "fb_${bidx}",
+            source: "Scene.holds",
+            kind: "focus_burst_25_35s",
+            t_ns: bt,
+            duration_ns: 2u64 * NS_PER_SEC,
+            causes_flash: false,
+        })
+        bt += 30u64 * NS_PER_SEC
+        bidx += 1u64
+    }
+    events.push(DumpLayoutEvent {
+        id: "ch_01",
+        source: "Seq",
+        kind: "chapter_reset_150_210s",
+        t_ns: 165u64 * NS_PER_SEC,
+        duration_ns: 3u64 * NS_PER_SEC,
+        causes_flash: false,
+    })
+    events.push(DumpLayoutEvent {
+        id: "end_01",
+        source: "Seq",
+        kind: "ending_window",
+        t_ns: 174u64 * NS_PER_SEC,
+        duration_ns: 6u64 * NS_PER_SEC,
+        causes_flash: false,
+    })
+
+    RetentionQaBundle {
+        video_slug: "ep_selftest_fixture",
+        lint: BloodshotLintReport { status: "CLEAN", frames_checked: 10800u64, defects: [] },
+        timeline: DumpLayoutTimeline {
+            video_slug: "ep_selftest_fixture",
+            duration_ns: 180u64 * NS_PER_SEC,
+            fps: 60u64,
+            beat_grid_bpm: 120.0,
+            events,
+        },
+        audio: AudioQaMetrics {
+            integrated_lufs: -14.0,
+            true_peak_dbtp: -1.5,
+            sample_rate_hz: 48000u64,
+            codec: "AAC-LC",
+        },
+        contrast: ContrastQaMetrics {
+            min_wcag22_ratio: 12.5,
+            min_apca_abs_lc: 96.0,
+            require_aaa: true,
+        },
+        ending_guard_s: 8u64,
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.is_empty() {
+            write_line("Usage: bs.retention_qa <audit|check-lint|check-flash|selftest> [args...]")
+            return 0u8
+        }
+        match args[0] {
+            "audit" => {
+                if args.len() < 2u64 {
+                    std.sys.Stdio.eprintln("Usage: bs.retention_qa audit <bundle.json> [--json] [--out <file.json>]")
+                    return 2u8
+                }
+                let raw = std.sys.Fs.read_text(args[1]) catch {
+                    std.sys.IoError { .. } | std.Malformed { .. } => {
+                        std.sys.Stdio.eprintln("FAIL: cannot read ${args[1]}")
+                        return 1u8
+                    }
+                }
+                let bundle = std.json.decode<RetentionQaBundle>(raw) catch {
+                    std.json.Bad { .. } => {
+                        std.sys.Stdio.eprintln("FAIL: invalid RetentionQaBundle JSON")
+                        return 2u8
+                    }
+                }
+                let rep = run_retention_qa_gate(bundle)
+                let as_json = false
+                let out_path = ""
+                let i: u64 = 2u64
+                while i < args.len() {
+                    if args[i] == "--json" {
+                        as_json = true
+                    } else if args[i] == "--out" && i + 1u64 < args.len() {
+                        out_path = args[i + 1u64].clone()
+                        i += 1u64
+                    }
+                    i += 1u64
+                }
+                let encoded = std.json.encode(rep)
+                if !out_path.is_empty() {
+                    std.sys.write_text(out_path, encoded) catch {
+                        std.sys.IoError { .. } => {
+                            std.sys.Stdio.eprintln("FAIL: cannot write report to $out_path")
+                            return 1u8
+                        }
+                    }
+                }
+                if as_json {
+                    write_line(encoded)
+                } else {
+                    write_line(format_retention_qa_text(rep))
+                }
+                if rep.passed { 0u8 } else { 1u8 }
+            }
+            "check-lint" => {
+                if args.len() < 2u64 {
+                    std.sys.Stdio.eprintln("Usage: bs.retention_qa check-lint <lint.json>")
+                    return 2u8
+                }
+                let raw = std.sys.Fs.read_text(args[1]) catch {
+                    std.sys.IoError { .. } | std.Malformed { .. } => return 1u8
+                }
+                let lint = parse_lint_json(raw) catch {
+                    std.json.Bad { .. } => return 2u8
+                }
+                if is_lint_clean(lint) {
+                    write_line("CLEAN")
+                    0u8
+                } else {
+                    std.sys.Stdio.eprintln("FAIL: Bloodshot --lint --json is not CLEAN")
+                    1u8
+                }
+            }
+            "check-flash" => {
+                if args.len() < 2u64 {
+                    std.sys.Stdio.eprintln("Usage: bs.retention_qa check-flash <dump_layout.json>")
+                    return 2u8
+                }
+                let raw = std.sys.Fs.read_text(args[1]) catch {
+                    std.sys.IoError { .. } | std.Malformed { .. } => return 1u8
+                }
+                let tl = parse_dump_layout_json(raw) catch {
+                    std.json.Bad { .. } => return 2u8
+                }
+                let fl = analyze_flash_safety(tl.events)
+                write_line(std.json.encode(fl))
+                if fl.passed { 0u8 } else { 1u8 }
+            }
+            "selftest" => {
+                let rep = run_retention_qa_gate(make_selftest_bundle())
+                write_line(format_retention_qa_text(rep))
+                if rep.passed { 0u8 } else { 1u8 }
+            }
+            _ => {
+                std.sys.Stdio.eprintln("unknown subcommand: ${args[0]}")
+                2u8
+            }
+        }
+    }
+}

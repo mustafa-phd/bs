@@ -1,0 +1,312 @@
+/// Solution 2: Licensed 8K/4K Media Pipeline (`4252580e-abec-457b-989c-ddafeae3db76`).
+/// Modular open-license provider adapters (Pexels, Pixabay, Unsplash, Wikimedia Commons,
+/// Poly Haven), strict allowlist + resolution/aspect/BT.709 filters, SHA-256 content-hash
+/// caching under `assets/`, and per-episode `media_manifest.json` generation.
+namespace bs.media
+
+/// Provider adapter metadata (credentials are referenced ONLY by environment variable name).
+@derive(std.Json)
+pub struct ProviderAdapter {
+    pub id: str
+    pub base_url: str
+    pub api_key_env: str
+    pub requires_api_key: bool
+    pub supports_hdri: bool
+    pub default_license: str
+}
+
+/// Returns the 5 canonical open-license media provider adapters.
+pub fn builtin_provider_adapters() -> Vec<ProviderAdapter> {
+    [
+        ProviderAdapter {
+            id: "pexels",
+            base_url: "https://api.pexels.com/v1/search",
+            api_key_env: "PEXELS_API_KEY",
+            requires_api_key: true,
+            supports_hdri: false,
+            default_license: "Pexels",
+        },
+        ProviderAdapter {
+            id: "pixabay",
+            base_url: "https://pixabay.com/api/",
+            api_key_env: "PIXABAY_API_KEY",
+            requires_api_key: true,
+            supports_hdri: false,
+            default_license: "Pixabay",
+        },
+        ProviderAdapter {
+            id: "unsplash",
+            base_url: "https://api.unsplash.com/search/photos",
+            api_key_env: "UNSPLASH_ACCESS_KEY",
+            requires_api_key: true,
+            supports_hdri: false,
+            default_license: "Unsplash",
+        },
+        ProviderAdapter {
+            id: "wikimedia_commons",
+            base_url: "https://commons.wikimedia.org/w/api.php",
+            api_key_env: "",
+            requires_api_key: false,
+            supports_hdri: false,
+            default_license: "CC-BY-4.0",
+        },
+        ProviderAdapter {
+            id: "poly_haven",
+            base_url: "https://api.polyhaven.com/assets",
+            api_key_env: "",
+            requires_api_key: false,
+            supports_hdri: true,
+            default_license: "CC0",
+        },
+    ]
+}
+
+/// Checks if a license identifier is on the strict commercial open-license allowlist.
+pub fn is_allowed_open_license(license: str) -> bool {
+    license == "CC0"
+        || license == "CC-BY"
+        || license == "CC-BY-4.0"
+        || license == "Pexels"
+        || license == "Pixabay"
+        || license == "Unsplash"
+}
+
+/// Checks if a provider ID is one of the 5 supported adapters.
+pub fn is_supported_provider(provider: str) -> bool {
+    provider == "pexels"
+        || provider == "pixabay"
+        || provider == "unsplash"
+        || provider == "wikimedia_commons"
+        || provider == "poly_haven"
+}
+
+/// Per-shot sourcing request inside `videos/<video-name>/shot_plan.json`.
+@derive(std.Json)
+pub struct ShotRequest {
+    pub shot_id: str
+    pub prompt: str
+    pub required_tags: Vec<str>
+    pub negative_tags: Vec<str>
+    pub role: str
+    pub prefer_8k: bool
+}
+
+/// Episode shot plan input (`videos/<video-name>/shot_plan.json`).
+@derive(std.Json)
+pub struct ShotPlan {
+    pub schema_version: str
+    pub video_slug: str
+    pub shots: Vec<ShotRequest>
+}
+
+/// Candidate media record returned by a provider adapter before selection.
+@derive(std.Json)
+pub struct MediaCandidate {
+    pub candidate_id: str
+    pub provider: str
+    pub role: str
+    pub source_url: str
+    pub creator: str
+    pub license: str
+    pub width: u64
+    pub height: u64
+    pub color_space: str
+    pub pix_fmt: str
+    pub color_range: str
+    pub hdr_enabled: bool
+    pub sha256: str
+    pub tags: Vec<str>
+    pub sharpness_score: f64
+}
+
+/// Deterministic content-addressed cache path under `assets/` (never touches `assets/icons/` or `assets/brand/`).
+pub fn cache_path_for_candidate(c: MediaCandidate) -> str {
+    let prefix = if c.sha256.len() >= 12u64 { c.sha256[0..12].clone() } else { c.candidate_id.clone() }
+    if c.role == "environment_hdri" {
+        "assets/hdri/${c.provider}_${prefix}.hdr"
+    } else {
+        "assets/plates/${c.provider}_${prefix}.png"
+    }
+}
+
+/// Maps a candidate role to its Bloodshot ingestion interface.
+pub fn bloodshot_interface_for_role(role: str) -> str {
+    if role == "environment_hdri" {
+        "Color2D.upload_env_hdr"
+    } else {
+        "Tex2D"
+    }
+}
+
+/// Filters a `MediaCandidate` against open-license allowlist, 16:9 geometry,
+/// minimum 4K (`3840x2160`) or target 8K (`7680x4320`), SDR `ITU-R BT.709` rules
+/// (rejecting HDR photographic plates unless `role == "environment_hdri"`), and SHA-256 validity.
+pub fn filter_candidate(c: MediaCandidate) -> Option<str> {
+    if !is_supported_provider(c.provider) {
+        return .Some("unsupported provider '${c.provider}'")
+    }
+    if !is_allowed_open_license(c.license) {
+        return .Some("license '${c.license}' is not on the open-license allowlist")
+    }
+    if c.source_url.is_empty() || c.creator.is_empty() {
+        return .Some("missing source_url or creator attribution")
+    }
+    if !is_valid_sha256_hex(c.sha256) {
+        return .Some("invalid SHA-256 content hash")
+    }
+
+    if c.role == "environment_hdri" {
+        if c.provider != "poly_haven" && !c.hdr_enabled {
+            return .Some("environment_hdri requires HDR environment map metadata")
+        }
+        if c.width < 2048u64 || c.height < 1024u64 {
+            return .Some("environment_hdri resolution ${c.width}x${c.height} is below 2048x1024 minimum")
+        }
+        return .None
+    }
+
+    // Photographic plate rules: 16:9, >= 4K (3840x2160), SDR ITU-R BT.709 yuv420p tv range
+    if !is_aspect_16_9(c.width, c.height) {
+        return .Some("plate ${c.width}x${c.height} is not 16:9")
+    }
+    if c.width < 3840u64 || c.height < 2160u64 {
+        return .Some("plate ${c.width}x${c.height} is below 4K (3840x2160) minimum")
+    }
+    if c.hdr_enabled {
+        return .Some("HDR photographic plates are rejected; use SDR ITU-R BT.709 or environment_hdri")
+    }
+    if c.color_space != "ITU-R BT.709" || c.pix_fmt != "yuv420p" || c.color_range != "tv" {
+        return .Some("plate must be SDR ITU-R BT.709 (yuv420p, tv range)")
+    }
+    .None
+}
+
+/// Selected shot mapping recorded inside `videos/<video-name>/media_manifest.json`.
+@derive(std.Json)
+pub struct ShotMapping {
+    pub shot_id: str
+    pub asset_path: str
+    pub bloodshot_interface: str
+    pub provider: str
+    pub source_url: str
+    pub creator: str
+    pub license: str
+    pub sha256: str
+    pub width: u64
+    pub height: u64
+    pub color_space: str
+    pub is_8k: bool
+}
+
+/// Per-episode `videos/<video-name>/media_manifest.json`.
+@derive(std.Json)
+pub struct MediaManifest {
+    pub schema_version: str
+    pub video_slug: str
+    pub mappings: Vec<ShotMapping>
+    pub resolution_compliance_pct: f64
+    pub provenance_coverage_pct: f64
+}
+
+/// Ranks eligible candidates for a `ShotRequest` (preferring 8K when requested, then tag match + sharpness)
+/// and returns the best compliant `ShotMapping`, or `.None` if no candidate passes all filters.
+pub fn select_best_candidate(req: ShotRequest, candidates: Vec<MediaCandidate>) -> Option<ShotMapping> {
+    let best_idx: Option<u64> = .None
+    let best_score: f64 = -1.0
+
+    for i in 0..candidates.len() {
+        let c = candidates[i]
+        if filter_candidate(c) is .Some(_) {
+            continue
+        }
+        // Check negative exclusion tags
+        let excluded = false
+        for neg in req.negative_tags {
+            for t in c.tags {
+                if std.text.eq_ignore_ascii_case(t, neg) {
+                    excluded = true
+                }
+            }
+        }
+        if excluded {
+            continue
+        }
+
+        // Compute tag overlap ratio
+        let hits: u64 = 0u64
+        for rt in req.required_tags {
+            let matched = false
+            for t in c.tags {
+                if std.text.eq_ignore_ascii_case(t, rt) {
+                    matched = true
+                }
+            }
+            if matched {
+                hits += 1u64
+            }
+        }
+        let tag_ratio = if req.required_tags.is_empty() {
+            1.0
+        } else {
+            hits.to_f64() / req.required_tags.len().to_f64()
+        }
+        let res_bonus = if req.prefer_8k && c.width == 7680u64 && c.height == 4320u64 { 0.25 } else { 0.0 }
+        let score = tag_ratio * 0.60 + c.sharpness_score * 0.15 + res_bonus
+
+        if score > best_score {
+            best_score = score
+            best_idx = .Some(i)
+        }
+    }
+
+    let .Some(idx) = best_idx else { return .None }
+    let chosen = candidates[idx]
+    .Some(ShotMapping {
+        shot_id: req.shot_id.clone(),
+        asset_path: cache_path_for_candidate(chosen),
+        bloodshot_interface: bloodshot_interface_for_role(chosen.role),
+        provider: chosen.provider.clone(),
+        source_url: chosen.source_url.clone(),
+        creator: chosen.creator.clone(),
+        license: chosen.license.clone(),
+        sha256: chosen.sha256.clone(),
+        width: chosen.width,
+        height: chosen.height,
+        color_space: chosen.color_space.clone(),
+        is_8k: chosen.width == 7680u64 && chosen.height == 4320u64,
+    })
+}
+
+/// Builds a `MediaManifest` from a `ShotPlan` and pool of candidate records,
+/// computing `resolution_compliance_pct` and `provenance_coverage_pct`.
+pub fn build_media_manifest(plan: ShotPlan, pool: Vec<MediaCandidate>) -> MediaManifest {
+    let mappings: Vec<ShotMapping> = []
+    let res_ok: u64 = 0u64
+    let prov_ok: u64 = 0u64
+
+    for req in plan.shots {
+        if select_best_candidate(req, pool) is .Some(m) {
+            if (m.width >= 3840u64 && m.height >= 2160u64 && is_aspect_16_9(m.width, m.height))
+                || m.bloodshot_interface == "Color2D.upload_env_hdr"
+            {
+                res_ok += 1u64
+            }
+            if is_allowed_open_license(m.license) && is_valid_sha256_hex(m.sha256) && !m.source_url.is_empty() {
+                prov_ok += 1u64
+            }
+            mappings.push(m)
+        }
+    }
+
+    let total = plan.shots.len()
+    let res_pct = if total == 0u64 { 0.0 } else { (res_ok.to_f64() / total.to_f64()) * 100.0 }
+    let prov_pct = if total == 0u64 { 0.0 } else { (prov_ok.to_f64() / total.to_f64()) * 100.0 }
+
+    MediaManifest {
+        schema_version: "1.0.0",
+        video_slug: plan.video_slug.clone(),
+        mappings,
+        resolution_compliance_pct: res_pct,
+        provenance_coverage_pct: prov_pct,
+    }
+}
