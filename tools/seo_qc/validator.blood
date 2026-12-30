@@ -3,6 +3,7 @@
 namespace bs.seo_qc
 
 pub const YT_TITLE_MAX_CHARS: u64 = 100u64
+pub const YT_TITLE_MOBILE_MAX_CHARS: u64 = 70u64
 pub const YT_DESC_MAX_CHARS: u64 = 5000u64
 pub const YT_TAGS_MAX_CHARS: u64 = 500u64
 
@@ -127,7 +128,7 @@ pub fn validate_episode(
     let before_3 = issues.len()
     let eng_md = read_optional_text(std.path.join(episode_dir, "engagement_kit.md")) ?? ""
     if !eng_md.is_empty() {
-        check_engagement_kit(eng_md, mut issues)
+        check_engagement_kit(eng_md, loc_json, mut issues)
     }
     if issues.len() == before_3 && !eng_md.is_empty() { checks_passed += 1u64 }
 
@@ -276,6 +277,18 @@ pub fn validate_episode(
                     hint: "set updated_at to an RFC 3339 timestamp (e.g. 2026-12-30T00:00:00Z)",
                 })
             }
+            let fb_title_trimmed = spec_opt.facebook_title_ar.trim()
+            if fb_title_trimmed.is_empty() || fb_title_trimmed == spec_opt.title_ar.trim() {
+                add_issue(mut issues, "SPEC_FB_NATIVE_TITLE", "episode.json", QcDetail {
+                    message: "episode.json facebook_title_ar must be non-empty and distinct from title_ar",
+                    hint: "write a distinct, native, serious Arabic Facebook title (<= 70 chars) instead of duplicating title_ar",
+                })
+            } else if char_count(fb_title_trimmed) > YT_TITLE_MOBILE_MAX_CHARS {
+                add_issue(mut issues, "SPEC_FB_TITLE_LIMIT", "episode.json", QcDetail {
+                    message: "episode.json facebook_title_ar exceeds 70 chars (${char_count(fb_title_trimmed)})",
+                    hint: "shorten facebook_title_ar to <= 70 characters for mobile display",
+                })
+            }
             // Verify every chapter has at least one verified claim in episode.json sources
             for ch in spec_opt.chapters {
                 let has_claim = for clm in spec_opt.sources {
@@ -292,22 +305,51 @@ pub fn validate_episode(
                     })
                 }
             }
-            // Cross-check script_segments.json timeline_duration_s if present
+            // Cross-check script_segments.json timeline_duration_s if present (fail closed on read/decode errors)
             let seg_path = std.path.join(episode_dir, "script_segments.json")
-            let seg_opt = read_optional_text(seg_path)
-            if seg_opt is .Some(seg_raw) {
-                let seg_hdr = std.json.decode<ScriptSegmentsHeader>(seg_raw) catch {
-                    std.json.Bad { .. } => ScriptSegmentsHeader { timeline_duration_s: -1.0 }
-                }
-                if seg_hdr.timeline_duration_s > 0.0 {
-                    let ep_dur_s = bs.seo.total_duration_ns(spec_opt).to_f64() / 1000000000.0
-                    let diff = ep_dur_s - seg_hdr.timeline_duration_s
-                    let abs_diff = if diff < 0.0 { -diff } else { diff }
-                    if abs_diff > 0.05 {
-                        add_issue(mut issues, "SYNC_SCRIPT_DURATION_DRIFT", "script_segments.json", QcDetail {
-                            message: "script_segments.json timeline_duration_s (${seg_hdr.timeline_duration_s}s) drifts from episode.json total chapter duration (${ep_dur_s}s)",
-                            hint: "reconcile timeline_duration_s in script_segments.json to match episode.json exactly",
+            let seg_raw_for_sync = ""
+            if (std.sys.Fs.exists(seg_path) ?? false) {
+                let seg_read_ok = true
+                let seg_raw = std.sys.Fs.read_text(seg_path) catch {
+                    std.sys.IoError { .. } | std.Malformed { .. } => {
+                        seg_read_ok = false
+                        add_issue(mut issues, "SYNC_SCRIPT_UNREADABLE", "script_segments.json", QcDetail {
+                            message: "script_segments.json exists but could not be read as valid UTF-8",
+                            hint: "fix file permissions or re-encode script_segments.json as valid UTF-8",
                         })
+                        ""
+                    }
+                }
+                if seg_read_ok {
+                    seg_raw_for_sync = seg_raw.clone()
+                    let seg_decode_ok = true
+                    let seg_hdr = std.json.decode<ScriptSegmentsHeader>(seg_raw) catch {
+                        std.json.Bad { .. } => {
+                            seg_decode_ok = false
+                            add_issue(mut issues, "SYNC_SCRIPT_JSON_INVALID", "script_segments.json", QcDetail {
+                                message: "script_segments.json failed JSON decoding",
+                                hint: "fix JSON syntax and schema in script_segments.json",
+                            })
+                            ScriptSegmentsHeader { timeline_duration_s: 0.0 }
+                        }
+                    }
+                    if seg_decode_ok {
+                        if seg_hdr.timeline_duration_s <= 0.0 {
+                            add_issue(mut issues, "SYNC_SCRIPT_DURATION_INVALID", "script_segments.json", QcDetail {
+                                message: "script_segments.json timeline_duration_s must be > 0.0 (got ${seg_hdr.timeline_duration_s})",
+                                hint: "set timeline_duration_s to match episode.json total chapter duration",
+                            })
+                        } else {
+                            let ep_dur_s = bs.seo.total_duration_ns(spec_opt).to_f64() / 1000000000.0
+                            let diff = ep_dur_s - seg_hdr.timeline_duration_s
+                            let abs_diff = if diff < 0.0 { -diff } else { diff }
+                            if abs_diff > 0.05 {
+                                add_issue(mut issues, "SYNC_SCRIPT_DURATION_DRIFT", "script_segments.json", QcDetail {
+                                    message: "script_segments.json timeline_duration_s (${seg_hdr.timeline_duration_s}s) drifts from episode.json total chapter duration (${ep_dur_s}s)",
+                                    hint: "reconcile timeline_duration_s in script_segments.json to match episode.json exactly",
+                                })
+                            }
+                        }
                     }
                 }
             }
@@ -333,7 +375,6 @@ pub fn validate_episode(
                     })
                 }
             }
-            let seg_raw_for_sync = seg_opt ?? ""
             let chapter_specs_raw = read_optional_text(std.path.join(episode_dir, "chapters/episode_facts.blood")) ?? ""
             let srep = bs.seo.validate_timeline_sync(
                 spec_opt,
