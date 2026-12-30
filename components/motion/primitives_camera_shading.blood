@@ -1,0 +1,144 @@
+/// Camera & shading motion primitives (`bs.motion`):
+/// 6. Camera moves (`CameraMoveSpec`, `eval_camera_move_3d`) — physical spring dolly/orbit in SI metres.
+/// 7. Zoom in/out (`ZoomSpec`, `eval_zoom_2d`, `eval_zoom_3d`) — vector `CameraRig` & 3D focal zoom.
+/// 8. Beat-synced shading/lighting transitions (`ShadingTransitionSpec`, `eval_shading_transition`).
+namespace bs.motion
+
+/// Specification for a 3D camera dolly + orbit track locked to `BeatGrid`.
+@derive(std.Json)
+pub struct CameraMoveSpec {
+    pub start_eye: bs.scene.Vec3
+    pub end_eye: bs.scene.Vec3
+    pub target: bs.scene.Vec3
+    pub orbit_rad: f64 = 0.0
+    pub sensor_height_m: f64 = 0.024
+    pub focal_m: f64 = 0.065
+    pub f_stop: f64 = 2.8
+    pub start_beat: u64 = 0u64
+    pub spring: SpringSpec
+}
+
+/// Evaluated 3D camera move sample at `t_ns`.
+@derive(std.Json)
+pub struct CameraMoveSample {
+    pub t_ns: u64
+    pub progress: f64
+    pub camera: Camera3D
+}
+
+/// Pure 3D camera dolly/orbit evaluator producing `Camera3D.photograph` in SI metres (`f_stop > 0`).
+pub fn eval_camera_move_3d(grid: bs.timing.BeatGrid, spec: CameraMoveSpec, t_ns: u64) -> CameraMoveSample {
+    let sp = eval_beat_spring(grid, spec.start_beat, spec.spring, t_ns)
+    let p = std.num.clamp(sp.position, 0.0, 1.15)
+    let bx = spec.start_eye.x + (spec.end_eye.x - spec.start_eye.x) * p
+    let by = spec.start_eye.y + (spec.end_eye.y - spec.start_eye.y) * p
+    let bz = spec.start_eye.z + (spec.end_eye.z - spec.start_eye.z) * p
+
+    let ang = spec.orbit_rad * p
+    let rx = bx - spec.target.x
+    let rz = bz - spec.target.z
+    let ca = std.f64.cos(ang)
+    let sa = std.f64.sin(ang)
+    let eye = bs.scene.Vec3.new(
+        spec.target.x + rx * ca + rz * sa,
+        by,
+        spec.target.z - rx * sa + rz * ca,
+    )
+    let stop = if spec.f_stop > 0.0 { spec.f_stop } else { 2.8 }
+    let cam = Camera3D.photograph(eye, spec.target, spec.target, spec.sensor_height_m, spec.focal_m, stop)
+    CameraMoveSample { t_ns, progress: p, camera: cam }
+}
+
+/// Specification for beat-synced 2D vector zoom (`CameraRig`) or 3D focal zoom (`Camera3D`).
+@derive(std.Json)
+pub struct ZoomSpec {
+    pub from_zoom: f64 = 1.0
+    pub to_zoom: f64 = 1.15
+    pub center_x: f64 = 480.0
+    pub center_y: f64 = 270.0
+    pub roll_deg: f64 = 0.0
+    pub from_focal_m: f64 = 0.050
+    pub to_focal_m: f64 = 0.075
+    pub start_beat: u64 = 0u64
+    pub spring: SpringSpec
+}
+
+/// Pure 2D vector zoom evaluator locked to `CameraRig` (`use_macro_lens: false`).
+pub fn eval_zoom_2d(grid: bs.timing.BeatGrid, spec: ZoomSpec, t_ns: u64) -> CameraRig {
+    let sp = eval_beat_spring(grid, spec.start_beat, spec.spring, t_ns)
+    let z = spec.from_zoom + (spec.to_zoom - spec.from_zoom) * sp.position
+    CameraRig.framed(spec.center_x, spec.center_y, z, spec.roll_deg)
+}
+
+/// Pure 3D optical focal zoom evaluator locked to `Camera3D.photograph` (`f_stop > 0`).
+pub fn eval_zoom_3d(
+    grid: bs.timing.BeatGrid,
+    spec: ZoomSpec,
+    eye: bs.scene.Vec3,
+    target: bs.scene.Vec3,
+    f_stop: f64,
+    t_ns: u64,
+) -> Camera3D {
+    let sp = eval_beat_spring(grid, spec.start_beat, spec.spring, t_ns)
+    let focal = spec.from_focal_m + (spec.to_focal_m - spec.from_focal_m) * sp.position
+    let stop = if f_stop > 0.0 { f_stop } else { 2.8 }
+    Camera3D.photograph(eye, target, target, 0.024, focal, stop)
+}
+
+/// Specification for beat-synced lighting/shading transition (exposure, key warmth, rim glow).
+@derive(Copy, std.Json)
+pub struct ShadingTransitionSpec {
+    pub from_key_intensity: f64 = 1.0
+    pub to_key_intensity: f64 = 1.18
+    pub from_warmth: f64 = 0.35
+    pub to_warmth: f64 = 0.65
+    pub from_rim_boost: f64 = 0.85
+    pub to_rim_boost: f64 = 1.15
+    pub start_beat: u64 = 0u64
+    pub duration_beats: f64 = 4.0
+}
+
+/// Evaluated shading/lighting transition state at `t_ns`.
+@derive(Copy, std.Json)
+pub struct ShadingTransitionSample {
+    pub t_ns: u64
+    pub weight: f64
+    pub key_intensity: f64
+    pub warmth: f64
+    pub rim_boost: f64
+    pub key_azimuth_rad: f64
+}
+
+/// Pure beat-synced shading/lighting transition evaluator (ballistic ramp, WCAG 2.3.1 flash-safe).
+pub fn eval_shading_transition(
+    grid: bs.timing.BeatGrid,
+    spec: ShadingTransitionSpec,
+    t_ns: u64,
+) -> ShadingTransitionSample {
+    let start_ns = grid.beat_ns(spec.start_beat)
+    let dt_s = if t_ns > start_ns { (t_ns - start_ns).to_f64() / 1000000000.0 } else { 0.0 }
+    let dur_s = grid.period_s() * (if spec.duration_beats > 1.0 { spec.duration_beats } else { 2.0 })
+    let w = eval_ballistic_decel(dt_s, dur_s)
+    ShadingTransitionSample {
+        t_ns,
+        weight: w,
+        key_intensity: spec.from_key_intensity + (spec.to_key_intensity - spec.from_key_intensity) * w,
+        warmth: spec.from_warmth + (spec.to_warmth - spec.from_warmth) * w,
+        rim_boost: spec.from_rim_boost + (spec.to_rim_boost - spec.from_rim_boost) * w,
+        key_azimuth_rad: -0.15 + 0.30 * w,
+    }
+}
+
+/// Returns the canonical `MotionChannelSpec` list for all 8 primitives (passes `validate_motion_channels`).
+pub fn primitive_motion_channels() -> Vec<MotionChannelSpec> {
+    [
+        MotionChannelSpec { channel_id: "prim_float", property: "position", easing_kind: "harmonic_seeded" },
+        MotionChannelSpec { channel_id: "prim_pulse", property: "intensity", easing_kind: "harmonic_flash_safe" },
+        MotionChannelSpec { channel_id: "prim_packet_flow", property: "position", easing_kind: "bezier_loop_physical" },
+        MotionChannelSpec { channel_id: "prim_gauge_needle", property: "rotation", easing_kind: "spring_hero_settle" },
+        MotionChannelSpec { channel_id: "prim_state_switch", property: "state_blend", easing_kind: "spring_editorial_crisp" },
+        MotionChannelSpec { channel_id: "prim_camera_move", property: "camera_glide", easing_kind: "spring_camera_dolly" },
+        MotionChannelSpec { channel_id: "prim_zoom", property: "scale", easing_kind: "spring_camera_dolly" },
+        MotionChannelSpec { channel_id: "prim_shading", property: "lighting", easing_kind: "ballistic_decel" },
+    ]
+}

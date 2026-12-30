@@ -1,0 +1,145 @@
+/// Live episode asset & pixel-container auditor (`bs.shot_qc`):
+/// Evaluates real rendered PNG stills under `<episode_dir>/clips/` (`bs.visuals.inspect_png_color_chunks`),
+/// checks `episode.json` presence, and runs Arabic editorial lint (`bs.rtl_qc.scan_editorial_text`)
+/// across real episode text/metadata files rather than relying on self-reported JSON.
+namespace bs.shot_qc
+
+/// Per-clip PNG container & color-space audit record.
+@derive(std.Json)
+pub struct ClipPngAudit {
+    pub filename: str
+    pub width: u64
+    pub height: u64
+    pub file_bytes: u64
+    pub valid_signature: bool
+    pub has_idat: bool
+    pub has_cicp: bool
+    pub has_srgb: bool
+}
+
+/// Live episode quality gate report produced by `audit_episode_live`.
+@derive(std.Json)
+pub struct EpisodeLiveReport {
+    pub episode_dir: str
+    pub clips_checked: u64
+    pub cicp_tagged: u64
+    pub srgb_tagged: u64
+    pub cicp_warnings: u64
+    pub editorial_files_checked: u64
+    pub editorial_findings: u64
+    pub passed: bool
+    pub status: str
+    pub clips: Vec<ClipPngAudit>
+    pub defects: Vec<str>
+    pub warnings: Vec<str>
+}
+
+/// Audits real rendered PNG stills and Arabic editorial files in `episode_dir`.
+/// When `strict_cicp` is true, PNG stills missing `cICP` or `sRGB` chunks fail the gate;
+/// otherwise they are recorded as explicit warnings so frozen legacy stills are reported transparently.
+pub fn audit_episode_live(
+    episode_dir: str,
+    strict_cicp: bool,
+) -> EpisodeLiveReport needs { std.sys.Fs } {
+    let clips: Vec<ClipPngAudit> = []
+    let defects: Vec<str> = []
+    let warnings: Vec<str> = []
+    let cicp_tagged = 0u64
+    let srgb_tagged = 0u64
+    let cicp_warnings = 0u64
+
+    // 1. Inspect real PNG stills in <episode_dir>/clips/
+    let clips_dir = std.path.join(episode_dir, "clips")
+    let entries = std.sys.Fs.list(clips_dir) catch {
+        std.sys.IoError { .. } => {
+            defects.push("missing or unreadable clips directory: $clips_dir")
+            []
+        }
+    }
+    for entry in entries {
+        let name = entry.name
+        if !name.ends_with(".png") { continue }
+        let full_path = std.path.join(clips_dir, name)
+        let bytes = std.sys.Fs.read(full_path) catch {
+            std.sys.IoError { .. } => {
+                defects.push("unable to read PNG file: $full_path")
+                continue
+            }
+        }
+        let info = bs.visuals.inspect_png_color_chunks(bytes.view_of())
+        clips.push(ClipPngAudit {
+            filename: name.clone(),
+            width: info.width,
+            height: info.height,
+            file_bytes: bytes.len(),
+            valid_signature: info.valid_signature,
+            has_idat: info.has_idat,
+            has_cicp: info.has_cicp,
+            has_srgb: info.has_srgb,
+        })
+        if !info.valid_signature {
+            defects.push("invalid PNG signature in $name")
+        }
+        if info.width < 1280u64 || info.height < 720u64 {
+            defects.push("still $name is ${info.width}x${info.height}, below 1280x720 HD floor")
+        }
+        if !info.has_idat || bytes.len() < 1000u64 {
+            defects.push("still $name has empty/corrupt PNG payload (${bytes.len()} B)")
+        }
+        if info.has_cicp { cicp_tagged += 1u64 }
+        if info.has_srgb { srgb_tagged += 1u64 }
+        if !info.has_cicp || !info.has_srgb {
+            cicp_warnings += 1u64
+            let msg = "still $name missing cICP/sRGB color chunks (cICP=${info.has_cicp}, sRGB=${info.has_srgb})"
+            if strict_cicp {
+                defects.push(msg)
+            } else {
+                warnings.push(msg)
+            }
+        }
+    }
+    if clips.is_empty() {
+        defects.push("no PNG stills found in $clips_dir")
+    }
+
+    // 2. Verify episode.json and scan Arabic editorial text files
+    let text_candidates: Vec<str> = [
+        "episode.json",
+        "metadata_seo.md",
+        "engagement_kit.md",
+        "script_segments.json",
+    ]
+    let editorial_files_checked = 0u64
+    let editorial_findings = 0u64
+    for rel in text_candidates {
+        let p = std.path.join(episode_dir, rel)
+        let txt = std.sys.Fs.read_text(p) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => continue
+        }
+        editorial_files_checked += 1u64
+        let findings = bs.rtl_qc.scan_editorial_text(p, txt)
+        for f in findings {
+            editorial_findings += 1u64
+            defects.push("editorial [${f.rule_id}] ${f.file}:${f.line}: ${f.message}")
+        }
+    }
+    if editorial_files_checked == 0u64 {
+        defects.push("no episode metadata/editorial files found in $episode_dir")
+    }
+
+    let passed = defects.is_empty()
+    EpisodeLiveReport {
+        episode_dir: episode_dir.clone(),
+        clips_checked: clips.len(),
+        cicp_tagged,
+        srgb_tagged,
+        cicp_warnings,
+        editorial_files_checked,
+        editorial_findings,
+        passed,
+        status: if passed { "PASS" } else { "FAIL" },
+        clips,
+        defects,
+        warnings,
+    }
+}
