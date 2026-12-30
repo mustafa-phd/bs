@@ -20,59 +20,14 @@ pub struct ExportPlan {
     pub commands: Vec<ExportCommand>
 }
 
-/// Resolved external toolchain binary paths (env override or PATH lookup, never hardcoded `./scripts/`).
-@derive(Eq, std.Json)
-pub struct ToolchainBins {
-    pub bloodshot_bin: str = "bloodshot"
-    pub ffmpeg_bin: str = "ffmpeg"
-    pub ffprobe_bin: str = "ffprobe"
-    pub ssimulacra2_bin: str = "ssimulacra2"
-}
-
-/// Resolves a binary path from a primary or secondary env var, falling back to a bare PATH name.
-pub fn resolve_binary(primary_env: str, secondary_env: str, fallback: str) -> str needs { std.sys.Env } {
-    if std.sys.Env.var_non_empty(primary_env) is .Some(v) {
-        return v
-    }
-    if !secondary_env.is_empty() {
-        if std.sys.Env.var_non_empty(secondary_env) is .Some(v) {
-            return v
-        }
-    }
-    fallback.clone()
-}
-
-/// Resolves `bloodshot`, `ffmpeg`, `ffprobe`, and `ssimulacra2` via env overrides or `PATH`.
-pub fn resolve_toolchain_bins() -> ToolchainBins needs { std.sys.Env } {
-    ToolchainBins {
-        bloodshot_bin: resolve_binary("BLOODSHOT_BIN", "BLOODSHOT", "bloodshot"),
-        ffmpeg_bin: resolve_binary("FFMPEG_BIN", "FFMPEG", "ffmpeg"),
-        ffprobe_bin: resolve_binary("FFPROBE_BIN", "FFPROBE", "ffprobe"),
-        ssimulacra2_bin: resolve_binary("SSIMULACRA2_BIN", "", "ssimulacra2"),
-    }
-}
-
-/// Result of executing (or dry-run planning) one `ExportCommand`.
-@derive(Eq, std.Json)
-pub struct CommandExecResult {
-    pub stage: str
-    pub program: str
-    pub executed: bool
-    pub exit_ok: bool
-    pub stdout: str
-    pub stderr: str
-}
-
-/// Builds Bloodshot CPU preflight command (`bloodshot verify <film>`).
+/// Builds Bloodshot CPU preflight command (`bloodshot verify <film>`) via `bs.cli_guard`.
 pub fn build_bloodshot_verify_cmd(bloodshot_bin: str, film: str) -> ExportCommand {
-    ExportCommand {
-        stage: "bloodshot_verify",
-        program: bloodshot_bin.clone(),
-        args: ["verify", film.clone()],
-    }
+    let spec = bs.cli_guard.build_verify_cmd(bloodshot_bin, film)
+    ExportCommand { stage: "bloodshot_verify", program: spec.program, args: spec.args }
 }
 
-/// Builds Bloodshot deep-linear 16-bit render command (`CanvasSpec { deep: true }`, `CinemaGrade`, `--preset print`).
+/// Builds Bloodshot intermediate render command (`--size`, `--fps`, `--preset`; `CanvasSpec { deep: true }`
+/// and `CinemaGrade.studio_neutral()` are configured in Blood film code, not CLI flags).
 pub fn build_bloodshot_mezzanine_cmd(
     bloodshot_bin: str,
     film: str,
@@ -90,40 +45,30 @@ pub fn build_bloodshot_mezzanine_cmd(
             "${spec.width_px}x${spec.height_px}",
             "--fps",
             "${spec.fps}",
-            "--deep",
-            "--grade",
-            spec.cinema_grade.clone(),
             "--preset",
             spec.preset.clone(),
         ],
     }
 }
 
-/// Builds local Bloodshot QA command (`bloodshot qa <media> --strict-peak`).
+/// Builds local Bloodshot QA command (`bloodshot qa [--audio --strict-peak] <media>`) via `bs.cli_guard`.
 pub fn build_bloodshot_qa_cmd(bloodshot_bin: str, media_path: str, check_audio: bool) -> ExportCommand {
-    let args: Vec<str> = ["qa", media_path.clone()]
-    if check_audio {
-        args.push("--audio")
-        args.push("--strict-peak")
-    }
-    ExportCommand {
-        stage: "bloodshot_qa",
-        program: bloodshot_bin.clone(),
-        args,
-    }
+    let spec = bs.cli_guard.build_qa_cmd(
+        bloodshot_bin,
+        media_path,
+        bs.cli_guard.QaOptions { audio: check_audio, strict_peak: check_audio },
+    )
+    ExportCommand { stage: "bloodshot_qa", program: spec.program, args: spec.args }
 }
 
-/// Builds Bloodshot `measure` command comparing a rendered still against a reference still.
+/// Builds Bloodshot `measure` command comparing a rendered still against a reference still via `bs.cli_guard`.
 pub fn build_bloodshot_measure_cmd(
     bloodshot_bin: str,
     reference_png: str,
     candidate_png: str,
 ) -> ExportCommand {
-    ExportCommand {
-        stage: "bloodshot_measure",
-        program: bloodshot_bin.clone(),
-        args: ["measure", reference_png.clone(), candidate_png.clone(), "--json"],
-    }
+    let spec = bs.cli_guard.build_measure_cmd(bloodshot_bin, reference_png, candidate_png)
+    ExportCommand { stage: "bloodshot_measure", program: spec.program, args: spec.args }
 }
 
 /// Builds FFmpeg lossless mezzanine transcode command (`ffv1` or `prores_ks`).
@@ -314,71 +259,6 @@ pub fn build_strip_mp4_meta_cmd(
     ExportCommand { stage: "ffmpeg_strip_mp4_meta", program: ffmpeg_bin.clone(), args }
 }
 
-/// Executes an `ExportCommand` via `std.sys.Process.run` when `execute == true`, or returns
-/// a deterministic dry-run result when `execute == false` (safe for tests).
-pub fn execute_export_command(
-    cmd: ExportCommand,
-    execute: bool,
-) -> CommandExecResult needs { std.sys.Process } fails { ExportError } {
-    if !execute {
-        return CommandExecResult {
-            stage: cmd.stage.clone(),
-            program: cmd.program.clone(),
-            executed: false,
-            exit_ok: true,
-            stdout: "",
-            stderr: "",
-        }
-    }
-    let sys_cmd = std.sys.command(cmd.program)
-    sys_cmd.args = cmd.args.clone()
-    let out = std.sys.Process.run(sys_cmd) catch {
-        std.sys.IoError { .. } => fail ExportError {
-            code: "EXEC_IO",
-            message: "failed to spawn '${cmd.program}' for stage '${cmd.stage}'",
-        }
-        std.sys.Nonzero { output } => fail ExportError {
-            code: "EXEC_NONZERO",
-            message: "stage '${cmd.stage}' (${cmd.program}) exited non-zero: ${output.stderr}",
-        }
-    }
-    CommandExecResult {
-        stage: cmd.stage.clone(),
-        program: cmd.program.clone(),
-        executed: true,
-        exit_ok: true,
-        stdout: out.stdout,
-        stderr: out.stderr,
-    }
-}
-
-/// Executes every stage in an `ExportPlan` sequentially when `execute == true`,
-/// or returns dry-run results when `execute == false`.
-/// For every executed `ffprobe_verify` stage, parses stdout as native `ffprobe` JSON
-/// and enforces `verify_ffprobe_against_profile`, failing closed on mismatch or malformed JSON.
-pub fn execute_export_plan(
-    plan: ExportPlan,
-    execute: bool,
-) -> Vec<CommandExecResult> needs { std.sys.Process } fails { ExportError } {
-    let results: Vec<CommandExecResult> = []
-    let active_profile = ""
-    for cmd in plan.commands {
-        if cmd.stage.starts_with("ffmpeg_encode_") {
-            active_profile = cmd.stage[14u64..cmd.stage.len()]
-        }
-        let res = execute_export_command(cmd, execute)?
-        if execute && cmd.stage == "ffprobe_verify" {
-            let info = parse_ffprobe_video_json(res.stdout)?
-            if !active_profile.is_empty() {
-                let prof = profile_by_name(active_profile)?
-                verify_ffprobe_against_profile(prof, info)?
-            }
-        }
-        results.push(res)
-    }
-    results
-}
-
 /// Optional per-platform pre-mastered AAC audio paths for `build_episode_export_plan_with_audio`.
 @derive(Eq, std.Json)
 pub struct PlatformAudioPaths {
@@ -410,6 +290,11 @@ pub fn build_episode_export_plan_with_audio(
     complexity: ComplexityTier,
 ) -> ExportPlan fails { ExportError } {
     let policy = OverwritePolicy { is_frozen: false, force_overwrite }
+    let intermediate_path = validate_output_path(
+        episode,
+        "videos/$episode/mezzanine/${episode}_intermediate.mp4",
+        policy,
+    )?
     let mezz_path = validate_output_path(
         episode,
         "videos/$episode/mezzanine/${episode}_deep_16bit.mkv",
@@ -431,7 +316,14 @@ pub fn build_episode_export_plan_with_audio(
 
     let cmds: Vec<ExportCommand> = []
     cmds.push(build_bloodshot_verify_cmd(bins.bloodshot_bin, film))
-    cmds.push(build_bloodshot_mezzanine_cmd(bins.bloodshot_bin, film, mezz_path, mezz_spec))
+    cmds.push(build_bloodshot_mezzanine_cmd(bins.bloodshot_bin, film, intermediate_path, mezz_spec))
+    cmds.push(build_mezzanine_bridge_cmd(
+        bins.ffmpeg_bin,
+        intermediate_path,
+        mezz_path,
+        MezzanineSpec.ffv1_16bit(),
+        mezz_spec.fps,
+    ))
 
     for prof in resolved_profiles {
         let prof_audio = resolve_profile_audio(prof.name, audio)
