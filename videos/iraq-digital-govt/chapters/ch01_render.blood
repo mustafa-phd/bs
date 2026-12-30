@@ -111,11 +111,16 @@ pub fn render_ch01_shot_png_at(
     let tmp_dir = "/tmp/bs_ch01_still_${spec.index}_${safe_tag}"
     std.sys.Fs.make_dir_all(tmp_dir)?
 
-    let rgb = render_ch01_3d_plate_with_controls(spec, RENDER_W, RENDER_H, t_s, controls)
+    let asset_root = resolve_asset_root()
+    let rgb = if spec.index == 2u64 || spec.index == 3u64 || spec.index == 4u64 {
+        let textures = load_or_bake_ch01_paper_textures(asset_root)?
+        render_ch01_3d_plate_with_textures(spec, RENDER_W, RENDER_H, t_s, controls, textures)
+    } else {
+        render_ch01_3d_plate_with_controls(spec, RENDER_W, RENDER_H, t_s, controls)
+    }
     let plate_png = "$tmp_dir/plate_3d.png"
     std.sys.Fs.write(plate_png, encode_rgb_png(RENDER_W, RENDER_H, rgb))?
 
-    let asset_root = resolve_asset_root()
     let html_path = "$tmp_dir/overlay.html"
     let html = build_ch01_overlay_html_at(spec, plate_png, asset_root, t_s)
     std.sys.write_text(html_path, html)?
@@ -147,6 +152,130 @@ pub fn render_ch01_shot_png_at(
     let _ = std.sys.Process.run(rm_cmd)?
 
     out_png
+}
+
+/// Decoded RGBA overlay layer (`1280x720`) for zero-jitter, zero-Chrome-overhead 60fps compositing.
+priv struct OverlayRgbaLayer {
+    pub width: u64
+    pub height: u64
+    pub rgba: Vec<u8>
+}
+
+/// Bakes or loads a transparent-background `1280x720` top-right header card PNG for `S02NoLaw`.
+priv fn bake_or_load_s02_header_rgba(
+    spec: Ch01ShotSpec,
+    asset_root: str,
+    beat_idx: u64,
+) -> OverlayRgbaLayer needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cache_dir = "/tmp/bs_ch01_paper_tex_v1"
+    std.sys.Fs.make_dir_all(cache_dir)?
+    let png_path = "$cache_dir/s02_hdr_b${beat_idx}.png"
+    let html_path = "$cache_dir/s02_hdr_b${beat_idx}.html"
+    if !(std.sys.Fs.exists(png_path) ?? false) {
+        std.sys.write_text(html_path, build_s02_header_card_html(spec, asset_root, beat_idx))?
+        let browser = resolve_browser_binary()
+        let cmd = std.sys.command(browser)
+        for a in [
+            "--headless=new",
+            "--no-sandbox",
+            "--disable-gpu",
+            "--hide-scrollbars",
+            "--default-background-color=00000000",
+            "--window-size=1280,720",
+            "--force-device-scale-factor=1",
+            "--screenshot=$png_path",
+            "file://$html_path",
+        ] {
+            cmd.args.push(a.clone())
+        }
+        let _ = std.sys.Process.run(cmd)?
+    }
+    let raw = std.sys.Fs.read(png_path)?
+    let dec = bs.png.decode_png_rgba(raw.view_of()) catch {
+        bs.png.PngDecodeError { .. } => return OverlayRgbaLayer { width: 0u64, height: 0u64, rgba: [] }
+    }
+    OverlayRgbaLayer { width: dec.width, height: dec.height, rgba: dec.rgba }
+}
+
+/// Alpha-composites an RGBA overlay onto an RGB24 frame buffer with scalar opacity `opacity in 0..1`.
+priv fn composite_rgba_over_rgb(
+    mut rgb: Vec<u8>,
+    width: u64,
+    height: u64,
+    layer: OverlayRgbaLayer,
+    opacity: f64,
+) {
+    if opacity <= 0.002 || layer.width != width || layer.height != height {
+        return
+    }
+    let n_px = width * height
+    for i in 0..n_px {
+        let a_u8 = layer.rgba[i * 4u64 + 3u64]
+        if a_u8 == 0u8 {
+            continue
+        }
+        let a = (a_u8.to_f64() / 255.0) * opacity
+        let inv = 1.0 - a
+        let ro = i * 3u64
+        let lo = i * 4u64
+        let r = std.num.clamp(layer.rgba[lo].to_f64() * a + rgb[ro].to_f64() * inv, 0.0, 255.0)
+        let g = std.num.clamp(layer.rgba[lo + 1u64].to_f64() * a + rgb[ro + 1u64].to_f64() * inv, 0.0, 255.0)
+        let b = std.num.clamp(layer.rgba[lo + 2u64].to_f64() * a + rgb[ro + 2u64].to_f64() * inv, 0.0, 255.0)
+        rgb[ro] = std.f64.round(r).to_u8()
+        rgb[ro + 1u64] = std.f64.round(g).to_u8()
+        rgb[ro + 2u64] = std.f64.round(b).to_u8()
+    }
+}
+
+/// Formats a 4-digit zero-padded frame index (`0000`..`9999`).
+priv fn pad4(n: u64) -> str {
+    if n < 10u64 {
+        "000$n"
+    } else if n < 100u64 {
+        "00$n"
+    } else if n < 1000u64 {
+        "0$n"
+    } else {
+        "$n"
+    }
+}
+
+/// High-throughput 60fps frame range renderer for `ch01_s02_no_law.mp4`.
+/// Bakes/loads all 3D paper textures and transparent top-right header cards ONCE, then renders
+/// `frame_idx in start_frame..=end_frame` at exact `t_s = frame_idx / fps` with zero Chrome
+/// per-frame overhead and zero duplicate/skipped frames.
+pub fn render_s02_frame_range(
+    out_dir: str,
+    start_frame: u64,
+    end_frame: u64,
+    fps: u64,
+    controls: bs.params.ShotControls,
+) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Fs.make_dir_all(out_dir)?
+    let asset_root = resolve_asset_root()
+    let specs = ch01_shot_specs()
+    let s02 = specs[1]
+    let textures = load_or_bake_ch01_paper_textures(asset_root)?
+    let hdr1 = bake_or_load_s02_header_rgba(s02, asset_root, 1u64)?
+    let hdr2 = bake_or_load_s02_header_rgba(s02, asset_root, 2u64)?
+    let hdr3 = bake_or_load_s02_header_rgba(s02, asset_root, 3u64)?
+    let fps_f = if fps == 0u64 { 60.0 } else { fps.to_f64() }
+
+    let count = 0u64
+    let f = start_frame
+    while f <= end_frame {
+        let t_s = f.to_f64() / fps_f
+        let rgb = render_ch01_3d_plate_with_textures(s02, RENDER_W, RENDER_H, t_s, controls, textures)
+        let (op1, op2, op3) = eval_s02_header_opacities(t_s)
+        composite_rgba_over_rgb(mut rgb, RENDER_W, RENDER_H, hdr1, op1)
+        composite_rgba_over_rgb(mut rgb, RENDER_W, RENDER_H, hdr2, op2)
+        composite_rgba_over_rgb(mut rgb, RENDER_W, RENDER_H, hdr3, op3)
+        let out_png = std.path.join(out_dir, "frame_${pad4(f)}.png")
+        std.sys.Fs.write(out_png, encode_rgb_png(RENDER_W, RENDER_H, rgb))?
+        count += 1u64
+        f += 1u64
+    }
+    count
 }
 
 /// Renders a single Chapter 1 shot at `spec.hero_t_s` to `out_dir/<spec.clip_filename>`.
