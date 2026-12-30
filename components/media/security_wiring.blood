@@ -1,0 +1,251 @@
+/// Runtime `bs.security` wiring for `bs.media`:
+/// - Loads `assets/image-source-domains.json` via `bs.security.HostAllowlist.load_file`
+/// - Enforces `validate_url`, `validate_redirect_chain`, `check_image_admission`,
+///   `check_contained_path`, `check_symlink_target`, `validate_svg`, and real on-disk SHA-256
+///   (plus C2PA JUMBF marker hook).
+namespace bs.media
+
+pub const DEFAULT_ALLOWLIST_PATH: str = "assets/image-source-domains.json"
+
+/// Loads the media domain allowlist from `path_override` (or `assets/image-source-domains.json` when empty).
+pub fn load_media_allowlist(path_override: str) -> bs.security.HostAllowlist needs { std.sys.Fs, std.sys.Random } fails { bs.security.SecurityError } {
+    let p = if path_override.trim().is_empty() { DEFAULT_ALLOWLIST_PATH } else { path_override.trim() }
+    bs.security.HostAllowlist.load_file(p)?
+}
+
+/// Builds an `ImageAdmissionPolicy` from `HostAllowlist` limits (`max_megapixels` and `max_bytes`).
+pub fn admission_policy_from_allowlist(list: bs.security.HostAllowlist) -> bs.security.ImageAdmissionPolicy {
+    let max_px = if list.max_megapixels > 0u64 {
+        list.max_megapixels * 1000000u64
+    } else {
+        bs.security.MAX_UNTRUSTED_PIXELS
+    }
+    let max_b = if list.max_bytes > 0u64 {
+        list.max_bytes
+    } else {
+        bs.security.DEFAULT_MAX_IMAGE_BYTES
+    }
+    bs.security.ImageAdmissionPolicy {
+        max_pixels: max_px,
+        max_bytes: max_b,
+        max_dimension: 16384u64,
+    }
+}
+
+/// Filters a `MediaCandidate` using `HostAllowlist.validate_url`, `validate_redirect_chain`,
+/// `check_image_admission`, and standard media pipeline rules.
+pub fn filter_candidate_with_allowlist(
+    c: MediaCandidate,
+    list: bs.security.HostAllowlist,
+    redirect_hops: Vec<str>,
+    byte_size: u64,
+) -> Option<str> {
+    if (try list.validate_url(c.source_url)) is .Err(e) {
+        return .Some("[${e.code}] ${e.message}")
+    }
+    if !redirect_hops.is_empty() {
+        if (try list.validate_redirect_chain(redirect_hops)) is .Err(e) {
+            return .Some("[${e.code}] ${e.message}")
+        }
+    }
+    let policy = admission_policy_from_allowlist(list)
+    let check_bytes = if byte_size > 0u64 { byte_size } else { 1u64 }
+    if (try bs.security.check_image_admission(c.width, c.height, check_bytes, policy)) is .Err(e) {
+        return .Some("[${e.code}] ${e.message}")
+    }
+    filter_candidate(c)
+}
+
+/// Verifies that an on-disk asset file stays contained inside `repo_root` and matches `expected_sha256`.
+pub fn verify_asset_file_sha256(
+    repo_root: str,
+    rel_path: str,
+    expected_sha256: str,
+) -> Option<str> needs { std.sys.Fs } {
+    let resolved = bs.security.check_contained_path(repo_root, rel_path) catch {
+        e => return .Some("[${e.code}] ${e.message}")
+    }
+    if (try bs.security.check_symlink_target(repo_root, resolved)) is .Err(e) {
+        return .Some("[${e.code}] ${e.message}")
+    }
+    if (try bs.security.verify_file_sha256(resolved, expected_sha256)) is .Err(e) {
+        return .Some("[${e.code}] ${e.message}")
+    }
+    .None
+}
+
+/// Checks whether an on-disk media file carries a C2PA JUMBF provenance superbox marker.
+pub fn asset_has_c2pa_jumbf(repo_root: str, rel_path: str) -> bool needs { std.sys.Fs } fails { bs.security.SecurityError } {
+    let resolved = bs.security.check_contained_path(repo_root, rel_path)?
+    let raw = std.sys.Fs.read(resolved) catch {
+        std.sys.IoError { .. } => fail bs.security.SecurityError {
+            code: "IO_READ_FAIL",
+            message: "unable to read asset for C2PA inspection: $rel_path",
+        }
+    }
+    bs.security.has_c2pa_jumbf_marker(raw.view_of())
+}
+
+/// Validates an `AssetEntry` with full `bs.security` guards (path containment, symlink check,
+/// URL/CIDR/allowlist validation, SVG sanitization, image admission caps, and on-disk SHA-256).
+pub fn validate_asset_entry_secure(
+    repo_root: str,
+    a: AssetEntry,
+    list: bs.security.HostAllowlist,
+    enforce_strict_allowlist: bool,
+) -> Vec<PreflightDiagnostic> needs { std.sys.Fs } {
+    let diags = validate_asset_entry(a)
+
+    // 1. Path containment and symlink target check
+    let resolved_opt: Option<str> = try {
+        let r = bs.security.check_contained_path(repo_root, a.path)?
+        bs.security.check_symlink_target(repo_root, r)?
+        .Some(r)
+    } catch {
+        e => {
+            diags.push(PreflightDiagnostic {
+                code: "PATH_SECURITY_FAIL",
+                asset_id: a.id.clone(),
+                message: "[${e.code}] ${e.message}",
+                remediation: "Keep all asset paths relative and contained within the repository root",
+            })
+            .None
+        }
+    }
+
+    // 2. Host allowlist & CIDR check
+    if !a.provenance.source_url.is_empty() {
+        let is_editorial_or_brand = a.provenance.license == "Editorial-Fair-Use"
+            || a.provenance.license == "Official-Brand-Asset"
+        if enforce_strict_allowlist || !is_editorial_or_brand {
+            if (try list.validate_url(a.provenance.source_url)) is .Err(e) {
+                diags.push(PreflightDiagnostic {
+                    code: "URL_ALLOWLIST_FAIL",
+                    asset_id: a.id.clone(),
+                    message: "[${e.code}] ${e.message}",
+                    remediation: "Use an HTTPS URL from assets/image-source-domains.json",
+                })
+            }
+        } else {
+            let host_res = try bs.security.extract_https_host(a.provenance.source_url)
+            if host_res is .Err(e) {
+                diags.push(PreflightDiagnostic {
+                    code: "URL_SECURITY_FAIL",
+                    asset_id: a.id.clone(),
+                    message: "[${e.code}] ${e.message}",
+                    remediation: "Use a valid public HTTPS URL",
+                })
+            } else if host_res is .Ok(host) {
+                if bs.security.is_private_or_loopback_host(host)
+                    || list.denied.contains_str(host)
+                    || list.matches_denied_cidr(host)
+                {
+                    diags.push(PreflightDiagnostic {
+                        code: "SSRF_BLOCKED",
+                        asset_id: a.id.clone(),
+                        message: "blocked private/loopback/denied host: $host",
+                        remediation: "Replace with a verified public HTTPS source URL",
+                    })
+                }
+            }
+        }
+    }
+
+    // 3. On-disk SHA-256 verification, SVG sanitization, and image admission cap
+    if resolved_opt is .Some(resolved) {
+        if (std.sys.Fs.exists(resolved) ?? false) {
+            let raw_res = try std.sys.Fs.read(resolved)
+            if raw_res is .Ok(raw) {
+                let actual_sha = bs.security.sha256_bytes(raw.view_of())
+                let expected_sha = std.text.ascii_lower_str(a.provenance.sha256.trim())
+                if actual_sha != expected_sha {
+                    diags.push(PreflightDiagnostic {
+                        code: "SHA256_MISMATCH",
+                        asset_id: a.id.clone(),
+                        message: "on-disk SHA-256 ($actual_sha) does not match provenance.sha256 ($expected_sha)",
+                        remediation: "Recompute SHA-256 for '${a.path}' or restore the verified asset file",
+                    })
+                }
+                let lower_path = std.text.ascii_lower_str(a.path)
+                if lower_path.ends_with(".svg") {
+                    let svg_res = try std.text.from_utf8_slice(raw.view_of())
+                    if svg_res is .Err(_) {
+                        diags.push(PreflightDiagnostic {
+                            code: "SVG_SECURITY_FAIL",
+                            asset_id: a.id.clone(),
+                            message: "SVG asset is not valid UTF-8",
+                            remediation: "Re-encode SVG asset as clean UTF-8 without binary payloads",
+                        })
+                    } else if svg_res is .Ok(svg_text) {
+                        if (try bs.security.validate_svg(svg_text)) is .Err(e) {
+                            diags.push(PreflightDiagnostic {
+                                code: "SVG_SECURITY_FAIL",
+                                asset_id: a.id.clone(),
+                                message: "[${e.code}] ${e.message}",
+                                remediation: "Sanitize SVG asset to remove scripts, DTD, SMIL, event handlers, or external refs",
+                            })
+                        }
+                    }
+                } else if a.width > 0u64 && a.height > 0u64 {
+                    let policy = admission_policy_from_allowlist(list)
+                    if (try bs.security.check_image_admission(a.width, a.height, raw.len(), policy)) is .Err(e) {
+                        diags.push(PreflightDiagnostic {
+                            code: "IMAGE_ADMISSION_FAIL",
+                            asset_id: a.id.clone(),
+                            message: "[${e.code}] ${e.message}",
+                            remediation: "Keep raster assets within max_megapixels and max_bytes limits",
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    diags
+}
+
+/// Validates an entire `AssetManifest` with full `bs.security` guards and on-disk SHA-256 checks.
+pub fn validate_asset_manifest_secure(
+    repo_root: str,
+    m: AssetManifest,
+    list: bs.security.HostAllowlist,
+    enforce_strict_allowlist: bool,
+) -> PreflightReport needs { std.sys.Fs } {
+    let diags: Vec<PreflightDiagnostic> = []
+    if m.schema_version != "1.0.0" {
+        diags.push(PreflightDiagnostic {
+            code: "SCHEMA_VERSION",
+            asset_id: m.video_slug.clone(),
+            message: "unsupported asset_manifest schema_version '${m.schema_version}'",
+            remediation: "Set schema_version to '1.0.0'",
+        })
+    }
+    if m.video_slug.is_empty() {
+        diags.push(PreflightDiagnostic {
+            code: "EMPTY_VIDEO_SLUG",
+            asset_id: "",
+            message: "video_slug must not be empty",
+            remediation: "Provide a valid episode slug matching videos/<video-name>/",
+        })
+    }
+    if m.assets.is_empty() {
+        diags.push(PreflightDiagnostic {
+            code: "EMPTY_ASSETS",
+            asset_id: m.video_slug.clone(),
+            message: "asset_manifest.json must declare at least one media asset",
+            remediation: "Register episode backgrounds, portraits, logos, or HDRI bindings in asset_manifest.json",
+        })
+    }
+    for a in m.assets {
+        let entry_diags = validate_asset_entry_secure(repo_root, a, list, enforce_strict_allowlist)
+        for d in entry_diags {
+            diags.push(d.clone())
+        }
+    }
+    PreflightReport {
+        video_slug: m.video_slug.clone(),
+        passed: diags.is_empty(),
+        checked_assets: m.assets.len(),
+        diagnostics: diags,
+    }
+}
