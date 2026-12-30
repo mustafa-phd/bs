@@ -246,8 +246,74 @@ pub fn lint_text(file: str, content: str, rules: EditorialRules) -> EditorialRep
     }
 }
 
-/// Lints a JSON document by validating JSON syntax with `std.json.format_pretty`
-/// and checking every line/string value recursively.
+priv fn hex_nibble(b: u8) -> i64 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i64() }
+    if b >= 65u8 && b <= 70u8 { return (b - 55u8).to_i64() }
+    if b >= 97u8 && b <= 102u8 { return (b - 87u8).to_i64() }
+    -1i64
+}
+
+priv fn parse_hex4(s: str, off: u64) -> i64 {
+    if off + 4u64 > s.len() { return -1i64 }
+    let n0 = hex_nibble(s.byte(off))
+    let n1 = hex_nibble(s.byte(off + 1u64))
+    let n2 = hex_nibble(s.byte(off + 2u64))
+    let n3 = hex_nibble(s.byte(off + 3u64))
+    if n0 < 0i64 || n1 < 0i64 || n2 < 0i64 || n3 < 0i64 { return -1i64 }
+    (n0 << 12i64) | (n1 << 8i64) | (n2 << 4i64) | n3
+}
+
+/// Decodes JSON `\uXXXX` Unicode escapes (including UTF-16 surrogate pairs) on a single line
+/// so obfuscated Arabic text cannot bypass editorial rules while preserving line numbers.
+pub fn decode_json_unicode_escapes(line: str) -> str {
+    if !line.contains("\\u") {
+        return line.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(line.len())
+    let n = line.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = line.byte(i)
+        if b == 92u8 && i + 1u64 < n {
+            let next = line.byte(i + 1u64)
+            if next == 92u8 {
+                out.push_byte(92u8)
+                out.push_byte(92u8)
+                i += 2u64
+                continue
+            }
+            if next == 117u8 && i + 6u64 <= n {
+                let u1 = parse_hex4(line, i + 2u64)
+                if u1 >= 0i64 {
+                    if u1 >= 0xD800i64 && u1 <= 0xDBFFi64 && i + 12u64 <= n
+                        && line.byte(i + 6u64) == 92u8 && line.byte(i + 7u64) == 117u8
+                    {
+                        let u2 = parse_hex4(line, i + 8u64)
+                        if u2 >= 0xDC00i64 && u2 <= 0xDFFFi64 {
+                            let cp = 0x10000u32
+                                + ((u1 - 0xD800i64).to_u32() << 10u32)
+                                + (u2 - 0xDC00i64).to_u32()
+                            push_utf8_cp(mut out, cp)
+                            i += 12u64
+                            continue
+                        }
+                    }
+                    if u1 < 0xD800i64 || u1 > 0xDFFFi64 {
+                        push_utf8_cp(mut out, u1.to_u32())
+                        i += 6u64
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.to_str() catch { std.Malformed { .. } => line.clone() }
+}
+
+/// Lints a JSON document by validating JSON syntax with `std.json.format_pretty`,
+/// decoding JSON Unicode escapes per line, and checking every line while preserving line numbers.
 pub fn lint_json_text(file: str, content: str, rules: EditorialRules) -> EditorialReport {
     let violations: Vec<EditorialViolation> = []
     let formatted = std.json.format_pretty(content) catch {
@@ -269,10 +335,12 @@ pub fn lint_json_text(file: str, content: str, rules: EditorialRules) -> Editori
         }
     }
     let _ = formatted
-    // Lint original content line-by-line so reported line numbers match the source file.
+    // Decode JSON Unicode escapes on each line so escaped Arabic characters cannot evade lint rules
+    // while keeping reported line numbers aligned with the original JSON file.
     let line_no: u64 = 1u64
     for line in content.lines() {
-        lint_line(file, line_no, line, rules, mut violations)
+        let decoded = decode_json_unicode_escapes(line)
+        lint_line(file, line_no, decoded, rules, mut violations)
         line_no += 1u64
     }
     let score = compute_editorial_score(violations.len())
@@ -314,16 +382,48 @@ priv fn collect_scannable_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs 
 
 /// Read-only recursive editorial scan of an episode directory (`videos/<video-name>/`).
 /// Skips `assets/`, `icons/`, and `brand/`. Makes zero filesystem writes.
+/// Fails closed by recording a violation on unreadable or malformed UTF-8 files.
 pub fn lint_episode_dir(episode_dir: str, rules: EditorialRules) -> EditorialReport needs { std.sys.Fs } {
     let files: Vec<str> = []
     collect_scannable_files(episode_dir, mut files)
     let all_violations: Vec<EditorialViolation> = []
     let scanned: u64 = 0u64
     for f in files {
+        let io_err = false
+        let utf8_err = false
         let content = std.sys.Fs.read_text(f) catch {
-            std.sys.IoError { .. } | std.Malformed { .. } => continue
+            std.sys.IoError { .. } => {
+                io_err = true
+                ""
+            }
+            std.Malformed { .. } => {
+                utf8_err = true
+                ""
+            }
         }
         scanned += 1u64
+        if io_err {
+            all_violations.push(EditorialViolation {
+                file: f.clone(),
+                line: 1u64,
+                rule_id: "EDITORIAL_FILE_UNREADABLE",
+                matched: f.clone(),
+                message: "unable to read scannable episode file '$f'",
+                hint: "ensure file permissions and encoding allow read access",
+            })
+            continue
+        }
+        if utf8_err {
+            all_violations.push(EditorialViolation {
+                file: f.clone(),
+                line: 1u64,
+                rule_id: "EDITORIAL_MALFORMED_UTF8",
+                matched: f.clone(),
+                message: "malformed UTF-8 bytes in scannable episode file '$f'",
+                hint: "re-encode file as valid UTF-8",
+            })
+            continue
+        }
         let rep = if std.text.ascii_lower_str(f).ends_with(".json") {
             lint_json_text(f, content, rules)
         } else {

@@ -3,6 +3,7 @@
 namespace bs.seo_qc
 
 pub const YT_TITLE_MAX_CHARS: u64 = 100u64
+pub const YT_TITLE_MOBILE_MAX_CHARS: u64 = 70u64
 pub const YT_DESC_MAX_CHARS: u64 = 5000u64
 pub const YT_TAGS_MAX_CHARS: u64 = 500u64
 
@@ -166,25 +167,79 @@ pub fn validate_episode(
                     hint: "fix thumbnail layout, contrast (WCAG/APCA), or Arabic copy",
                 })
             }
+            let yt_bytes_opt: Option<Vec<u8>> = .None
+            let fb_bytes_opt: Option<Vec<u8>> = .None
             for cover in tm.platform_covers {
                 let png_path = std.path.join(std.path.join(episode_dir, "thumbnails"), cover.filename)
                 let bytes_opt = read_optional_bytes(png_path)
                 if bytes_opt is .Some(b) {
-                    let png_errs = bs.seo.verify_thumbnail_png_bytes(b, cover.width, cover.height, cover.filename)
+                    let png_errs = bs.seo.verify_thumbnail_png_strict(b.view_of(), cover.width, cover.height, cover.filename)
                     for pe in png_errs {
                         issues.push(QcIssue {
                             rule_id: "THUMB_PNG_META",
                             file: "thumbnails/${cover.filename}",
                             message: pe.clone(),
-                            hint: "re-render thumbnail PNG at exact resolution with W3C cICP (1/13/0/1), iCCP (sRGB), and sRGB chunks",
+                            hint: "re-render thumbnail PNG at exact resolution with W3C cICP (1/13/0/1) + iCCP (sRGB), no sRGB chunk, valid CRC-32, and IEND",
                         })
                     }
+                    let px_errs = bs.seo.verify_cover_pixels(b.view_of(), cover, true)
+                    for pxe in px_errs {
+                        issues.push(QcIssue {
+                            rule_id: "THUMB_PIXEL_QC",
+                            file: "thumbnails/${cover.filename}",
+                            message: pxe.clone(),
+                            hint: "ensure rendered PNG pixels satisfy SHA-256, WCAG/APCA contrast, 10% safe margins, and timestamp exclusion",
+                        })
+                    }
+                    if cover.platform == "youtube" { yt_bytes_opt = .Some(b) }
+                    else if cover.platform == "facebook" { fb_bytes_opt = .Some(b) }
                 } else {
                     issues.push(QcIssue {
                         rule_id: "THUMB_PNG_MISSING",
                         file: "thumbnails/${cover.filename}",
                         message: "missing required binary thumbnail 'thumbnails/${cover.filename}'",
                         hint: "generate both youtube_4k.png (3840x2160) and facebook_1080p.png (1920x1080)",
+                    })
+                }
+            }
+            if yt_bytes_opt is .Some(yt_b) {
+                if fb_bytes_opt is .Some(fb_b) {
+                    let diff_errs = bs.seo.verify_platform_differentiation(yt_b.view_of(), fb_b.view_of())
+                    for de in diff_errs {
+                        issues.push(QcIssue {
+                            rule_id: "THUMB_PLATFORM_DIFF",
+                            file: "thumbnails/",
+                            message: de.clone(),
+                            hint: "give youtube_4k.png and facebook_1080p.png distinct platform copy and visual framing",
+                        })
+                    }
+                }
+                let upload_jpg_path = std.path.join(episode_dir, "exports/youtube_upload.jpg")
+                let upload_opt = read_optional_bytes(upload_jpg_path)
+                if upload_opt is .Some(jb) {
+                    let jinfo = bs.seo.inspect_upload_jpeg_bytes(jb.view_of())
+                    if !jinfo.valid_jpeg || jinfo.width == 0u64 || jinfo.height == 0u64 {
+                        add_issue(mut issues, "THUMB_UPLOAD_JPEG_INVALID", "exports/youtube_upload.jpg", QcDetail {
+                            message: "exports/youtube_upload.jpg is not a valid JPEG image",
+                            hint: "regenerate sRGB JPEG derivative from thumbnails/youtube_4k.png",
+                        })
+                    }
+                    if jinfo.byte_size > bs.seo.UPLOAD_JPEG_MAX_BYTES {
+                        add_issue(mut issues, "THUMB_UPLOAD_JPEG_SIZE", "exports/youtube_upload.jpg", QcDetail {
+                            message: "exports/youtube_upload.jpg is ${jinfo.byte_size} bytes (> 2,000,000 byte YouTube limit)",
+                            hint: "re-encode exports/youtube_upload.jpg to <= 2,000,000 bytes",
+                        })
+                    }
+                    if jinfo.has_c2pa {
+                        add_issue(mut issues, "THUMB_UPLOAD_JPEG_C2PA", "exports/youtube_upload.jpg", QcDetail {
+                            message: "exports/youtube_upload.jpg contains forbidden C2PA JUMBF payload",
+                            hint: "strip C2PA metadata from exports/youtube_upload.jpg",
+                        })
+                    }
+                } else if yt_b.len() > bs.seo.UPLOAD_JPEG_MAX_BYTES {
+                    add_issue(mut issues, "THUMB_UPLOAD_JPEG_MISSING", "exports/youtube_upload.jpg", QcDetail {
+                        message: "thumbnails/youtube_4k.png is ${yt_b.len()} bytes (> 2,000,000) and exports/youtube_upload.jpg is missing",
+                        hint: "generate a <= 2,000,000-byte sRGB upload JPEG at exports/youtube_upload.jpg (outside thumbnails/)",
                     })
                 }
             }
@@ -276,6 +331,30 @@ pub fn validate_episode(
                     hint: "set updated_at to an RFC 3339 timestamp (e.g. 2026-12-30T00:00:00Z)",
                 })
             }
+            let fb_t = spec_opt.facebook_title_ar.trim()
+            let yt_t = spec_opt.title_ar.trim()
+            if fb_t.is_empty() || fb_t == yt_t {
+                add_issue(mut issues, "SPEC_FB_NATIVE_TITLE", "episode.json", QcDetail {
+                    message: "episode.json facebook_title_ar must be non-empty and distinct from title_ar",
+                    hint: "author a native, serious standard-Arabic Facebook title (<= 70 chars) distinct from title_ar",
+                })
+            } else if char_count(fb_t) > YT_TITLE_MOBILE_MAX_CHARS {
+                add_issue(mut issues, "SPEC_FB_NATIVE_TITLE", "episode.json", QcDetail {
+                    message: "episode.json facebook_title_ar exceeds 70-char mobile display limit (${char_count(fb_t)})",
+                    hint: "shorten facebook_title_ar to <= 70 characters",
+                })
+            }
+            if !seo_md.is_empty() {
+                for src in spec_opt.sources {
+                    let mla = src.mla_citation.trim()
+                    if !mla.is_empty() && !seo_md.contains(mla) {
+                        add_issue(mut issues, "SEO_MLA_CITATION_MISSING", "metadata_seo.md", QcDetail {
+                            message: "metadata_seo.md missing MLA citation for ${src.claim_id}",
+                            hint: "regenerate metadata_seo.md so all episode.json mla_citation strings appear under ## Verified Sources",
+                        })
+                    }
+                }
+            }
             // Verify every chapter has at least one verified claim in episode.json sources
             for ch in spec_opt.chapters {
                 let has_claim = for clm in spec_opt.sources {
@@ -292,22 +371,50 @@ pub fn validate_episode(
                     })
                 }
             }
-            // Cross-check script_segments.json timeline_duration_s if present
+            // Cross-check script_segments.json timeline_duration_s if present (fail-closed)
             let seg_path = std.path.join(episode_dir, "script_segments.json")
-            let seg_opt = read_optional_text(seg_path)
-            if seg_opt is .Some(seg_raw) {
-                let seg_hdr = std.json.decode<ScriptSegmentsHeader>(seg_raw) catch {
-                    std.json.Bad { .. } => ScriptSegmentsHeader { timeline_duration_s: -1.0 }
+            let seg_raw_for_sync = ""
+            if (std.sys.Fs.exists(seg_path) ?? false) {
+                let seg_read_ok = true
+                let seg_raw = std.sys.Fs.read_text(seg_path) catch {
+                    std.sys.IoError { .. } | std.Malformed { .. } => {
+                        seg_read_ok = false
+                        ""
+                    }
                 }
-                if seg_hdr.timeline_duration_s > 0.0 {
-                    let ep_dur_s = bs.seo.total_duration_ns(spec_opt).to_f64() / 1000000000.0
-                    let diff = ep_dur_s - seg_hdr.timeline_duration_s
-                    let abs_diff = if diff < 0.0 { -diff } else { diff }
-                    if abs_diff > 0.05 {
-                        add_issue(mut issues, "SYNC_SCRIPT_DURATION_DRIFT", "script_segments.json", QcDetail {
-                            message: "script_segments.json timeline_duration_s (${seg_hdr.timeline_duration_s}s) drifts from episode.json total chapter duration (${ep_dur_s}s)",
-                            hint: "reconcile timeline_duration_s in script_segments.json to match episode.json exactly",
-                        })
+                if !seg_read_ok {
+                    add_issue(mut issues, "SYNC_SCRIPT_UNREADABLE", "script_segments.json", QcDetail {
+                        message: "script_segments.json exists but could not be read as valid UTF-8",
+                        hint: "ensure script_segments.json is readable UTF-8 JSON",
+                    })
+                } else {
+                    seg_raw_for_sync = seg_raw.clone()
+                    let seg_dec = try std.json.decode<ScriptSegmentsHeader>(seg_raw)
+                    match seg_dec {
+                        .Ok(seg_hdr) => {
+                            if seg_hdr.timeline_duration_s <= 0.0 {
+                                add_issue(mut issues, "SYNC_SCRIPT_JSON_INVALID", "script_segments.json", QcDetail {
+                                    message: "script_segments.json timeline_duration_s must be > 0.0 (got ${seg_hdr.timeline_duration_s})",
+                                    hint: "set valid positive timeline_duration_s in script_segments.json",
+                                })
+                            } else {
+                                let ep_dur_s = bs.seo.total_duration_ns(spec_opt).to_f64() / 1000000000.0
+                                let diff = ep_dur_s - seg_hdr.timeline_duration_s
+                                let abs_diff = if diff < 0.0 { -diff } else { diff }
+                                if abs_diff > 0.05 {
+                                    add_issue(mut issues, "SYNC_SCRIPT_DURATION_DRIFT", "script_segments.json", QcDetail {
+                                        message: "script_segments.json timeline_duration_s (${seg_hdr.timeline_duration_s}s) drifts from episode.json total chapter duration (${ep_dur_s}s)",
+                                        hint: "reconcile timeline_duration_s in script_segments.json to match episode.json exactly",
+                                    })
+                                }
+                            }
+                        }
+                        .Err(_) => {
+                            add_issue(mut issues, "SYNC_SCRIPT_JSON_INVALID", "script_segments.json", QcDetail {
+                                message: "script_segments.json failed JSON decoding; cannot verify timeline duration drift",
+                                hint: "fix JSON syntax and schema in script_segments.json",
+                            })
+                        }
                     }
                 }
             }
@@ -333,7 +440,6 @@ pub fn validate_episode(
                     })
                 }
             }
-            let seg_raw_for_sync = seg_opt ?? ""
             let chapter_specs_raw = read_optional_text(std.path.join(episode_dir, "chapters/episode_facts.blood")) ?? ""
             let srep = bs.seo.validate_timeline_sync(
                 spec_opt,
