@@ -1,0 +1,247 @@
+/// Cross-validator verifying zero drift between `EpisodeSpec`, `metadata_seo.md`,
+/// `localization_manifest.json`, and generated SRT/WebVTT/TTML 1.0 caption tracks.
+namespace bs.seo
+
+/// Cross-validates canonical `EpisodeSpec` against generated `metadata_seo.md`,
+/// `localization_manifest.json`, `captions/ar.srt`, and `captions/en.srt` with zero drift.
+pub fn validate_timeline_sync(
+    spec: EpisodeSpec,
+    artifacts: SyncArtifacts,
+) -> SyncReport {
+    let metadata_seo_md = artifacts.metadata_seo_md
+    let localization_json = artifacts.localization_json
+    let ar_srt = artifacts.ar_srt
+    let en_srt = artifacts.en_srt
+    let issues: Vec<SyncDriftIssue> = []
+
+    // 1. Validate chapter monotonicity and 00:00 start
+    if spec.chapters.is_empty() {
+        issues.push(SyncDriftIssue {
+            rule_id: "SYNC_NO_CHAPTERS",
+            file: "episode.json",
+            message: "episode.json must define at least one chapter",
+            hint: "add chapters starting at start_ns = 0",
+        })
+    } else {
+        if spec.chapters[0].start_ns != 0u64 {
+            issues.push(SyncDriftIssue {
+                rule_id: "SYNC_CHAPTER_ZERO",
+                file: "episode.json",
+                message: "first chapter must start at 00:00 (start_ns = 0)",
+                hint: "set chapters[0].start_ns = 0",
+            })
+        }
+        let prev_end: u64 = 0u64
+        for i in 0..spec.chapters.len() {
+            let ch = spec.chapters[i]
+            if ch.duration_ns == 0u64 {
+                issues.push(SyncDriftIssue {
+                    rule_id: "SYNC_ZERO_DURATION",
+                    file: "episode.json",
+                    message: "chapter '${ch.id}' has duration_ns == 0",
+                    hint: "set a positive chapter duration_ns",
+                })
+            }
+            if i > 0u64 && ch.start_ns < prev_end {
+                issues.push(SyncDriftIssue {
+                    rule_id: "SYNC_CHAPTER_OVERLAP",
+                    file: "episode.json",
+                    message: "chapter '${ch.id}' overlaps previous chapter",
+                    hint: "ensure chapters are strictly ordered and non-overlapping",
+                })
+            }
+            prev_end = ch.start_ns + ch.duration_ns
+        }
+    }
+
+    // 2. Validate lip-sync cues fall inside their parent chapter bounds
+    for cue in spec.lip_sync_cues {
+        if cue.duration_ns == 0u64 {
+            issues.push(SyncDriftIssue {
+                rule_id: "SYNC_CUE_DURATION",
+                file: "episode.json",
+                message: "lip-sync cue '${cue.cue_id}' has duration_ns == 0",
+                hint: "set a positive duration_ns",
+            })
+        }
+        let found_ch = false
+        for ch in spec.chapters {
+            if ch.id == cue.chapter_id {
+                found_ch = true
+                let ch_end = ch.start_ns + ch.duration_ns
+                let cue_end = cue.start_ns + cue.duration_ns
+                if cue.start_ns < ch.start_ns || cue_end > ch_end {
+                    issues.push(SyncDriftIssue {
+                        rule_id: "SYNC_CUE_BOUNDS",
+                        file: "episode.json",
+                        message: "lip-sync cue '${cue.cue_id}' falls outside chapter '${ch.id}' bounds",
+                        hint: "align cue start_ns..end_ns within parent chapter boundaries",
+                    })
+                }
+                break
+            }
+        }
+        if !found_ch {
+            issues.push(SyncDriftIssue {
+                rule_id: "SYNC_CUE_ORPHAN",
+                file: "episode.json",
+                message: "lip-sync cue '${cue.cue_id}' references unknown chapter '${cue.chapter_id}'",
+                hint: "use an existing chapter_id from episode.json",
+            })
+        }
+    }
+
+    // 3. Check metadata_seo.md chapter lines match canonical spec 1:1
+    let md_chapters = extract_metadata_chapter_lines(metadata_seo_md)
+    if md_chapters.len() != spec.chapters.len() {
+        issues.push(SyncDriftIssue {
+            rule_id: "SYNC_MD_CHAPTER_COUNT",
+            file: "metadata_seo.md",
+            message: "metadata_seo.md has ${md_chapters.len()} chapters, expected ${spec.chapters.len()}",
+            hint: "rerun sync generator from episode.json",
+        })
+    } else {
+        for i in 0..spec.chapters.len() {
+            let expected = "${format_chapter_timestamp(spec.chapters[i].start_ns)} ${spec.chapters[i].title_ar}"
+            if md_chapters[i] != expected {
+                issues.push(SyncDriftIssue {
+                    rule_id: "SYNC_MD_CHAPTER_DRIFT",
+                    file: "metadata_seo.md",
+                    message: "chapter drift at index $i: found '${md_chapters[i]}', expected '$expected'",
+                    hint: "rerun sync generator from episode.json",
+                })
+            }
+        }
+    }
+
+    // 4. Check localization_manifest.json chapters match canonical spec 1:1
+    let loc = std.json.decode<LocalizationManifest>(localization_json) catch {
+        std.json.Bad { .. } => {
+            issues.push(SyncDriftIssue {
+                rule_id: "SYNC_LOC_JSON",
+                file: "localization_manifest.json",
+                message: "invalid JSON in localization_manifest.json",
+                hint: "regenerate localization_manifest.json from episode.json",
+            })
+            return SyncReport {
+                passed: false,
+                chapters_checked: spec.chapters.len(),
+                cues_checked: spec.lip_sync_cues.len(),
+                issues,
+            }
+        }
+    }
+    if loc.chapters.len() != spec.chapters.len() {
+        issues.push(SyncDriftIssue {
+            rule_id: "SYNC_LOC_CHAPTER_COUNT",
+            file: "localization_manifest.json",
+            message: "localization_manifest.json has ${loc.chapters.len()} chapters, expected ${spec.chapters.len()}",
+            hint: "rerun sync generator from episode.json",
+        })
+    } else {
+        for i in 0..spec.chapters.len() {
+            let c = spec.chapters[i]
+            let lc = loc.chapters[i]
+            let expected_ts = format_chapter_timestamp(c.start_ns)
+            if lc.id != c.id || lc.timestamp != expected_ts || lc.start_ns != c.start_ns || lc.title_ar != c.title_ar || lc.title_en != c.title_en {
+                issues.push(SyncDriftIssue {
+                    rule_id: "SYNC_LOC_CHAPTER_DRIFT",
+                    file: "localization_manifest.json",
+                    message: "localization chapter '${lc.id}' drifted from canonical episode.json",
+                    hint: "rerun sync generator from episode.json",
+                })
+            }
+        }
+    }
+
+    // 5. Check SRT, WebVTT, and TTML 1.0 caption tracks match canonical lip-sync cues exactly
+    let expected_ar_srt = generate_srt_captions(spec, "ar")
+    if ar_srt.trim() != expected_ar_srt.trim() {
+        issues.push(SyncDriftIssue {
+            rule_id: "SYNC_AR_SRT_DRIFT",
+            file: "captions/ar.srt",
+            message: "captions/ar.srt drifted from canonical lip_sync_cues",
+            hint: "rerun sync generator from episode.json",
+        })
+    }
+    let expected_en_srt = generate_srt_captions(spec, "en")
+    if en_srt.trim() != expected_en_srt.trim() {
+        issues.push(SyncDriftIssue {
+            rule_id: "SYNC_EN_SRT_DRIFT",
+            file: "captions/en.srt",
+            message: "captions/en.srt drifted from canonical lip_sync_cues",
+            hint: "rerun sync generator from episode.json",
+        })
+    }
+    if !artifacts.ar_vtt.is_empty() {
+        let expected_ar_vtt = generate_vtt_captions(spec, "ara")
+        if artifacts.ar_vtt.trim() != expected_ar_vtt.trim() {
+            issues.push(SyncDriftIssue {
+                rule_id: "SYNC_AR_VTT_DRIFT",
+                file: "captions/ar.vtt",
+                message: "captions/ar.vtt drifted from canonical lip_sync_cues",
+                hint: "rerun sync generator from episode.json",
+            })
+        }
+    }
+    if !artifacts.en_vtt.is_empty() {
+        let expected_en_vtt = generate_vtt_captions(spec, "eng")
+        if artifacts.en_vtt.trim() != expected_en_vtt.trim() {
+            issues.push(SyncDriftIssue {
+                rule_id: "SYNC_EN_VTT_DRIFT",
+                file: "captions/en.vtt",
+                message: "captions/en.vtt drifted from canonical lip_sync_cues",
+                hint: "rerun sync generator from episode.json",
+            })
+        }
+    }
+    if !artifacts.ar_ttml.is_empty() {
+        let ttml_ok = try { bs.security.validate_ttml(artifacts.ar_ttml)?; true } catch { bs.security.SecurityError { .. } => false }
+        if !ttml_ok {
+            issues.push(SyncDriftIssue {
+                rule_id: "SYNC_AR_TTML_XML_GUARD",
+                file: "captions/ar.ttml",
+                message: "captions/ar.ttml failed bs.security.validate_ttml",
+                hint: "regenerate sanitized TTML 1.0 from episode.json",
+            })
+        } else {
+            let expected_ar_ttml = generate_ttml_captions(spec, "ara")
+            if artifacts.ar_ttml.trim() != expected_ar_ttml.trim() {
+                issues.push(SyncDriftIssue {
+                    rule_id: "SYNC_AR_TTML_DRIFT",
+                    file: "captions/ar.ttml",
+                    message: "captions/ar.ttml drifted from canonical lip_sync_cues",
+                    hint: "rerun sync generator from episode.json",
+                })
+            }
+        }
+    }
+    if !artifacts.en_ttml.is_empty() {
+        let ttml_ok = try { bs.security.validate_ttml(artifacts.en_ttml)?; true } catch { bs.security.SecurityError { .. } => false }
+        if !ttml_ok {
+            issues.push(SyncDriftIssue {
+                rule_id: "SYNC_EN_TTML_XML_GUARD",
+                file: "captions/en.ttml",
+                message: "captions/en.ttml failed bs.security.validate_ttml",
+                hint: "regenerate sanitized TTML 1.0 from episode.json",
+            })
+        } else {
+            let expected_en_ttml = generate_ttml_captions(spec, "eng")
+            if artifacts.en_ttml.trim() != expected_en_ttml.trim() {
+                issues.push(SyncDriftIssue {
+                    rule_id: "SYNC_EN_TTML_DRIFT",
+                    file: "captions/en.ttml",
+                    message: "captions/en.ttml drifted from canonical lip_sync_cues",
+                    hint: "rerun sync generator from episode.json",
+                })
+            }
+        }
+    }
+
+    SyncReport {
+        passed: issues.is_empty(),
+        chapters_checked: spec.chapters.len(),
+        cues_checked: spec.lip_sync_cues.len(),
+        issues,
+    }
+}

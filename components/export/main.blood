@@ -12,7 +12,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
         if args.is_empty() {
-            write_line("Usage: bs.export <list-profiles|validate-profile <name>|plan <episode> <film> [profile...]>")
+            write_line("Usage: bs.export <list-profiles|validate-profile <name>|plan <episode> <film> [profile...]|execute <episode> <film> [--execute] [profile...]|verify-probe|tag-png|perceptual-cmd>")
             return 0u8
         }
         match args[0] {
@@ -22,10 +22,20 @@ pub fn main() -> u8 {
             }
             "validate-profile" => {
                 if args.len() < 2 {
-                    std.sys.Stdio.eprintln("Usage: bs.export validate-profile <name>")
+                    std.sys.Stdio.eprintln("Usage: bs.export validate-profile <name> [low|medium|high]")
                     return 2u8
                 }
-                let p = profile_by_name(args[1]) catch {
+                let tier = if args.len() >= 3 {
+                    parse_complexity_tier(args[2]) catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
+                            return 1u8
+                        }
+                    }
+                } else {
+                    ComplexityTier.Medium
+                }
+                let p = profile_for_complexity(args[1], tier) catch {
                     e => {
                         std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
                         return 1u8
@@ -37,31 +47,67 @@ pub fn main() -> u8 {
                         return 1u8
                     }
                 }
-                write_line("CLEAN: profile '${p.name}' (${p.width}x${p.height}@${p.fps}fps ${p.codec} ${p.color.standard} ${p.color.color_range})")
+                write_line("CLEAN: profile '${p.name}' (${p.width}x${p.height}@${p.fps}fps ${p.codec} ${p.rate.target_bitrate}/${p.rate.maxrate} ${p.color.standard} ${p.color.color_range})")
                 0u8
             }
-            "plan" => {
+            "plan" | "execute" => {
                 if args.len() < 3 {
-                    std.sys.Stdio.eprintln("Usage: bs.export plan <episode> <film> [profile...]")
+                    std.sys.Stdio.eprintln("Usage: bs.export ${args[0]} <episode> <film> [--execute] [--complexity low|medium|high] [profile...]")
                     return 2u8
                 }
+                let do_execute = false
+                let tier = ComplexityTier.Medium
                 let profiles: Vec<str> = []
-                if args.len() == 3 {
+                let i: u64 = 3u64
+                while i < args.len() {
+                    if args[i] == "--execute" {
+                        do_execute = true
+                    } else if args[i] == "--complexity" && i + 1u64 < args.len() {
+                        tier = parse_complexity_tier(args[i + 1u64]) catch {
+                            e => {
+                                std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
+                                return 2u8
+                            }
+                        }
+                        i += 1u64
+                    } else {
+                        profiles.push(args[i].clone())
+                    }
+                    i += 1u64
+                }
+                if profiles.is_empty() {
                     profiles.push("youtube_8k60")
                     profiles.push("facebook_1080p60")
                     profiles.push("mobile_preview_720p")
+                }
+                let bins = resolve_toolchain_bins()
+                let default_bins = ToolchainBins {}
+                let plan = if tier == ComplexityTier.Medium && bins == default_bins {
+                    build_episode_export_plan(args[1], args[2], profiles, "", false) catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
+                            return 1u8
+                        }
+                    }
                 } else {
-                    for i in 3..args.len() {
-                        profiles.push(args[i].clone())
+                    build_episode_export_plan_with_bins(args[1], args[2], profiles, "", false, bins, tier) catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
+                            return 1u8
+                        }
                     }
                 }
-                let plan = build_episode_export_plan(args[1], args[2], profiles, "", false) catch {
-                    e => {
-                        std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
-                        return 1u8
+                if args[0] == "execute" {
+                    let res = execute_export_plan(plan, do_execute) catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
+                            return 1u8
+                        }
                     }
+                    write_line(std.json.encode(res))
+                } else {
+                    write_line(std.json.encode(plan))
                 }
-                write_line(std.json.encode(plan))
                 0u8
             }
             "verify-probe" => {
@@ -110,18 +156,19 @@ pub fn main() -> u8 {
                     std.sys.Stdio.eprintln("Usage: bs.export perceptual-cmd <vmaf|xpsnr|ssimulacra2> <distorted> <reference> [log.json]")
                     return 2u8
                 }
+                let bins = resolve_toolchain_bins()
                 let cmd = match args[1] {
                     "vmaf" => {
                         let log_path = if args.len() >= 5 { args[4].clone() } else { "vmaf.json" }
                         build_vmaf_cmd(VmafCmdSpec {
-                            ffmpeg_bin: "ffmpeg",
+                            ffmpeg_bin: bins.ffmpeg_bin,
                             distorted_path: args[2].clone(),
                             reference_path: args[3].clone(),
                             log_json_path: log_path,
                         })
                     }
-                    "xpsnr" => build_xpsnr_cmd("ffmpeg", args[2], args[3]),
-                    "ssimulacra2" => build_ssimulacra2_cmd("ssimulacra2", args[3], args[2]),
+                    "xpsnr" => build_xpsnr_cmd(bins.ffmpeg_bin, args[2], args[3]),
+                    "ssimulacra2" => build_ssimulacra2_cmd(bins.ssimulacra2_bin, args[3], args[2]),
                     _ => {
                         std.sys.Stdio.eprintln("unknown perceptual tool: ${args[1]} (expected vmaf|xpsnr|ssimulacra2)")
                         return 2u8

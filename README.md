@@ -24,7 +24,7 @@ components/scene  components/layout  components/typography  components/timing
 - All shared code lives outside `videos/`.
 - Every tracked `.blood` file must stay at or below **40 KB** (warning above **25 KB**).
 - Root `dist/` and root `IMAGE-SOURCES.md` are forbidden.
-- GitHub Actions remains limited to `.github/workflows/instant-merge.yml` and `.github/workflows/cache-cleanup.yml`.
+- GitHub Actions remains limited solely to `.github/workflows/instant-merge.yml`.
 
 ## Local Quality Gate
 

@@ -69,26 +69,140 @@ test "interlocking ring validator accepts canonical masks/arcs and rejects outer
     assert d_perim.len() >= 2u64
 }
 
-test "svg hygiene validator rejects scripts, gradients, filters, live text, and د. مصطفى" {
+test "svg hygiene validator rejects scripts, gradients, filters, live text, paint-order, and د. مصطفى" {
     let clean = "<svg xmlns=\"http://www.w3.org/2000/svg\"><title>الفرقدي العراقي</title><rect fill=\"#12002B\"/></svg>"
     let d_ok: Vec<str> = []
     audit_svg_hygiene("ok.svg", clean, mut d_ok)
     assert d_ok.is_empty()
 
-    let bad = "<svg><title>د. مصطفى</title><linearGradient id=\"g\"/><text>hi</text></svg>"
+    let bad = "<svg><title>د. مصطفى</title><linearGradient id=\"g\"/><text>hi</text><polygon paint-order=\"stroke fill\"/></svg>"
     let d_bad: Vec<str> = []
     audit_svg_hygiene("bad.svg", bad, mut d_bad)
-    assert d_bad.len() >= 3u64
+    assert d_bad.len() >= 4u64
 }
 
-test "png metadata parser rejects truncated or non-PNG bytes" {
+test "regression: star-tip knockout clearance rejects old clipped geometry and accepts rebalanced geometry" {
+    let old_clearance = compute_star_tip_knockout_clearance_px(
+        540.0, 562.0, 280.0, 44.0,
+        540.0, 540.0, 408.0, 132.0, -35.0,
+        8.0, 174.0, 38.0,
+    )
+    assert old_clearance < -30.0
+
+    let new_clearance = compute_star_tip_knockout_clearance_px(
+        540.0, 540.0, 260.0, 44.0,
+        540.0, 540.0, 412.0, 160.0, -35.0,
+        8.0, 174.0, 38.0,
+    )
+    assert new_clearance > 0.5
+}
+
+test "regression: gold connected-component audit rejects detached gold slivers" {
+    let pixels = Vec.filled(64u64 * 64u64 * 4u64, 0u8)
+    // Draw a 50x50 gold block (2500 px >= 2000 px)
+    for y in 2u64..52u64 {
+        for x in 2u64..52u64 {
+            let off = (y * 64u64 + x) * 4u64
+            pixels[off] = 255u8
+            pixels[off + 1u64] = 209u8
+            pixels[off + 2u64] = 102u8
+            pixels[off + 3u64] = 255u8
+        }
+    }
+    let clean_audit = audit_logo_gold_components(DecodedPng { width: 64u64, height: 64u64, pixels: pixels.clone() })
+    assert clean_audit.total_components == 1u64
+    assert clean_audit.detached_fragments == 0u64
+
+    // Add a detached 4x4 gold sliver (16 px < 2000 px)
+    for y in 56u64..60u64 {
+        for x in 56u64..60u64 {
+            let off = (y * 64u64 + x) * 4u64
+            pixels[off] = 255u8
+            pixels[off + 1u64] = 209u8
+            pixels[off + 2u64] = 102u8
+            pixels[off + 3u64] = 255u8
+        }
+    }
+    let sliver_audit = audit_logo_gold_components(DecodedPng { width: 64u64, height: 64u64, pixels })
+    assert sliver_audit.total_components == 2u64
+    assert sliver_audit.detached_fragments == 1u64
+}
+
+priv fn make_test_png_chunk(mut out: std.bytes.Bytes, tag_str: str, data: [u8]) {
+    let tag = std.bytes.of_str(tag_str)
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(tag)
+    out.push_bytes(data)
+    out.push_u32_be(0u32)
+}
+
+priv fn make_minimal_icc_header(major: u8) -> Vec<u8> {
+    let icc = Vec.filled(128u64, 0u8)
+    icc[3] = 128u8
+    icc[8] = major
+    icc[36] = 97u8
+    icc[37] = 99u8
+    icc[38] = 115u8
+    icc[39] = 112u8
+    icc
+}
+
+priv fn make_synthetic_png(icc_major: u8, include_srgb: bool, corrupt_iccp: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    let sig: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    out.push_bytes(sig)
+    let ihdr: Vec<u8> = [0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 8u8, 6u8, 0u8, 0u8, 0u8]
+    make_test_png_chunk(mut out, "IHDR", ihdr)
+    let cicp: Vec<u8> = [1u8, 13u8, 0u8, 1u8]
+    make_test_png_chunk(mut out, "cICP", cicp)
+    let iccp = std.bytes.Bytes.with_capacity(256u64)
+    iccp.push_str("sRGB")
+    iccp.push_byte(0u8)
+    iccp.push_byte(0u8)
+    if corrupt_iccp {
+        let junk: Vec<u8> = [255u8, 0u8, 17u8, 34u8]
+        iccp.push_bytes(junk)
+    } else {
+        let icc_zlib = std.compress.deflate.deflate_zlib(make_minimal_icc_header(icc_major))
+        iccp.push_bytes(icc_zlib)
+    }
+    make_test_png_chunk(mut out, "iCCP", iccp.view_of())
+    if include_srgb {
+        let srgb: Vec<u8> = [0u8]
+        make_test_png_chunk(mut out, "sRGB", srgb)
+    }
+    let empty: Vec<u8> = []
+    make_test_png_chunk(mut out, "IEND", empty)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "png metadata parser validates cICP + ICC v2 iCCP, detects dual iCCP + sRGB, detects ICC v4, and guards corrupt iCCP" {
     let bogus: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
-    let meta = parse_png_metadata(bogus)
-    assert !meta.valid
+    let meta_bad = parse_png_metadata(bogus)
+    assert !meta_bad.valid
+
+    let good_v2 = parse_png_metadata(make_synthetic_png(2u8, false, false))
+    assert good_v2.valid
+    assert good_v2.has_cicp && good_v2.cicp_srgb_bt709
+    assert good_v2.has_iccp && good_v2.iccp_name == "sRGB"
+    assert good_v2.iccp_valid && good_v2.iccp_major_version == 2u8 && good_v2.iccp_profile_size == 128u64
+    assert !good_v2.has_srgb
+
+    let dual = parse_png_metadata(make_synthetic_png(2u8, true, false))
+    assert dual.valid
+    assert dual.has_iccp && dual.has_srgb
+
+    let v4 = parse_png_metadata(make_synthetic_png(4u8, false, false))
+    assert v4.valid
+    assert v4.iccp_valid && v4.iccp_major_version == 4u8
+
+    let corrupt = parse_png_metadata(make_synthetic_png(2u8, false, true))
+    assert corrupt.valid
+    assert corrupt.has_iccp && !corrupt.iccp_valid
 }
 
 test "arc rotation parser extracts counter-clockwise orbital ring tilt angle" {
-    let d = "M 874.21 305.98 A 408 132 -35 0 1 205.79 774.02"
+    let d = "M 874.21 305.98 A 412 160 -35 0 1 205.79 774.02"
     let rot = extract_arc_rot_deg(d)
     assert rot >= -36.0 && rot <= -34.0
 }
