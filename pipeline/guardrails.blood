@@ -1,0 +1,116 @@
+/// Repository hygiene, 40 KB file-size cap (25 KB warning), static security audit,
+/// and GitHub Actions workflow allowlist guardrails.
+namespace bs.pipeline
+
+pub const FILE_SIZE_WARN_BYTES: u64 = 25600u64
+pub const FILE_SIZE_MAX_BYTES: u64 = 40960u64
+
+@derive(std.Json)
+pub struct GuardrailReport {
+    pub files_checked: u64
+    pub warnings: Vec<str>
+    pub errors: Vec<str>
+}
+
+/// Checks a single `.blood` source file for size ceiling (40 KB hard, 25 KB warn)
+/// and bans unaudited `std.crypto` / TLS imports in production boundaries.
+pub fn audit_blood_file(path: str, content: str, mut report: GuardrailReport) {
+    report.files_checked += 1
+    let size = content.len()
+    if size > FILE_SIZE_MAX_BYTES {
+        report.errors.push("$path exceeds 40 KB hard ceiling (${size} bytes)")
+    } else if size > FILE_SIZE_WARN_BYTES {
+        report.warnings.push("$path exceeds 25 KB warning threshold (${size} bytes)")
+    }
+
+    // Ban unaudited crypto/TLS imports in production code (ignore comments, tests, and this auditor)
+    let is_test = path.ends_with("_tests.blood") || path.ends_with("_spec.blood")
+    let is_self = path.ends_with("pipeline/guardrails.blood")
+    if !is_test && !is_self {
+        let banned_crypto = "std."
+        banned_crypto.push("crypto")
+        let banned_http_tls = "http."
+        banned_http_tls.push("tls")
+        let banned_tls_io = "tls."
+        banned_tls_io.push("io")
+        for line in content.lines() {
+            let trimmed = line.trim()
+            if trimmed.starts_with("//") { continue }
+            if trimmed.contains(banned_crypto) || trimmed.contains(banned_http_tls) || trimmed.contains(banned_tls_io) {
+                report.errors.push("$path references unaudited crypto/TLS in production boundary")
+                break
+            }
+        }
+    }
+}
+
+/// Recursively collects `.blood` files under `dir` (skipping `.git`, `target`, `.blood`, `.cache`).
+priv fn collect_blood_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if e.name == ".git" || e.name == "target" || e.name == ".blood" || e.name == ".blood-db" || e.name == ".cache" || e.name == ".toolchain" {
+            continue
+        }
+        let full = std.path.join(dir, e.name)
+        if e.name.ends_with(".blood") {
+            out.push(full)
+        } else {
+            // Recurse if directory (list succeeds on directories)
+            let sub = std.sys.Fs.list(full) catch { std.sys.IoError { .. } => continue }
+            let _ = sub
+            collect_blood_files(full, mut out)
+        }
+    }
+}
+
+/// Audits the repository root for:
+/// 1. All `.blood` files <= 40 KB (warn > 25 KB) and zero unaudited `std.crypto`/TLS in production code
+/// 2. Zero forbidden root `dist/` or `IMAGE-SOURCES.md`
+/// 3. `.github/workflows/` contains ONLY `instant-merge.yml` and `cache-cleanup.yml`
+/// 4. `components/security/url_guard.blood` uses `std.SecureMap` for untrusted host lookups
+pub fn audit_workspace(repo_root: str) -> GuardrailReport needs { std.sys.Fs } {
+    let report = GuardrailReport { files_checked: 0u64, warnings: [], errors: [] }
+
+    // 1. Forbidden root entries
+    if (std.sys.Fs.exists(std.path.join(repo_root, "dist")) ?? false) {
+        report.errors.push("forbidden root directory exists: dist/")
+    }
+    if (std.sys.Fs.exists(std.path.join(repo_root, "IMAGE-SOURCES.md")) ?? false) {
+        report.errors.push("forbidden root file exists: IMAGE-SOURCES.md")
+    }
+
+    // 2. GitHub workflows allowlist
+    let wf_dir = std.path.join(repo_root, ".github/workflows")
+    if (std.sys.Fs.exists(wf_dir) ?? false) {
+        let wfs = std.sys.Fs.list(wf_dir) catch { std.sys.IoError { .. } => [] }
+        for w in wfs {
+            if w.name != "instant-merge.yml" && w.name != "cache-cleanup.yml" {
+                report.errors.push("unapproved GitHub workflow: .github/workflows/${w.name}")
+            }
+        }
+    }
+
+    // 3. Scan all .blood files
+    let files: Vec<str> = []
+    collect_blood_files(repo_root, mut files)
+    for f in files {
+        let text = std.sys.Fs.read_text(f) catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
+        audit_blood_file(f, text, mut report)
+    }
+
+    // 4. Verify std.SecureMap is used in url_guard.blood
+    let url_guard_path = std.path.join(repo_root, "components/security/url_guard.blood")
+    if (std.sys.Fs.exists(url_guard_path) ?? false) {
+        let ug = std.sys.Fs.read_text(url_guard_path) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => {
+                report.errors.push("unable to read $url_guard_path")
+                return report
+            }
+        }
+        if !ug.contains("std.SecureMap") {
+            report.errors.push("components/security/url_guard.blood must use std.SecureMap for untrusted keys")
+        }
+    }
+
+    report
+}

@@ -1,0 +1,53 @@
+# `mustafa-phd/bs`
+
+Pure-Blood (`v0.0.28`) production workspace for Bloodshot (`v0.1.1`) episodes targeting YouTube 8K60 H.265 SDR `ITU-R BT.709` and Facebook 1080p60 H.264 companion delivery.
+
+## Compiler-Enforced Acyclic Package DAG
+
+```
+components/tokens  components/params  components/security
+        \                 |                 /
+         v                v                v
+components/scene  components/layout  components/typography  components/timing
+         \                |                |               /
+          +---------------+-------+--------+--------------+
+                                  v
+                              standards
+                                  v
+                              pipeline
+                                  v
+                           tools/preflight
+                                  v
+                        videos/<video-name>/
+```
+
+- All shared code lives outside `videos/`.
+- Every tracked `.blood` file must stay at or below **40 KB** (warning above **25 KB**).
+- Root `dist/` and root `IMAGE-SOURCES.md` are forbidden.
+- GitHub Actions remains limited to `.github/workflows/instant-merge.yml` and `.github/workflows/cache-cleanup.yml`.
+
+## Local Quality Gate
+
+All verification runs locally via `Makefile` (backed by `$BLOOD_DB` and `--frozen` when `package.lock` exists):
+
+```sh
+make setup        # Verify Clang 16+, Blood 0.0.28 (SHA-256), Bloodshot, glslc, ffmpeg/ffprobe
+make standards    # Validate standards/contract.v1.json against contract.schema.json + standards-check
+make test         # Run blood check, blood lint, blood test
+make preflight    # Run standards, test, static security/hygiene guardrails, and optional FILM preflight
+make qc           # Full local gate (+ optional MEDIA=path.mp4 bloodshot qa)
+make cache-prune  # Run blood cache prune --max-gb 4 (DRY_RUN=1 supported)
+make bench        # Run blood --self-profile check and blood bench
+make profile      # Run BLOODSHOT_GPU_INFO=1 diagnostics and blood profile
+```
+
+## Canonical Episode Layout (`videos/<video-name>/`)
+
+Every episode directory must contain:
+- `clips/`
+- `captions/`
+- `thumbnails/` (4K & 1080p PNG masters only; JPEGs are forbidden inside `thumbnails/`)
+- `metadata_seo.md`
+- `engagement_kit.md`
+- `analytics_cadence.json`
+- `localization_manifest.json`
