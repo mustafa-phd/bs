@@ -1,0 +1,94 @@
+namespace bs.security
+
+test "svg sanitizer accepts clean svg and blocks dtd, entity, script, event handler, and external css" {
+    let clean = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><rect width=\"100\" height=\"100\"/></svg>"
+    validate_svg(clean)?
+
+    let dtd = "<!DOCTYPE svg [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><svg>&xxe;</svg>"
+    assert (try validate_svg(dtd)).is_err()
+
+    let script = "<svg><script>alert(1)</script></svg>"
+    assert (try validate_svg(script)).is_err()
+
+    let handler = "<svg onload=\"alert(1)\"><rect/></svg>"
+    assert (try validate_svg(handler)).is_err()
+
+    let ext_css = "<?xml-stylesheet type=\"text/css\" href=\"https://evil.example/a.css\"?><svg></svg>"
+    assert (try validate_svg(ext_css)).is_err()
+}
+
+test "ttml sanitizer accepts clean captions and blocks dtd and scripts" {
+    let clean = "<tt xml:lang=\"ar\"><body><div><p begin=\"00:00:01.000\" end=\"00:00:03.000\">مرحبا</p></div></body></tt>"
+    validate_ttml(clean)?
+
+    let bad = "<!DOCTYPE tt SYSTEM \"http://127.0.0.1/x.dtd\"><tt></tt>"
+    assert (try validate_ttml(bad)).is_err()
+}
+
+test "image admission guard enforces 64MP decompression bomb cap" {
+    let p = ImageAdmissionPolicy.default_policy()
+    let ok_px = check_image_admission(7680u64, 4320u64, 12000000u64, p)?
+    assert ok_px == 33177600u64
+
+    // 10000 x 10000 = 100MP > 64MP cap
+    assert (try check_image_admission(10000u64, 10000u64, 1000000u64, p)).is_err()
+
+    // Byte size cap exceeded
+    assert (try check_image_admission(1920u64, 1080u64, 99999999u64, p)).is_err()
+}
+
+test "url allowlist and ssrf redirect guard block private IPs and non-HTTPS" {
+    provide { std.sys.Host } {
+        let cfg = DomainAllowlistConfig {
+            schema_version: "1.0.0",
+            require_https: true,
+            allow_redirects_to_unlisted_hosts: false,
+            max_redirects: 2u64,
+            max_megapixels: 64u64,
+            max_bytes: 52428800u64,
+            allowed_hosts: ["upload.wikimedia.org", "images.unsplash.com"],
+            denied_hosts: ["localhost", "169.254.169.254"],
+            denied_cidrs: ["127.0.0.0/8", "10.0.0.0/8"],
+        }
+        let list = HostAllowlist.from_config(cfg)?
+
+        let host = list.validate_url("https://upload.wikimedia.org/wikipedia/commons/a.png")?
+        assert host == "upload.wikimedia.org"
+
+        // HTTP rejected
+        assert (try list.validate_url("http://upload.wikimedia.org/a.png")).is_err()
+        // Loopback & metadata SSRF rejected
+        assert (try list.validate_url("https://127.0.0.1/secret")).is_err()
+        assert (try list.validate_url("https://169.254.169.254/latest/meta-data")).is_err()
+        assert (try list.validate_url("https://10.0.0.5/internal")).is_err()
+        assert (try list.validate_url("https://[::1]/loopback")).is_err()
+        // Unlisted host rejected
+        assert (try list.validate_url("https://evil.example.com/a.png")).is_err()
+
+        // Redirect chain to private IP blocked
+        let bad_chain: Vec<str> = [
+            "https://upload.wikimedia.org/start",
+            "https://192.168.1.10/ssrf",
+        ]
+        assert (try list.validate_redirect_chain(bad_chain)).is_err()
+
+        // Valid redirect chain accepted
+        let ok_chain: Vec<str> = [
+            "https://upload.wikimedia.org/start",
+            "https://images.unsplash.com/final.jpg",
+        ]
+        list.validate_redirect_chain(ok_chain)?
+    }
+}
+
+test "path containment and symlink guard block traversal and escapes" {
+    let ok = check_contained_path("/app/bs", "videos/ep01/clips/intro.mp4")?
+    assert ok == "/app/bs/videos/ep01/clips/intro.mp4"
+
+    assert (try check_contained_path("/app/bs", "../etc/passwd")).is_err()
+    assert (try check_contained_path("/app/bs", "videos/../../etc/passwd")).is_err()
+    assert (try check_contained_path("/app/bs", "/etc/passwd")).is_err()
+
+    check_symlink_target("/app/bs", "/app/bs/assets/icons/star.svg")?
+    assert (try check_symlink_target("/app/bs", "/etc/shadow")).is_err()
+}
