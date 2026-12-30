@@ -14,6 +14,7 @@ pub struct SourceClaim {
     pub status: str
     pub mla_citation: str = ""
     pub c2pa_provenance: str = ""
+    pub content_sha256: str = ""
 }
 
 @derive(std.Json)
@@ -47,6 +48,8 @@ pub struct FactCheckError {
 
 /// Generates a starter template `SourcesManifest` for an episode.
 pub fn template_sources_manifest(episode_slug: str) -> SourcesManifest {
+    let url = "https://publicadministration.un.org/egovkb/en-us/"
+    let digest = bs.security.sha256_str("CLM-001|$url")
     SourcesManifest {
         schema_version: "1.0.0",
         episode_slug: episode_slug.clone(),
@@ -56,12 +59,13 @@ pub fn template_sources_manifest(episode_slug: str) -> SourcesManifest {
                 chapter_id: "ch-01",
                 claim_text: "تتيح خدمات كوكل السحابية والبوابات الرقمية الرسمية توثيق البيانات بوضوح.",
                 source_title: "United Nations E-Government Survey",
-                source_url: "https://publicadministration.un.org/egovkb/en-us/",
+                source_url: url,
                 source_type: "international_org",
                 verified_at: "2026-12-30T00:00:00Z",
                 status: "verified",
                 mla_citation: "United Nations Department of Economic and Social Affairs. \"United Nations E-Government Survey.\" UN E-Government Knowledgebase, 2026, https://publicadministration.un.org/egovkb/en-us/. Accessed 30 Dec. 2026.",
-                c2pa_provenance: "c2pa:jumbf:verified-primary-web-source",
+                c2pa_provenance: "urn:c2pa:jumbf:al-farqadi:$episode_slug:clm-001:sha256:$digest",
+                content_sha256: digest,
             },
         ],
     }
@@ -186,18 +190,6 @@ pub fn is_valid_iso8601_date(raw: str) -> bool {
     is_valid_rfc3339_timestamp(s)
 }
 
-/// Validates basic MLA citation formatting (non-empty, >= 20 chars, includes author/org & period).
-pub fn is_valid_mla_citation(raw: str) -> bool {
-    let s = raw.trim()
-    s.len() >= 20u64 && s.contains(".")
-}
-
-/// Validates C2PA JUMBF provenance metadata string (`c2pa:` prefix or structured JUMBF manifest URI).
-pub fn is_valid_c2pa_provenance(raw: str) -> bool {
-    let s = std.text.ascii_lower_str(raw.trim())
-    !s.is_empty() && (s.starts_with("c2pa:") || s.contains("jumbf"))
-}
-
 /// Validates that a source URL is a public HTTPS URL without embedded credentials or tracking params.
 pub fn is_valid_https_source_url(raw_url: str) -> bool {
     let host = bs.security.extract_https_host(raw_url) catch {
@@ -249,6 +241,7 @@ pub fn validate_sources_manifest(m: SourcesManifest, rules: EditorialRules) -> F
     }
 
     let seen_ids: Vec<str> = []
+    let seen_urls: Vec<str> = []
     let valid_verified: u64 = 0u64
 
     for c in m.claims {
@@ -295,15 +288,28 @@ pub fn validate_sources_manifest(m: SourcesManifest, rules: EditorialRules) -> F
                 message: "claim '$cid' has invalid or non-HTTPS source_url '${c.source_url}'",
                 hint: "provide a public https:// primary source URL with no tracking params",
             })
+        } else {
+            let canon_url = normalize_canonical_url(c.source_url)
+            if seen_urls.contains(canon_url) {
+                claim_ok = false
+                issues.push(FactCheckIssue {
+                    claim_id: cid.clone(),
+                    rule_id: "FC_DUPLICATE_URL",
+                    message: "claim '$cid' duplicates canonical source_url '$canon_url'",
+                    hint: "use a unique canonical primary source URL per claim",
+                })
+            } else {
+                seen_urls.push(canon_url)
+            }
         }
 
-        if !is_valid_iso8601_date(c.verified_at) {
+        if !is_valid_rfc3339_timestamp(c.verified_at) {
             claim_ok = false
             issues.push(FactCheckIssue {
                 claim_id: cid.clone(),
                 rule_id: "FC_INVALID_DATE",
-                message: "claim '$cid' has invalid RFC 3339 / ISO 8601 verified_at '${c.verified_at}'",
-                hint: "format verified_at as YYYY-MM-DD or RFC 3339 (YYYY-MM-DDTHH:MM:SSZ or ±HH:MM)",
+                message: "claim '$cid' has invalid RFC 3339 verified_at '${c.verified_at}'",
+                hint: "format verified_at as RFC 3339 (YYYY-MM-DDTHH:MM:SSZ or ±HH:MM)",
             })
         }
 
@@ -312,8 +318,8 @@ pub fn validate_sources_manifest(m: SourcesManifest, rules: EditorialRules) -> F
             issues.push(FactCheckIssue {
                 claim_id: cid.clone(),
                 rule_id: "FC_MISSING_MLA_CITATION",
-                message: "claim '$cid' missing valid MLA citation",
-                hint: "add an MLA-formatted citation string in mla_citation",
+                message: "claim '$cid' missing valid MLA 9 citation with Accessed date",
+                hint: "include an MLA 9 citation ending with 'Accessed DD Mon. YYYY.' or 'Accessed YYYY-MM-DD.'",
             })
         }
 
@@ -322,8 +328,29 @@ pub fn validate_sources_manifest(m: SourcesManifest, rules: EditorialRules) -> F
             issues.push(FactCheckIssue {
                 claim_id: cid.clone(),
                 rule_id: "FC_MISSING_C2PA_PROVENANCE",
-                message: "claim '$cid' missing C2PA JUMBF provenance metadata",
-                hint: "set c2pa_provenance (e.g. 'c2pa:jumbf:verified-primary-web-source')",
+                message: "claim '$cid' missing structured C2PA JUMBF provenance metadata",
+                hint: "set c2pa_provenance (e.g. 'urn:c2pa:jumbf:al-farqadi:<slug>:<claim_id>:sha256:<64-hex>')",
+            })
+        }
+
+        let field_sha = c.content_sha256.trim()
+        let embedded_sha = extract_embedded_sha256(c.c2pa_provenance)
+        let active_sha = if !field_sha.is_empty() { field_sha } else { embedded_sha }
+        if !is_valid_sha256_hex(active_sha) {
+            claim_ok = false
+            issues.push(FactCheckIssue {
+                claim_id: cid.clone(),
+                rule_id: "FC_INVALID_SHA256_DIGEST",
+                message: "claim '$cid' missing valid 64-char lowercase hex SHA-256 content digest",
+                hint: "set content_sha256 and/or c2pa_provenance sha256:<64-lowercase-hex>",
+            })
+        } else if !field_sha.is_empty() && !embedded_sha.is_empty() && field_sha != embedded_sha {
+            claim_ok = false
+            issues.push(FactCheckIssue {
+                claim_id: cid.clone(),
+                rule_id: "FC_SHA256_MISMATCH",
+                message: "claim '$cid' content_sha256 does not match digest embedded in c2pa_provenance",
+                hint: "align content_sha256 with the sha256:<64-hex> digest in c2pa_provenance",
             })
         }
 

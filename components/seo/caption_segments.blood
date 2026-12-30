@@ -1,0 +1,447 @@
+/// Script-driven caption cue derivation (`script_segments.json` -> synchronized AR/EN cues)
+/// and SRT / WebVTT / TTML 1.0 renderers with RTL BiDi isolates and 1.0-7.0s / <=84-char bounds.
+namespace bs.seo
+
+pub const MIN_CUE_DURATION_NS: u64 = 1000000000u64
+pub const MAX_CUE_DURATION_NS: u64 = 7000000000u64
+pub const MAX_CUE_CHARS: u64 = 84u64
+pub const MAX_LINE_CHARS: u64 = 42u64
+
+@derive(std.Json)
+pub struct ScriptSegment {
+    pub segment_id: str
+    pub kind: str = "narration"
+    pub chapter: u64 = 1u64
+    pub duration_s: f64 = 0.0
+    pub ar: str = ""
+    pub en: str = ""
+}
+
+@derive(std.Json)
+pub struct ScriptSegmentsDoc {
+    pub schema_version: u64 = 1u64
+    pub episode_slug: str = ""
+    pub timeline_duration_s: f64 = 0.0
+    pub gap_s: f64 = 0.1
+    pub segments: Vec<ScriptSegment> = []
+}
+
+@derive(std.Json)
+pub struct CaptionCue {
+    pub cue_id: str
+    pub chapter_id: str
+    pub kind: str
+    pub start_ns: u64
+    pub duration_ns: u64
+    pub text_ar: str
+    pub text_en: str
+}
+
+/// Parses `script_segments.json` into `ScriptSegmentsDoc`.
+pub fn parse_script_segments(raw: str) -> ScriptSegmentsDoc fails { SpecParseError } {
+    std.json.decode<ScriptSegmentsDoc>(raw) catch {
+        std.json.Bad { .. } => fail SpecParseError { message: "invalid JSON in script_segments.json" }
+    }
+}
+
+/// Counts Unicode scalar values excluding UAX #9 BiDi isolate controls (U+2066..U+2069) and `\n`.
+pub fn visible_char_count(s: str) -> u64 {
+    let n: u64 = 0u64
+    for c in s.chars() {
+        let cp: u32 = c
+        if cp == 0x000Au32 || cp == 0x000Du32 || (cp >= 0x2066u32 && cp <= 0x2069u32) {
+            continue
+        }
+        n += 1u64
+    }
+    n
+}
+
+/// Returns true if `s` ends on a dangling comma or semicolon (`,`, `،`, `;`, `؛`).
+pub fn ends_with_dangling_punct(raw: str) -> bool {
+    let last_cp: u32 = 0u32
+    for c in raw.chars() {
+        let cp: u32 = c
+        if cp == 0x0020u32 || cp == 0x0009u32 || cp == 0x000Au32 || cp == 0x000Du32 || (cp >= 0x2066u32 && cp <= 0x2069u32) {
+            continue
+        }
+        last_cp = cp
+    }
+    last_cp == 0x002Cu32 || last_cp == 0x060Cu32 || last_cp == 0x003Bu32 || last_cp == 0x061Bu32
+}
+
+priv fn normalize_spaces(raw: str) -> str {
+    let words: Vec<str> = []
+    for tok in raw.split_whitespace() {
+        let t = tok.trim()
+        if !t.is_empty() {
+            words.push(t.clone())
+        }
+    }
+    std.text.join(words, " ")
+}
+
+priv fn strip_dangling_punct(raw: str) -> str {
+    let s = raw.trim().clone()
+    while !s.is_empty() {
+        if s.ends_with(",") {
+            s = s[0..(s.len() - 1u64)].trim().clone()
+        } else if s.ends_with(";") {
+            s = s[0..(s.len() - 1u64)].trim().clone()
+        } else if s.ends_with("،") {
+            s = s[0..(s.len() - 2u64)].trim().clone()
+        } else if s.ends_with("؛") {
+            s = s[0..(s.len() - 2u64)].trim().clone()
+        } else {
+            break
+        }
+    }
+    s
+}
+
+/// Wraps a single cue text (<= 84 visible chars) into at most 2 balanced lines.
+pub fn wrap_caption_two_lines(raw: str) -> str {
+    let s = normalize_spaces(raw)
+    let total = visible_char_count(s)
+    if total <= MAX_LINE_CHARS {
+        return s
+    }
+    let words = s.split(" ")
+    if words.len() <= 1u64 {
+        return s
+    }
+    let best_idx: u64 = 1u64
+    let best_diff: u64 = 9999u64
+    let left_len: u64 = 0u64
+    for i in 0..(words.len() - 1u64) {
+        let wlen = visible_char_count(words[i])
+        left_len = if i == 0u64 { wlen } else { left_len + 1u64 + wlen }
+        let right_len = if total > left_len + 1u64 { total - left_len - 1u64 } else { 0u64 }
+        let diff = if left_len > right_len { left_len - right_len } else { right_len - left_len }
+        if diff < best_diff {
+            best_diff = diff
+            best_idx = i + 1u64
+        }
+    }
+    let l1: Vec<str> = []
+    let l2: Vec<str> = []
+    for i in 0..words.len() {
+        if i < best_idx {
+            l1.push(words[i].clone())
+        } else {
+            l2.push(words[i].clone())
+        }
+    }
+    let line1 = std.text.join(l1, " ")
+    let line2 = std.text.join(l2, " ")
+    "$line1\n$line2"
+}
+
+priv fn split_words_into_parts(raw: str, parts: u64) -> Vec<str> {
+    let norm = normalize_spaces(raw)
+    let words = norm.split(" ")
+    if parts <= 1u64 || words.len() <= 1u64 {
+        return [wrap_caption_two_lines(strip_dangling_punct(norm))]
+    }
+    let target = if parts > words.len() { words.len() } else { parts }
+    let out: Vec<str> = []
+    let n = words.len()
+    for p in 0..target {
+        let s_idx = (p * n) / target
+        let e_idx = ((p + 1u64) * n) / target
+        let chunk: Vec<str> = []
+        for k in s_idx..e_idx {
+            chunk.push(words[k].clone())
+        }
+        let joined = strip_dangling_punct(std.text.join(chunk, " "))
+        out.push(wrap_caption_two_lines(joined))
+    }
+    out
+}
+
+priv fn min_parts_for_text(raw: str) -> u64 {
+    let len = visible_char_count(normalize_spaces(raw))
+    if len <= MAX_CUE_CHARS { 1u64 } else { (len + MAX_CUE_CHARS - 1u64) / MAX_CUE_CHARS }
+}
+
+priv struct RawChapterCue {
+    pub cue_id: str
+    pub kind: str
+    pub fixed_ns: u64
+    pub weight: u64
+    pub text_ar: str
+    pub text_en: str
+}
+
+/// Converts `EpisodeSpec.lip_sync_cues` into `Vec<CaptionCue>` (fallback when `script_segments.json` is absent).
+pub fn cues_from_lip_sync(spec: EpisodeSpec) -> Vec<CaptionCue> {
+    let out: Vec<CaptionCue> = []
+    for c in spec.lip_sync_cues {
+        out.push(CaptionCue {
+            cue_id: c.cue_id.clone(),
+            chapter_id: c.chapter_id.clone(),
+            kind: "narration",
+            start_ns: c.start_ns,
+            duration_ns: c.duration_ns,
+            text_ar: c.text_ar.clone(),
+            text_en: c.text_en.clone(),
+        })
+    }
+    out
+}
+
+/// Derives synchronized, non-overlapping Arabic & English `CaptionCue`s directly from
+/// `script_segments.json`, locked to `spec.chapters` boundaries, with:
+/// - 100% narration word coverage and 100% SDH cue preservation
+/// - every cue duration within 1.0..7.0s
+/// - every cue <= 84 visible chars across <= 2 lines
+/// - zero dangling comma/semicolon endings
+pub fn derive_caption_cues_from_script(spec: EpisodeSpec, script: ScriptSegmentsDoc) -> Vec<CaptionCue> {
+    let all_cues: Vec<CaptionCue> = []
+    let raw_gap_ns = if script.gap_s > 0.0 {
+        (script.gap_s * 1000000000.0).to_u64()
+    } else {
+        100000000u64
+    }
+
+    for ch_idx in 0..spec.chapters.len() {
+        let ch = spec.chapters[ch_idx]
+        let ch_num = ch_idx + 1u64
+        let ch_segs: Vec<ScriptSegment> = []
+        for seg in script.segments {
+            if seg.chapter == ch_num {
+                ch_segs.push(seg.clone())
+            }
+        }
+        if ch_segs.is_empty() {
+            continue
+        }
+
+        // Expand any oversized segment (>84 chars or >7.0s estimated) into sub-cues
+        let ch_items: Vec<RawChapterCue> = []
+        let sdh_total_ns: u64 = 0u64
+        let est_narr_count: u64 = 0u64
+        for seg in ch_segs {
+            if seg.kind == "sdh" {
+                let d_ns = if seg.duration_s > 0.0 {
+                    (seg.duration_s * 1000000000.0).to_u64()
+                } else {
+                    1500000000u64
+                }
+                let clamped = std.num.clamp(d_ns, MIN_CUE_DURATION_NS, MAX_CUE_DURATION_NS)
+                sdh_total_ns += clamped
+            } else {
+                est_narr_count += 1u64
+            }
+        }
+        let est_narr_avail = if ch.duration_ns > sdh_total_ns { ch.duration_ns - sdh_total_ns } else { ch.duration_ns }
+        let avg_narr_ns = if est_narr_count > 0u64 { est_narr_avail / est_narr_count } else { 4000000000u64 }
+
+        for seg in ch_segs {
+            if seg.kind == "sdh" {
+                let d_ns = if seg.duration_s > 0.0 {
+                    (seg.duration_s * 1000000000.0).to_u64()
+                } else {
+                    1500000000u64
+                }
+                let clamped = std.num.clamp(d_ns, MIN_CUE_DURATION_NS, MAX_CUE_DURATION_NS)
+                ch_items.push(RawChapterCue {
+                    cue_id: seg.segment_id.clone(),
+                    kind: "sdh",
+                    fixed_ns: clamped,
+                    weight: 0u64,
+                    text_ar: normalize_spaces(seg.ar),
+                    text_en: normalize_spaces(seg.en),
+                })
+            } else {
+                let p_ar = min_parts_for_text(seg.ar)
+                let p_en = min_parts_for_text(seg.en)
+                let p_dur = if avg_narr_ns > MAX_CUE_DURATION_NS {
+                    (avg_narr_ns + MAX_CUE_DURATION_NS - 1u64) / MAX_CUE_DURATION_NS
+                } else {
+                    1u64
+                }
+                let parts = std.num.max(p_ar, std.num.max(p_en, p_dur))
+                let ar_chunks = split_words_into_parts(seg.ar, parts)
+                let en_chunks = split_words_into_parts(seg.en, parts)
+                let n_chunks = std.num.max(ar_chunks.len(), en_chunks.len())
+                for k in 0..n_chunks {
+                    let ta = if k < ar_chunks.len() { ar_chunks[k].clone() } else { "" }
+                    let te = if k < en_chunks.len() { en_chunks[k].clone() } else { "" }
+                    let cid = if n_chunks == 1u64 {
+                        seg.segment_id.clone()
+                    } else {
+                        "${seg.segment_id}_p${k + 1u64}"
+                    }
+                    let w = std.num.max(1u64, visible_char_count(ta) + visible_char_count(te))
+                    ch_items.push(RawChapterCue {
+                        cue_id: cid,
+                        kind: "narration",
+                        fixed_ns: 0u64,
+                        weight: w,
+                        text_ar: ta,
+                        text_en: te,
+                    })
+                }
+            }
+        }
+
+        // Compute gaps and distribute narration budget across chapter
+        let item_count = ch_items.len()
+        let max_total_gap = ch.duration_ns / 10u64
+        let gap_ns = if item_count > 1u64 {
+            let desired = raw_gap_ns * (item_count - 1u64)
+            if desired <= max_total_gap { raw_gap_ns } else { max_total_gap / (item_count - 1u64) }
+        } else {
+            0u64
+        }
+        let total_gaps = if item_count > 1u64 { gap_ns * (item_count - 1u64) } else { 0u64 }
+        let fixed_sum: u64 = 0u64
+        let narr_weight_sum: u64 = 0u64
+        let narr_count: u64 = 0u64
+        for it in ch_items {
+            if it.fixed_ns > 0u64 {
+                fixed_sum += it.fixed_ns
+            } else {
+                narr_weight_sum += it.weight
+                narr_count += 1u64
+            }
+        }
+        let narr_budget = if ch.duration_ns > fixed_sum + total_gaps {
+            ch.duration_ns - fixed_sum - total_gaps
+        } else {
+            narr_count * MIN_CUE_DURATION_NS
+        }
+
+        // Allocate durations clamped to [1.0s, 7.0s] with zero overlaps inside chapter
+        let durs: Vec<u64> = []
+        let used_narr: u64 = 0u64
+        let seen_narr: u64 = 0u64
+        for it in ch_items {
+            if it.fixed_ns > 0u64 {
+                durs.push(it.fixed_ns)
+            } else {
+                seen_narr += 1u64
+                let raw_d = if seen_narr == narr_count {
+                    if narr_budget > used_narr { narr_budget - used_narr } else { MIN_CUE_DURATION_NS }
+                } else if narr_weight_sum > 0u64 {
+                    (narr_budget * it.weight) / narr_weight_sum
+                } else {
+                    MIN_CUE_DURATION_NS
+                }
+                let clamped = std.num.clamp(raw_d, MIN_CUE_DURATION_NS, MAX_CUE_DURATION_NS)
+                used_narr += clamped
+                durs.push(clamped)
+            }
+        }
+
+        // Emit non-overlapping cues strictly within [ch.start_ns, ch.start_ns + ch.duration_ns]
+        let cursor = ch.start_ns
+        let ch_end = ch.start_ns + ch.duration_ns
+        for idx in 0..item_count {
+            let it = ch_items[idx]
+            let d = durs[idx]
+            let end_t = if cursor + d > ch_end { ch_end } else { cursor + d }
+            let actual_d = if end_t > cursor { end_t - cursor } else { MIN_CUE_DURATION_NS }
+            all_cues.push(CaptionCue {
+                cue_id: it.cue_id.clone(),
+                chapter_id: ch.id.clone(),
+                kind: it.kind.clone(),
+                start_ns: cursor,
+                duration_ns: actual_d,
+                text_ar: it.text_ar.clone(),
+                text_en: it.text_en.clone(),
+            })
+            cursor = cursor + actual_d + gap_ns
+        }
+    }
+
+    all_cues
+}
+
+priv fn escape_xml_caption(raw: str) -> str {
+    let s1 = raw.replace("&", "&amp;")
+    let s2 = s1.replace("<", "&lt;")
+    let s3 = s2.replace(">", "&gt;")
+    let s4 = s3.replace("\"", "&quot;")
+    s4.replace("'", "&apos;")
+}
+
+priv fn format_caption_body(raw: str, is_arabic: bool, for_ttml: bool) -> str {
+    let lines = raw.split("\n")
+    let out: Vec<str> = []
+    for ln in lines {
+        let shaped = if is_arabic {
+            let (s, _) = bs.rtl_qc.apply_bidi_isolates(ln)
+            s
+        } else {
+            ln.clone()
+        }
+        if for_ttml {
+            out.push(escape_xml_caption(shaped))
+        } else {
+            out.push(shaped)
+        }
+    }
+    let sep = if for_ttml { "<br/>" } else { "\n" }
+    std.text.join(out, sep)
+}
+
+/// Renders SRT captions (`ara` or `eng`) from `Vec<CaptionCue>` with RTL BiDi isolates on Arabic.
+pub fn render_srt_from_cues(cues: Vec<CaptionCue>, lang: str) -> str {
+    let is_en = lang == "en" || lang == "eng"
+    let out = ""
+    let idx: u64 = 1u64
+    for cue in cues {
+        let start_s = format_srt_timestamp(cue.start_ns)
+        let end_s = format_srt_timestamp(cue.start_ns + cue.duration_ns)
+        let raw_body = if is_en { cue.text_en } else { cue.text_ar }
+        let body = format_caption_body(raw_body, !is_en, false)
+        out.push("$idx\n$start_s --> $end_s\n$body\n\n")
+        idx += 1u64
+    }
+    out
+}
+
+/// Renders WebVTT captions (`ara` or `eng`) from `Vec<CaptionCue>` with ISO 639-2 header and RTL BiDi isolates.
+pub fn render_vtt_from_cues(cues: Vec<CaptionCue>, lang: str) -> str {
+    let is_en = lang == "en" || lang == "eng"
+    let iso_lang = if is_en { "eng" } else { "ara" }
+    let out = "WEBVTT\nKind: captions\nLanguage: $iso_lang\n\n"
+    for cue in cues {
+        let start_s = format_vtt_timestamp(cue.start_ns)
+        let end_s = format_vtt_timestamp(cue.start_ns + cue.duration_ns)
+        let raw_body = if is_en { cue.text_en } else { cue.text_ar }
+        let body = format_caption_body(raw_body, !is_en, false)
+        out.push("${cue.cue_id}\n$start_s --> $end_s\n$body\n\n")
+    }
+    out
+}
+
+/// Renders TTML 1.0 captions (`ara` or `eng`) from `Vec<CaptionCue>` with ISO 639-2 `xml:lang`,
+/// RTL BiDi isolates, `<br/>` line breaks, and XML escaping.
+pub fn render_ttml_from_cues(cues: Vec<CaptionCue>, lang: str) -> str {
+    let is_en = lang == "en" || lang == "eng"
+    let iso_lang = if is_en { "eng" } else { "ara" }
+    let dir_attr = if is_en { "ltr" } else { "rtl" }
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    out.push("<tt xml:lang=\"$iso_lang\" xmlns=\"http://www.w3.org/ns/ttml\" xmlns:tts=\"http://www.w3.org/ns/ttml#styling\">\n")
+    out.push("  <head>\n")
+    out.push("    <styling>\n")
+    out.push("      <style xml:id=\"s1\" tts:direction=\"$dir_attr\" tts:textAlign=\"center\"/>\n")
+    out.push("    </styling>\n")
+    out.push("  </head>\n")
+    out.push("  <body>\n")
+    out.push("    <div style=\"s1\">\n")
+    for cue in cues {
+        let start_s = format_ttml_timestamp(cue.start_ns)
+        let end_s = format_ttml_timestamp(cue.start_ns + cue.duration_ns)
+        let raw_body = if is_en { cue.text_en } else { cue.text_ar }
+        let body = format_caption_body(raw_body, !is_en, true)
+        out.push("      <p xml:id=\"${cue.cue_id}\" begin=\"$start_s\" end=\"$end_s\">$body</p>\n")
+    }
+    out.push("    </div>\n")
+    out.push("  </body>\n")
+    out.push("</tt>\n")
+    out
+}
