@@ -56,23 +56,17 @@ priv fn basename_of(dir: str) -> str {
     if parts.is_empty() { clean.clone() } else { parts[parts.len() - 1u64].clone() }
 }
 
-priv fn read_existing_manifest_sha256(episode_dir: str) -> str needs { std.sys.Fs } {
-    let rep_path = std.path.join(episode_dir, "shot_gate_report.json")
-    let raw = std.sys.Fs.read_text(rep_path) catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => return "0000000000000000000000000000000000000000000000000000000000000000"
-    }
-    let dec = std.json.decode<DiskShotGateReport>(raw) catch {
-        std.json.Bad { .. } => return "0000000000000000000000000000000000000000000000000000000000000000"
-    }
-    if dec.manifest_sha256.len() == 64u64 {
-        dec.manifest_sha256
-    } else {
-        "0000000000000000000000000000000000000000000000000000000000000000"
+priv fn compute_manifest_sha256(episode_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let manifest_path = std.path.join(episode_dir, "asset_manifest.json")
+    let res = try bs.security.sha256_file(manifest_path)
+    match res {
+        .Ok(h) => .Some(h)
+        .Err(_) => .None
     }
 }
 
 priv fn png_bytes_have_c2pa(data: [u8]) -> bool {
-    bs.png.inspect_png_metadata(data).has_c2pa
+    bs.security.has_c2pa_jumbf_marker(data) || bs.png.inspect_png_metadata(data).has_c2pa
 }
 
 priv fn sha256_hex_bytes(data: [u8]) -> str {
@@ -84,7 +78,7 @@ priv fn sha256_hex_bytes(data: [u8]) -> str {
 /// real C2PA chunk scanning, and exact byte-size + SHA-256 hashes.
 pub fn generate_episode_shot_gate_report(episode_dir: str) -> DiskShotGateReport needs { std.sys.Fs } {
     let slug = basename_of(episode_dir)
-    let sha = read_existing_manifest_sha256(episode_dir)
+    let sha = compute_manifest_sha256(episode_dir) ?? "missing_asset_manifest"
     let clips_dir = std.path.join(episode_dir, "clips")
     let entries = std.sys.Fs.list(clips_dir) catch { std.sys.IoError { .. } => [] }
     let png_names: Vec<str> = []
@@ -206,17 +200,13 @@ pub fn generate_episode_shot_gate_report(episode_dir: str) -> DiskShotGateReport
     }
 }
 
-priv fn is_frozen_legacy_shot_report(rep: DiskShotGateReport) -> bool {
-    rep.video_slug == "iraq-digital-govt"
-        && rep.manifest_sha256 == "301badc184c710407a03fbabae8c24af88c0e05823b6cd41881725de5479855b"
-}
-
-/// Audits that `<episode_dir>/shot_gate_report.json` matches actual `clips/*.png` files on disk
-/// with zero stale/legacy shot IDs and matching byte sizes & SHA-256 digests.
+/// Audits that `<episode_dir>/shot_gate_report.json` exists, matches the live SHA-256 of
+/// `asset_manifest.json`, and matches every `clips/*.png` file on disk in byte size & SHA-256.
 pub fn verify_shot_gate_report_matches_clips(episode_dir: str) -> Vec<str> needs { std.sys.Fs } {
     let errs: Vec<str> = []
     let rep_path = std.path.join(episode_dir, "shot_gate_report.json")
     if !(std.sys.Fs.exists(rep_path) ?? false) {
+        errs.push("missing required $rep_path (run bs.shot_qc.main -- generate-report --write $episode_dir)")
         return errs
     }
     let raw = std.sys.Fs.read_text(rep_path) catch {
@@ -231,6 +221,14 @@ pub fn verify_shot_gate_report_matches_clips(episode_dir: str) -> Vec<str> needs
             return errs
         }
     }
+    match compute_manifest_sha256(episode_dir) {
+        .None => errs.push("missing or unreadable asset_manifest.json in $episode_dir")
+        .Some(actual_manifest_sha) => {
+            if rep.manifest_sha256 != actual_manifest_sha {
+                errs.push("stale manifest_sha256 in $rep_path: report=${rep.manifest_sha256}, disk=$actual_manifest_sha")
+            }
+        }
+    }
     let clips_dir = std.path.join(episode_dir, "clips")
     let entries = std.sys.Fs.list(clips_dir) catch { std.sys.IoError { .. } => [] }
     let disk_ids: Vec<str> = []
@@ -240,7 +238,6 @@ pub fn verify_shot_gate_report_matches_clips(episode_dir: str) -> Vec<str> needs
         }
     }
     disk_ids.sort()
-    let frozen_legacy = is_frozen_legacy_shot_report(rep)
     let rep_ids: Vec<str> = []
     for s in rep.shots {
         rep_ids.push(s.shot_id.clone())
@@ -250,22 +247,18 @@ pub fn verify_shot_gate_report_matches_clips(episode_dir: str) -> Vec<str> needs
         }
         let clip_path = std.path.join(clips_dir, "${s.shot_id}.png")
         let clip_bytes = std.sys.Fs.read(clip_path) catch { std.sys.IoError { .. } => [] }
-        if s.byte_size > 0u64 && s.byte_size != clip_bytes.len() {
+        if s.byte_size == 0u64 || s.byte_size != clip_bytes.len() {
             errs.push("stale byte_size for '${s.shot_id}' in $rep_path: report=${s.byte_size}, disk=${clip_bytes.len()}")
         }
-        if !s.sha256.is_empty() {
-            let actual_sha = sha256_hex_bytes(clip_bytes.view_of())
-            if s.sha256 != actual_sha {
-                errs.push("stale sha256 for '${s.shot_id}' in $rep_path: report=${s.sha256}, disk=$actual_sha")
-            }
+        let actual_sha = sha256_hex_bytes(clip_bytes.view_of())
+        if s.sha256.len() != 64u64 || s.sha256 != actual_sha {
+            errs.push("stale sha256 for '${s.shot_id}' in $rep_path: report=${s.sha256}, disk=$actual_sha")
         }
-        if !(frozen_legacy && s.byte_size == 0u64 && s.sha256.is_empty()) {
-            for c in s.categories {
-                if c.category == "license_provenance" && c.measured.contains("bytes=") {
-                    let expected_tok = "bytes=${clip_bytes.len()}"
-                    if !c.measured.contains(expected_tok) {
-                        errs.push("stale license_provenance byte count for '${s.shot_id}' in $rep_path: expected '$expected_tok' in '${c.measured}'")
-                    }
+        for c in s.categories {
+            if c.category == "license_provenance" && c.measured.contains("bytes=") {
+                let expected_tok = "bytes=${clip_bytes.len()}"
+                if !c.measured.contains(expected_tok) {
+                    errs.push("stale license_provenance byte count for '${s.shot_id}' in $rep_path: expected '$expected_tok' in '${c.measured}'")
                 }
             }
         }

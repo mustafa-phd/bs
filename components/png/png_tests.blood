@@ -74,3 +74,61 @@ test "encode_rgba_png_srgb_opt toggles sRGB vs iCCP cleanly" {
     let m = inspect_png_metadata(with_srgb.view_of())
     assert m.has_cicp && m.has_srgb && !m.has_iccp
 }
+
+priv fn make_synthetic_png_ihdr(width: u64, height: u64, append_corrupt_idat: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8])
+    let ihdr = std.bytes.Bytes.with_capacity(13u64)
+    ihdr.push_u32_be(width.to_u32())
+    ihdr.push_u32_be(height.to_u32())
+    ihdr.push_byte(8u8)
+    ihdr.push_byte(2u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    let ihdr_vec = std.bytes.Bytes.into_vec(move ihdr)
+    let tag_ihdr: Vec<u8> = [73u8, 72u8, 68u8, 82u8]
+    out.push_u32_be(13u32)
+    out.push_bytes(tag_ihdr.view_of())
+    out.push_bytes(ihdr_vec.view_of())
+    out.push_u32_be(png_crc32_parts(tag_ihdr.view_of(), ihdr_vec.view_of()))
+    if append_corrupt_idat {
+        // Deliberately invalid CRC: if decoder checks IHDR before IDAT, error is dimension/pixel cap, not CRC
+        out.push_u32_be(4u32)
+        out.push_bytes([73u8, 68u8, 65u8, 84u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    }
+    let tag_iend: Vec<u8> = [73u8, 69u8, 78u8, 68u8]
+    let empty: Vec<u8> = []
+    out.push_u32_be(0u32)
+    out.push_bytes(tag_iend.view_of())
+    out.push_u32_be(png_crc32_parts(tag_iend.view_of(), empty.view_of()))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "decode_png_rgb rejects oversized IHDR dimensions, >64MP, IDAT-before-IHDR, and >50MiB payloads before IDAT buffering" {
+    // 1. >16384px single dimension rejected on IHDR before touching corrupt IDAT
+    let wide = make_synthetic_png_ihdr(20000u64, 100u64, true)
+    let r_wide = try decode_png_rgb(wide.view_of())
+    assert r_wide is .Err(e) && e.message.contains("16384")
+
+    // 2. >64 MP (10000 x 10000 = 100 MP) rejected on IHDR before touching corrupt IDAT
+    let bomb = make_synthetic_png_ihdr(10000u64, 10000u64, true)
+    let r_bomb = try decode_png_rgba(bomb.view_of())
+    assert r_bomb is .Err(e) && e.message.contains("64 MP")
+
+    // 3. IDAT before IHDR rejected immediately
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    out.push_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8])
+    out.push_u32_be(4u32)
+    out.push_bytes([73u8, 68u8, 65u8, 84u8, 1u8, 2u8, 3u8, 4u8, 0u8, 0u8, 0u8, 0u8])
+    out.push_u32_be(0u32)
+    out.push_bytes([73u8, 69u8, 78u8, 68u8, 174u8, 66u8, 96u8, 130u8])
+    let pre_idat = std.bytes.Bytes.into_vec(move out)
+    let r_pre = try decode_png_rgb(pre_idat.view_of())
+    assert r_pre is .Err(e) && e.message.contains("before IHDR")
+
+    // 4. Payload > 50 MiB rejected before scanning chunks
+    let huge = Vec.filled(PNG_MAX_COMPRESSED_BYTES + 1u64, 0u8)
+    let r_huge = try decode_png_rgb(huge.view_of())
+    assert r_huge is .Err(e) && e.message.contains("50 MiB")
+}
