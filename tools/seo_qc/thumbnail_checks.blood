@@ -1,0 +1,192 @@
+/// Shared thumbnail verification and deterministic publishing-artifact sync checks for `bs.seo_qc`.
+namespace bs.seo_qc
+
+/// Shared thumbnail verification gate called by both `validate_episode` and `thumb-check`.
+/// Runs manifest validation, strict W3C PNG metadata checks, per-cover pixel QC,
+/// YouTube vs Facebook platform differentiation, and `exports/youtube_upload.jpg`
+/// dimension (16:9 `1280x720..3840x2160`), size (`<= 2MB`), C2PA, and 64x36 RGB parity checks.
+pub fn verify_episode_thumbnails(
+    episode_dir: str,
+    rules: bs.editorial.EditorialRules,
+) -> Vec<QcIssue> needs { std.sys.Fs } {
+    let issues: Vec<QcIssue> = []
+    let thumb_json = read_optional_text(std.path.join(episode_dir, "thumbnails/manifest.json")) ?? ""
+    if thumb_json.is_empty() {
+        add_issue(mut issues, "THUMB_MANIFEST_MISSING", "thumbnails/manifest.json", QcDetail {
+            message: "missing or empty thumbnails/manifest.json",
+            hint: "run bs.seo_qc sync to generate thumbnails/manifest.json",
+        })
+        return issues
+    }
+    let thumb_decode_ok = true
+    let tm = std.json.decode<bs.seo.ThumbnailManifest>(thumb_json) catch {
+        std.json.Bad { .. } => {
+            thumb_decode_ok = false
+            issues.push(QcIssue {
+                rule_id: "THUMB_JSON_INVALID",
+                file: "thumbnails/manifest.json",
+                message: "invalid JSON in thumbnails/manifest.json",
+                hint: "regenerate thumbnails/manifest.json",
+            })
+            bs.seo.ThumbnailManifest { episode_slug: "" }
+        }
+    }
+    if !thumb_decode_ok {
+        return issues
+    }
+    let trep = bs.seo.validate_thumbnail_manifest(tm, rules)
+    for err in trep.errors {
+        issues.push(QcIssue {
+            rule_id: "THUMB_CHECK_FAIL",
+            file: "thumbnails/manifest.json",
+            message: err.clone(),
+            hint: "fix thumbnail layout, contrast (WCAG/APCA), or Arabic copy",
+        })
+    }
+    let yt_bytes_opt: Option<Vec<u8>> = .None
+    let fb_bytes_opt: Option<Vec<u8>> = .None
+    for cover in tm.platform_covers {
+        let png_path = std.path.join(std.path.join(episode_dir, "thumbnails"), cover.filename)
+        let bytes_opt = read_optional_bytes(png_path)
+        if bytes_opt is .Some(b) {
+            let png_errs = bs.seo.verify_thumbnail_png_strict(b.view_of(), cover.width, cover.height, cover.filename)
+            for pe in png_errs {
+                issues.push(QcIssue {
+                    rule_id: "THUMB_PNG_META",
+                    file: "thumbnails/${cover.filename}",
+                    message: pe.clone(),
+                    hint: "re-render thumbnail PNG at exact resolution with W3C cICP (1/13/0/1) + iCCP (sRGB), no sRGB chunk, valid CRC-32, and IEND",
+                })
+            }
+            let px_errs = bs.seo.verify_cover_pixels(b.view_of(), cover, true)
+            for pxe in px_errs {
+                issues.push(QcIssue {
+                    rule_id: "THUMB_PIXEL_QC",
+                    file: "thumbnails/${cover.filename}",
+                    message: pxe.clone(),
+                    hint: "ensure rendered PNG pixels satisfy SHA-256, WCAG/APCA contrast, 10% safe margins, and timestamp exclusion",
+                })
+            }
+            if cover.platform == "youtube" { yt_bytes_opt = .Some(b) }
+            else if cover.platform == "facebook" { fb_bytes_opt = .Some(b) }
+        } else {
+            issues.push(QcIssue {
+                rule_id: "THUMB_PNG_MISSING",
+                file: "thumbnails/${cover.filename}",
+                message: "missing required binary thumbnail 'thumbnails/${cover.filename}'",
+                hint: "generate both youtube_4k.png (3840x2160) and facebook_1080p.png (1920x1080)",
+            })
+        }
+    }
+    if yt_bytes_opt is .Some(yt_b) {
+        if fb_bytes_opt is .Some(fb_b) {
+            let diff_errs = bs.seo.verify_platform_differentiation(yt_b.view_of(), fb_b.view_of())
+            for de in diff_errs {
+                issues.push(QcIssue {
+                    rule_id: "THUMB_PLATFORM_DIFF",
+                    file: "thumbnails/",
+                    message: de.clone(),
+                    hint: "give youtube_4k.png and facebook_1080p.png distinct platform copy and visual framing",
+                })
+            }
+        }
+        let upload_jpg_path = std.path.join(episode_dir, "exports/youtube_upload.jpg")
+        let upload_opt = read_optional_bytes(upload_jpg_path)
+        if upload_opt is .Some(jb) {
+            let jinfo = bs.seo.inspect_upload_jpeg_bytes(jb.view_of())
+            if !jinfo.valid_jpeg || jinfo.width == 0u64 || jinfo.height == 0u64 {
+                add_issue(mut issues, "THUMB_UPLOAD_JPEG_INVALID", "exports/youtube_upload.jpg", QcDetail {
+                    message: "exports/youtube_upload.jpg is not a valid JPEG image",
+                    hint: "regenerate sRGB JPEG derivative from thumbnails/youtube_4k.png",
+                })
+            } else {
+                if !bs.seo.is_valid_upload_jpeg_dimensions(jinfo.width, jinfo.height) {
+                    add_issue(mut issues, "THUMB_UPLOAD_JPEG_DIM", "exports/youtube_upload.jpg", QcDetail {
+                        message: "exports/youtube_upload.jpg has invalid 16:9 YouTube dimensions ${jinfo.width}x${jinfo.height} (expected 16:9 between 1280x720 and 3840x2160)",
+                        hint: "export exports/youtube_upload.jpg as a 16:9 derivative (e.g. 1280x720 or 3840x2160) from thumbnails/youtube_4k.png",
+                    })
+                }
+                let parity_errs = bs.seo.verify_upload_jpeg_parity(yt_b.view_of(), jb.view_of())
+                for pe in parity_errs {
+                    add_issue(mut issues, "THUMB_UPLOAD_JPEG_PARITY", "exports/youtube_upload.jpg", QcDetail {
+                        message: pe.clone(),
+                        hint: "re-export exports/youtube_upload.jpg directly from thumbnails/youtube_4k.png so visual content matches",
+                    })
+                }
+            }
+            if jinfo.byte_size > bs.seo.UPLOAD_JPEG_MAX_BYTES {
+                add_issue(mut issues, "THUMB_UPLOAD_JPEG_SIZE", "exports/youtube_upload.jpg", QcDetail {
+                    message: "exports/youtube_upload.jpg is ${jinfo.byte_size} bytes (> 2,000,000 byte YouTube limit)",
+                    hint: "re-encode exports/youtube_upload.jpg to <= 2,000,000 bytes",
+                })
+            }
+            if jinfo.has_c2pa {
+                add_issue(mut issues, "THUMB_UPLOAD_JPEG_C2PA", "exports/youtube_upload.jpg", QcDetail {
+                    message: "exports/youtube_upload.jpg contains forbidden C2PA JUMBF payload",
+                    hint: "strip C2PA metadata from exports/youtube_upload.jpg",
+                })
+            }
+        } else if yt_b.len() > bs.seo.UPLOAD_JPEG_MAX_BYTES {
+            add_issue(mut issues, "THUMB_UPLOAD_JPEG_MISSING", "exports/youtube_upload.jpg", QcDetail {
+                message: "thumbnails/youtube_4k.png is ${yt_b.len()} bytes (> 2,000,000) and exports/youtube_upload.jpg is missing",
+                hint: "generate a <= 2,000,000-byte sRGB upload JPEG at exports/youtube_upload.jpg (outside thumbnails/)",
+            })
+        }
+    }
+    issues
+}
+
+/// Verifies deterministic dry-run publishing artifact sync against `episode.json`.
+pub fn check_publishing_artifact_sync(
+    episode_dir: str,
+    spec: bs.seo.EpisodeSpec,
+    mut issues: Vec<QcIssue>,
+) needs { std.sys.Fs } {
+    let dry_opt: Option<bs.seo.ScaffoldResult> = try {
+        .Some(bs.seo.scaffold_or_sync_episode(episode_dir, spec, true)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if dry_opt is .Some(dry_res) {
+        let p_seo = std.path.join(episode_dir, "metadata_seo.md")
+        let p_eng = std.path.join(episode_dir, "engagement_kit.md")
+        let p_cad = std.path.join(episode_dir, "analytics_cadence.json")
+        let p_loc = std.path.join(episode_dir, "localization_manifest.json")
+        let p_src = std.path.join(episode_dir, "sources_manifest.json")
+        let p_thumb = std.path.join(episode_dir, "thumbnails/manifest.json")
+        for df in dry_res.files {
+            if df.status == "unchanged" { continue }
+            if df.path == p_seo {
+                add_issue(mut issues, "SYNC_ARTIFACT_METADATA_DRIFT", "metadata_seo.md", QcDetail {
+                    message: "metadata_seo.md is out of sync with episode.json (${df.actual_bytes} actual vs ${df.expected_bytes} expected bytes)",
+                    hint: "run bs.seo_qc sync $episode_dir to regenerate metadata_seo.md",
+                })
+            } else if df.path == p_eng {
+                add_issue(mut issues, "SYNC_ARTIFACT_ENGAGEMENT_DRIFT", "engagement_kit.md", QcDetail {
+                    message: "engagement_kit.md is out of sync with episode.json (${df.actual_bytes} actual vs ${df.expected_bytes} expected bytes)",
+                    hint: "run bs.seo_qc sync $episode_dir to regenerate engagement_kit.md",
+                })
+            } else if df.path == p_cad {
+                add_issue(mut issues, "SYNC_ARTIFACT_CADENCE_DRIFT", "analytics_cadence.json", QcDetail {
+                    message: "analytics_cadence.json is out of sync with episode.json (${df.actual_bytes} actual vs ${df.expected_bytes} expected bytes)",
+                    hint: "run bs.seo_qc sync $episode_dir to regenerate analytics_cadence.json",
+                })
+            } else if df.path == p_loc {
+                add_issue(mut issues, "SYNC_ARTIFACT_LOCALIZATION_DRIFT", "localization_manifest.json", QcDetail {
+                    message: "localization_manifest.json is out of sync with episode.json (${df.actual_bytes} actual vs ${df.expected_bytes} expected bytes)",
+                    hint: "run bs.seo_qc sync $episode_dir to regenerate localization_manifest.json",
+                })
+            } else if df.path == p_src {
+                add_issue(mut issues, "SYNC_ARTIFACT_SOURCES_DRIFT", "sources_manifest.json", QcDetail {
+                    message: "sources_manifest.json is out of sync with episode.json (${df.actual_bytes} actual vs ${df.expected_bytes} expected bytes)",
+                    hint: "run bs.seo_qc sync $episode_dir to regenerate sources_manifest.json",
+                })
+            } else if df.path == p_thumb {
+                add_issue(mut issues, "SYNC_ARTIFACT_THUMB_MANIFEST_DRIFT", "thumbnails/manifest.json", QcDetail {
+                    message: "thumbnails/manifest.json is out of sync with episode.json (${df.actual_bytes} actual vs ${df.expected_bytes} expected bytes)",
+                    hint: "run bs.seo_qc sync $episode_dir to regenerate thumbnails/manifest.json",
+                })
+            }
+        }
+    }
+}
