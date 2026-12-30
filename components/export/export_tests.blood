@@ -158,3 +158,105 @@ test "clean rebuild export plan chains verify, deep render, encode, ffprobe, and
     // 1 verify + 1 deep render + 3 profiles * (encode + ffprobe + qa) = 11 commands
     assert(plan.commands.len() == 11)
 }
+
+test "libx264 profiles require CABAC and emit -coder 1 while YouTube libx265 omits it" {
+    let fb = facebook_1080p60()
+    let fb_cmd = build_ffmpeg_encode_cmd("ffmpeg", fb, "mezz.mkv", "a.m4a", "fb.mp4") catch {
+        e => { assert(e.code.is_empty()); ExportCommand { stage: "", program: "", args: [] } }
+    }
+    assert(fb_cmd.args.contains("-coder"))
+    assert(fb_cmd.args.contains("1"))
+
+    let pv = mobile_preview_720p()
+    let pv_cmd = build_ffmpeg_encode_cmd("ffmpeg", pv, "mezz.mkv", "a.m4a", "pv.mp4") catch {
+        e => { assert(e.code.is_empty()); ExportCommand { stage: "", program: "", args: [] } }
+    }
+    assert(pv_cmd.args.contains("-coder"))
+
+    let yt = youtube_8k60()
+    let yt_cmd = build_ffmpeg_encode_cmd("ffmpeg", yt, "mezz.mkv", "a.m4a", "yt.mp4") catch {
+        e => { assert(e.code.is_empty()); ExportCommand { stage: "", program: "", args: [] } }
+    }
+    assert(!yt_cmd.args.contains("-coder"))
+
+    let bad_fb = facebook_1080p60()
+    bad_fb.gop.cabac = false
+    let fb_err = try { validate_profile(bad_fb)?; false } catch { e => e.code == "CABAC_REQUIRED" }
+    assert(fb_err)
+
+    let bad_pv = mobile_preview_720p()
+    bad_pv.gop.cabac = false
+    let pv_err = try { validate_profile(bad_pv)?; false } catch { e => e.code == "CABAC_REQUIRED" }
+    assert(pv_err)
+}
+
+test "opt-in perceptual measurement command builders emit libvmaf, xpsnr, and ssimulacra2" {
+    let vmaf = build_vmaf_cmd(VmafCmdSpec {
+        ffmpeg_bin: "ffmpeg",
+        distorted_path: "dist.mp4",
+        reference_path: "ref.mp4",
+        log_json_path: "vmaf.json",
+    })
+    assert(vmaf.stage == "perceptual_vmaf" && vmaf.args.contains("-lavfi"))
+    assert(vmaf.args.contains("libvmaf=log_fmt=json:log_path=vmaf.json"))
+
+    let xpsnr = build_xpsnr_cmd("ffmpeg", "dist.mp4", "ref.mp4")
+    assert(xpsnr.stage == "perceptual_xpsnr" && xpsnr.args.contains("xpsnr"))
+
+    let ssim2 = build_ssimulacra2_cmd("ssimulacra2", "ref.png", "dist.png")
+    assert(ssim2.program == "ssimulacra2" && ssim2.args.len() == 2)
+}
+
+test "lossless PNG sRGB chunk injector preserves PLTE/tRNS/IDAT and strips stale color and C2PA chunks" {
+    // Build a synthetic indexed PNG (color_type=3) with PLTE, tRNS, stale gAMA, C2PA caBX, IDAT, IEND
+    let src = std.bytes.Bytes.new()
+    let sig: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    src.push_bytes(sig)
+    let ihdr = std.bytes.Bytes.new()
+    ihdr.push_u32_be(16u32)
+    ihdr.push_u32_be(16u32)
+    ihdr.push_byte(8u8)
+    ihdr.push_byte(3u8) // indexed palette
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    push_png_chunk(mut src, "IHDR", ihdr.view_of())
+    let gama: Vec<u8> = [0u8, 0u8, 177u8, 143u8]
+    push_png_chunk(mut src, "gAMA", gama)
+    let cabx: Vec<u8> = [99u8, 50u8, 112u8, 97u8]
+    push_png_chunk(mut src, "caBX", cabx)
+    let plte: Vec<u8> = [18u8, 0u8, 43u8, 255u8, 255u8, 255u8]
+    push_png_chunk(mut src, "PLTE", plte)
+    let trns: Vec<u8> = [255u8, 128u8]
+    push_png_chunk(mut src, "tRNS", trns)
+    let idat: Vec<u8> = [120u8, 1u8, 1u8, 0u8, 0u8, 255u8, 255u8, 0u8, 0u8, 0u8, 1u8]
+    push_png_chunk(mut src, "IDAT", idat)
+    let empty: Vec<u8> = []
+    push_png_chunk(mut src, "IEND", empty)
+
+    let injected = inject_srgb_png_chunks(src.view_of()) catch {
+        e => { assert(e.code.is_empty()); [] }
+    }
+    assert(injected.len() > src.len())
+
+    // Scan resulting chunks in order: IHDR -> cICP -> iCCP -> sRGB -> PLTE -> tRNS -> IDAT -> IEND
+    let tags: Vec<str> = []
+    let off: u64 = 8u64
+    while off + 12u64 <= injected.len() {
+        let clen = injected[off].to_u64() * 16777216u64
+            + injected[off + 1].to_u64() * 65536u64
+            + injected[off + 2].to_u64() * 256u64
+            + injected[off + 3].to_u64()
+        let tb = std.bytes.Bytes.new()
+        tb.push_byte(injected[off + 4])
+        tb.push_byte(injected[off + 5])
+        tb.push_byte(injected[off + 6])
+        tb.push_byte(injected[off + 7])
+        let tag_s = tb.to_str() catch { std.Malformed { .. } => "????" }
+        tags.push(tag_s)
+        off += 12u64 + clen
+    }
+    assert(tags.len() == 8u64)
+    assert(tags[0] == "IHDR" && tags[1] == "cICP" && tags[2] == "iCCP" && tags[3] == "sRGB")
+    assert(tags[4] == "PLTE" && tags[5] == "tRNS" && tags[6] == "IDAT" && tags[7] == "IEND")
+}

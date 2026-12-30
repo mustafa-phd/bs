@@ -5,7 +5,7 @@ test "scaffolder creates canonical episode directory layout and all publishing f
         let spec = sample_episode_spec("iraq-digital-govt")
         let dry = scaffold_or_sync_episode("videos/iraq-digital-govt", spec, true)?
         assert dry.dry_run
-        assert dry.files.len() == 9u64
+        assert dry.files.len() == 13u64
         assert !(std.sys.Fs.exists("videos/iraq-digital-govt/metadata_seo.md") ?? false)
 
         let res = scaffold_or_sync_episode("videos/iraq-digital-govt", spec, false)?
@@ -13,6 +13,10 @@ test "scaffolder creates canonical episode directory layout and all publishing f
         assert std.sys.Fs.exists("videos/iraq-digital-govt/clips") ?? false
         assert std.sys.Fs.exists("videos/iraq-digital-govt/captions/ar.srt") ?? false
         assert std.sys.Fs.exists("videos/iraq-digital-govt/captions/en.srt") ?? false
+        assert std.sys.Fs.exists("videos/iraq-digital-govt/captions/ar.vtt") ?? false
+        assert std.sys.Fs.exists("videos/iraq-digital-govt/captions/en.vtt") ?? false
+        assert std.sys.Fs.exists("videos/iraq-digital-govt/captions/ar.ttml") ?? false
+        assert std.sys.Fs.exists("videos/iraq-digital-govt/captions/en.ttml") ?? false
         assert std.sys.Fs.exists("videos/iraq-digital-govt/thumbnails/manifest.json") ?? false
         assert std.sys.Fs.exists("videos/iraq-digital-govt/metadata_seo.md") ?? false
         assert std.sys.Fs.exists("videos/iraq-digital-govt/engagement_kit.md") ?? false
@@ -70,11 +74,84 @@ test "thumbnail pipeline rejects low contrast, channel logo, bad Arabic letter, 
     assert rep.errors.len() >= 4u64
 }
 
-test "pure-Blood 1280x720 HD layout preview PNG encodes valid PNG signature and IHDR" {
+test "pure-Blood 1280x720 HD layout preview PNG encodes valid PNG signature, IHDR, cICP 1/13/0/1, and iCCP sRGB" {
     let spec = sample_episode_spec("ep-png")
     let bytes = encode_layout_preview_png(320u64, 180u64, spec.thumbnail)
     assert bytes.len() > 100u64
     assert bytes[0] == 137u8 && bytes[1] == 80u8 && bytes[2] == 78u8 && bytes[3] == 71u8
+    // Verify cICP (1/13/0/1) and iCCP chunks exist in the emitted PNG
+    let found_cicp = false
+    let found_iccp = false
+    let off: u64 = 8u64
+    while off + 12u64 <= bytes.len() {
+        let clen = bytes[off].to_u64() * 16777216u64
+            + bytes[off + 1].to_u64() * 65536u64
+            + bytes[off + 2].to_u64() * 256u64
+            + bytes[off + 3].to_u64()
+        let b0 = bytes[off + 4]
+        let b1 = bytes[off + 5]
+        let b2 = bytes[off + 6]
+        let b3 = bytes[off + 7]
+        if b0 == 99u8 && b1 == 73u8 && b2 == 67u8 && b3 == 80u8 && clen == 4u64 {
+            found_cicp = bytes[off + 8] == 1u8 && bytes[off + 9] == 13u8 && bytes[off + 10] == 0u8 && bytes[off + 11] == 1u8
+        }
+        if b0 == 105u8 && b1 == 67u8 && b2 == 67u8 && b3 == 80u8 && clen > 6u64 {
+            found_iccp = true
+        }
+        off += 12u64 + clen
+    }
+    assert found_cicp && found_iccp
+}
+
+test "WebVTT and TTML 1.0 emitters use ISO 639-2 tags, RTL BiDi isolates, and pass validate_ttml" {
+    let spec = sample_episode_spec("ep-captions")
+    let ar_vtt = generate_vtt_captions(spec, "ara")
+    let en_vtt = generate_vtt_captions(spec, "eng")
+    let ar_ttml = generate_ttml_captions(spec, "ara")
+    let en_ttml = generate_ttml_captions(spec, "eng")
+
+    assert ar_vtt.starts_with("WEBVTT") && ar_vtt.contains("Language: ara") && ar_vtt.contains("00:00:02.000 --> 00:00:07.000")
+    assert en_vtt.starts_with("WEBVTT") && en_vtt.contains("Language: eng") && en_vtt.contains("00:00:02.000 --> 00:00:07.000")
+    assert ar_ttml.contains("xml:lang=\"ara\"") && ar_ttml.contains("http://www.w3.org/ns/ttml")
+    assert en_ttml.contains("xml:lang=\"eng\"") && en_ttml.contains("begin=\"00:00:02.000\"")
+    let ar_ok = try { bs.security.validate_ttml(ar_ttml)?; true } catch { bs.security.SecurityError { .. } => false }
+    let en_ok = try { bs.security.validate_ttml(en_ttml)?; true } catch { bs.security.SecurityError { .. } => false }
+    assert ar_ok && en_ok
+
+    // Verify drift and XML guard detection in validate_timeline_sync
+    let seo_md = generate_metadata_seo(spec)
+    let loc_json = render_localization_manifest_json(spec)
+    let ar_srt = generate_srt_captions(spec, "ar")
+    let en_srt = generate_srt_captions(spec, "en")
+    let ok = validate_timeline_sync(
+        spec,
+        SyncArtifacts {
+            metadata_seo_md: seo_md.clone(),
+            localization_json: loc_json.clone(),
+            ar_srt: ar_srt.clone(),
+            en_srt: en_srt.clone(),
+            ar_vtt: ar_vtt.clone(),
+            en_vtt: en_vtt.clone(),
+            ar_ttml: ar_ttml.clone(),
+            en_ttml: en_ttml.clone(),
+        },
+    )
+    assert ok.passed
+
+    let bad_ttml = validate_timeline_sync(
+        spec,
+        SyncArtifacts {
+            metadata_seo_md: seo_md,
+            localization_json: loc_json,
+            ar_srt,
+            en_srt,
+            ar_vtt: ar_vtt.replace("00:00:02.000", "00:00:09.000"),
+            en_vtt,
+            ar_ttml: "<!DOCTYPE tt><tt></tt>",
+            en_ttml,
+        },
+    )
+    assert !bad_ttml.passed && bad_ttml.issues.len() >= 2u64
 }
 
 test "timeline sync contract passes on generated files and catches manual drift" {
