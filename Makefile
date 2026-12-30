@@ -79,6 +79,11 @@ standards:
 	  echo "ERROR: check-jsonschema not found"; exit 1; \
 	fi
 	@$(BLOOD) $(DB_FLAGS) run bs.preflight.main -- standards-check .
+	@for ep in videos/*/episode.json; do \
+	  [ -f "$$ep" ] || continue; \
+	  ep_dir=$$(dirname "$$ep"); \
+	  $(BLOOD) $(DB_FLAGS) run bs.preflight.main -- standards-check . "$$ep_dir"; \
+	done
 	@$(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-contract .
 
 check:
@@ -95,6 +100,12 @@ preflight: standards test
 	@$(BLOOD) $(DB_FLAGS) run bs.iraq_digital_govt.main -- --lint --json
 	@$(BLOOD) $(DB_FLAGS) run bs.iraq_digital_govt.main -- --dump-layout f0 --json >/dev/null
 	@$(BLOOD) $(DB_FLAGS) run bs.iraq_digital_govt.main -- --params --json >/dev/null
+	@for ep in videos/*/episode.json; do \
+	  [ -f "$$ep" ] || continue; \
+	  ep_dir=$$(dirname "$$ep"); \
+	  $(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-episode-pngs "$$ep_dir"; \
+	  $(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- episode-live "$$ep_dir" --strict-cicp; \
+	done
 	@if [ -n "$${FILM:-}" ]; then \
 	  $(BLOOD) $(DB_FLAGS) run bs.preflight.main -- preflight "$$FILM" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)"; \
 	fi
@@ -124,20 +135,23 @@ tune: standards test
 	fi
 
 qc: preflight
-	@$(BLOOD) $(DB_FLAGS) run bs.lookdev.main -- gate --at "$(PREVIEW_STILLS)" --episode videos/iraq-digital-govt
-	@$(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- episode-live videos/iraq-digital-govt
-	@$(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- editorial videos/iraq-digital-govt/metadata_seo.md
+	@for ep in videos/*/episode.json; do \
+	  [ -f "$$ep" ] || continue; \
+	  ep_dir=$$(dirname "$$ep"); \
+	  $(BLOOD) $(DB_FLAGS) run bs.lookdev.main -- gate --at "$(PREVIEW_STILLS)" --episode "$$ep_dir"; \
+	  $(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- episode-live "$$ep_dir" --strict-cicp; \
+	  $(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- editorial "$$ep_dir/metadata_seo.md"; \
+	  if [ -f "$$ep_dir/asset_manifest.json" ]; then \
+	    $(BLOOD) $(DB_FLAGS) run bs.media.main -- preflight-manifest "$$ep_dir/asset_manifest.json" --repo-root .; \
+	  fi; \
+	  $(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-episode-pngs "$$ep_dir"; \
+	  $(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-captions "$$ep_dir/captions"; \
+	done
 	@$(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- contrast "#0B1220" "#F5F7FA" aa
-	@$(BLOOD) $(DB_FLAGS) run bs.media.main -- preflight-manifest videos/iraq-digital-govt/asset_manifest.json --repo-root .
 	@$(BLOOD) $(DB_FLAGS) run bs.brand_qc.main -- audit assets/brand
 	@$(BLOOD) $(DB_FLAGS) run bs.retention_qa.main -- selftest
 	@$(BLOOD) $(DB_FLAGS) run bs.retention_qa.main -- audit-all --repo-root .
 	@$(BLOOD) $(DB_FLAGS) run bs.seo_qc.main -- validate --all --repo-root .
-	@for ep in videos/*/episode.json; do \
-	  ep_dir=$$(dirname "$$ep"); \
-	  $(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-episode-pngs "$$ep_dir"; \
-	  $(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-captions "$$ep_dir/captions"; \
-	done
 	@$(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- audit-workspace .
 	@if [ -n "$${MEDIA:-}" ]; then \
 	  $(BLOOD) $(DB_FLAGS) run bs.preflight.main -- qa "$$MEDIA" --audio --strict-peak; \

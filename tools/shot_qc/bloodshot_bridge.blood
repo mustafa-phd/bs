@@ -32,6 +32,14 @@ pub struct PreviewPolicyError {
     pub message: str
 }
 
+/// Fail-closed error returned when a required external binary is missing or exits non-zero.
+@derive(Eq, std.Json)
+pub struct SubprocessError {
+    pub program: str
+    pub message: str
+    pub missing_binary: bool
+}
+
 /// Single CPU preflight defect parsed from `./target/<film> --lint --json` (up to 64 per pass).
 @derive(Eq, std.Json)
 pub struct LintDefect {
@@ -214,6 +222,15 @@ pub fn build_dump_layout_cmd(film_bin: str, at_frame: str) -> CommandSpec {
     }
 }
 
+pub fn build_pick_cmd(film_bin: str, pick_xy: str, at_frame: str) -> CommandSpec {
+    let args: Vec<str> = ["--pick", pick_xy.clone()]
+    if !at_frame.is_empty() {
+        args.push("--at")
+        args.push(at_frame.clone())
+    }
+    CommandSpec { program: film_bin.clone(), args }
+}
+
 /// Options for targeted `1280x720` HD mobile preview stills.
 @derive(Eq, std.Json)
 pub struct PreviewStillsOpts {
@@ -340,14 +357,54 @@ pub fn validate_delivery_spec(spec: DeliverySpec) -> Vec<str> {
     errors
 }
 
-priv fn is_binary_available(bin_name: str) -> bool needs { std.sys.Process } {
+pub fn is_binary_available(bin_name: str) -> bool needs { std.sys.Process } {
+    if bin_name.is_empty() {
+        return false
+    }
     let cmd = std.sys.command("sh")
     cmd.args.push("-c")
-    cmd.args.push("command -v $bin_name >/dev/null 2>&1")
+    cmd.args.push("command -v \"$1\" >/dev/null 2>&1 || [ -x \"$1\" ]")
+    cmd.args.push("--")
+    cmd.args.push(bin_name.clone())
     let _ = std.sys.Process.run(cmd) catch {
         std.sys.IoError { .. } | std.sys.Nonzero { .. } => return false
     }
     true
+}
+
+/// Executes a `CommandSpec` via `std.sys.Process.run`, failing closed with `missing_binary = true`
+/// when `spec.program` is unavailable in `PATH` or on disk.
+pub fn exec_command_spec(spec: CommandSpec) -> str needs { std.sys.Process } fails { SubprocessError } {
+    if !is_binary_available(spec.program) {
+        fail SubprocessError {
+            program: spec.program.clone(),
+            message: "required binary '${spec.program}' not found in PATH; install it before running this QC gate",
+            missing_binary: true,
+        }
+    }
+    let cmd = std.sys.command(spec.program)
+    for a in spec.args {
+        cmd.args.push(a.clone())
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail SubprocessError {
+            program: spec.program.clone(),
+            message: "failed to spawn '${spec.program}'",
+            missing_binary: false,
+        }
+        std.sys.Nonzero { .. } => fail SubprocessError {
+            program: spec.program.clone(),
+            message: "'${spec.program}' exited with non-zero status",
+            missing_binary: false,
+        }
+    }
+    std.bytes.to_str(out.stdout) catch {
+        std.Malformed { .. } => fail SubprocessError {
+            program: spec.program.clone(),
+            message: "'${spec.program}' produced non-UTF-8 stdout",
+            missing_binary: false,
+        }
+    }
 }
 
 /// Checks local binary availability for `blood`, `bloodshot`, `ffmpeg`, and `ffprobe`
