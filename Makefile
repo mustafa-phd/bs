@@ -92,6 +92,9 @@ test: check
 preflight: standards test
 	@$(BLOOD) $(DB_FLAGS) run bs.preflight.main -- check-env
 	@$(BLOOD) $(DB_FLAGS) run bs.lookdev.main -- preflight --at "$(PREVIEW_STILLS)"
+	@$(BLOOD) $(DB_FLAGS) run bs.iraq_digital_govt.main -- --lint --json
+	@$(BLOOD) $(DB_FLAGS) run bs.iraq_digital_govt.main -- --dump-layout f0 --json >/dev/null
+	@$(BLOOD) $(DB_FLAGS) run bs.iraq_digital_govt.main -- --params --json >/dev/null
 	@if [ -n "$${FILM:-}" ]; then \
 	  $(BLOOD) $(DB_FLAGS) run bs.preflight.main -- preflight "$$FILM" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)"; \
 	fi
@@ -121,7 +124,8 @@ tune: standards test
 	fi
 
 qc: preflight
-	@$(BLOOD) $(DB_FLAGS) run bs.lookdev.main -- gate
+	@$(BLOOD) $(DB_FLAGS) run bs.lookdev.main -- gate --at "$(PREVIEW_STILLS)" --episode videos/iraq-digital-govt
+	@$(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- episode-live videos/iraq-digital-govt
 	@$(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- editorial videos/iraq-digital-govt/metadata_seo.md
 	@$(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- contrast "#0B1220" "#F5F7FA" aa
 	@$(BLOOD) $(DB_FLAGS) run bs.media.main -- preflight-manifest videos/iraq-digital-govt/asset_manifest.json --repo-root .

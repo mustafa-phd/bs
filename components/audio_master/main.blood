@@ -12,7 +12,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
         if args.is_empty() {
-            write_line("Usage: bs.audio_master <validate-spec|plan <episode>|verify-telemetry <platform> <json>|check-wav <path>>")
+            write_line("Usage: bs.audio_master <validate-spec|plan <episode> [--pass1-json <json>]|execute <episode> [--execute]|beat-grid [bpm]|verify-telemetry <platform> <json>|check-wav <path>>")
             return 0u8
         }
         match args[0] {
@@ -27,12 +27,24 @@ pub fn main() -> u8 {
                 write_line("CLEAN: ${spec.standard} ${spec.target_lufs} LUFS / ${spec.master_ceiling_dbtp} dBTP (AAC headroom ${spec.aac_headroom_dbtp} dBTP)")
                 0u8
             }
-            "plan" => {
+            "plan" | "execute" => {
                 if args.len() < 2 {
-                    std.sys.Stdio.eprintln("Usage: bs.audio_master plan <episode>")
+                    std.sys.Stdio.eprintln("Usage: bs.audio_master ${args[0]} <episode> [--execute] [--pass1-json <json>]")
                     return 2u8
                 }
                 let ep = args[1]
+                let do_execute = false
+                let pass1_json_arg = ""
+                let i: u64 = 2u64
+                while i < args.len() {
+                    if args[i] == "--execute" {
+                        do_execute = true
+                    } else if args[i] == "--pass1-json" && i + 1u64 < args.len() {
+                        pass1_json_arg = args[i + 1u64].clone()
+                        i += 1u64
+                    }
+                    i += 1u64
+                }
                 let stems = StemSet.for_episode(ep) catch {
                     e => {
                         std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
@@ -46,24 +58,89 @@ pub fn main() -> u8 {
                     return 1u8
                 }
                 let _ = duck.music_gain_db(-18.0)
+                let bins = resolve_audio_toolchain_bins()
                 let mix_wav = "videos/$ep/stems/mix_unmastered_48khz.wav"
                 let master_wav = "videos/$ep/stems/master_bs1770_6.wav"
                 let yt_m4a = "videos/$ep/stems/audio_youtube_384k.m4a"
                 let fb_m4a = "videos/$ep/stems/audio_facebook_256k.m4a"
-                let sample_m = parse_loudnorm_json("{\"input_i\":\"-18.2\",\"input_tp\":\"-3.1\",\"input_lra\":\"6.4\",\"input_thresh\":\"-28.5\",\"target_offset\":\"0.2\"}") catch {
-                    e => {
-                        std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
-                        return 1u8
+                let duck_cmd = build_ducking_mix_cmd(
+                    bins.ffmpeg_bin,
+                    DuckMixPaths {
+                        dialogue_wav: stems.dialogue_wav,
+                        music_wav: stems.me_stem_wav,
+                        sfx_wav: stems.sfx_bus_wav,
+                        out_mix_wav: mix_wav.clone(),
+                    },
+                    duck,
+                )
+                let pass1_cmd = build_loudnorm_pass1_cmd(bins.ffmpeg_bin, mix_wav, spec)
+
+                if args[0] == "execute" && do_execute {
+                    let results: Vec<AudioExecResult> = []
+                    let r_mix = execute_audio_command(duck_cmd, true) catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
+                            return 1u8
+                        }
+                    }
+                    results.push(r_mix)
+                    let r_p1 = execute_audio_command(pass1_cmd, true) catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
+                            return 1u8
+                        }
+                    }
+                    let measured = parse_loudnorm_from_stderr(r_p1.stderr) catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
+                            return 1u8
+                        }
+                    }
+                    results.push(r_p1)
+                    let tail_cmds: Vec<AudioCommand> = [
+                        build_loudnorm_pass2_cmd(bins.ffmpeg_bin, mix_wav, master_wav, spec, measured),
+                        build_aac_encode_cmd(bins.ffmpeg_bin, AacEncodePaths { master_wav: master_wav.clone(), out_m4a: yt_m4a.clone(), bitrate: spec.youtube_bitrate }),
+                        build_aac_encode_cmd(bins.ffmpeg_bin, AacEncodePaths { master_wav: master_wav.clone(), out_m4a: fb_m4a, bitrate: spec.facebook_bitrate }),
+                        build_audio_copy_mux_cmd(bins.ffmpeg_bin, MuxCopyPaths { video_mp4: "videos/$ep/exports/${ep}_yt_video.mp4", aac_m4a: yt_m4a, out_mp4: "videos/$ep/exports/${ep}_youtube_8k60.mp4" }),
+                        build_bloodshot_audio_qa_cmd(bins.bloodshot_bin, master_wav, AudioQaMode {}),
+                    ]
+                    for cmd in tail_cmds {
+                        let r = execute_audio_command(cmd, true) catch {
+                            e => {
+                                std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
+                                return 1u8
+                            }
+                        }
+                        results.push(r)
+                    }
+                    write_line(std.json.encode(results))
+                    return 0u8
+                }
+
+                let pass1_m = if !pass1_json_arg.is_empty() {
+                    parse_loudnorm_from_stderr(pass1_json_arg) catch {
+                        e => {
+                            std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
+                            return 1u8
+                        }
+                    }
+                } else {
+                    LoudnormMeasurement {
+                        input_i: "<PASS1_INPUT_I>",
+                        input_tp: "<PASS1_INPUT_TP>",
+                        input_lra: "<PASS1_INPUT_LRA>",
+                        input_thresh: "<PASS1_INPUT_THRESH>",
+                        target_offset: "<PASS1_TARGET_OFFSET>",
                     }
                 }
                 let cmds: Vec<AudioCommand> = [
-                    build_ducking_mix_cmd("ffmpeg", DuckMixPaths { dialogue_wav: stems.dialogue_wav, music_wav: stems.me_stem_wav, out_mix_wav: mix_wav.clone() }, duck),
-                    build_loudnorm_pass1_cmd("ffmpeg", mix_wav, spec),
-                    build_loudnorm_pass2_cmd("ffmpeg", mix_wav, master_wav, spec, sample_m),
-                    build_aac_encode_cmd("ffmpeg", AacEncodePaths { master_wav: master_wav.clone(), out_m4a: yt_m4a.clone(), bitrate: spec.youtube_bitrate }),
-                    build_aac_encode_cmd("ffmpeg", AacEncodePaths { master_wav: master_wav.clone(), out_m4a: fb_m4a, bitrate: spec.facebook_bitrate }),
-                    build_audio_copy_mux_cmd("ffmpeg", MuxCopyPaths { video_mp4: "videos/$ep/exports/${ep}_yt_video.mp4", aac_m4a: yt_m4a, out_mp4: "videos/$ep/exports/${ep}_youtube_8k60.mp4" }),
-                    build_bloodshot_audio_qa_cmd("./scripts/bloodshot", master_wav, AudioQaMode {}),
+                    duck_cmd,
+                    pass1_cmd,
+                    build_loudnorm_pass2_cmd(bins.ffmpeg_bin, mix_wav, master_wav, spec, pass1_m),
+                    build_aac_encode_cmd(bins.ffmpeg_bin, AacEncodePaths { master_wav: master_wav.clone(), out_m4a: yt_m4a.clone(), bitrate: spec.youtube_bitrate }),
+                    build_aac_encode_cmd(bins.ffmpeg_bin, AacEncodePaths { master_wav: master_wav.clone(), out_m4a: fb_m4a, bitrate: spec.facebook_bitrate }),
+                    build_audio_copy_mux_cmd(bins.ffmpeg_bin, MuxCopyPaths { video_mp4: "videos/$ep/exports/${ep}_yt_video.mp4", aac_m4a: yt_m4a, out_mp4: "videos/$ep/exports/${ep}_youtube_8k60.mp4" }),
+                    build_bloodshot_audio_qa_cmd(bins.bloodshot_bin, master_wav, AudioQaMode {}),
                 ]
                 write_line(std.json.encode(cmds))
                 0u8

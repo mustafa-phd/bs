@@ -1,0 +1,135 @@
+/// Telemetry & state motion primitives (`bs.motion`):
+/// 3. Packet flow (`PacketFlowSpec`, `eval_packet_flow`) — continuous looping quadratic Bezier travel.
+/// 4. Gauge needle (`GaugeNeedleSpec`, `eval_gauge_needle`) — spring-driven physical needle sweep.
+/// 5. Discrete state switching (`StateSwitchSpec`, `eval_state_switch`) — spring/ballistic state transitions.
+namespace bs.motion
+
+/// Specification for continuous looping packet travel along a 3D quadratic Bezier conduit.
+@derive(std.Json)
+pub struct PacketFlowSpec {
+    pub start: bs.scene.Vec3
+    pub control: bs.scene.Vec3
+    pub end: bs.scene.Vec3
+    pub beats_per_loop: f64 = 4.0
+    pub packet_count: u64 = 3u64
+    pub packet_index: u64 = 0u64
+    pub seed: u64 = 42u64
+}
+
+/// Evaluated looping packet position, normalized progress `u in [0, 1)`, and tangent velocity.
+@derive(Copy, std.Json)
+pub struct PacketSample {
+    pub t_ns: u64
+    pub u: f64
+    pub position: bs.scene.Vec3
+    pub velocity: bs.scene.Vec3
+}
+
+/// Pure evaluator for continuous looping Bezier packet travel (never jitters in place).
+pub fn eval_packet_flow(grid: bs.timing.BeatGrid, spec: PacketFlowSpec, t_ns: u64) -> PacketSample {
+    let t_s = t_ns.to_f64() / 1000000000.0
+    let period = grid.period_s() * (if spec.beats_per_loop > 0.25 { spec.beats_per_loop } else { 4.0 })
+    let count = if spec.packet_count > 0u64 { spec.packet_count.to_f64() } else { 1.0 }
+    let stagger = (spec.packet_index % (if spec.packet_count > 0u64 { spec.packet_count } else { 1u64 })).to_f64() / count
+    let jitter = sim_unit_f64(spec.seed, spec.packet_index) * 0.05
+    let raw_u = (t_s - grid.phase_s) / period + stagger + jitter
+    let u = raw_u - std.f64.floor(raw_u)
+    let inv = 1.0 - u
+
+    let px = inv * inv * spec.start.x + 2.0 * inv * u * spec.control.x + u * u * spec.end.x
+    let py = inv * inv * spec.start.y + 2.0 * inv * u * spec.control.y + u * u * spec.end.y
+    let pz = inv * inv * spec.start.z + 2.0 * inv * u * spec.control.z + u * u * spec.end.z
+
+    let du_dt = 1.0 / period
+    let vx = (2.0 * inv * (spec.control.x - spec.start.x) + 2.0 * u * (spec.end.x - spec.control.x)) * du_dt
+    let vy = (2.0 * inv * (spec.control.y - spec.start.y) + 2.0 * u * (spec.end.y - spec.control.y)) * du_dt
+    let vz = (2.0 * inv * (spec.control.z - spec.start.z) + 2.0 * u * (spec.end.z - spec.control.z)) * du_dt
+
+    PacketSample {
+        t_ns,
+        u,
+        position: bs.scene.Vec3.new(px, py, pz),
+        velocity: bs.scene.Vec3.new(vx, vy, vz),
+    }
+}
+
+/// Specification for a physical spring-driven telemetry gauge needle (e.g., GTMI `0..100`).
+@derive(Copy, std.Json)
+pub struct GaugeNeedleSpec {
+    pub from_value: f64 = 0.0
+    pub target_value: f64 = 50.0
+    pub min_value: f64 = 0.0
+    pub max_value: f64 = 100.0
+    pub start_beat: u64 = 0u64
+    pub spring: SpringSpec
+}
+
+/// Evaluated gauge needle state at `t_ns` (`value`, `angle_rad` in `[0..pi]`, `angular_vel`).
+@derive(Copy, std.Json)
+pub struct GaugeNeedleSample {
+    pub t_ns: u64
+    pub value: f64
+    pub normalized: f64
+    pub angle_rad: f64
+    pub velocity: f64
+}
+
+/// Pure spring-driven gauge needle evaluator using `eval_beat_spring` (no Smoothstep).
+pub fn eval_gauge_needle(grid: bs.timing.BeatGrid, spec: GaugeNeedleSpec, t_ns: u64) -> GaugeNeedleSample {
+    let sp = eval_beat_spring(grid, spec.start_beat, spec.spring, t_ns)
+    let raw_val = spec.from_value + (spec.target_value - spec.from_value) * sp.position
+    let val = std.num.clamp(raw_val, spec.min_value, spec.max_value)
+    let range = spec.max_value - spec.min_value
+    let norm = if range > 1e-6 { std.num.clamp((val - spec.min_value) / range, 0.0, 1.0) } else { 0.0 }
+    let angle_rad = 3.141592653589793 * (1.0 - norm)
+    GaugeNeedleSample {
+        t_ns,
+        value: val,
+        normalized: norm,
+        angle_rad,
+        velocity: (spec.target_value - spec.from_value) * sp.velocity,
+    }
+}
+
+/// Specification for beat-locked discrete state switching with physical spring/ballistic crossfade.
+@derive(Copy, std.Json)
+pub struct StateSwitchSpec {
+    pub state_count: u64 = 3u64
+    pub beats_per_state: u64 = 4u64
+    pub transition_s: f64 = 0.35
+    pub use_spring: bool = true
+}
+
+/// Evaluated discrete state switch at `t_ns`.
+@derive(Copy, std.Json)
+pub struct StateSwitchSample {
+    pub t_ns: u64
+    pub prev_state: u64
+    pub active_state: u64
+    pub blend: f64
+}
+
+/// Pure discrete state switcher using physical spring or ballistic deceleration (no Smoothstep).
+pub fn eval_state_switch(grid: bs.timing.BeatGrid, spec: StateSwitchSpec, t_ns: u64) -> StateSwitchSample {
+    let count = if spec.state_count > 0u64 { spec.state_count } else { 1u64 }
+    let bps = if spec.beats_per_state > 0u64 { spec.beats_per_state } else { 4u64 }
+    let state_dur_s = grid.period_s() * bps.to_f64()
+    let t_s = std.num.max(0.0, t_ns.to_f64() / 1000000000.0 - grid.phase_s)
+    let step = std.f64.floor(t_s / state_dur_s).to_u64()
+    let local_s = t_s - step.to_f64() * state_dur_s
+    let active = step % count
+    let prev = if step == 0u64 { 0u64 } else { (step - 1u64) % count }
+    let blend = if step == 0u64 {
+        1.0
+    } else if spec.use_spring {
+        std.num.clamp(eval_spring(SpringSpec.editorial_crisp(), local_s).position, 0.0, 1.0)
+    } else {
+        eval_ballistic_decel(local_s, if spec.transition_s > 0.05 { spec.transition_s } else { 0.35 })
+    }
+    StateSwitchSample {
+        t_ns,
+        prev_state: prev,
+        active_state: active,
+        blend,
+    }
+}
