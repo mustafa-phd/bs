@@ -6,6 +6,20 @@ BLOOD ?= blood
 BLOODSHOT ?= bloodshot
 BLOOD_VER ?= 0.0.28
 BLOOD_DB ?= $(CURDIR)/.blood-db
+BLOOD_CPU ?= native
+BLOOD_JOBS ?= $(shell nproc 2>/dev/null || echo 4)
+BLOOD_THREADS ?= $(BLOOD_JOBS)
+BLOOD_BUILD_OPT ?= 3
+BLOOD_BUILD_LTO ?= thin
+BLOOD_BUILD_FLAGS ?= --release --opt=$(BLOOD_BUILD_OPT) --lto=$(BLOOD_BUILD_LTO)
+BLOODSHOT_TRACE ?= auto
+BLOODSHOT_SPP ?= 32
+BLOODSHOT_CACHE_DIR ?= $(CURDIR)/.blood-cache/bloodshot
+export BLOOD_CPU
+export BLOOD_JOBS
+export BLOOD_THREADS
+export BLOODSHOT_TRACE
+export BLOODSHOT_CACHE_DIR
 MAX_GB ?= 4
 PREVIEW_SIZE ?= 1280x720
 PREVIEW_SCALE ?= 1
@@ -20,18 +34,20 @@ FROZEN_FLAG := $(if $(wildcard package.lock),--frozen,)
 DB_FLAGS := --db $(BLOOD_DB) $(FROZEN_FLAG)
 TARGETED_EXTRA_FLAGS := $(if $(PREVIEW_CROP),--crop $(PREVIEW_CROP),) $(if $(PREVIEW_PICK),--pick $(PREVIEW_PICK),) $(if $(PREVIEW_PARAMS_JSON),--params-json $(PREVIEW_PARAMS_JSON),) $(if $(PREVIEW_SET),--set $(PREVIEW_SET),)
 
-.PHONY: help setup standards check test preflight smoke preview tune qc cache-prune bench profile
+.PHONY: help setup build-release standards check test preflight smoke preview project-preview tune qc cache-prune bench profile
 
 help:
 	@echo "Local quality gate targets for mustafa-phd/bs:"
-	@echo "  make setup        Verify Clang 16+, Blood $(BLOOD_VER) (SHA-256), Bloodshot, glslc, ffmpeg/ffprobe"
-	@echo "  make standards    Validate standards/contract.v1.json schema, standards-check, and standards_qc contract"
-	@echo "  make check        Run blood check and blood lint across the unified workspace using BLOOD_DB"
-	@echo "  make test         Run make check and blood test across the unified workspace using BLOOD_DB"
-	@echo "  make preflight    Run standards, test, workspace guardrails, lookdev CPU preflight, and optional FILM preflight ($(PREVIEW_FROM)..$(PREVIEW_TO))"
-	@echo "  make smoke        Fast smoke check (standards + test + check-env + optional $(PREVIEW_SIZE) stills via FILM_BIN)"
-	@echo "  make preview      Targeted $(PREVIEW_SIZE) HD clip preview (--from $(PREVIEW_FROM) --to $(PREVIEW_TO) via FILM_BIN)"
-	@echo "  make tune         Targeted $(PREVIEW_SIZE) HD stills tuning (--at $(PREVIEW_STILLS), optional PREVIEW_CROP/PREVIEW_PICK/PREVIEW_SET)"
+	@echo "  make setup          Verify Clang 16+, Blood $(BLOOD_VER) (SHA-256), Bloodshot, glslc, ffmpeg/ffprobe"
+	@echo "  make build-release  Build native renderer binary with $(BLOOD_BUILD_FLAGS) (BLOOD_CPU=$(BLOOD_CPU), BLOOD_JOBS=$(BLOOD_JOBS))"
+	@echo "  make standards      Validate standards/contract.v1.json schema, standards-check, and standards_qc contract"
+	@echo "  make check          Run blood check and blood lint across the unified workspace using BLOOD_DB"
+	@echo "  make test           Run make check and blood test across the unified workspace using BLOOD_DB"
+	@echo "  make preflight      Run standards, test, workspace guardrails, lookdev CPU preflight, and optional FILM preflight ($(PREVIEW_FROM)..$(PREVIEW_TO))"
+	@echo "  make smoke          Fast smoke check (standards + test + check-env + optional $(PREVIEW_SIZE) stills via FILM_BIN)"
+	@echo "  make preview        Targeted $(PREVIEW_SIZE) HD clip preview (--from $(PREVIEW_FROM) --to $(PREVIEW_TO) via FILM_BIN)"
+	@echo "  make project-preview Native bloodshot project preview (--size $(PREVIEW_SIZE) --stills/--at/--crop/--set, no headless Chrome)"
+	@echo "  make tune           Targeted $(PREVIEW_SIZE) HD stills tuning (--at $(PREVIEW_STILLS), optional PREVIEW_CROP/PREVIEW_PICK/PREVIEW_SET)"
 	@echo "  make qc           Full local gate (preflight + lookdev gate + shot_qc + media preflight + brand_qc + retention_qa + seo_qc + optional MEDIA qa)"
 	@echo "  make cache-prune  Prune Blood store cache (MAX_GB=$(MAX_GB), DRY_RUN=1 optional)"
 	@echo "  make bench        Run blood bench with --self-profile"
@@ -68,6 +84,15 @@ setup:
 	    echo "  [MISSING] $$tool"; \
 	  fi; \
 	done
+
+build-release:
+	@mkdir -p "$(BLOOD_DB)" "$(BLOODSHOT_CACHE_DIR)" target
+	@entry="$${ENTRY:-bs.preflight.main}"; out="$${OUT:-target/bs_preflight}"; \
+	  echo "=== Building $$entry -> $$out ($(BLOOD_BUILD_FLAGS), BLOOD_CPU=$(BLOOD_CPU), BLOOD_JOBS=$(BLOOD_JOBS)) ==="; \
+	  if ! $(BLOOD) $(DB_FLAGS) build $(BLOOD_BUILD_FLAGS) "$$entry" -o "$$out"; then \
+	    echo "WARN: --lto=$(BLOOD_BUILD_LTO) unsupported on host; falling back to --release --opt=$(BLOOD_BUILD_OPT)"; \
+	    $(BLOOD) $(DB_FLAGS) build --release --opt=$(BLOOD_BUILD_OPT) "$$entry" -o "$$out"; \
+	  fi
 
 standards:
 	@mkdir -p "$(BLOOD_DB)"
@@ -112,24 +137,40 @@ preflight: standards test
 
 # Fast smoke check: crisp 1280x720 HD targeted stills only (never renders full-length video or final deliverables).
 smoke: standards test
+	@mkdir -p "$(BLOODSHOT_CACHE_DIR)"
 	@$(BLOOD) $(DB_FLAGS) run bs.preflight.main -- check-env
 	@if [ -n "$${FILM_BIN:-}" ]; then \
+	  BLOODSHOT_TRACE="$(BLOODSHOT_TRACE)" BLOODSHOT_SPP="$(BLOODSHOT_SPP)" \
 	  $(BLOOD) $(DB_FLAGS) run bs.preflight.main -- smoke "$$FILM_BIN" "$${OUT_DIR:-target/smoke-stills}" \
 	    --size "$(PREVIEW_SIZE)" --scale "$(PREVIEW_SCALE)" --at "$(PREVIEW_STILLS)" $(TARGETED_EXTRA_FLAGS); \
 	fi
 
 # Targeted shot/range preview clip: crisp 1280x720 HD over --from/--to (default f0..f60), optional --crop/--pick.
 preview: standards test
+	@mkdir -p "$(BLOODSHOT_CACHE_DIR)"
 	@$(BLOOD) $(DB_FLAGS) run bs.preflight.main -- check-env
 	@if [ -n "$${FILM_BIN:-}" ]; then \
+	  BLOODSHOT_TRACE="$(BLOODSHOT_TRACE)" BLOODSHOT_SPP="$(BLOODSHOT_SPP)" \
 	  $(BLOOD) $(DB_FLAGS) run bs.preflight.main -- preview "$$FILM_BIN" "$${OUT_MP4:-target/preview.mp4}" \
 	    --size "$(PREVIEW_SIZE)" --scale "$(PREVIEW_SCALE)" --from "$(PREVIEW_FROM)" --to "$(PREVIEW_TO)" $(TARGETED_EXTRA_FLAGS); \
 	fi
 
+# Native bloodshot project preview (1280x720 HD stills with --at/--crop/--set, no headless Chrome).
+project-preview: standards test
+	@mkdir -p "$(BLOODSHOT_CACHE_DIR)"
+	@$(BLOOD) $(DB_FLAGS) run bs.preflight.main -- check-env
+	@if [ -n "$${PROJECT:-}" ]; then \
+	  BLOODSHOT_TRACE="$(BLOODSHOT_TRACE)" BLOODSHOT_SPP="$(BLOODSHOT_SPP)" \
+	  $(BLOOD) $(DB_FLAGS) run bs.preflight.main -- project-preview "$$PROJECT" "$${OUT_DIR:-target/project-preview}" \
+	    --at "$(PREVIEW_STILLS)" $(TARGETED_EXTRA_FLAGS); \
+	fi
+
 # Targeted stills tuning: crisp 1280x720 HD over --at frames with optional --crop, --pick, --params-json, and --set.
 tune: standards test
+	@mkdir -p "$(BLOODSHOT_CACHE_DIR)"
 	@$(BLOOD) $(DB_FLAGS) run bs.preflight.main -- check-env
 	@if [ -n "$${FILM_BIN:-}" ]; then \
+	  BLOODSHOT_TRACE="$(BLOODSHOT_TRACE)" BLOODSHOT_SPP="$(BLOODSHOT_SPP)" \
 	  $(BLOOD) $(DB_FLAGS) run bs.preflight.main -- tune "$$FILM_BIN" "$${OUT_DIR:-target/tune-stills}" \
 	    --size "$(PREVIEW_SIZE)" --scale "$(PREVIEW_SCALE)" --at "$(PREVIEW_STILLS)" $(TARGETED_EXTRA_FLAGS); \
 	fi
