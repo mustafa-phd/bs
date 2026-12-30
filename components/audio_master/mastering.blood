@@ -109,11 +109,53 @@ pub struct WavHeaderInfo {
     pub has_adm_chunk: bool
 }
 
-/// Named path bundle for FFmpeg sidechain-ducking mix command.
+/// Resolved audio toolchain binary paths (env override or PATH lookup, never hardcoded `./scripts/`).
+@derive(Eq, std.Json)
+pub struct AudioToolchainBins {
+    pub ffmpeg_bin: str = "ffmpeg"
+    pub ffprobe_bin: str = "ffprobe"
+    pub bloodshot_bin: str = "bloodshot"
+}
+
+/// Resolves an audio toolchain binary from env vars or falls back to a bare PATH name.
+pub fn resolve_audio_binary(primary_env: str, secondary_env: str, fallback: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty(primary_env) is .Some(v) {
+        return v
+    }
+    if !secondary_env.is_empty() {
+        if std.sys.Env.var_non_empty(secondary_env) is .Some(v) {
+            return v
+        }
+    }
+    fallback.clone()
+}
+
+/// Resolves `ffmpeg`, `ffprobe`, and `bloodshot` via env overrides or `PATH`.
+pub fn resolve_audio_toolchain_bins() -> AudioToolchainBins needs { std.sys.Env } {
+    AudioToolchainBins {
+        ffmpeg_bin: resolve_audio_binary("FFMPEG_BIN", "FFMPEG", "ffmpeg"),
+        ffprobe_bin: resolve_audio_binary("FFPROBE_BIN", "FFPROBE", "ffprobe"),
+        bloodshot_bin: resolve_audio_binary("BLOODSHOT_BIN", "BLOODSHOT", "bloodshot"),
+    }
+}
+
+/// Result of executing (or dry-run planning) one `AudioCommand`.
+@derive(Eq, std.Json)
+pub struct AudioExecResult {
+    pub stage: str
+    pub program: str
+    pub executed: bool
+    pub exit_ok: bool
+    pub stdout: str
+    pub stderr: str
+}
+
+/// Named path bundle for FFmpeg 3-stem sidechain-ducking mix command (`dialogue`, `music`, `sfx`).
 @derive(Eq, std.Json)
 pub struct DuckMixPaths {
     pub dialogue_wav: str
     pub music_wav: str
+    pub sfx_wav: str = ""
     pub out_mix_wav: str
 }
 
@@ -274,33 +316,41 @@ pub fn validate_audio_telemetry(
 
 /// Builds FFmpeg sidechain-ducking mix command keeping background >= 20 dB under dialogue
 /// and bouncing an unmastered 48 kHz 24-bit `pcm_s24le` stereo WAV.
+/// When `paths.sfx_wav` is non-empty, wires all 3 stems (`dialogue`, `music`, `sfx`) into `amix=inputs=3`.
 pub fn build_ducking_mix_cmd(
     ffmpeg_bin: str,
     paths: DuckMixPaths,
     duck: DuckingConfig,
 ) -> AudioCommand {
-    let filter = "[1:a]volume=${duck.music_idle_db}dB[bed];[bed][0:a]sidechaincompress=threshold=${duck.dialogue_threshold_db}dB:ratio=${duck.ratio}:attack=${duck.attack_ms}:release=${duck.release_ms}:makeup=0[ducked];[0:a][ducked]amix=inputs=2:duration=longest:normalize=0[out]"
+    let args: Vec<str> = [
+        "-y",
+        "-i",
+        paths.dialogue_wav.clone(),
+        "-i",
+        paths.music_wav.clone(),
+    ]
+    let filter = if !paths.sfx_wav.is_empty() {
+        args.push("-i")
+        args.push(paths.sfx_wav.clone())
+        "[1:a]volume=${duck.music_idle_db}dB[bed];[bed][0:a]sidechaincompress=threshold=${duck.dialogue_threshold_db}dB:ratio=${duck.ratio}:attack=${duck.attack_ms}:release=${duck.release_ms}:makeup=0[ducked_music];[2:a][0:a]sidechaincompress=threshold=${duck.dialogue_threshold_db}dB:ratio=${duck.ratio}:attack=${duck.attack_ms}:release=${duck.release_ms}:makeup=0[ducked_sfx];[0:a][ducked_music][ducked_sfx]amix=inputs=3:duration=longest:normalize=0[out]"
+    } else {
+        "[1:a]volume=${duck.music_idle_db}dB[bed];[bed][0:a]sidechaincompress=threshold=${duck.dialogue_threshold_db}dB:ratio=${duck.ratio}:attack=${duck.attack_ms}:release=${duck.release_ms}:makeup=0[ducked];[0:a][ducked]amix=inputs=2:duration=longest:normalize=0[out]"
+    }
+    args.push("-filter_complex")
+    args.push(filter)
+    args.push("-map")
+    args.push("[out]")
+    args.push("-c:a")
+    args.push("pcm_s24le")
+    args.push("-ar")
+    args.push("48000")
+    args.push("-ac")
+    args.push("2")
+    args.push(paths.out_mix_wav.clone())
     AudioCommand {
         stage: "ffmpeg_ducking_mix",
         program: ffmpeg_bin.clone(),
-        args: [
-            "-y",
-            "-i",
-            paths.dialogue_wav.clone(),
-            "-i",
-            paths.music_wav.clone(),
-            "-filter_complex",
-            filter,
-            "-map",
-            "[out]",
-            "-c:a",
-            "pcm_s24le",
-            "-ar",
-            "48000",
-            "-ac",
-            "2",
-            paths.out_mix_wav.clone(),
-        ],
+        args,
     }
 }
 
@@ -415,7 +465,7 @@ pub struct AudioQaMode {
     pub loop_check: bool = false
 }
 
-/// Builds local Bloodshot audio QA command (`./scripts/bloodshot qa --audio [--strict-peak] [--loop]`).
+/// Builds local Bloodshot audio QA command (`bloodshot qa --audio [--strict-peak] [--loop]`).
 pub fn build_bloodshot_audio_qa_cmd(
     bloodshot_bin: str,
     media_path: str,
@@ -436,11 +486,99 @@ pub fn build_bloodshot_audio_qa_cmd(
     }
 }
 
+/// Executes an `AudioCommand` via `std.sys.Process.run` when `execute == true`, or returns
+/// a deterministic dry-run result when `execute == false` (safe for tests).
+pub fn execute_audio_command(
+    cmd: AudioCommand,
+    execute: bool,
+) -> AudioExecResult needs { std.sys.Process } fails { AudioError } {
+    if !execute {
+        return AudioExecResult {
+            stage: cmd.stage.clone(),
+            program: cmd.program.clone(),
+            executed: false,
+            exit_ok: true,
+            stdout: "",
+            stderr: "",
+        }
+    }
+    let sys_cmd = std.sys.command(cmd.program)
+    sys_cmd.args = cmd.args.clone()
+    let out = std.sys.Process.run(sys_cmd) catch {
+        std.sys.IoError { .. } => fail AudioError {
+            code: "AUDIO_EXEC_IO",
+            message: "failed to spawn '${cmd.program}' for stage '${cmd.stage}'",
+        }
+        std.sys.Nonzero { output } => fail AudioError {
+            code: "AUDIO_EXEC_NONZERO",
+            message: "stage '${cmd.stage}' (${cmd.program}) exited non-zero: ${output.stderr}",
+        }
+    }
+    AudioExecResult {
+        stage: cmd.stage.clone(),
+        program: cmd.program.clone(),
+        executed: true,
+        exit_ok: true,
+        stdout: out.stdout,
+        stderr: out.stderr,
+    }
+}
+
 /// Decodes a `LoudnormMeasurement` JSON block emitted by FFmpeg pass 1.
 pub fn parse_loudnorm_json(json_text: str) -> LoudnormMeasurement fails { AudioError } {
     std.json.decode<LoudnormMeasurement>(json_text) catch {
         _ => fail AudioError { code: "LOUDNORM_JSON", message: "failed to parse FFmpeg loudnorm JSON" }
     }
+}
+
+/// Extracts the `{ ... }` JSON object containing `"input_i"` from raw FFmpeg `loudnorm` stderr output.
+pub fn extract_loudnorm_json_block(ffmpeg_stderr: str) -> str fails { AudioError } {
+    let key_pos = ffmpeg_stderr.find("\"input_i\"") catch {
+        NotFound { .. } => fail AudioError {
+            code: "LOUDNORM_MISSING",
+            message: "FFmpeg loudnorm pass-1 output did not contain an \"input_i\" JSON block",
+        }
+    }
+    let start: u64 = key_pos
+    let found_open = false
+    while true {
+        if ffmpeg_stderr.byte(start) == 123u8 { // '{'
+            found_open = true
+            break
+        }
+        if start == 0u64 {
+            break
+        }
+        start -= 1u64
+    }
+    if !found_open {
+        fail AudioError {
+            code: "LOUDNORM_MALFORMED",
+            message: "missing opening '{' before FFmpeg loudnorm JSON",
+        }
+    }
+    let end: u64 = key_pos
+    let found_close = false
+    while end < ffmpeg_stderr.len() {
+        if ffmpeg_stderr.byte(end) == 125u8 { // '}'
+            found_close = true
+            break
+        }
+        end += 1u64
+    }
+    if !found_close {
+        fail AudioError {
+            code: "LOUDNORM_MALFORMED",
+            message: "missing closing '}' after FFmpeg loudnorm JSON",
+        }
+    }
+    ffmpeg_stderr[start..(end + 1u64)]
+}
+
+/// Extracts and parses a `LoudnormMeasurement` from raw FFmpeg pass-1 `loudnorm=print_format=json` stderr.
+pub fn parse_loudnorm_from_stderr(ffmpeg_stderr: str) -> LoudnormMeasurement fails { AudioError } {
+    let block = extract_loudnorm_json_block(ffmpeg_stderr)?
+    parse_loudnorm_json(block)?
 }
 
 priv fn read_u16_le(data: [u8], off: u64) -> u64 {

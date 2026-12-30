@@ -20,6 +20,49 @@ pub struct ExportPlan {
     pub commands: Vec<ExportCommand>
 }
 
+/// Resolved external toolchain binary paths (env override or PATH lookup, never hardcoded `./scripts/`).
+@derive(Eq, std.Json)
+pub struct ToolchainBins {
+    pub bloodshot_bin: str = "bloodshot"
+    pub ffmpeg_bin: str = "ffmpeg"
+    pub ffprobe_bin: str = "ffprobe"
+    pub ssimulacra2_bin: str = "ssimulacra2"
+}
+
+/// Resolves a binary path from a primary or secondary env var, falling back to a bare PATH name.
+pub fn resolve_binary(primary_env: str, secondary_env: str, fallback: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty(primary_env) is .Some(v) {
+        return v
+    }
+    if !secondary_env.is_empty() {
+        if std.sys.Env.var_non_empty(secondary_env) is .Some(v) {
+            return v
+        }
+    }
+    fallback.clone()
+}
+
+/// Resolves `bloodshot`, `ffmpeg`, `ffprobe`, and `ssimulacra2` via env overrides or `PATH`.
+pub fn resolve_toolchain_bins() -> ToolchainBins needs { std.sys.Env } {
+    ToolchainBins {
+        bloodshot_bin: resolve_binary("BLOODSHOT_BIN", "BLOODSHOT", "bloodshot"),
+        ffmpeg_bin: resolve_binary("FFMPEG_BIN", "FFMPEG", "ffmpeg"),
+        ffprobe_bin: resolve_binary("FFPROBE_BIN", "FFPROBE", "ffprobe"),
+        ssimulacra2_bin: resolve_binary("SSIMULACRA2_BIN", "", "ssimulacra2"),
+    }
+}
+
+/// Result of executing (or dry-run planning) one `ExportCommand`.
+@derive(Eq, std.Json)
+pub struct CommandExecResult {
+    pub stage: str
+    pub program: str
+    pub executed: bool
+    pub exit_ok: bool
+    pub stdout: str
+    pub stderr: str
+}
+
 /// Parsed `ffprobe` video stream summary for post-encode verification.
 @derive(Eq, std.Json)
 pub struct FfprobeVideoInfo {
@@ -36,11 +79,14 @@ pub struct FfprobeVideoInfo {
     pub color_transfer: str
     pub color_space: str
     pub bit_rate_bps: u64
+    pub gop_frames: u64 = 120u64
+    pub closed_gop: bool = true
+    pub cabac_enabled: bool = true
     pub moov_before_mdat: bool = true
     pub elst_count: u64 = 0u64
 }
 
-/// Builds Bloodshot CPU preflight command (`./scripts/bloodshot verify <film>`).
+/// Builds Bloodshot CPU preflight command (`bloodshot verify <film>`).
 pub fn build_bloodshot_verify_cmd(bloodshot_bin: str, film: str) -> ExportCommand {
     ExportCommand {
         stage: "bloodshot_verify",
@@ -76,7 +122,7 @@ pub fn build_bloodshot_mezzanine_cmd(
     }
 }
 
-/// Builds local Bloodshot QA command (`./scripts/bloodshot qa <media> --strict-peak`).
+/// Builds local Bloodshot QA command (`bloodshot qa <media> --strict-peak`).
 pub fn build_bloodshot_qa_cmd(bloodshot_bin: str, media_path: str, check_audio: bool) -> ExportCommand {
     let args: Vec<str> = ["qa", media_path.clone()]
     if check_audio {
@@ -404,6 +450,26 @@ pub fn verify_ffprobe_against_profile(
             message: "MP4 must contain zero elst atoms, found ${info.elst_count}",
         }
     }
+    if !info.closed_gop || info.gop_frames != profile.gop.gop_frames {
+        fail ExportError {
+            code: "PROBE_GOP",
+            message: "profile '${profile.name}' requires closed 2s GOP (${profile.gop.gop_frames} frames), got closed=${info.closed_gop} gop_frames=${info.gop_frames}",
+        }
+    }
+    if profile.codec == "libx264" && !info.cabac_enabled {
+        fail ExportError {
+            code: "PROBE_CABAC",
+            message: "profile '${profile.name}' (libx264) requires CABAC entropy coding",
+        }
+    }
+    if profile.name == "youtube_8k60" {
+        if info.bit_rate_bps < 55000000u64 || info.bit_rate_bps > 125000000u64 {
+            fail ExportError {
+                code: "PROBE_YT_BITRATE",
+                message: "youtube_8k60 bitrate ${info.bit_rate_bps} bps outside 60-120 Mbps SDR 8K60 HEVC envelope",
+            }
+        }
+    }
     if profile.name == "facebook_1080p60" {
         if info.bit_rate_bps < 9000000u64 || info.bit_rate_bps > 12500000u64 {
             fail ExportError {
@@ -414,13 +480,66 @@ pub fn verify_ffprobe_against_profile(
     }
 }
 
-/// Builds a full clean-rebuild `ExportPlan` for an episode under `videos/<episode>/`.
-pub fn build_episode_export_plan(
+/// Executes an `ExportCommand` via `std.sys.Process.run` when `execute == true`, or returns
+/// a deterministic dry-run result when `execute == false` (safe for tests).
+pub fn execute_export_command(
+    cmd: ExportCommand,
+    execute: bool,
+) -> CommandExecResult needs { std.sys.Process } fails { ExportError } {
+    if !execute {
+        return CommandExecResult {
+            stage: cmd.stage.clone(),
+            program: cmd.program.clone(),
+            executed: false,
+            exit_ok: true,
+            stdout: "",
+            stderr: "",
+        }
+    }
+    let sys_cmd = std.sys.command(cmd.program)
+    sys_cmd.args = cmd.args.clone()
+    let out = std.sys.Process.run(sys_cmd) catch {
+        std.sys.IoError { .. } => fail ExportError {
+            code: "EXEC_IO",
+            message: "failed to spawn '${cmd.program}' for stage '${cmd.stage}'",
+        }
+        std.sys.Nonzero { output } => fail ExportError {
+            code: "EXEC_NONZERO",
+            message: "stage '${cmd.stage}' (${cmd.program}) exited non-zero: ${output.stderr}",
+        }
+    }
+    CommandExecResult {
+        stage: cmd.stage.clone(),
+        program: cmd.program.clone(),
+        executed: true,
+        exit_ok: true,
+        stdout: out.stdout,
+        stderr: out.stderr,
+    }
+}
+
+/// Executes every stage in an `ExportPlan` sequentially when `execute == true`,
+/// or returns dry-run results when `execute == false`.
+pub fn execute_export_plan(
+    plan: ExportPlan,
+    execute: bool,
+) -> Vec<CommandExecResult> needs { std.sys.Process } fails { ExportError } {
+    let results: Vec<CommandExecResult> = []
+    for cmd in plan.commands {
+        results.push(execute_export_command(cmd, execute)?)
+    }
+    results
+}
+
+/// Builds a full clean-rebuild `ExportPlan` using explicit `ToolchainBins` and `ComplexityTier`.
+pub fn build_episode_export_plan_with_bins(
     episode: str,
     film: str,
     target_profiles: Vec<str>,
     premastered_audio: str,
     force_overwrite: bool,
+    bins: ToolchainBins,
+    complexity: ComplexityTier,
 ) -> ExportPlan fails { ExportError } {
     let policy = OverwritePolicy { is_frozen: false, force_overwrite }
     let mezz_path = validate_output_path(
@@ -429,21 +548,21 @@ pub fn build_episode_export_plan(
         policy,
     )?
     let cmds: Vec<ExportCommand> = []
-    cmds.push(build_bloodshot_verify_cmd("./scripts/bloodshot", film))
-    let yt = youtube_8k60()
-    cmds.push(build_bloodshot_mezzanine_cmd("./scripts/bloodshot", film, mezz_path, yt.deep_render))
+    cmds.push(build_bloodshot_verify_cmd(bins.bloodshot_bin, film))
+    let yt = youtube_8k60_for_complexity(complexity)
+    cmds.push(build_bloodshot_mezzanine_cmd(bins.bloodshot_bin, film, mezz_path, yt.deep_render))
 
     for pname in target_profiles {
-        let prof = profile_by_name(pname)?
+        let prof = profile_for_complexity(pname, complexity)?
         validate_profile(prof)?
         let out_path = validate_output_path(
             episode,
             "videos/$episode/exports/${episode}_${prof.name}.mp4",
             policy,
         )?
-        cmds.push(build_ffmpeg_encode_cmd("ffmpeg", prof, mezz_path, premastered_audio, out_path)?)
-        cmds.push(build_ffprobe_cmd("ffprobe", out_path))
-        cmds.push(build_bloodshot_qa_cmd("./scripts/bloodshot", out_path, !premastered_audio.is_empty()))
+        cmds.push(build_ffmpeg_encode_cmd(bins.ffmpeg_bin, prof, mezz_path, premastered_audio, out_path)?)
+        cmds.push(build_ffprobe_cmd(bins.ffprobe_bin, out_path))
+        cmds.push(build_bloodshot_qa_cmd(bins.bloodshot_bin, out_path, !premastered_audio.is_empty()))
     }
 
     ExportPlan {
@@ -452,4 +571,24 @@ pub fn build_episode_export_plan(
         mezzanine_path: mezz_path,
         commands: cmds,
     }
+}
+
+/// Builds a full clean-rebuild `ExportPlan` for an episode under `videos/<episode>/`
+/// using default PATH-resolved toolchain binaries (`bloodshot`, `ffmpeg`, `ffprobe`).
+pub fn build_episode_export_plan(
+    episode: str,
+    film: str,
+    target_profiles: Vec<str>,
+    premastered_audio: str,
+    force_overwrite: bool,
+) -> ExportPlan fails { ExportError } {
+    build_episode_export_plan_with_bins(
+        episode,
+        film,
+        target_profiles,
+        premastered_audio,
+        force_overwrite,
+        ToolchainBins {},
+        ComplexityTier.Medium,
+    )?
 }
