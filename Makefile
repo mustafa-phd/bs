@@ -12,10 +12,15 @@ PREVIEW_SCALE ?= 1
 PREVIEW_STILLS ?= f0,f30,f60
 PREVIEW_FROM ?= f0
 PREVIEW_TO ?= f60
+PREVIEW_CROP ?=
+PREVIEW_PICK ?=
+PREVIEW_SET ?=
+PREVIEW_PARAMS_JSON ?=
 FROZEN_FLAG := $(if $(wildcard package.lock),--frozen,)
 DB_FLAGS := --db $(BLOOD_DB) $(FROZEN_FLAG)
+TARGETED_EXTRA_FLAGS := $(if $(PREVIEW_CROP),--crop $(PREVIEW_CROP),) $(if $(PREVIEW_PICK),--pick $(PREVIEW_PICK),) $(if $(PREVIEW_PARAMS_JSON),--params-json $(PREVIEW_PARAMS_JSON),) $(if $(PREVIEW_SET),--set $(PREVIEW_SET),)
 
-.PHONY: help setup standards test preflight smoke qc cache-prune bench profile
+.PHONY: help setup standards test preflight smoke preview tune qc cache-prune bench profile
 
 help:
 	@echo "Local quality gate targets for mustafa-phd/bs:"
@@ -24,14 +29,16 @@ help:
 	@echo "  make test         Run blood check, blood lint, and blood test using BLOOD_DB"
 	@echo "  make preflight    Run standards, test, guardrails, and optional FILM preflight ($(PREVIEW_FROM)..$(PREVIEW_TO))"
 	@echo "  make smoke        Fast smoke check (standards + test + check-env + optional $(PREVIEW_SIZE) stills via FILM_BIN)"
+	@echo "  make preview      Targeted $(PREVIEW_SIZE) HD clip preview (--from $(PREVIEW_FROM) --to $(PREVIEW_TO) via FILM_BIN)"
+	@echo "  make tune         Targeted $(PREVIEW_SIZE) HD stills tuning (--at $(PREVIEW_STILLS), optional PREVIEW_CROP/PREVIEW_PICK/PREVIEW_SET)"
 	@echo "  make qc           Full local gate (standards + test + preflight + optional MEDIA qa)"
 	@echo "  make cache-prune  Prune Blood store cache (MAX_GB=$(MAX_GB), DRY_RUN=1 optional)"
 	@echo "  make bench        Run blood bench with --self-profile"
 	@echo "  make profile      Run blood profile and BLOODSHOT_GPU_INFO=1 diagnostics"
 	@echo ""
-	@echo "Render policy: test/preflight/smoke/qc default to crisp $(PREVIEW_SIZE) HD targeted previews"
-	@echo "(--stills $(PREVIEW_STILLS) / --from $(PREVIEW_FROM) --to $(PREVIEW_TO)) and NEVER render final"
-	@echo "YouTube (8K60) or Facebook (1080p60) deliverables unless explicitly invoked by the user."
+	@echo "Render policy: test/preflight/smoke/preview/tune/qc minimize render time by defaulting to crisp"
+	@echo "$(PREVIEW_SIZE) HD targeted shots/frames (--stills/--at $(PREVIEW_STILLS), --from $(PREVIEW_FROM) --to $(PREVIEW_TO),"
+	@echo "optional --crop/--pick) and NEVER render full-length videos or final YouTube (8K60) / Facebook (1080p60) deliverables."
 
 setup:
 	@echo "=== Checking Clang >= 16 ==="
@@ -83,11 +90,28 @@ preflight: standards test
 	  $(BLOOD) $(DB_FLAGS) run bs.preflight.main -- preflight "$$FILM" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)"; \
 	fi
 
-# Fast smoke check: crisp 1280x720 HD targeted stills only (never renders final YouTube/Facebook deliverables).
+# Fast smoke check: crisp 1280x720 HD targeted stills only (never renders full-length video or final deliverables).
 smoke: standards test
 	@$(BLOOD) $(DB_FLAGS) run bs.preflight.main -- check-env
 	@if [ -n "$${FILM_BIN:-}" ]; then \
-	  $(BLOOD) $(DB_FLAGS) run bs.preflight.main -- smoke "$$FILM_BIN" "$${OUT_DIR:-target/smoke-stills}" "$(PREVIEW_STILLS)"; \
+	  $(BLOOD) $(DB_FLAGS) run bs.preflight.main -- smoke "$$FILM_BIN" "$${OUT_DIR:-target/smoke-stills}" \
+	    --size "$(PREVIEW_SIZE)" --scale "$(PREVIEW_SCALE)" --at "$(PREVIEW_STILLS)" $(TARGETED_EXTRA_FLAGS); \
+	fi
+
+# Targeted shot/range preview clip: crisp 1280x720 HD over --from/--to (default f0..f60), optional --crop/--pick.
+preview: standards test
+	@$(BLOOD) $(DB_FLAGS) run bs.preflight.main -- check-env
+	@if [ -n "$${FILM_BIN:-}" ]; then \
+	  $(BLOOD) $(DB_FLAGS) run bs.preflight.main -- preview "$$FILM_BIN" "$${OUT_MP4:-target/preview.mp4}" \
+	    --size "$(PREVIEW_SIZE)" --scale "$(PREVIEW_SCALE)" --from "$(PREVIEW_FROM)" --to "$(PREVIEW_TO)" $(TARGETED_EXTRA_FLAGS); \
+	fi
+
+# Targeted stills tuning: crisp 1280x720 HD over --at frames with optional --crop, --pick, --params-json, and --set.
+tune: standards test
+	@$(BLOOD) $(DB_FLAGS) run bs.preflight.main -- check-env
+	@if [ -n "$${FILM_BIN:-}" ]; then \
+	  $(BLOOD) $(DB_FLAGS) run bs.preflight.main -- tune "$$FILM_BIN" "$${OUT_DIR:-target/tune-stills}" \
+	    --size "$(PREVIEW_SIZE)" --scale "$(PREVIEW_SCALE)" --at "$(PREVIEW_STILLS)" $(TARGETED_EXTRA_FLAGS); \
 	fi
 
 qc: preflight
