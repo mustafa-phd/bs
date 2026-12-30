@@ -1,0 +1,368 @@
+/// Pure-Blood W3C PNG Third Edition metadata parser, IDAT zlib decoder,
+/// and Lanczos-3 mobile downscale legibility auditor (`24`, `32`, `40`, `48`, `88`, `98` px).
+namespace bs.brand_qc
+
+/// Parsed PNG header and color-space metadata.
+@derive(std.Json)
+pub struct PngMetadata {
+    pub width: u64
+    pub height: u64
+    pub bit_depth: u8
+    pub color_type: u8
+    pub byte_size: u64
+    pub has_cicp: bool
+    pub cicp_srgb_bt709: bool
+    pub has_iccp: bool
+    pub iccp_name: str
+    pub has_srgb: bool
+    pub valid: bool
+    pub error: str
+}
+
+/// Decoded RGBA image buffer.
+pub struct DecodedPng {
+    pub width: u64
+    pub height: u64
+    pub pixels: Vec<u8>
+}
+
+/// Metrics for a single Lanczos-3 downscale target size.
+@derive(Copy, std.Json)
+pub struct DownscaleCheck {
+    pub size_px: u64
+    pub edge_energy: f64
+    pub companion_blue_pixels: u64
+    pub perimeter_gold_pixels: u64
+    pub passed: bool
+}
+
+priv fn read_u32_be(buf: [u8], off: u64) -> u64 {
+    (buf[off].to_u64() << 24u64)
+        | (buf[off + 1u64].to_u64() << 16u64)
+        | (buf[off + 2u64].to_u64() << 8u64)
+        | buf[off + 3u64].to_u64()
+}
+
+priv fn tag_eq(buf: [u8], off: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    buf[off] == a && buf[off + 1u64] == b && buf[off + 2u64] == c && buf[off + 3u64] == d
+}
+
+/// Parses PNG signature, `IHDR`, `cICP`, `iCCP`, and `sRGB` chunks.
+pub fn parse_png_metadata(data: [u8]) -> PngMetadata {
+    let invalid = PngMetadata {
+        width: 0u64,
+        height: 0u64,
+        bit_depth: 0u8,
+        color_type: 0u8,
+        byte_size: data.len(),
+        has_cicp: false,
+        cicp_srgb_bt709: false,
+        has_iccp: false,
+        iccp_name: "",
+        has_srgb: false,
+        valid: false,
+        error: "invalid PNG signature or truncated header",
+    }
+    if data.len() < 33u64 { return invalid }
+    if data[0] != 137u8 || data[1] != 80u8 || data[2] != 78u8 || data[3] != 71u8
+        || data[4] != 13u8 || data[5] != 10u8 || data[6] != 26u8 || data[7] != 10u8
+    {
+        return invalid
+    }
+
+    let width = 0u64
+    let height = 0u64
+    let bit_depth = 0u8
+    let color_type = 0u8
+    let has_ihdr = false
+    let has_cicp = false
+    let cicp_srgb_bt709 = false
+    let has_iccp = false
+    let iccp_name = ""
+    let has_srgb = false
+
+    let pos: u64 = 8
+    while pos + 12u64 <= data.len() {
+        let clen = read_u32_be(data, pos)
+        if pos + 12u64 + clen > data.len() { break }
+        let tag_off = pos + 4u64
+        let body_off = pos + 8u64
+        if tag_eq(data, tag_off, 73u8, 72u8, 68u8, 82u8) && clen >= 13u64 {
+            // IHDR
+            has_ihdr = true
+            width = read_u32_be(data, body_off)
+            height = read_u32_be(data, body_off + 4u64)
+            bit_depth = data[body_off + 8u64]
+            color_type = data[body_off + 9u64]
+        } else if tag_eq(data, tag_off, 99u8, 73u8, 67u8, 80u8) && clen == 4u64 {
+            // cICP
+            has_cicp = true
+            cicp_srgb_bt709 = data[body_off] == 1u8
+                && data[body_off + 1u64] == 13u8
+                && data[body_off + 2u64] == 0u8
+                && data[body_off + 3u64] == 1u8
+        } else if tag_eq(data, tag_off, 105u8, 67u8, 67u8, 80u8) && clen >= 4u64 {
+            // iCCP
+            has_iccp = true
+            let name_bytes: Vec<u8> = []
+            let k: u64 = 0
+            while k < clen && data[body_off + k] != 0u8 {
+                name_bytes.push(data[body_off + k])
+                k += 1u64
+            }
+            iccp_name = std.text.from_utf8(name_bytes) catch { std.Malformed { .. } => "<invalid-utf8>" }
+        } else if tag_eq(data, tag_off, 115u8, 82u8, 71u8, 66u8) && clen >= 1u64 {
+            // sRGB
+            has_srgb = true
+        } else if tag_eq(data, tag_off, 73u8, 69u8, 78u8, 68u8) {
+            // IEND
+            break
+        }
+        pos += 12u64 + clen
+    }
+
+    PngMetadata {
+        width,
+        height,
+        bit_depth,
+        color_type,
+        byte_size: data.len(),
+        has_cicp,
+        cicp_srgb_bt709,
+        has_iccp,
+        iccp_name,
+        has_srgb,
+        valid: has_ihdr && width > 0u64 && height > 0u64,
+        error: if has_ihdr { "" } else { "missing IHDR" },
+    }
+}
+
+/// Decodes an 8-bit RGBA PNG (`color_type == 6`) into raw RGBA pixels.
+pub fn decode_png_rgba(data: [u8]) -> Option<DecodedPng> {
+    let meta = parse_png_metadata(data)
+    if !meta.valid || meta.bit_depth != 8u8 || meta.color_type != 6u8 {
+        return .None
+    }
+    // Concatenate all IDAT chunks
+    let idat = std.bytes.Bytes.with_capacity(data.len())
+    let pos: u64 = 8
+    while pos + 12u64 <= data.len() {
+        let clen = read_u32_be(data, pos)
+        if pos + 12u64 + clen > data.len() { break }
+        if tag_eq(data, pos + 4u64, 73u8, 68u8, 65u8, 84u8) {
+            for k in 0u64..clen {
+                idat.push_byte(data[pos + 8u64 + k])
+            }
+        }
+        pos += 12u64 + clen
+    }
+    let expected_raw = meta.height * (1u64 + meta.width * 4u64)
+    let opts = std.compress.deflate.Options {
+        max_out: expected_raw + 1024u64,
+        max_blocks: 65536u64,
+    }
+    let raw = std.compress.deflate.inflate_zlib(idat.view_of(), opts) catch {
+        err => {
+            let _ = err
+            return .None
+        }
+    }
+    if raw.len() < expected_raw { return .None }
+
+    let row_bytes = meta.width * 4u64
+    let pixels = Vec.filled(meta.height * row_bytes, 0u8)
+    for y in 0u64..meta.height {
+        let src_off = y * (1u64 + row_bytes)
+        let ftype = raw[src_off]
+        let dst_off = y * row_bytes
+        for x in 0u64..row_bytes {
+            let v = raw[src_off + 1u64 + x].to_u64()
+            let a = if x >= 4u64 { pixels[dst_off + x - 4u64].to_u64() } else { 0u64 }
+            let b = if y > 0u64 { pixels[dst_off - row_bytes + x].to_u64() } else { 0u64 }
+            let c = if x >= 4u64 && y > 0u64 { pixels[dst_off - row_bytes + x - 4u64].to_u64() } else { 0u64 }
+            let recon = match ftype {
+                0u8 => v,
+                1u8 => (v + a) % 256u64,
+                2u8 => (v + b) % 256u64,
+                3u8 => (v + ((a + b) / 2u64)) % 256u64,
+                4u8 => (v + paeth(a, b, c)) % 256u64,
+                _ => v,
+            }
+            pixels[dst_off + x] = recon.to_u8()
+        }
+    }
+    .Some(DecodedPng { width: meta.width, height: meta.height, pixels })
+}
+
+priv fn paeth(a: u64, b: u64, c: u64) -> u64 {
+    let ai = a.to_i64()
+    let bi = b.to_i64()
+    let ci = c.to_i64()
+    let p = ai + bi - ci
+    let pa = if p >= ai { p - ai } else { ai - p }
+    let pb = if p >= bi { p - bi } else { bi - p }
+    let pc = if p >= ci { p - ci } else { ci - p }
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+priv fn lanczos3_weight(x: f64) -> f64 {
+    let ax = if x < 0.0 { -x } else { x }
+    if ax < 1e-8 { return 1.0 }
+    if ax >= 3.0 { return 0.0 }
+    let pix = std.f64.PI * ax
+    let pix3 = pix / 3.0
+    (std.f64.sin(pix) / pix) * (std.f64.sin(pix3) / pix3)
+}
+
+/// Downscales `src` to `dst_w x dst_h` using separable 2-pass Lanczos-3 resampling.
+pub fn downscale_lanczos3(src: DecodedPng, dst_w: u64, dst_h: u64) -> DecodedPng {
+    let scale_x = src.width.to_f64() / dst_w.to_f64()
+    let scale_y = src.height.to_f64() / dst_h.to_f64()
+    let supp_x = 3.0 * std.f64.max(1.0, scale_x)
+    let supp_y = 3.0 * std.f64.max(1.0, scale_y)
+
+    // Pass 1: horizontal resample -> (dst_w, src.height)
+    let tmp = Vec.filled(dst_w * src.height * 4u64, 0.0f64)
+    for dx in 0u64..dst_w {
+        let center = (dx.to_f64() + 0.5) * scale_x - 0.5
+        let x0 = std.f64.max(0.0, std.f64.floor(center - supp_x)).to_u64()
+        let x1 = std.f64.min((src.width - 1u64).to_f64(), std.f64.ceil(center + supp_x)).to_u64()
+        let ws: Vec<f64> = []
+        let wsum = 0.0
+        for sx in x0..=x1 {
+            let w = lanczos3_weight((sx.to_f64() - center) / std.f64.max(1.0, scale_x))
+            ws.push(w)
+            wsum += w
+        }
+        let inv_w = if wsum != 0.0 { 1.0 / wsum } else { 1.0 }
+        for sy in 0u64..src.height {
+            let acc_r = 0.0
+            let acc_g = 0.0
+            let acc_b = 0.0
+            let acc_a = 0.0
+            for sx in x0..=x1 {
+                let w = ws[sx - x0] * inv_w
+                let si = (sy * src.width + sx) * 4u64
+                acc_r += src.pixels[si].to_f64() * w
+                acc_g += src.pixels[si + 1u64].to_f64() * w
+                acc_b += src.pixels[si + 2u64].to_f64() * w
+                acc_a += src.pixels[si + 3u64].to_f64() * w
+            }
+            let ti = (sy * dst_w + dx) * 4u64
+            tmp[ti] = acc_r
+            tmp[ti + 1u64] = acc_g
+            tmp[ti + 2u64] = acc_b
+            tmp[ti + 3u64] = acc_a
+        }
+    }
+
+    // Pass 2: vertical resample -> (dst_w, dst_h)
+    let out = Vec.filled(dst_w * dst_h * 4u64, 0u8)
+    for dy in 0u64..dst_h {
+        let center = (dy.to_f64() + 0.5) * scale_y - 0.5
+        let y0 = std.f64.max(0.0, std.f64.floor(center - supp_y)).to_u64()
+        let y1 = std.f64.min((src.height - 1u64).to_f64(), std.f64.ceil(center + supp_y)).to_u64()
+        let ws: Vec<f64> = []
+        let wsum = 0.0
+        for sy in y0..=y1 {
+            let w = lanczos3_weight((sy.to_f64() - center) / std.f64.max(1.0, scale_y))
+            ws.push(w)
+            wsum += w
+        }
+        let inv_w = if wsum != 0.0 { 1.0 / wsum } else { 1.0 }
+        for dx in 0u64..dst_w {
+            let acc_r = 0.0
+            let acc_g = 0.0
+            let acc_b = 0.0
+            let acc_a = 0.0
+            for sy in y0..=y1 {
+                let w = ws[sy - y0] * inv_w
+                let ti = (sy * dst_w + dx) * 4u64
+                acc_r += tmp[ti] * w
+                acc_g += tmp[ti + 1u64] * w
+                acc_b += tmp[ti + 2u64] * w
+                acc_a += tmp[ti + 3u64] * w
+            }
+            let oi = (dy * dst_w + dx) * 4u64
+            out[oi] = std.f64.round(std.f64.clamp(acc_r, 0.0, 255.0)).to_u8()
+            out[oi + 1u64] = std.f64.round(std.f64.clamp(acc_g, 0.0, 255.0)).to_u8()
+            out[oi + 2u64] = std.f64.round(std.f64.clamp(acc_b, 0.0, 255.0)).to_u8()
+            out[oi + 3u64] = std.f64.round(std.f64.clamp(acc_a, 0.0, 255.0)).to_u8()
+        }
+    }
+    DecodedPng { width: dst_w, height: dst_h, pixels: out }
+}
+
+/// Audits avatar legibility across `24`, `32`, `40`, `48`, `88`, and `98` px Lanczos-3 downscales.
+pub fn audit_avatar_downscales(src: DecodedPng, expect_perimeter_ring: bool) -> Vec<DownscaleCheck> {
+    let sizes: Vec<u64> = [24u64, 32u64, 40u64, 48u64, 88u64, 98u64]
+    let checks: Vec<DownscaleCheck> = []
+    for sz in sizes {
+        let small = downscale_lanczos3(src, sz, sz)
+        // Compute mean gradient edge energy
+        let grad_sum = 0.0
+        let grad_n: u64 = 0
+        for y in 0u64..(sz - 1u64) {
+            for x in 0u64..(sz - 1u64) {
+                let i0 = (y * sz + x) * 4u64
+                let ix = (y * sz + x + 1u64) * 4u64
+                let iy = ((y + 1u64) * sz + x) * 4u64
+                let l0 = 0.2126 * small.pixels[i0].to_f64() + 0.7152 * small.pixels[i0 + 1u64].to_f64() + 0.0722 * small.pixels[i0 + 2u64].to_f64()
+                let lx = 0.2126 * small.pixels[ix].to_f64() + 0.7152 * small.pixels[ix + 1u64].to_f64() + 0.0722 * small.pixels[ix + 2u64].to_f64()
+                let ly = 0.2126 * small.pixels[iy].to_f64() + 0.7152 * small.pixels[iy + 1u64].to_f64() + 0.0722 * small.pixels[iy + 2u64].to_f64()
+                grad_sum += std.f64.hypot(lx - l0, ly - l0)
+                grad_n += 1u64
+            }
+        }
+        let edge_energy = if grad_n > 0u64 { grad_sum / grad_n.to_f64() } else { 0.0 }
+
+        // Companion satellite window: upper-right quadrant (x in [0.62..0.82], y in [0.12..0.34])
+        let wx0 = std.f64.floor(sz.to_f64() * 0.60).to_u64()
+        let wx1 = std.num.min(sz, std.f64.ceil(sz.to_f64() * 0.84).to_u64())
+        let wy0 = std.f64.floor(sz.to_f64() * 0.12).to_u64()
+        let wy1 = std.num.min(sz, std.f64.ceil(sz.to_f64() * 0.34).to_u64())
+        let sat_blue: u64 = 0
+        for y in wy0..wy1 {
+            for x in wx0..wx1 {
+                let idx = (y * sz + x) * 4u64
+                let r = small.pixels[idx].to_u64()
+                let g = small.pixels[idx + 1u64].to_u64()
+                let b = small.pixels[idx + 2u64].to_u64()
+                let a = small.pixels[idx + 3u64].to_u64()
+                if a >= 180u64 && b >= 140u64 && b > r + 40u64 && b > g + 30u64 {
+                    sat_blue += 1u64
+                }
+            }
+        }
+
+        // Gold perimeter ring visibility near circular rim (r in [0.43..0.50] * sz)
+        let perim_gold: u64 = 0
+        let half = sz.to_f64() * 0.5
+        for y in 0u64..sz {
+            for x in 0u64..sz {
+                let dist = std.f64.hypot(x.to_f64() + 0.5 - half, y.to_f64() + 0.5 - half) / half
+                if dist >= 0.84 && dist <= 0.99 {
+                    let idx = (y * sz + x) * 4u64
+                    let r = small.pixels[idx].to_u64()
+                    let g = small.pixels[idx + 1u64].to_u64()
+                    let b = small.pixels[idx + 2u64].to_u64()
+                    if r >= 150u64 && g >= 110u64 && r > b + 60u64 {
+                        perim_gold += 1u64
+                    }
+                }
+            }
+        }
+
+        let need_blue = if sz >= 32u64 { sat_blue >= 1u64 } else { true }
+        let need_perim = if expect_perimeter_ring { perim_gold >= 8u64 } else { true }
+        let passed = edge_energy >= 8.0 && need_blue && need_perim
+        checks.push(DownscaleCheck {
+            size_px: sz,
+            edge_energy,
+            companion_blue_pixels: sat_blue,
+            perimeter_gold_pixels: perim_gold,
+            passed,
+        })
+    }
+    checks
+}

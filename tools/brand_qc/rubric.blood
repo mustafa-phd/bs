@@ -1,0 +1,417 @@
+/// 7-dimension 100/100 local branding QC rubric (`bs.brand_qc`).
+/// Evaluates file presence & sRGB/cICP metadata, SVG hygiene & flat-2D parity,
+/// Arabic editorial compliance, safe zones & avatar geometry, 10/10 dual WCAG/APCA contrast,
+/// mobile downscale legibility (24/32/40/48/88/98 px), and visual pixel parity.
+namespace bs.brand_qc
+
+/// Score breakdown for a single QC dimension.
+@derive(std.Json)
+pub struct DimensionScore {
+    pub id: u64
+    pub name: str
+    pub score: u64
+    pub max_score: u64
+    pub passed: bool
+    pub defects: Vec<str>
+}
+
+/// Complete 7-dimension QC report.
+@derive(std.Json)
+pub struct BrandQcReport {
+    pub target_dir: str
+    pub total_score: u64
+    pub max_score: u64
+    pub passed_100: bool
+    pub dimensions: Vec<DimensionScore>
+    pub contrast: ContrastAuditSummary
+    pub downscales: Vec<DownscaleCheck>
+}
+
+/// Validates SVG XML security hygiene and flat-2D branding rules.
+pub fn audit_svg_hygiene(name: str, svg: str, mut defects: Vec<str>) {
+    let lower = std.text.ascii_lower_str(svg)
+    if !lower.contains("<svg") || !lower.contains("</svg>") {
+        defects.push("$name: missing <svg>...</svg> root")
+    }
+    let banned_security: Vec<str> = [
+        "<!doctype", "<!entity", "<script", "<foreignobject",
+        "javascript:", "vbscript:", "onload=", "onerror=", "onclick=",
+        "<?xml-stylesheet", "@import", "href=\"http",
+    ]
+    for tok in banned_security {
+        if lower.contains(tok) {
+            defects.push("$name: forbidden SVG security token '$tok'")
+        }
+    }
+    let banned_visual: Vec<str> = [
+        "<lineargradient", "<radialgradient", "<filter", "<fegaussianblur", "<fedropshadow", "<text",
+    ]
+    for tok in banned_visual {
+        if lower.contains(tok) {
+            defects.push("$name: forbidden non-flat/live-font SVG element '$tok'")
+        }
+    }
+}
+
+/// Validates Arabic editorial rules on banner title & sections copy.
+pub fn audit_arabic_copy(title: str, sections: str, mut defects: Vec<str>) {
+    let combined = "$title $sections"
+    let forbidden_letters: Vec<str> = ["پ", "چ", "گ", "ژ", "ڤ"]
+    for ch in forbidden_letters {
+        if combined.contains(ch) {
+            defects.push("arabic: forbidden non-standard letter '$ch'")
+        }
+    }
+    if combined.contains("غوغل") {
+        defects.push("arabic: forbidden spelling 'غوغل' (must use 'كوكل')")
+    }
+    if sections.contains("|") {
+        defects.push("arabic: banner sections must use '•' separator, never '|'")
+    }
+    if !sections.contains("•") {
+        defects.push("arabic: banner sections must be separated by '•'")
+    }
+    if sections.len() > 220u64 {
+        defects.push("arabic: banner contains descriptive paragraph (exceeds concise section list)")
+    }
+    let sensational: Vec<str> = ["لن تصدق", "صادم", "كارثة", "مذهل جدا", "!!!"]
+    for ph in sensational {
+        if combined.contains(ph) {
+            defects.push("arabic: sensationalist phrase '$ph' violates serious editorial tone")
+        }
+    }
+}
+
+/// Extracts an XML attribute value `attr="..."` from `svg`.
+pub fn extract_attr(svg: str, attr: str) -> str {
+    let needle = "$attr=\""
+    let start = svg.find(needle) catch { NotFound => return "" }
+    let val_start = start + needle.len()
+    let rest = svg[val_start..svg.len()]
+    let end = rest.find("\"") catch { NotFound => return "" }
+    rest[0..end].clone()
+}
+
+/// Extracts an attribute value inside a specific element fragment identified by `id_token`.
+pub fn extract_element_attr(svg: str, id_token: str, attr: str) -> str {
+    let pos = svg.find(id_token) catch { NotFound => return "" }
+    let tail = svg[pos..svg.len()]
+    let close = tail.find(">") catch { NotFound => return "" }
+    let elem = tail[0..close].clone()
+    extract_attr(elem, attr)
+}
+
+/// Runs the complete 7-dimension 100/100 local QC gate on `dir`.
+pub fn run_brand_qc(dir: str) -> BrandQcReport needs { std.sys.Fs } {
+    let dims: Vec<DimensionScore> = []
+
+    // --- Dimension 1: File presence, dimensions, byte caps, sRGB ICC + cICP metadata (15 pts) ---
+    let d1: Vec<str> = []
+    let required: Vec<str> = [
+        "logo_final.svg", "logo_nobg.svg", "logo_avatar_1080.png", "logo_nobg.png",
+        "banner_youtube.svg", "banner_youtube.png", "banner_facebook.svg", "banner_facebook.png",
+    ]
+    for f in required {
+        let p = std.path.join(dir, f)
+        if !(std.sys.Fs.exists(p) ?? false) {
+            d1.push("missing deliverable: $f")
+        }
+    }
+
+    let png_specs_names: Vec<str> = [
+        "logo_avatar_1080.png", "logo_nobg.png", "banner_youtube.png", "banner_facebook.png",
+    ]
+    let png_specs_w: Vec<u64> = [1080u64, 1080u64, 2560u64, 1640u64]
+    let png_specs_h: Vec<u64> = [1080u64, 1080u64, 1440u64, 924u64]
+    let png_specs_cap: Vec<u64> = [4000000u64, 4000000u64, 6000000u64, 6000000u64]
+
+    let avatar_bytes: Vec<u8> = []
+    let nobg_bytes: Vec<u8> = []
+    let yt_png_bytes: Vec<u8> = []
+    let fb_png_bytes: Vec<u8> = []
+
+    for i in 0u64..png_specs_names.len() {
+        let name = png_specs_names[i]
+        let bytes = std.sys.Fs.read(std.path.join(dir, name)) catch {
+            std.sys.IoError { .. } => {
+                d1.push("unable to read $name")
+                continue
+            }
+        }
+        let meta = parse_png_metadata(bytes)
+        if !meta.valid {
+            d1.push("$name: invalid PNG (${meta.error})")
+        } else {
+            if meta.width != png_specs_w[i] || meta.height != png_specs_h[i] {
+                d1.push("$name: expected ${png_specs_w[i]}x${png_specs_h[i]}, got ${meta.width}x${meta.height}")
+            }
+            if meta.byte_size > png_specs_cap[i] {
+                d1.push("$name: byte size ${meta.byte_size} exceeds cap ${png_specs_cap[i]}")
+            }
+            if !meta.has_cicp || !meta.cicp_srgb_bt709 {
+                d1.push("$name: missing or non-sRGB/BT.709 cICP chunk")
+            }
+            if !meta.has_iccp || meta.iccp_name != "sRGB" {
+                d1.push("$name: missing sRGB iCCP chunk")
+            }
+            if !meta.has_srgb {
+                d1.push("$name: missing sRGB chunk")
+            }
+        }
+        if i == 0u64 {
+            avatar_bytes = move bytes
+        } else if i == 1u64 {
+            nobg_bytes = move bytes
+        } else if i == 2u64 {
+            yt_png_bytes = move bytes
+        } else if i == 3u64 {
+            fb_png_bytes = move bytes
+        }
+    }
+    dims.push(DimensionScore {
+        id: 1u64,
+        name: "File Presence & sRGB/cICP Metadata",
+        score: if d1.is_empty() { 15u64 } else { 0u64 },
+        max_score: 15u64,
+        passed: d1.is_empty(),
+        defects: d1,
+    })
+
+    // --- Dimension 2: SVG Hygiene & Flat-2D Branding Spec (15 pts) ---
+    let d2: Vec<str> = []
+    let logo_final = std.sys.Fs.read_text(std.path.join(dir, "logo_final.svg")) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            d2.push("unable to read logo_final.svg")
+            "<missing/>"
+        }
+    }
+    let logo_nobg = std.sys.Fs.read_text(std.path.join(dir, "logo_nobg.svg")) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            d2.push("unable to read logo_nobg.svg")
+            "<missing/>"
+        }
+    }
+    let banner_yt = std.sys.Fs.read_text(std.path.join(dir, "banner_youtube.svg")) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            d2.push("unable to read banner_youtube.svg")
+            "<missing/>"
+        }
+    }
+    let banner_fb = std.sys.Fs.read_text(std.path.join(dir, "banner_facebook.svg")) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            d2.push("unable to read banner_facebook.svg")
+            "<missing/>"
+        }
+    }
+    audit_svg_hygiene("logo_final.svg", logo_final, mut d2)
+    audit_svg_hygiene("logo_nobg.svg", logo_nobg, mut d2)
+    audit_svg_hygiene("banner_youtube.svg", banner_yt, mut d2)
+    audit_svg_hygiene("banner_facebook.svg", banner_fb, mut d2)
+
+    let star_stroke = extract_element_attr(logo_final, "id=\"fivePointStarOuter\"", "stroke")
+    let star_fill = extract_element_attr(logo_final, "id=\"fivePointStarOuter\"", "fill")
+    let nobg_stroke = extract_element_attr(logo_nobg, "id=\"fivePointStarOuter\"", "stroke")
+    let orbit_stroke = extract_element_attr(logo_final, "id=\"orbitalRing\"", "stroke")
+    let perim_stroke = extract_element_attr(logo_final, "id=\"avatarPerimeterRing\"", "stroke")
+    let yt_emblem_stroke = extract_element_attr(banner_yt, "id=\"bannerEmblemStar\"", "stroke")
+    let fb_emblem_stroke = extract_element_attr(banner_fb, "id=\"bannerEmblemStar\"", "stroke")
+
+    if star_fill != "#0000FF" { d2.push("logo_final.svg: #fivePointStarOuter fill must be #0000FF") }
+    if star_stroke != "#FFD166" { d2.push("logo_final.svg: #fivePointStarOuter stroke must be #FFD166, got '$star_stroke'") }
+    if nobg_stroke != "#FFD166" { d2.push("logo_nobg.svg: #fivePointStarOuter stroke must be #FFD166, got '$nobg_stroke'") }
+    if yt_emblem_stroke != "#FFD166" { d2.push("banner_youtube.svg: #bannerEmblemStar stroke must be #FFD166") }
+    if fb_emblem_stroke != "#FFD166" { d2.push("banner_facebook.svg: #bannerEmblemStar stroke must be #FFD166") }
+    if orbit_stroke != "#C6B4FC" { d2.push("logo_final.svg: #orbitalRing stroke must be #C6B4FC") }
+    if perim_stroke != "#F0B429" && perim_stroke != "#C6B4FC" {
+        d2.push("logo_final.svg: missing high-contrast #avatarPerimeterRing (#F0B429 or #C6B4FC)")
+    }
+    if logo_nobg.contains("id=\"avatarBackdrop\"") || logo_nobg.contains("id=\"avatarPerimeterRing\"") {
+        d2.push("logo_nobg.svg: must omit opaque backdrop and perimeter ring")
+    }
+    let yt_guide_stroke = extract_element_attr(banner_yt, "id=\"starMain\"", "stroke")
+    // In our banner SVG, <g id="starMain"><polygon ... stroke="#FFD166" .../>
+    let guide_stroke = if yt_guide_stroke.is_empty() {
+        extract_star_main_stroke(banner_yt)
+    } else {
+        yt_guide_stroke
+    }
+    let fb_guide_stroke = extract_star_main_stroke(banner_fb)
+    if guide_stroke != "#FFD166" && guide_stroke != "#F0B429" {
+        d2.push("banner_youtube.svg: #starMain must have gold border (#FFD166 or #F0B429), got '$guide_stroke'")
+    }
+    if fb_guide_stroke != "#FFD166" && fb_guide_stroke != "#F0B429" {
+        d2.push("banner_facebook.svg: #starMain must have gold border (#FFD166 or #F0B429), got '$fb_guide_stroke'")
+    }
+    dims.push(DimensionScore {
+        id: 2u64,
+        name: "SVG Hygiene & Flat-2D Brand Parity",
+        score: if d2.is_empty() { 15u64 } else { 0u64 },
+        max_score: 15u64,
+        passed: d2.is_empty(),
+        defects: d2,
+    })
+
+    // --- Dimension 3: Arabic Editorial & Banner Copy Compliance (15 pts) ---
+    let d3: Vec<str> = []
+    let yt_title = extract_attr(banner_yt, "data-title")
+    let yt_sections = extract_attr(banner_yt, "data-sections")
+    let fb_title = extract_attr(banner_fb, "data-title")
+    let fb_sections = extract_attr(banner_fb, "data-sections")
+    if yt_title.is_empty() || yt_sections.is_empty() {
+        d3.push("banner_youtube.svg: missing data-title/data-sections metadata")
+    } else {
+        audit_arabic_copy(yt_title, yt_sections, mut d3)
+    }
+    if fb_title.is_empty() || fb_sections.is_empty() {
+        d3.push("banner_facebook.svg: missing data-title/data-sections metadata")
+    } else {
+        audit_arabic_copy(fb_title, fb_sections, mut d3)
+    }
+    dims.push(DimensionScore {
+        id: 3u64,
+        name: "Arabic Editorial Compliance",
+        score: if d3.is_empty() { 15u64 } else { 0u64 },
+        max_score: 15u64,
+        passed: d3.is_empty(),
+        defects: d3,
+    })
+
+    // --- Dimension 4: Platform Safe Zones & Avatar Geometry (15 pts) ---
+    let d4: Vec<str> = []
+    let orb_r = parse_attr_f64(extract_element_attr(logo_final, "id=\"orbitalRing\"", "r"))
+    let star_sw = parse_attr_f64(extract_element_attr(logo_final, "id=\"fivePointStarOuter\"", "stroke-width"))
+    let sat_r = extract_satellite_circle_r(logo_final)
+    let radial_occ_pct = ((orb_r + sat_r) / 540.0) * 100.0
+    if orb_r <= 0.0 || sat_r <= 0.0 {
+        d4.push("logo_final.svg: unable to parse orbitalRing or satelliteNode geometry")
+    } else if radial_occ_pct > 85.0 {
+        d4.push("logo_final.svg: radial occupancy ${radial_occ_pct}% exceeds 85.0% circular safe radius")
+    }
+    if star_sw < 40.0 {
+        d4.push("logo_final.svg: main star stroke-width $star_sw below 40px mobile legibility floor")
+    }
+    if sat_r < 60.0 {
+        d4.push("logo_final.svg: companion satellite circle radius $sat_r below 60px mobile legibility floor")
+    }
+    if !banner_yt.contains("id=\"bannerSafeBand\"") || !banner_yt.contains("height=\"423\"") {
+        d4.push("banner_youtube.svg: missing canonical 423px safe band")
+    }
+    if !banner_fb.contains("id=\"bannerSafeBand\"") || !banner_fb.contains("height=\"624\"") {
+        d4.push("banner_facebook.svg: missing canonical 624px safe band")
+    }
+    dims.push(DimensionScore {
+        id: 4u64,
+        name: "Platform Safe Zones & Avatar Geometry",
+        score: if d4.is_empty() { 15u64 } else { 0u64 },
+        max_score: 15u64,
+        passed: d4.is_empty(),
+        defects: d4,
+    })
+
+    // --- Dimension 5: Dual WCAG 2.2 AA/AAA + WCAG 3.0 APCA Contrast (15 pts) ---
+    let d5: Vec<str> = []
+    let contrast = audit_brand_contrast_pairs(star_stroke, perim_stroke, guide_stroke)
+    for pair in contrast.pairs {
+        if !pair.passed {
+            d5.push("contrast fail [${pair.name}]: WCAG=${pair.wcag_ratio} (min ${pair.min_wcag}), APCA=${pair.apca_abs_lc} (min ${pair.min_apca})")
+        }
+    }
+    dims.push(DimensionScore {
+        id: 5u64,
+        name: "Dual WCAG 2.2 + APCA Contrast (10/10)",
+        score: if d5.is_empty() { 15u64 } else { 0u64 },
+        max_score: 15u64,
+        passed: d5.is_empty(),
+        defects: d5,
+    })
+
+    // --- Dimension 6: Mobile Downscale Legibility (24/32/40/48/88/98 px) (15 pts) ---
+    let d6: Vec<str> = []
+    let downscales: Vec<DownscaleCheck> = []
+    if decode_png_rgba(avatar_bytes) is .Some(av_img) {
+        downscales = audit_avatar_downscales(av_img, true)
+        for ds in downscales {
+            if !ds.passed {
+                d6.push("downscale ${ds.size_px}px failed: edge=${ds.edge_energy}, blue_px=${ds.companion_blue_pixels}, perim_gold=${ds.perimeter_gold_pixels}")
+            }
+        }
+    } else {
+        d6.push("unable to decode logo_avatar_1080.png for downscale audit")
+    }
+    dims.push(DimensionScore {
+        id: 6u64,
+        name: "Mobile Downscale Legibility (24..98px)",
+        score: if d6.is_empty() { 15u64 } else { 0u64 },
+        max_score: 15u64,
+        passed: d6.is_empty(),
+        defects: d6,
+    })
+
+    // --- Dimension 7: Visual QA & Pixel Parity (10 pts) ---
+    let d7: Vec<str> = []
+    if decode_png_rgba(nobg_bytes) is .Some(nb_img) {
+        // Corner pixel (0,0) of logo_nobg.png must be transparent
+        if nb_img.pixels[3u64] != 0u8 {
+            d7.push("logo_nobg.png: corner pixel is not transparent")
+        }
+    } else {
+        d7.push("unable to decode logo_nobg.png")
+    }
+    if decode_png_rgba(yt_png_bytes) is .Some(yt_img) {
+        if yt_img.pixels[0] != 18u8 || yt_img.pixels[1] != 0u8 || yt_img.pixels[2] != 43u8 {
+            d7.push("banner_youtube.png: outer backdrop corner does not match #12002B")
+        }
+    } else {
+        d7.push("unable to decode banner_youtube.png")
+    }
+    if decode_png_rgba(fb_png_bytes) is .Some(fb_img) {
+        if fb_img.pixels[0] != 18u8 || fb_img.pixels[1] != 0u8 || fb_img.pixels[2] != 43u8 {
+            d7.push("banner_facebook.png: outer backdrop corner does not match #12002B")
+        }
+    } else {
+        d7.push("unable to decode banner_facebook.png")
+    }
+    dims.push(DimensionScore {
+        id: 7u64,
+        name: "Visual QA & Pixel Parity",
+        score: if d7.is_empty() { 10u64 } else { 0u64 },
+        max_score: 10u64,
+        passed: d7.is_empty(),
+        defects: d7,
+    })
+
+    let total: u64 = 0
+    for dim in dims { total += dim.score }
+    BrandQcReport {
+        target_dir: dir.clone(),
+        total_score: total,
+        max_score: 100u64,
+        passed_100: total == 100u64,
+        dimensions: dims,
+        contrast,
+        downscales,
+    }
+}
+
+priv fn extract_star_main_stroke(svg: str) -> str {
+    let pos = svg.find("id=\"starMain\"") catch { NotFound => return "" }
+    let tail = svg[pos..svg.len()]
+    let end = tail.find("</g>") catch { NotFound => return "" }
+    let block = tail[0..end].clone()
+    extract_attr(block, "stroke")
+}
+
+priv fn extract_satellite_circle_r(svg: str) -> f64 {
+    let pos = svg.find("id=\"satelliteNode\"") catch { NotFound => return 0.0 }
+    let tail = svg[pos..svg.len()]
+    let cpos = tail.find("<circle") catch { NotFound => return 0.0 }
+    let ctail = tail[cpos..tail.len()]
+    let cend = ctail.find("/>") catch { NotFound => return 0.0 }
+    let elem = ctail[0..cend].clone()
+    parse_attr_f64(extract_attr(elem, "r"))
+}
+
+priv fn parse_attr_f64(s: str) -> f64 {
+    if s.is_empty() { return 0.0 }
+    std.num.parse_f64(s) catch { std.Malformed { .. } => 0.0 }
+}
