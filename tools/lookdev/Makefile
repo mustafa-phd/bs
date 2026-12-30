@@ -18,7 +18,7 @@ PICK ?= 640,360
 
 help:
 	@echo "Look-dev & 100/100 visual QA targets (tools/lookdev):"
-	@echo "  make setup       Verify/install blood 0.0.28 (SHA-256) and probe bloodshot/ffmpeg/ffprobe/glslc"
+	@echo "  make setup       Verify/install blood 0.0.28 (SHA-256), fetch package.lock deps, and probe bloodshot/ffmpeg/ffprobe/glslc"
 	@echo "  make preflight   Run deterministic CPU preflight (--lint --json CLEAN)"
 	@echo "  make lookdev     Tune FilmParams via --set, write stills, and return --pick pixel readout"
 	@echo "  make preview-hd  Render targeted 1280x720 HD calibration stills + contact strip"

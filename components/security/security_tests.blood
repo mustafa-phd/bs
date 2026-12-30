@@ -336,3 +336,66 @@ test "url_guard enforces strict port 443 and ip_cidr blocks reserved IPv4 and IP
     assert is_private_or_loopback_host("2001:0000::1")
     assert is_private_or_loopback_host("64:ff9b:1::10.0.0.1")
 }
+
+test "extract_https_host rejects control chars, whitespace, and non-ASCII in path, query, and fragment" {
+    assert (try extract_https_host("https://upload.wikimedia.org/a\r\nb.png")) is .Err(e) && e.code == "URL_CONTROL_CHAR"
+    assert (try extract_https_host("https://upload.wikimedia.org/a?q=1\n2")) is .Err(e) && e.code == "URL_CONTROL_CHAR"
+    assert (try extract_https_host("https://upload.wikimedia.org/a#frag\t1")) is .Err(e) && e.code == "URL_CONTROL_CHAR"
+    assert (try extract_https_host("https://upload.wikimedia.org/with space.png")) is .Err(e) && e.code == "URL_CONTROL_CHAR"
+    let nul_url = std.bytes.Bytes.with_capacity(64u64)
+    nul_url.push_str("https://upload.wikimedia.org/a")
+    nul_url.push_byte(0u8)
+    nul_url.push_str("b.png")
+    assert (try extract_https_host(nul_url.to_str()?)) is .Err(e) && e.code == "URL_CONTROL_CHAR"
+    let del_url = std.bytes.Bytes.with_capacity(64u64)
+    del_url.push_str("https://upload.wikimedia.org/a")
+    del_url.push_byte(127u8)
+    assert (try extract_https_host(del_url.to_str()?)) is .Err(e) && e.code == "URL_CONTROL_CHAR"
+    assert (try extract_https_host("https://upload.wikimedia.org/path/مرحبا.png")) is .Err(e) && e.code == "URL_NON_ASCII"
+    assert (try extract_https_host("https://upload.wikimedia.org/a?q=café")) is .Err(e) && e.code == "URL_NON_ASCII"
+    assert (try extract_https_host("https://upload.wikimedia.org/a#é")) is .Err(e) && e.code == "URL_NON_ASCII"
+    assert extract_https_host("https://upload.wikimedia.org/wikipedia/commons/a.png?w=100#top")? == "upload.wikimedia.org"
+}
+
+test "DNS IP validation and curl --resolve formatting enforce fail-closed SSRF pinning for IPv4 and IPv6" {
+    assert format_curl_resolve_arg("upload.wikimedia.org", "208.80.154.240") == "upload.wikimedia.org:443:208.80.154.240"
+    assert format_curl_resolve_arg("Upload.Wikimedia.ORG", "2620:0:861:ed1a::2:b") == "upload.wikimedia.org:443:[2620:0:861:ed1a::2:b]"
+    assert format_curl_resolve_arg("upload.wikimedia.org", "[2620:0:861:ed1a::2:b]") == "upload.wikimedia.org:443:[2620:0:861:ed1a::2:b]"
+
+    provide { std.sys.Host } {
+        let cfg = DomainAllowlistConfig {
+            schema_version: "1.0.0",
+            require_https: true,
+            allow_redirects_to_unlisted_hosts: false,
+            max_redirects: 2u64,
+            max_megapixels: 64u64,
+            max_bytes: 52428800u64,
+            allowed_hosts: ["upload.wikimedia.org"],
+            denied_hosts: ["localhost"],
+            denied_cidrs: ["127.0.0.0/8", "10.0.0.0/8", "203.0.113.0/24", "2001:db8::/32"],
+        }
+        let list = HostAllowlist.from_config(cfg)?
+
+        // Public IPv4 and IPv6 pass (prefers IPv4 when both present)
+        let pinned = list.validate_resolved_ips("upload.wikimedia.org", ["2620:0:861:ed1a::2:b", "208.80.154.240"])?
+        assert pinned == "208.80.154.240"
+        let pinned_v6 = list.validate_resolved_ips("upload.wikimedia.org", ["2620:0:861:ed1a::2:b"])?
+        assert pinned_v6 == "2620:0:861:ed1a::2:b"
+
+        // Empty DNS response fails closed
+        assert (try list.validate_resolved_ips("upload.wikimedia.org", [])) is .Err(e) && e.code == "DNS_NO_PUBLIC_IP"
+        // Malformed IP fails closed
+        assert (try list.validate_resolved_ips("upload.wikimedia.org", ["not-an-ip"])) is .Err(e) && e.code == "DNS_INVALID_IP"
+        // Any private/loopback/metadata/CIDR-denied IP in multi-record answer fails closed
+        assert (try list.validate_resolved_ips("upload.wikimedia.org", ["208.80.154.240", "127.0.0.1"])) is .Err(e) && e.code == "SSRF_DNS_BLOCKED"
+        assert (try list.validate_resolved_ips("upload.wikimedia.org", ["208.80.154.240", "169.254.169.254"])) is .Err(e) && e.code == "SSRF_DNS_BLOCKED"
+        assert (try list.validate_resolved_ips("upload.wikimedia.org", ["208.80.154.240", "::1"])) is .Err(e) && e.code == "SSRF_DNS_BLOCKED"
+        assert (try list.validate_resolved_ips("upload.wikimedia.org", ["203.0.113.42"])) is .Err(e) && e.code == "SSRF_DNS_BLOCKED"
+        assert (try list.validate_resolved_ips("upload.wikimedia.org", ["2001:db8::1"])) is .Err(e) && e.code == "SSRF_DNS_BLOCKED"
+
+        // resolve_and_validate_host delegates to resolver closure
+        let resolved = list.resolve_and_validate_host("upload.wikimedia.org") { _h => .Ok(["208.80.154.240"]) }?
+        assert resolved == "208.80.154.240"
+        assert (try list.resolve_and_validate_host("upload.wikimedia.org") { _h => .Ok(["10.0.0.9"]) }).is_err()
+    }
+}

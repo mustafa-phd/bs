@@ -31,17 +31,19 @@ components/scene  components/layout  components/typography  components/timing
 All verification runs locally via `Makefile` (backed by `$BLOOD_DB` and `--frozen` when `package.lock` exists):
 
 ```sh
-make setup        # Verify Clang 16+, Blood 0.0.28 (SHA-256), Bloodshot, glslc, ffmpeg/ffprobe
-make standards    # Validate standards/contract.v1.json against contract.schema.json + standards-check
-make test         # Run blood check, blood lint, blood test
-make preflight    # Run standards, test, static security/hygiene guardrails, and optional FILM preflight (f0..f60)
-make smoke        # Fast smoke check (standards + test + check-env + optional 1280x720 HD stills via FILM_BIN)
-make preview      # Targeted 1280x720 HD range preview (--from/--to, optional PREVIEW_CROP/PREVIEW_PICK via FILM_BIN)
-make tune         # Targeted 1280x720 HD stills tuning (--at, optional PREVIEW_CROP/PREVIEW_PICK/PREVIEW_SET via FILM_BIN)
-make qc           # Full local gate (+ optional MEDIA=path.mp4 bloodshot qa)
-make cache-prune  # Run blood cache prune --max-gb 4 (DRY_RUN=1 supported)
-make bench        # Run blood --self-profile check and blood bench
-make profile      # Run BLOODSHOT_GPU_INFO=1 diagnostics and blood profile
+make setup             # Verify Clang 16+, Blood 0.0.28 (SHA-256), fetch locked dependencies from package.lock, check Bloodshot/glslc/ffmpeg
+make pkg-fetch         # Fetch locked Blood dependencies from package.lock (without --db)
+make shot-gate-report  # Regenerate videos/*/shot_gate_report.json from on-disk clips
+make standards         # Validate standards/contract.v1.json against contract.schema.json + standards-check
+make test              # Run blood check, blood lint, blood test
+make preflight         # Run standards, test, static security/hygiene guardrails, workspace shot audit, and optional FILM preflight (f0..f60)
+make smoke             # Fast smoke check (standards + test + check-env + optional 1280x720 HD stills via FILM_BIN)
+make preview           # Targeted 1280x720 HD range preview (--from/--to, optional PREVIEW_CROP/PREVIEW_PICK via FILM_BIN)
+make tune              # Targeted 1280x720 HD stills tuning (--at, optional PREVIEW_CROP/PREVIEW_PICK/PREVIEW_SET via FILM_BIN)
+make qc                # Full local gate (+ optional MEDIA=path.mp4 bloodshot qa)
+make cache-prune       # Run blood cache prune --max-gb 4 (DRY_RUN=1 supported)
+make bench             # Run blood --self-profile check and blood bench
+make profile           # Run BLOODSHOT_GPU_INFO=1 diagnostics and blood profile
 ```
 
 ### Verification & Smoke Render Policy
