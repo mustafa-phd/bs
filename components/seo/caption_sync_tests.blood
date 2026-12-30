@@ -1,0 +1,161 @@
+namespace bs.seo
+
+priv fn sample_script_segments_json() -> str {
+    let lines: Vec<str> = [
+        "{",
+        "  \"episode\": \"ep-cap-test\",",
+        "  \"segments\": [",
+        "    {\"segment_id\": \"ch01_001\", \"kind\": \"narration\", \"chapter\": 1, \"paragraph\": 1, \"ar\": \"نبدأ القصة من خدمات العراق الرقمية،\", \"en\": \"We begin the story with Iraq digital services,\"},",
+        "    {\"segment_id\": \"sdh_01\", \"kind\": \"sdh\", \"chapter\": 1, \"paragraph\": 0, \"duration_s\": 1.8, \"ar\": \"[موسيقى افتتاحية هادئة]\", \"en\": \"[Quiet opening music]\"},",
+        "    {\"segment_id\": \"ch01_002\", \"kind\": \"narration\", \"chapter\": 1, \"paragraph\": 2, \"ar\": \"حيث تتحول المعاملات عبر منصة UR إلى مسار واضح.\", \"en\": \"Where paperwork moves through the UR portal to a clear path.\"},",
+        "    {\"segment_id\": \"ch02_001\", \"kind\": \"narration\", \"chapter\": 2, \"paragraph\": 1, \"ar\": \"تحتاج البنية الرقمية إلى تكامل بين الوزارات.\", \"en\": \"Digital infrastructure requires coordination across ministries.\"},",
+        "    {\"segment_id\": \"ch02_002\", \"kind\": \"narration\", \"chapter\": 2, \"paragraph\": 2, \"ar\": \"وهذا يقلل الوقت ويزيد الشفافية للمواطن.\", \"en\": \"This reduces waiting time and increases transparency for citizens.\"},",
+        "    {\"segment_id\": \"ch03_001\", \"kind\": \"narration\", \"chapter\": 3, \"paragraph\": 1, \"ar\": \"في الختام تبقى البنية القابلة للقياس هي الأساس.\", \"en\": \"In conclusion measurable infrastructure remains the foundation.\"}",
+        "  ]",
+        "}",
+    ]
+    std.text.join(lines, "\n")
+}
+
+priv fn has_issue_rule(issues: Vec<SyncDriftIssue>, rule_id: str) -> bool {
+    for iss in issues {
+        if iss.rule_id == rule_id { return true }
+    }
+    false
+}
+
+test "script-derived captions achieve 100% coverage, preserve SDH, and strip dangling commas" {
+    let spec = sample_episode_spec("ep-cap-test")
+    spec.chapters[0].start_ns = 0u64
+    spec.chapters[0].duration_ns = 12000000000u64
+    spec.chapters[1].start_ns = 12000000000u64
+    spec.chapters[1].duration_ns = 10000000000u64
+    spec.chapters[2].start_ns = 22000000000u64
+    spec.chapters[2].duration_ns = 5000000000u64
+
+    let seg_json = sample_script_segments_json()
+    let script = parse_script_segments(seg_json)?
+    let bundle = generate_captions_bundle(spec, .Some(seg_json.clone()))
+    assert bundle.cues.len() == 6u64
+    assert bundle.ar_srt.contains("[موسيقى افتتاحية هادئة]")
+    assert bundle.en_srt.contains("[Quiet opening music]")
+    assert bundle.ar_vtt.contains("[موسيقى افتتاحية هادئة]")
+    assert bundle.ar_ttml.contains("[موسيقى افتتاحية هادئة]")
+    // BiDi isolate RLI (U+2067) / PDI (U+2069) present around Arabic + Latin UR token
+    assert bundle.ar_srt.contains("\u{2067}")
+    assert bundle.ar_srt.contains("\u{2069}")
+
+    let arts = SyncArtifacts {
+        metadata_seo_md: "",
+        localization_json: "",
+        ar_srt: bundle.ar_srt.clone(),
+        en_srt: bundle.en_srt.clone(),
+        ar_vtt: bundle.ar_vtt.clone(),
+        en_vtt: bundle.en_vtt.clone(),
+        ar_ttml: bundle.ar_ttml.clone(),
+        en_ttml: bundle.en_ttml.clone(),
+        script_segments_json: seg_json,
+    }
+    let issues = validate_script_caption_sync(spec, script, arts)
+    assert issues.is_empty()
+}
+
+test "caption validator fails on dropped narration words, missing SDH, 15s cues, overlaps, >84 chars, and dangling comma" {
+    let spec = sample_episode_spec("ep-cap-fail")
+    spec.chapters[0].start_ns = 0u64
+    spec.chapters[0].duration_ns = 12000000000u64
+    spec.chapters[1].start_ns = 12000000000u64
+    spec.chapters[1].duration_ns = 10000000000u64
+    spec.chapters[2].start_ns = 22000000000u64
+    spec.chapters[2].duration_ns = 5000000000u64
+
+    let seg_json = sample_script_segments_json()
+    let script = parse_script_segments(seg_json)?
+    let bundle = generate_captions_bundle(spec, .Some(seg_json.clone()))
+
+    // 1. Drop a segment's words (<98% coverage) & remove SDH
+    let broken_ar = bundle.ar_srt
+        .replace("نبدأ القصة من خدمات العراق الرقمية", "مقدمة")
+        .replace("[موسيقى افتتاحية هادئة]", "صمت")
+    let arts1 = SyncArtifacts {
+        metadata_seo_md: "",
+        localization_json: "",
+        ar_srt: broken_ar,
+        en_srt: bundle.en_srt.clone(),
+        ar_vtt: bundle.ar_vtt.clone(),
+        en_vtt: bundle.en_vtt.clone(),
+        ar_ttml: bundle.ar_ttml.clone(),
+        en_ttml: bundle.en_ttml.clone(),
+        script_segments_json: seg_json.clone(),
+    }
+    let iss1 = validate_script_caption_sync(spec, script, arts1)
+    assert has_issue_rule(iss1, "SYNC_CAPTION_WORD_COVERAGE")
+    assert has_issue_rule(iss1, "SYNC_CAPTION_SDH_MISSING")
+
+    // 2. 15-second cue, overlapping cue, >84 chars, and dangling comma
+    let bad_timing_en = "1\n00:00:00,000 --> 00:00:15,000\nWe begin the story with Iraq digital services,\n\n2\n00:00:14,000 --> 00:00:18,000\nThis single subtitle line intentionally exceeds the eighty four character limit for broadcast readability by quite a wide margin.\n"
+    let arts2 = SyncArtifacts {
+        metadata_seo_md: "",
+        localization_json: "",
+        ar_srt: bundle.ar_srt.clone(),
+        en_srt: bad_timing_en,
+        ar_vtt: bundle.ar_vtt.clone(),
+        en_vtt: bundle.en_vtt.clone(),
+        ar_ttml: bundle.ar_ttml.clone(),
+        en_ttml: bundle.en_ttml.clone(),
+        script_segments_json: seg_json,
+    }
+    let iss2 = validate_script_caption_sync(spec, script, arts2)
+    assert has_issue_rule(iss2, "SYNC_CAPTION_DURATION")
+    assert has_issue_rule(iss2, "SYNC_CAPTION_OVERLAP")
+    assert has_issue_rule(iss2, "SYNC_CAPTION_LENGTH")
+    assert has_issue_rule(iss2, "SYNC_CAPTION_DANGLING_PUNCT")
+}
+
+test "Bloodshot chapter-spec validator passes aligned Chapter 1 and catches duration drift and shot mismatch" {
+    let spec = sample_episode_spec("ep-ch01-sync")
+    spec.chapters[0].duration_ns = 120000000000u64
+    spec.lip_sync_cues = [
+        LipSyncCue { cue_id: "ch01-s01", chapter_id: "ch-01", speaker: "narrator", text_ar: "المشهد الأول", text_en: "Shot 1", start_ns: 0u64, duration_ns: 60000000000u64, viseme_hint: "neutral" },
+        LipSyncCue { cue_id: "ch01-s07", chapter_id: "ch-01", speaker: "narrator", text_ar: "من الورق والمراجعات إلى بوابة رقمية", text_en: "From paper queues to a digital portal", start_ns: 60000000000u64, duration_ns: 60000000000u64, viseme_hint: "neutral" },
+    ]
+
+    let good_lines: Vec<str> = [
+        "pub fn ch01_shots() -> Vec<Ch01ShotSpec> {",
+        "[",
+        "  Ch01ShotSpec {",
+        "    shot_id: \"S01Intro\",",
+        "    title_ar: \"المشهد الأول\",",
+        "    duration_s: 4.0,",
+        "    broadcast_duration_s: 60.0,",
+        "  },",
+        "  Ch01ShotSpec {",
+        "    shot_id: \"S07Promise\",",
+        "    title_ar: \"من الورق والمراجعات إلى بوابة رقمية\",",
+        "    duration_s: 4.0,",
+        "    broadcast_duration_s: 60.0,",
+        "  },",
+        "]",
+        "}",
+    ]
+    let good_blood = std.text.join(good_lines, "\n")
+    let ok = validate_bloodshot_chapter_specs(spec, good_blood)
+    assert ok.is_empty()
+
+    // Duration drift > 0.5s
+    let drift_blood = good_blood.replace("broadcast_duration_s: 60.0", "broadcast_duration_s: 40.0")
+    let iss_drift = validate_bloodshot_chapter_specs(spec, drift_blood)
+    assert has_issue_rule(iss_drift, "SYNC_BLOODSHOT_DURATION_DRIFT")
+
+    // Legacy ch01-s07 ministry name-shortening topic drift
+    let bad_topic_spec = spec.clone()
+    bad_topic_spec.lip_sync_cues[1].text_ar = "اختصار اسم الوزارة"
+    let iss_topic = validate_bloodshot_chapter_specs(bad_topic_spec, good_blood)
+    assert has_issue_rule(iss_topic, "SYNC_BLOODSHOT_SHOT_TOPIC_DRIFT")
+
+    // Mismatched shot ID
+    let bad_id_spec = spec.clone()
+    bad_id_spec.lip_sync_cues[1].cue_id = "ch01-s99"
+    let iss_id = validate_bloodshot_chapter_specs(bad_id_spec, good_blood)
+    assert has_issue_rule(iss_id, "SYNC_BLOODSHOT_SHOT_ID_MISMATCH")
+}
