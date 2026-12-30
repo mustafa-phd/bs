@@ -1,0 +1,360 @@
+/// Wave 4 unit tests for `bs.shot_qc`:
+/// - Real deterministic visual-semantic verification (mismatched reservoir dam vs courthouse,
+///   uniform/flat palette rejection, zero `amman` fallback, zero `s08` collision, fail-closed VLM)
+/// - `media_manifest.json` shot-to-plate verification coverage
+/// - Strict CLI argument parsing (`generate-report`, `verify-report`, `pick-png`, `audit-workspace`)
+/// - Real decoded-pixel safe-margin/timestamp-zone framing scoring (15/15 pass vs 0/15 intrusion)
+/// - Fail-closed directory read errors and `--require-ocr`
+namespace bs.shot_qc
+
+priv fn make_decoded_png_with_pattern(
+    w: u64,
+    h: u64,
+    mode: str,
+) -> bs.visuals.DecodedPng {
+    let rgb = Vec.filled(w * h * 3u64, 18u8)
+    let bx = (w * 10u64) / 100u64
+    let by = (h * 10u64) / 100u64
+    let ts_x = (w * 85u64) / 100u64
+    let ts_y = (h * 86u64) / 100u64
+
+    let y: u64 = 0u64
+    while y < h {
+        let x: u64 = 0u64
+        while x < w {
+            let idx = (y * w + x) * 3u64
+            let in_border = x < bx || x >= (w - bx) || y < by || y >= (h - by)
+            let in_ts = x >= ts_x && y >= ts_y
+            if mode == "uniform_gray" {
+                rgb[idx] = 120u8
+                rgb[idx + 1u64] = 120u8
+                rgb[idx + 2u64] = 120u8
+            } else if mode == "reservoir_dam_blue" {
+                // Predominantly bright cyan/blue water + sky with high edge energy
+                let band = ((x / 16u64) + (y / 12u64)) % 8u64
+                let r_v = (20u64 + band * 12u64).to_u8()
+                let g_v = (90u64 + band * 18u64).to_u8()
+                let b_v = (180u64 + band * 10u64).to_u8()
+                rgb[idx] = r_v
+                rgb[idx + 1u64] = g_v
+                rgb[idx + 2u64] = b_v
+            } else if mode == "warm_marble_compliant" || mode == "border_intrusion" || mode == "ts_intrusion" {
+                if in_border {
+                    if mode == "border_intrusion" {
+                        // Bright white foreground intrusion filling outer 10% border
+                        rgb[idx] = 250u8
+                        rgb[idx + 1u64] = 250u8
+                        rgb[idx + 2u64] = 248u8
+                    } else if mode == "ts_intrusion" && in_ts {
+                        // Bright foreground block inside bottom-right YouTube timestamp zone
+                        rgb[idx] = 252u8
+                        rgb[idx + 1u64] = 248u8
+                        rgb[idx + 2u64] = 235u8
+                    } else {
+                        // Clean dark matte border
+                        rgb[idx] = 18u8
+                        rgb[idx + 1u64] = 16u8
+                        rgb[idx + 2u64] = 15u8
+                    }
+                } else {
+                    // Rich multi-tonal warm marble/wood architectural center (8 luminance bands + edges)
+                    let tile = ((x / 20u64) + (y / 16u64)) % 8u64
+                    let base = 24u64 + tile * 30u64
+                    let r_v = if base + 20u64 > 250u64 { 250u8 } else { (base + 20u64).to_u8() }
+                    let g_v = if base + 8u64 > 240u64 { 240u8 } else { (base + 8u64).to_u8() }
+                    let b_v = if base > 210u64 { 210u8 } else { base.to_u8() }
+                    rgb[idx] = r_v
+                    rgb[idx + 1u64] = g_v
+                    rgb[idx + 2u64] = b_v
+                }
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    bs.visuals.DecodedPng { width: w, height: h, bit_depth: 8u8, color_type: 2u8, rgb }
+}
+
+priv fn make_wave4_layout(shot_id: str) -> bs.rtl_qc.DumpLayoutFrame {
+    let safe = bs.rtl_qc.safe_content_rect(960.0, 540.0)
+    let primary = bs.rtl_qc.LayoutRect { x: safe.right() - 220.0, y: safe.center_y() - 160.0, w: 220.0, h: 320.0 }
+    bs.rtl_qc.DumpLayoutFrame {
+        frame: 30u64,
+        frame_w: 960.0,
+        frame_h: 540.0,
+        rtl: true,
+        elements: [
+            bs.rtl_qc.DumpLayoutElement {
+                id: "${shot_id}_primary",
+                role: "primary_visual",
+                x: primary.x, y: primary.y, w: primary.w, h: primary.h,
+            },
+            bs.rtl_qc.DumpLayoutElement {
+                id: "${shot_id}_title",
+                role: "title",
+                x: 110.0, y: 80.0, w: 480.0, h: 62.0,
+                font_size_pt: 52.0, font_weight: 700u16, bold: true, line_count: 1u64, framed: false,
+            },
+            bs.rtl_qc.DumpLayoutElement {
+                id: "${shot_id}_body",
+                role: "body",
+                x: 110.0, y: 180.0, w: 460.0, h: 84.0,
+                font_size_pt: 30.0, font_weight: 400u16, bold: false, line_count: 2u64, framed: false,
+            },
+            bs.rtl_qc.DumpLayoutElement {
+                id: "${shot_id}_secondary",
+                role: "secondary",
+                x: 110.0, y: 320.0, w: 300.0, h: 120.0,
+            },
+        ],
+    }
+}
+
+test "wave4 semantic verifier rejects amman fallback and s08 partial-token collisions" {
+    let themes: Vec<LocalThemeRecord> = [
+        LocalThemeRecord {
+            theme_id: "amman",
+            query: "Amman Jordan skyline night architecture",
+            context_ar: "عمان",
+            motif: "skyline",
+            accent: "TEAL",
+        },
+        LocalThemeRecord {
+            theme_id: "s02-s08-paper-bundles-bound-string-pexels-bozo-gunjajevic",
+            query: "tied paper document bundles archive",
+            context_ar: "ورق",
+            motif: "documents",
+            accent: "GOLD",
+        },
+    ]
+
+    // Unmapped shot must NEVER fall back to themes[0] (amman)
+    let (res_unmapped, score_unmapped) = resolve_theme_for_shot("ch01_s99_unknown_shot", themes, Map.new())
+    assert res_unmapped.is_none()
+    assert score_unmapped == 0.0
+
+    // ch01_s08_four_goals must NEVER collide with s02-s08-... on token "s08"
+    let (res_s08, _) = resolve_theme_for_shot("ch01_s08_four_goals", themes, Map.new())
+    assert res_s08.is_none()
+
+    // When its explicit target theme IS present, ch01_s08_four_goals resolves to it (not s02-s08)
+    let themes_with_target = themes.clone()
+    themes_with_target.push(LocalThemeRecord {
+        theme_id: "s55_seven_directorates_org",
+        query: "modern government technology command center servers",
+        context_ar: "دوائر",
+        motif: "servers",
+        accent: "GOLD",
+    })
+    let (res_s08_ok, score_s08_ok) = resolve_theme_for_shot("ch01_s08_four_goals", themes_with_target, Map.new())
+    assert res_s08_ok is .Some(t) && t.theme_id == "s55_seven_directorates_org"
+    assert score_s08_ok >= 0.95
+}
+
+test "wave4 semantic verifier rejects unrelated reservoir-dam blue image on courthouse prompt and flat image" {
+    provide { std.sys.Host } {
+        let court_theme = LocalThemeRecord {
+            theme_id: "s02_courthouse_entry",
+            query: "neoclassical courthouse building portico marble columns open courtroom doors",
+            context_ar: "مدخل المحكمة",
+            motif: "law",
+            accent: "GOLD",
+        }
+        let themes: Vec<LocalThemeRecord> = [court_theme]
+
+        // 1. Blue reservoir dam paired with courthouse prompt -> fails closed
+        let dam_img = make_decoded_png_with_pattern(1280u64, 720u64, "reservoir_dam_blue")
+        let dam_stats = bs.visuals.compute_png_pixel_stats(dam_img)
+        let dam_res = evaluate_shot_semantic_local(
+            "ch01_s02_no_law",
+            "dam.png",
+            .Some(dam_img),
+            dam_stats,
+            themes,
+            .None,
+        )
+        assert !dam_res.passed
+        assert dam_res.negative_hit == "palette_mismatch_law_cool"
+
+        // 2. Uniform gray frame -> fails closed
+        let flat_img = make_decoded_png_with_pattern(1280u64, 720u64, "uniform_gray")
+        let flat_stats = bs.visuals.compute_png_pixel_stats(flat_img)
+        let flat_res = evaluate_shot_semantic_local(
+            "ch01_s02_no_law",
+            "flat.png",
+            .Some(flat_img),
+            flat_stats,
+            themes,
+            .None,
+        )
+        assert !flat_res.passed
+        assert flat_res.negative_hit == "flat_frame"
+
+        // 3. Compliant warm marble architectural courthouse image -> passes
+        let court_img = make_decoded_png_with_pattern(1280u64, 720u64, "warm_marble_compliant")
+        let court_stats = bs.visuals.compute_png_pixel_stats(court_img)
+        let court_res = evaluate_shot_semantic_local(
+            "ch01_s02_no_law",
+            "court.png",
+            .Some(court_img.clone()),
+            court_stats,
+            themes,
+            .None,
+        )
+        assert court_res.passed
+        assert court_res.matched_theme == "s02_courthouse_entry"
+        assert court_res.negative_hit.is_empty()
+
+        // 4. --require-vlm with unset BS_VLM_SCORER_BIN -> fails closed with vlm_unavailable
+        let req_vlm_res = evaluate_shot_semantic_local_with_opts(
+            "ch01_s02_no_law",
+            "court.png",
+            .Some(court_img),
+            court_stats,
+            themes,
+            Map.new(),
+            .None,
+            true,
+        )
+        assert !req_vlm_res.passed
+        assert req_vlm_res.negative_hit == "vlm_unavailable"
+    }
+}
+
+test "wave4 pixel framing scores compliant still 15/15 and fails outer-border and timestamp intrusions 0/15" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let good_img = make_decoded_png_with_pattern(1280u64, 720u64, "warm_marble_compliant")
+            let good_f = evaluate_png_pixel_framing(good_img)
+            assert good_f.passed && good_f.pixel_safe10_ok && good_f.pixel_ts_clear_ok
+
+            let border_img = make_decoded_png_with_pattern(1280u64, 720u64, "border_intrusion")
+            let border_f = evaluate_png_pixel_framing(border_img)
+            assert !border_f.passed && !border_f.pixel_safe10_ok
+            assert border_f.border_bright_ratio > MAX_BORDER_BRIGHT_RATIO
+
+            let ts_img = make_decoded_png_with_pattern(1280u64, 720u64, "ts_intrusion")
+            let ts_f = evaluate_png_pixel_framing(ts_img)
+            assert !ts_f.passed && !ts_f.pixel_ts_clear_ok
+            assert ts_f.ts_bright_ratio > MAX_TS_BRIGHT_RATIO
+
+            // End-to-end disk_gate_report scoring: compliant still -> 15/15; intrusions -> 0/15
+            std.sys.Fs.make_dir_all("ep_frame/clips")?
+            std.sys.write_text("ep_frame/asset_manifest.json", "{\"schema_version\":\"1.0.0\"}")?
+            std.sys.write_text(
+                "ep_frame/media_themes.json",
+                "{\"s02_courthouse_entry\":{\"query\":\"courthouse marble portico\",\"context_ar\":\"محكمة\",\"motif\":\"law\",\"accent\":\"GOLD\"}}",
+            )?
+            let good_png = bs.png.encode_rgb_png(1280u64, 720u64, good_img.rgb)
+            std.sys.Fs.write("ep_frame/clips/s02_courthouse_entry.png", good_png)?
+            let lay = make_wave4_layout("s02_courthouse_entry")
+            let rep_ok = generate_episode_shot_gate_report_with_opts("ep_frame", [lay.clone()], .None, false)
+            assert rep_ok.shots[0].categories[3].passed
+            assert rep_ok.shots[0].categories[3].points == 15u64
+            assert rep_ok.shots[0].categories[3].measured.contains("border_intr=")
+            assert rep_ok.shots[0].categories[3].measured.contains("ts_intr=")
+
+            // Overwrite with outer-border intrusion -> 0/15
+            let bad_border_png = bs.png.encode_rgb_png(1280u64, 720u64, border_img.rgb)
+            std.sys.Fs.write("ep_frame/clips/s02_courthouse_entry.png", bad_border_png)?
+            let rep_border = generate_episode_shot_gate_report_with_opts("ep_frame", [lay.clone()], .None, false)
+            assert !rep_border.shots[0].categories[3].passed
+            assert rep_border.shots[0].categories[3].points == 0u64
+
+            // Overwrite with bottom-right timestamp-zone intrusion -> 0/15
+            let bad_ts_png = bs.png.encode_rgb_png(1280u64, 720u64, ts_img.rgb)
+            std.sys.Fs.write("ep_frame/clips/s02_courthouse_entry.png", bad_ts_png)?
+            let rep_ts = generate_episode_shot_gate_report_with_opts("ep_frame", [lay], .None, false)
+            assert !rep_ts.shots[0].categories[3].passed
+            assert rep_ts.shots[0].categories[3].points == 0u64
+        }
+    }
+}
+
+test "wave4 verify_episode_media_manifest validates shot-to-plate bindings and fails on drift" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("repo/videos/ep1")?
+        std.sys.Fs.make_dir_all("repo/assets/plates")?
+        let plate_rgb = Vec.filled(1280u64 * 720u64 * 3u64, 40u8)
+        let plate_png = bs.png.encode_rgb_png(1280u64, 720u64, plate_rgb)
+        let plate_sha = bs.security.sha256_bytes(plate_png.view_of())
+        std.sys.Fs.write("repo/assets/plates/p1.png", plate_png)?
+        std.sys.write_text(
+            "repo/videos/ep1/media_themes.json",
+            "{\"s01_gate\":{\"query\":\"Baghdad gate\",\"context_ar\":\"بوابة\",\"motif\":\"arch\",\"accent\":\"GOLD\"}}",
+        )?
+        std.sys.write_text(
+            "repo/videos/ep1/shot_plan.json",
+            "{\"schema_version\":\"1.0.0\",\"video_slug\":\"ep1\",\"shots\":[{\"shot_id\":\"s01_gate\",\"prompt\":\"Baghdad gate\"}]}",
+        )?
+        let good_manifest = "{\"schema_version\":\"1.0.0\",\"video_slug\":\"ep1\",\"mappings\":[{\"shot_id\":\"s01_gate\",\"asset_path\":\"assets/plates/p1.png\",\"sha256\":\"$plate_sha\",\"width\":1280,\"height\":720}]}"
+        std.sys.write_text("repo/videos/ep1/media_manifest.json", good_manifest)?
+
+        let rep_ok = verify_episode_media_manifest("repo/videos/ep1", "repo")
+        assert rep_ok.passed
+        assert rep_ok.mappings_checked == 1u64
+        assert rep_ok.plates_verified == 1u64
+        assert rep_ok.errors.is_empty()
+
+        // Bad SHA-256 + unmatched shot_id -> fails closed
+        let bad_manifest = "{\"schema_version\":\"1.0.0\",\"video_slug\":\"ep1\",\"mappings\":[{\"shot_id\":\"unmatched_shot\",\"asset_path\":\"assets/plates/p1.png\",\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"width\":1280,\"height\":720}]}"
+        std.sys.write_text("repo/videos/ep1/media_manifest.json", bad_manifest)?
+        let rep_bad = verify_episode_media_manifest("repo/videos/ep1", "repo")
+        assert !rep_bad.passed
+        assert rep_bad.errors.len() >= 2u64
+    }
+}
+
+test "wave4 strict CLI arg parsers handle flag order, unknown flags, invalid pick-png coords, and verify-report" {
+    // generate-report --write <dir> AND generate-report <dir> --write
+    let g1 = parse_generate_report_args(["generate-report", "--write", "videos/ep"])?
+    assert g1.episode_dir == "videos/ep" && g1.write_file && !g1.require_vlm
+    let g2 = parse_generate_report_args(["generate-report", "videos/ep", "--write", "--require-vlm"])?
+    assert g2.episode_dir == "videos/ep" && g2.write_file && g2.require_vlm
+
+    // Missing episode_dir or unknown flag rejected
+    assert (try parse_generate_report_args(["generate-report", "--write"])).is_err()
+    assert (try parse_generate_report_args(["generate-report", "videos/ep", "--bogus"])).is_err()
+
+    // verify-report
+    let vr = parse_verify_report_args(["verify-report", "videos/ep"])?
+    assert vr.episode_dir == "videos/ep"
+    assert (try parse_verify_report_args(["verify-report"])).is_err()
+    assert (try parse_verify_report_args(["verify-report", "videos/ep", "--unknown"])).is_err()
+
+    // pick-png rejects non-numeric and negative coords instead of defaulting to 0
+    let pp = parse_pick_png_args(["pick-png", "shot.png", "10", "20", "30", "40", "large_display"])?
+    assert pp.fg_x == 10u64 && pp.fg_y == 20u64 && pp.bg_x == 30u64 && pp.bg_y == 40u64 && pp.tier == "large_display"
+    assert (try parse_pick_png_args(["pick-png", "shot.png", "abc", "20", "30", "40"])).is_err()
+    assert (try parse_pick_png_args(["pick-png", "shot.png", "10", "-5", "30", "40"])).is_err()
+    assert (try parse_pick_png_args(["pick-png", "shot.png", "10", "20", "30", "40", "--bogus"])).is_err()
+
+    // audit-workspace --require-ocr & unknown flag rejection
+    let aw = parse_audit_workspace_args(["audit-workspace", ".", "--require-ocr"])?
+    assert aw.repo_root == "." && aw.require_ocr
+    assert (try parse_audit_workspace_args(["audit-workspace", "--bogus"])).is_err()
+
+    // episode-live flag order independence & unknown flag rejection
+    let el = parse_episode_live_args(["episode-live", "--strict-cicp", "videos/ep"])?
+    assert el.episode_dir == "videos/ep" && el.strict_cicp
+    assert (try parse_episode_live_args(["episode-live", "videos/ep", "--bogus"])).is_err()
+}
+
+test "wave4 fail-closed directory read errors in verify_shot_gate_report_matches_clips and audit-workspace" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("ep_noclips")?
+            std.sys.write_text("ep_noclips/asset_manifest.json", "{\"schema_version\":\"1.0.0\"}")?
+            let sha = bs.security.sha256_file("ep_noclips/asset_manifest.json")?
+            let rep = "{\"schema_version\":\"1.0.0\",\"video_slug\":\"ep_noclips\",\"model_version\":\"bs-local-semantic-v1.0.0\",\"seed\":20261230,\"manifest_sha256\":\"$sha\",\"min_shot_score\":100,\"pass_rate_pct\":100.0,\"passed\":true,\"shots\":[]}"
+            std.sys.write_text("ep_noclips/shot_gate_report.json", rep)?
+            let errs = verify_shot_gate_report_matches_clips("ep_noclips")
+            assert !errs.is_empty()
+            assert errs[0].contains("unable to list clips directory")
+
+            // Missing videos/ directory fails closed with exit 1u8
+            let rc = run_audit_workspace_with_opts("nonexistent_root_dir", false)
+            assert rc == 1u8
+        }
+    }
+}

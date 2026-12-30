@@ -14,7 +14,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
         if args.is_empty() {
-            write_line("Usage: bs.shot_qc <check-tools|editorial|contrast|layout|shot-gate|episode-gate|episode-live|delivery-check|preview-plan|scaffold> [args...]")
+            write_line("Usage: bs.shot_qc <check-tools|editorial|contrast|layout|shot-gate|episode-gate|episode-live|delivery-check|preview-plan|scaffold|run-ocr|run-perceptual|generate-report|verify-report|verify-manifest|pick-png|bloodshot|audit-workspace> [args...]")
             return 0u8
         }
         let sub = args[0]
@@ -88,8 +88,14 @@ pub fn main() -> u8 {
                 if violations.is_empty() { 0u8 } else { 1u8 }
             }
             "shot-gate" => {
+                reject_unknown_flags("shot-gate", args, 1u64, ["--on-disk"]) catch {
+                    CliArgError { message } => {
+                        std.sys.Stdio.eprintln(message)
+                        return 2u8
+                    }
+                }
                 if args.len() < 2u64 {
-                    std.sys.Stdio.eprintln("Usage: bs.shot_qc shot-gate <shot_input.json>")
+                    std.sys.Stdio.eprintln("Usage: bs.shot_qc shot-gate <shot_input.json> [--on-disk]")
                     return 2u8
                 }
                 let raw = std.sys.Fs.read_text(args[1]) catch {
@@ -135,12 +141,13 @@ pub fn main() -> u8 {
                 if rep.passed { 0u8 } else { 1u8 }
             }
             "episode-live" => {
-                if args.len() < 2u64 {
-                    std.sys.Stdio.eprintln("Usage: bs.shot_qc episode-live <episode_dir> [--strict-cicp]")
-                    return 2u8
+                let parsed = parse_episode_live_args(args) catch {
+                    CliArgError { message } => {
+                        std.sys.Stdio.eprintln(message)
+                        return 2u8
+                    }
                 }
-                let strict_cicp = args.contains("--strict-cicp")
-                let rep = audit_episode_live(args[1], strict_cicp)
+                let rep = audit_episode_live(parsed.episode_dir, parsed.strict_cicp)
                 write_line(std.json.encode(rep))
                 if rep.passed { 0u8 } else { 1u8 }
             }
@@ -237,17 +244,19 @@ pub fn main() -> u8 {
                 if res.passed { 0u8 } else { 1u8 }
             }
             "generate-report" => {
-                if args.len() < 2u64 {
-                    std.sys.Stdio.eprintln("Usage: bs.shot_qc generate-report <episode_dir> [--write]")
-                    return 2u8
+                let parsed = parse_generate_report_args(args) catch {
+                    CliArgError { message } => {
+                        std.sys.Stdio.eprintln(message)
+                        return 2u8
+                    }
                 }
-                let rep = generate_episode_shot_gate_report(args[1])
+                let rep = generate_episode_shot_gate_report_cli(parsed.episode_dir, parsed.require_vlm)
                 let raw = std.json.encode(rep)
                 let pretty = std.json.format_pretty(raw) catch {
                     std.json.Bad { .. } => raw.clone()
                 }
-                if args.contains("--write") {
-                    let out_path = std.path.join(args[1], "shot_gate_report.json")
+                if parsed.write_file {
+                    let out_path = std.path.join(parsed.episode_dir, "shot_gate_report.json")
                     std.sys.write_text(out_path, "$pretty\n") catch {
                         std.sys.IoError { .. } => {
                             std.sys.Stdio.eprintln("generate-report FAIL: unable to write $out_path")
@@ -258,17 +267,44 @@ pub fn main() -> u8 {
                 write_line(pretty)
                 if rep.passed { 0u8 } else { 1u8 }
             }
-            "pick-png" => {
-                if args.len() < 6u64 {
-                    std.sys.Stdio.eprintln("Usage: bs.shot_qc pick-png <file.png> <fg_x> <fg_y> <bg_x> <bg_y> [tier]")
-                    return 2u8
+            "verify-report" => {
+                let parsed = parse_verify_report_args(args) catch {
+                    CliArgError { message } => {
+                        std.sys.Stdio.eprintln(message)
+                        return 2u8
+                    }
                 }
-                let fx = std.num.parse_u64(args[2]) catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
-                let fy = std.num.parse_u64(args[3]) catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
-                let bx = std.num.parse_u64(args[4]) catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
-                let by = std.num.parse_u64(args[5]) catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
-                let tier = if args.len() > 6u64 { args[6] } else { "body" }
-                let rep = pick_contrast_from_png(args[1], fx, fy, bx, by, "png_pick", tier) catch {
+                let errs = verify_shot_gate_report_matches_clips(parsed.episode_dir)
+                if errs.is_empty() {
+                    write_line("verify-report PASS: ${parsed.episode_dir}/shot_gate_report.json matches all clips")
+                    0u8
+                } else {
+                    for e in errs {
+                        std.sys.Stdio.eprintln("verify-report FAIL: $e")
+                    }
+                    std.sys.Stdio.eprintln("Recovery: blood run bs.shot_qc.main -- generate-report --write ${parsed.episode_dir}")
+                    1u8
+                }
+            }
+            "verify-manifest" => {
+                let parsed = parse_verify_manifest_args(args) catch {
+                    CliArgError { message } => {
+                        std.sys.Stdio.eprintln(message)
+                        return 2u8
+                    }
+                }
+                let rep = verify_episode_media_manifest(parsed.episode_dir, parsed.repo_root)
+                write_line(std.json.encode(rep))
+                if rep.passed { 0u8 } else { 1u8 }
+            }
+            "pick-png" => {
+                let parsed = parse_pick_png_args(args) catch {
+                    CliArgError { message } => {
+                        std.sys.Stdio.eprintln(message)
+                        return 2u8
+                    }
+                }
+                let rep = pick_contrast_from_png(parsed.png_path, parsed.fg_x, parsed.fg_y, parsed.bg_x, parsed.bg_y, "png_pick", parsed.tier) catch {
                     e => {
                         std.sys.Stdio.eprintln("pick-png FAIL: ${e.message}")
                         return 1u8
@@ -285,6 +321,9 @@ pub fn main() -> u8 {
                 let bin = std.sys.Env.var("BLOODSHOT_BIN") ?? "bloodshot"
                 match args[1] {
                     "verify" => {
+                        reject_unknown_flags("bloodshot verify", args, 2u64, []) catch {
+                            CliArgError { message } => { std.sys.Stdio.eprintln(message); return 2u8 }
+                        }
                         let out = run_bloodshot_verify(bin, args[2]) catch {
                             e => { std.sys.Stdio.eprintln("bloodshot verify FAIL: ${e.message}"); return 1u8 }
                         }
@@ -292,6 +331,9 @@ pub fn main() -> u8 {
                         0u8
                     }
                     "measure" => {
+                        reject_unknown_flags("bloodshot measure", args, 2u64, []) catch {
+                            CliArgError { message } => { std.sys.Stdio.eprintln(message); return 2u8 }
+                        }
                         if args.len() < 4u64 { return 2u8 }
                         let rep = run_bloodshot_measure(bin, args[2], args[3]) catch {
                             e => { std.sys.Stdio.eprintln("bloodshot measure FAIL: ${e.message}"); return 1u8 }
@@ -300,6 +342,9 @@ pub fn main() -> u8 {
                         if rep.ssim >= MEASURE_MIN_SSIM && rep.delta_e <= MEASURE_MAX_DELTA_E { 0u8 } else { 1u8 }
                     }
                     "qa" => {
+                        reject_unknown_flags("bloodshot qa", args, 2u64, ["--audio", "--strict-peak"]) catch {
+                            CliArgError { message } => { std.sys.Stdio.eprintln(message); return 2u8 }
+                        }
                         let opts = bs.cli_guard.QaOptions { audio: args.contains("--audio"), strict_peak: args.contains("--strict-peak") }
                         let rep = run_bloodshot_qa(bin, args[2], opts) catch {
                             e => { std.sys.Stdio.eprintln("bloodshot qa FAIL: ${e.message}"); return 1u8 }
@@ -314,8 +359,17 @@ pub fn main() -> u8 {
                 }
             }
             "audit-workspace" => {
-                let repo_root = if args.len() > 1u64 { args[1] } else { "." }
-                run_audit_workspace(repo_root)
+                let parsed = parse_audit_workspace_args(args) catch {
+                    CliArgError { message } => {
+                        std.sys.Stdio.eprintln(message)
+                        return 2u8
+                    }
+                }
+                if parsed.require_ocr {
+                    run_audit_workspace_with_opts(parsed.repo_root, true)
+                } else {
+                    run_audit_workspace(parsed.repo_root)
+                }
             }
             _ => {
                 std.sys.Stdio.eprintln("unknown subcommand: $sub")
