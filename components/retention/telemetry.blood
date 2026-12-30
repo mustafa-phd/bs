@@ -1,8 +1,10 @@
-/// Solution 6: Episode Retention Telemetry Schema (`analytics_cadence.json`) and Blood Correlator
+/// Solution 6: Episode Retention Telemetry Schema (`retention_cadence.json`) and Blood Correlator
 /// (`c9c710f2-d34b-44b5-b24c-a14aa2be7bef`).
-/// Defines `@derive(std.Json)` structs for `videos/<video-name>/analytics_cadence.json`,
-/// validates monotonic timestamps, percentage bounds (`0.0..=100.0`), and cadence coverage
+/// Defines `@derive(std.Json)` structs for `videos/<video-name>/retention_cadence.json`
+/// (kept separate from `analytics_cadence.json` owned by `bs.seo_qc`),
+/// validates monotonic timestamps, percentage bounds (`0.0..=100.0`), cadence coverage
 /// (gracefully handling short episodes `< 150s` and sparse ending points without divide-by-zero),
+/// and optional open-loop, motion, and camera/lighting cue contracts,
 /// and correlates steep retention drop-offs to nearest Bloodshot `--dump-layout` beat IDs.
 namespace bs.retention
 
@@ -13,7 +15,7 @@ pub struct RetentionPoint {
     pub retention_pct: f64
 }
 
-/// Typed beat marker inside `analytics_cadence.json`.
+/// Typed beat marker inside `retention_cadence.json`.
 /// Valid `kind`: "hook_0_20s", "interrupt_4_8s", "focus_burst_25_35s", "chapter_reset_150_210s", "ending_window".
 @derive(std.Json)
 pub struct BeatMarker {
@@ -22,7 +24,29 @@ pub struct BeatMarker {
     pub t_ns: u64
 }
 
-/// Versioned `videos/<video-name>/analytics_cadence.json` contract.
+/// Timeline event exported inside `retention_cadence.json` compatible with `bs.retention_qa.DumpLayoutTimeline`.
+@derive(std.Json)
+pub struct ExportedLayoutEvent {
+    pub id: str
+    pub source: str
+    pub kind: str
+    pub t_ns: u64
+    pub duration_ns: u64
+    pub causes_flash: bool
+}
+
+/// Full retention timeline exported inside `retention_cadence.json` for `bs.retention_qa` auditing.
+@derive(std.Json)
+pub struct ExportedLayoutTimeline {
+    pub video_slug: str
+    pub duration_ns: u64
+    pub fps: u64
+    pub beat_grid_bpm: f64
+    pub events: Vec<ExportedLayoutEvent>
+}
+
+/// Versioned `videos/<video-name>/retention_cadence.json` contract
+/// (preserves standalone `AnalyticsCadence` fixture decoding).
 @derive(std.Json)
 pub struct AnalyticsCadence {
     pub schema_version: str
@@ -33,6 +57,10 @@ pub struct AnalyticsCadence {
     pub retention_points: Vec<RetentionPoint>
     pub beat_markers: Vec<BeatMarker>
     pub cadence_score: Option<u64> = .None
+    pub timeline: Option<ExportedLayoutTimeline> = .None
+    pub open_loops: Vec<OpenLoopCue> = []
+    pub motion_cues: Vec<MotionCueContract> = []
+    pub camera_lighting_shifts: Vec<CameraLightingShiftCue> = []
 }
 
 /// Beat timestamp exported from Bloodshot `--dump-layout --json`.
@@ -81,9 +109,9 @@ pub struct CorrelationReport {
     pub warnings: Vec<TelemetryDiagnostic>
 }
 
-/// Embedded JSON Schema for `videos/<video-name>/analytics_cadence.json`.
+/// Embedded JSON Schema for `videos/<video-name>/retention_cadence.json`.
 pub fn analytics_cadence_schema_json() -> str {
-    "{\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"title\":\"AnalyticsCadence\",\"type\":\"object\",\"required\":[\"schema_version\",\"video_slug\",\"duration_ns\",\"fps\",\"beat_grid_bpm\",\"retention_points\",\"beat_markers\"],\"properties\":{\"schema_version\":{\"const\":\"1.0.0\"},\"fps\":{\"type\":\"integer\",\"minimum\":1},\"beat_grid_bpm\":{\"type\":\"number\",\"exclusiveMinimum\":0},\"cadence_score\":{\"type\":[\"integer\",\"null\"],\"minimum\":0,\"maximum\":100}}}"
+    "{\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"title\":\"AnalyticsCadence\",\"description\":\"Retention telemetry contract for videos/<video-name>/retention_cadence.json\",\"type\":\"object\",\"required\":[\"schema_version\",\"video_slug\",\"duration_ns\",\"fps\",\"beat_grid_bpm\",\"retention_points\",\"beat_markers\"],\"properties\":{\"schema_version\":{\"const\":\"1.0.0\"},\"fps\":{\"type\":\"integer\",\"minimum\":1},\"beat_grid_bpm\":{\"type\":\"number\",\"exclusiveMinimum\":0},\"cadence_score\":{\"type\":[\"integer\",\"null\"],\"minimum\":0,\"maximum\":100}}}"
 }
 
 /// Validates `AnalyticsCadence` for schema version, monotonic timestamps, `0.0..=100.0` bounds,
@@ -97,7 +125,7 @@ pub fn validate_analytics_cadence(c: AnalyticsCadence) -> TelemetryValidationRep
         errors.push(TelemetryDiagnostic {
             severity: "error",
             code: "SCHEMA_VERSION",
-            message: "unsupported analytics_cadence schema_version '${c.schema_version}'",
+            message: "unsupported retention_cadence schema_version '${c.schema_version}'",
         })
     }
     if c.video_slug.is_empty() || c.duration_ns == 0u64 || c.fps == 0u64 || c.beat_grid_bpm <= 0.0 {
@@ -202,6 +230,21 @@ pub fn validate_analytics_cadence(c: AnalyticsCadence) -> TelemetryValidationRep
         if sc > 100u64 {
             errors.push(TelemetryDiagnostic { severity: "error", code: "CADENCE_SCORE_OVER_100", message: "cadence_score ${sc} exceeds 100" })
         }
+    }
+
+    // Validate optional open-loop, motion, and camera/lighting cue contracts when present
+    let cue_defects = validate_motion_and_camera_cues(
+        c.duration_ns,
+        c.open_loops,
+        c.motion_cues,
+        c.camera_lighting_shifts,
+    )
+    for cd in cue_defects {
+        errors.push(TelemetryDiagnostic {
+            severity: "error",
+            code: cd.code.clone(),
+            message: cd.message.clone(),
+        })
     }
 
     TelemetryValidationReport {

@@ -153,3 +153,126 @@ test "audio loudness and WCAG/APCA contrast violations block gate" {
     let r_contrast = run_retention_qa_gate(b_contrast)
     assert(!r_contrast.passed && !r_contrast.contrast_compliant)
 }
+
+test "R4 rejects trailing chapter reset gap on 1771s episode with single reset at 180s" {
+    let tl = DumpLayoutTimeline {
+        video_slug: "ep_1771s_tail_gap",
+        duration_ns: 1771u64 * NS_PER_SEC,
+        fps: 60u64,
+        beat_grid_bpm: 120.0,
+        events: [
+            DumpLayoutEvent {
+                id: "ch_01",
+                source: "Seq",
+                kind: "chapter_reset_150_210s",
+                t_ns: 180u64 * NS_PER_SEC,
+                duration_ns: 3u64 * NS_PER_SEC,
+                causes_flash: false,
+            },
+        ],
+    }
+    let r4 = eval_gate_r4_chapter_reengage(tl)
+    assert(!r4.passed)
+    assert(r4.points == 0u64)
+    assert(r4.detail.contains("CHAPTER_RESET_TAIL_GAP"))
+    assert(!r4.failing_timestamps_ms.is_empty())
+}
+
+test "R4 enforces internal chapter reset on 225s chapter without vs with reset" {
+    let ch07: Vec<ChapterSpan> = [
+        ChapterSpan { id: "ch-01", start_ns: 0u64, duration_ns: 175u64 * NS_PER_SEC },
+        ChapterSpan { id: "ch-07", start_ns: 175u64 * NS_PER_SEC, duration_ns: 225u64 * NS_PER_SEC },
+    ]
+    // Without internal reset keeping sub-spans <= 210s (resets at 170s and 399s -> 224s inside ch-07)
+    let tl_bad = DumpLayoutTimeline {
+        video_slug: "ep_ch07_no_internal",
+        duration_ns: 400u64 * NS_PER_SEC,
+        fps: 60u64,
+        beat_grid_bpm: 120.0,
+        events: [
+            DumpLayoutEvent { id: "r1", source: "Seq", kind: "chapter_reset_150_210s", t_ns: 170u64 * NS_PER_SEC, duration_ns: 3u64 * NS_PER_SEC, causes_flash: false },
+            DumpLayoutEvent { id: "r2", source: "Seq", kind: "chapter_reset_150_210s", t_ns: 399u64 * NS_PER_SEC, duration_ns: 3u64 * NS_PER_SEC, causes_flash: false },
+        ],
+        chapters: ch07.clone(),
+    }
+    let r4_bad = eval_gate_r4_chapter_reengage(tl_bad)
+    assert(!r4_bad.passed)
+    assert(r4_bad.points == 0u64)
+
+    // With internal resets at 180s and 360s inside ch-07 (sub-spans 5s, 180s, 40s <= 210s)
+    let tl_ok = DumpLayoutTimeline {
+        video_slug: "ep_ch07_with_internal",
+        duration_ns: 400u64 * NS_PER_SEC,
+        fps: 60u64,
+        beat_grid_bpm: 120.0,
+        events: [
+            DumpLayoutEvent { id: "r1", source: "Seq", kind: "chapter_reset_150_210s", t_ns: 180u64 * NS_PER_SEC, duration_ns: 3u64 * NS_PER_SEC, causes_flash: false },
+            DumpLayoutEvent { id: "r2", source: "Seq", kind: "chapter_reset_150_210s", t_ns: 360u64 * NS_PER_SEC, duration_ns: 3u64 * NS_PER_SEC, causes_flash: false },
+        ],
+        chapters: ch07,
+    }
+    let r4_ok = eval_gate_r4_chapter_reengage(tl_ok)
+    assert(r4_ok.passed)
+    assert(r4_ok.points == 20u64)
+}
+
+test "R5 rejects Arabic closing phrases before guard window and allows them inside final guard window" {
+    // Premature closing phrase at 120s (guard window starts at 172s)
+    let tl_early = DumpLayoutTimeline {
+        video_slug: "ep_r5_early_ar",
+        duration_ns: 180u64 * NS_PER_SEC,
+        fps: 60u64,
+        beat_grid_bpm: 120.0,
+        events: [],
+        script_cues: [
+            ScriptNarrationCue { segment_id: "seg_0010", t_ns: 60u64 * NS_PER_SEC, text_ar: "نختبر الآن بيانات الوزارة بالأرقام الرسمية." },
+            ScriptNarrationCue { segment_id: "seg_0025", t_ns: 120u64 * NS_PER_SEC, text_ar: "في الختام شكراً للمتابعة ولا تنسوا الاشتراك." },
+        ],
+    }
+    let r5_early = eval_gate_r5_no_early_ending(tl_early, 8u64)
+    assert(!r5_early.passed)
+    assert(r5_early.points == 0u64)
+    assert(r5_early.failing_timestamps_ms.len() == 1u64)
+    assert(r5_early.failing_timestamps_ms[0] == 120000u64)
+
+    // Same closing phrase inside final 8s guard window (175s >= 172s) + normal mid-episode copy passes
+    let tl_late = DumpLayoutTimeline {
+        video_slug: "ep_r5_late_ar",
+        duration_ns: 180u64 * NS_PER_SEC,
+        fps: 60u64,
+        beat_grid_bpm: 120.0,
+        events: [],
+        script_cues: [
+            ScriptNarrationCue { segment_id: "seg_0010", t_ns: 60u64 * NS_PER_SEC, text_ar: "هذه النتيجة تمهد للاختبار التالي في الحلقة." },
+            ScriptNarrationCue { segment_id: "seg_0099", t_ns: 175u64 * NS_PER_SEC, text_ar: "في الختام، شكراً للمتابعة وإلى اللقاء." },
+        ],
+    }
+    let r5_late = eval_gate_r5_no_early_ending(tl_late, 8u64)
+    assert(r5_late.passed)
+    assert(r5_late.points == 20u64)
+}
+
+test "RetentionQaReport computes max_uninterrupted_segment_s across interrupt_4_8s events" {
+    let b = make_compliant_bundle()
+    let rep = run_retention_qa_gate(b)
+    assert(rep.max_uninterrupted_segment_s == 6.0)
+
+    // Remove one interrupt so there is a 12.0s uninterrupted segment
+    let b_gap = make_compliant_bundle()
+    b_gap.timeline.events[2].kind = "other"
+    let rep_gap = run_retention_qa_gate(b_gap)
+    assert(rep_gap.max_uninterrupted_segment_s == 12.0)
+}
+
+test "load_episode_bundle audits real videos/iraq-digital-govt episode against episode.json and script_segments.json" {
+    provide { std.sys.Host } {
+        let bundle = load_episode_bundle("videos/iraq-digital-govt")?
+        assert(bundle.video_slug == "iraq-digital-govt")
+        assert(bundle.timeline.chapters.len() == 14u64)
+        assert(bundle.timeline.script_cues.len() > 300u64)
+        let rep = run_retention_qa_gate(bundle)
+        assert(rep.passed)
+        assert(rep.cadence_score == 100u64)
+        assert(rep.max_uninterrupted_segment_s == 6.0)
+    }
+}

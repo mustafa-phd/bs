@@ -24,7 +24,8 @@ pub struct AssetProvenance {
 }
 
 /// Single media asset entry bound to Bloodshot.
-/// Valid `role` values: "background_8k", "background_4k", "portrait_2x3", "product_logo", "environment_hdri".
+/// Valid `role` values: "background_8k", "background_4k", "portrait_2x3", "product_logo",
+/// "emblem", "map_vector", "environment_hdri".
 @derive(std.Json)
 pub struct AssetEntry {
     pub id: str
@@ -59,6 +60,53 @@ pub struct LocalizationManifest {
     pub title_ar: str
     pub summary_ar: str
     pub caption_tracks: Vec<str>
+}
+
+/// Structured caption track entry matching `bs.seo.LocalizationManifest`.
+@derive(std.Json)
+pub struct CaptionTrackEntry {
+    pub lang: str = ""
+    pub format: str = ""
+    pub path: str = ""
+}
+
+/// Dual-schema `localization_manifest.json` representation compatible with `bs.seo_qc`.
+@derive(std.Json)
+pub struct SeoCompatLocalizationManifest {
+    pub schema_version: str = "1.0.0"
+    pub episode_slug: str = ""
+    pub video_slug: str = ""
+    pub primary_language: str = "ar"
+    pub direction: str = "rtl"
+    pub title_ar: str = ""
+    pub summary_ar: str = ""
+    pub caption_tracks: Vec<CaptionTrackEntry> = []
+}
+
+/// Parses either a `bs.media.LocalizationManifest` (`caption_tracks: Vec<str>`) or a
+/// `bs.seo`-compatible `localization_manifest.json` (`caption_tracks: Vec<{lang,format,path}>`).
+pub fn parse_localization_manifest(raw: str) -> LocalizationManifest fails { std.json.Bad } {
+    let direct = try { std.json.decode<LocalizationManifest>(raw)? }
+    if direct is .Ok(loc) {
+        return loc
+    }
+    let compat = std.json.decode<SeoCompatLocalizationManifest>(raw)?
+    let slug = if !compat.video_slug.is_empty() { compat.video_slug.clone() } else { compat.episode_slug.clone() }
+    let tracks: Vec<str> = []
+    for t in compat.caption_tracks {
+        if !t.path.is_empty() {
+            tracks.push(t.path.clone())
+        }
+    }
+    LocalizationManifest {
+        schema_version: compat.schema_version,
+        video_slug: slug,
+        primary_language: compat.primary_language,
+        direction: compat.direction,
+        title_ar: compat.title_ar,
+        summary_ar: compat.summary_ar,
+        caption_tracks: tracks,
+    }
 }
 
 /// Diagnostic emitted by the offline media contract preflight validator.
@@ -202,13 +250,35 @@ pub fn validate_asset_entry(a: AssetEntry) -> Vec<PreflightDiagnostic> {
             remediation: "Populate binding.cache_key with a deterministic asset identifier",
         })
     }
-    if a.provenance.source_url.is_empty() || a.provenance.creator.is_empty() || a.provenance.license.is_empty() {
+    if a.provenance.provider.is_empty()
+        || a.provenance.source_url.is_empty()
+        || a.provenance.creator.is_empty()
+        || a.provenance.license.is_empty()
+    {
         diags.push(PreflightDiagnostic {
             code: "MISSING_PROVENANCE",
             asset_id: a.id.clone(),
-            message: "asset provenance requires non-empty source_url, creator, and license",
-            remediation: "Record source_url, creator, and open license inside asset_manifest.json",
+            message: "asset provenance requires non-empty provider, source_url, creator, and license",
+            remediation: "Record provider, source_url, creator, and verified license inside asset_manifest.json",
         })
+    }
+    if !a.provenance.license.is_empty() && !is_valid_asset_license(a.role, a.provenance.license) {
+        diags.push(PreflightDiagnostic {
+            code: "UNVERIFIED_LICENSE",
+            asset_id: a.id.clone(),
+            message: "license '${a.provenance.license}' is not permitted for role '${a.role}'",
+            remediation: "Use an allowlisted open license (or Editorial-Fair-Use for portraits / Official-Brand-Asset for logos and emblems)",
+        })
+    }
+    if !a.provenance.source_url.is_empty() {
+        if validate_https_url_ssrf_idn(a.provenance.source_url) is .Some(url_err) {
+            diags.push(PreflightDiagnostic {
+                code: "UNSAFE_SOURCE_URL",
+                asset_id: a.id.clone(),
+                message: url_err,
+                remediation: "Use a verified https:// source_url without credentials, IDN spoofing, or private hosts",
+            })
+        }
     }
     if !is_valid_sha256_hex(a.provenance.sha256) {
         diags.push(PreflightDiagnostic {
@@ -301,6 +371,52 @@ pub fn validate_asset_entry(a: AssetEntry) -> Vec<PreflightDiagnostic> {
                 })
             }
         }
+        "emblem" => {
+            if !a.path.starts_with("assets/emblems/") {
+                diags.push(PreflightDiagnostic {
+                    code: "EMBLEM_PATH",
+                    asset_id: a.id.clone(),
+                    message: "emblem '${a.path}' must reside under assets/emblems/",
+                    remediation: "Place official institutional emblem under assets/emblems/",
+                })
+            }
+            if a.has_default_circle {
+                diags.push(PreflightDiagnostic {
+                    code: "EMBLEM_NO_DEFAULT_CIRCLE",
+                    asset_id: a.id.clone(),
+                    message: "emblem '${a.id}' uses a forbidden default circle frame",
+                    remediation: "Use clean official emblem artwork without a default circle",
+                })
+            }
+            let is_svg = std.text.ascii_lower_str(a.path).ends_with(".svg")
+            if !is_svg && (a.width < 256u64 || a.height < 256u64) {
+                diags.push(PreflightDiagnostic {
+                    code: "EMBLEM_LOW_RES",
+                    asset_id: a.id.clone(),
+                    message: "emblem ${a.width}x${a.height} is below 256x256 minimum",
+                    remediation: "Provide a high-resolution emblem (>= 256x256) or crisp SVG",
+                })
+            }
+        }
+        "map_vector" => {
+            if !a.path.starts_with("assets/real/") && !a.path.starts_with("assets/maps/") {
+                diags.push(PreflightDiagnostic {
+                    code: "MAP_VECTOR_PATH",
+                    asset_id: a.id.clone(),
+                    message: "map_vector '${a.path}' must reside under assets/real/ or assets/maps/",
+                    remediation: "Store vector maps under assets/real/extra-sources/ or assets/maps/",
+                })
+            }
+            let is_svg = std.text.ascii_lower_str(a.path).ends_with(".svg")
+            if !is_svg {
+                diags.push(PreflightDiagnostic {
+                    code: "MAP_VECTOR_SVG_REQUIRED",
+                    asset_id: a.id.clone(),
+                    message: "map_vector '${a.path}' must be an SVG vector asset",
+                    remediation: "Use a verified .svg vector map asset",
+                })
+            }
+        }
         "environment_hdri" => {
             let valid_env_iface = a.binding.interface_name == "Environment3D"
                 || a.binding.interface_name == "Color2D.upload_env_hdr"
@@ -319,7 +435,7 @@ pub fn validate_asset_entry(a: AssetEntry) -> Vec<PreflightDiagnostic> {
                 code: "UNKNOWN_ASSET_ROLE",
                 asset_id: a.id.clone(),
                 message: "unsupported asset role '${a.role}'",
-                remediation: "Use one of: background_8k, background_4k, portrait_2x3, product_logo, environment_hdri",
+                remediation: "Use one of: background_8k, background_4k, portrait_2x3, product_logo, emblem, map_vector, environment_hdri",
             })
         }
     }
