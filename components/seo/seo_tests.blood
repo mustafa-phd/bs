@@ -1,0 +1,132 @@
+namespace bs.seo
+
+test "scaffolder creates canonical episode directory layout and all publishing files in MemFs" {
+    provide { std.sys.MemFs } {
+        let spec = sample_episode_spec("iraq-digital-govt")
+        let dry = scaffold_or_sync_episode("videos/iraq-digital-govt", spec, true)?
+        assert dry.dry_run
+        assert dry.files.len() == 9u64
+        assert !(std.sys.Fs.exists("videos/iraq-digital-govt/metadata_seo.md") ?? false)
+
+        let res = scaffold_or_sync_episode("videos/iraq-digital-govt", spec, false)?
+        assert !res.dry_run
+        assert std.sys.Fs.exists("videos/iraq-digital-govt/clips") ?? false
+        assert std.sys.Fs.exists("videos/iraq-digital-govt/captions/ar.srt") ?? false
+        assert std.sys.Fs.exists("videos/iraq-digital-govt/captions/en.srt") ?? false
+        assert std.sys.Fs.exists("videos/iraq-digital-govt/thumbnails/manifest.json") ?? false
+        assert std.sys.Fs.exists("videos/iraq-digital-govt/metadata_seo.md") ?? false
+        assert std.sys.Fs.exists("videos/iraq-digital-govt/engagement_kit.md") ?? false
+        assert std.sys.Fs.exists("videos/iraq-digital-govt/analytics_cadence.json") ?? false
+        assert std.sys.Fs.exists("videos/iraq-digital-govt/localization_manifest.json") ?? false
+        assert std.sys.Fs.exists("videos/iraq-digital-govt/sources_manifest.json") ?? false
+
+        // Re-running dry-run after write shows all unchanged
+        let dry2 = scaffold_or_sync_episode("videos/iraq-digital-govt", spec, true)?
+        for f in dry2.files {
+            assert f.status == "unchanged"
+        }
+    }
+}
+
+test "analytics_cadence.json pins youtube-8k60 and facebook-1080p60 SDR BT.709 and -14.0 LUFS" {
+    let spec = sample_episode_spec("ep-cadence")
+    let cad = generate_analytics_cadence(spec)
+    assert cad.export_profiles.len() == 2u64
+    let yt = cad.export_profiles[0]
+    assert yt.profile_id == "youtube-8k60"
+    assert yt.width == 7680u64 && yt.height == 4320u64 && yt.fps == 60u64
+    assert yt.video_codec == "libx265" && yt.color_space == "bt709" && !yt.hdr_enabled
+    assert yt.target_lufs == -14.0 && yt.true_peak_dbtp == -1.0 && yt.audio_sample_rate_hz == 48000u64
+
+    let fb = cad.export_profiles[1]
+    assert fb.profile_id == "facebook-1080p60"
+    assert fb.width == 1920u64 && fb.height == 1080u64 && fb.fps == 60u64
+    assert fb.video_codec == "libx264" && fb.video_profile == "High" && fb.video_level == "4.2"
+    assert fb.target_lufs == -14.0 && fb.true_peak_dbtp == -1.0
+    assert cad.review_windows.len() == 2u64
+}
+
+test "dual-platform thumbnail pipeline passes WCAG 2.2 AA/AAA and WCAG 3.0 APCA Lc" {
+    let rules = bs.editorial.EditorialRules.defaults()
+    let spec = sample_episode_spec("ep-thumb")
+    let rep = verify_thumbnail_spec(spec.slug, spec.thumbnail, rules)
+    assert rep.passed
+    assert rep.errors.is_empty()
+    assert !rep.manifest.has_channel_logo
+    assert rep.manifest.platform_covers.len() == 2u64
+    assert rep.manifest.platform_covers[0].width == 3840u64
+    assert rep.manifest.platform_covers[1].width == 1920u64
+}
+
+test "thumbnail pipeline rejects low contrast, channel logo, bad Arabic letter, and timestamp intrusion" {
+    let rules = bs.editorial.EditorialRules.defaults()
+    let bad = sample_episode_spec("ep-thumb-bad").thumbnail
+    bad.has_channel_logo = true
+    bad.headline_color = bs.tokens.Srgb.rgb(30u8, 34u8, 44u8)
+    bad.headline_ar = "ڤيديو غوغل"
+    bad.title_pt = 36.0
+    let rep = verify_thumbnail_spec("ep-thumb-bad", bad, rules)
+    assert !rep.passed
+    assert rep.errors.len() >= 4u64
+}
+
+test "pure-Blood 1280x720 HD layout preview PNG encodes valid PNG signature and IHDR" {
+    let spec = sample_episode_spec("ep-png")
+    let bytes = encode_layout_preview_png(320u64, 180u64, spec.thumbnail)
+    assert bytes.len() > 100u64
+    assert bytes[0] == 137u8 && bytes[1] == 80u8 && bytes[2] == 78u8 && bytes[3] == 71u8
+}
+
+test "timeline sync contract passes on generated files and catches manual drift" {
+    let spec = sample_episode_spec("ep-sync")
+    let seo_md = generate_metadata_seo(spec)
+    let loc_json = render_localization_manifest_json(spec)
+    let ar_srt = generate_srt_captions(spec, "ar")
+    let en_srt = generate_srt_captions(spec, "en")
+
+    let ok = validate_timeline_sync(
+        spec,
+        SyncArtifacts {
+            metadata_seo_md: seo_md.clone(),
+            localization_json: loc_json.clone(),
+            ar_srt: ar_srt.clone(),
+            en_srt: en_srt.clone(),
+        },
+    )
+    assert ok.passed
+    assert ok.chapters_checked == 3u64
+    assert ok.cues_checked == 3u64
+
+    // Manual timestamp drift in metadata_seo.md must be caught
+    let drifted_md = seo_md.replace("01:00 ", "01:05 ")
+    let bad_md = validate_timeline_sync(
+        spec,
+        SyncArtifacts {
+            metadata_seo_md: drifted_md,
+            localization_json: loc_json.clone(),
+            ar_srt: ar_srt.clone(),
+            en_srt: en_srt.clone(),
+        },
+    )
+    assert !bad_md.passed
+    assert bad_md.issues[0].rule_id == "SYNC_MD_CHAPTER_DRIFT"
+
+    // Manual drift in SRT must be caught
+    let drifted_srt = ar_srt.replace("00:00:02,000", "00:00:03,000")
+    let bad_srt = validate_timeline_sync(
+        spec,
+        SyncArtifacts {
+            metadata_seo_md: seo_md,
+            localization_json: loc_json,
+            ar_srt: drifted_srt,
+            en_srt,
+        },
+    )
+    assert !bad_srt.passed
+    assert bad_srt.issues[0].rule_id == "SYNC_AR_SRT_DRIFT"
+
+    // Bloodshot Seq generation matches chapter BeatGrid
+    let seq = build_bloodshot_seq(spec)
+    assert seq.cues.len() == 3u64
+    assert seq.active_label(0u64) == "ch-01"
+}

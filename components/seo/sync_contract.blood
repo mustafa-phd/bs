@@ -1,0 +1,382 @@
+/// Chapter, lip-sync, Bloodshot BeatGrid/Seq, captions (SRT), and SEO metadata
+/// synchronization contract, deterministic scaffolder, dry-run diff mode, and cross-validator.
+namespace bs.seo
+
+@derive(std.Json)
+pub struct SyncDriftIssue {
+    pub rule_id: str
+    pub file: str
+    pub message: str
+    pub hint: str
+}
+
+@derive(std.Json)
+pub struct SyncReport {
+    pub passed: bool
+    pub chapters_checked: u64
+    pub cues_checked: u64
+    pub issues: Vec<SyncDriftIssue>
+}
+
+@derive(std.Json)
+pub struct SyncFileDiff {
+    pub path: str
+    pub status: str
+    pub expected_bytes: u64
+    pub actual_bytes: u64
+}
+
+@derive(std.Json)
+pub struct ScaffoldResult {
+    pub episode_dir: str
+    pub dry_run: bool
+    pub files: Vec<SyncFileDiff>
+}
+
+/// Builds a deterministic Bloodshot `bs.timing.Seq` locked to `spec.bpm`.
+pub fn build_bloodshot_seq(spec: EpisodeSpec) -> bs.timing.Seq {
+    let grid = bs.timing.BeatGrid.new(spec.bpm)
+    let seq = bs.timing.Seq.on(grid)
+    for ch in spec.chapters {
+        seq.add_beat_cue(ch.id, ch.start_beat, ch.beats)
+    }
+    seq
+}
+
+@derive(std.Json)
+pub struct SyncArtifacts {
+    pub metadata_seo_md: str
+    pub localization_json: str
+    pub ar_srt: str
+    pub en_srt: str
+}
+
+/// Generates Bloodshot-ready `.blood` timing constants (`BeatGrid`, `Seq`, and lip-sync cues).
+pub fn generate_bloodshot_timing_blood(spec: EpisodeSpec) -> str {
+    let out = "/// Auto-generated deterministic Bloodshot timing bindings for ${spec.slug}.\n"
+    out.push("/// Do not edit manually; regenerate from episode.json.\n")
+    out.push("pub const EPISODE_BPM: f64 = ${spec.bpm}\n")
+    out.push("pub const EPISODE_FPS: u64 = ${spec.fps}u64\n")
+    out.push("pub const CHAPTER_COUNT: u64 = ${spec.chapters.len()}u64\n")
+    out.push("pub const LIP_SYNC_CUE_COUNT: u64 = ${spec.lip_sync_cues.len()}u64\n")
+    for ch in spec.chapters {
+        out.push("// chapter ${ch.id}: start_ns=${ch.start_ns} duration_ns=${ch.duration_ns} beat=${ch.start_beat}+${ch.beats}\n")
+    }
+    for cue in spec.lip_sync_cues {
+        out.push("// cue ${cue.cue_id} [${cue.chapter_id}]: start_ns=${cue.start_ns} duration_ns=${cue.duration_ns} viseme=${cue.viseme_hint}\n")
+    }
+    out
+}
+
+/// Generates synchronized SRT captions (`ar` or `en`) from `spec.lip_sync_cues`.
+pub fn generate_srt_captions(spec: EpisodeSpec, lang: str) -> str {
+    let out = ""
+    let idx: u64 = 1u64
+    for cue in spec.lip_sync_cues {
+        let start_s = format_srt_timestamp(cue.start_ns)
+        let end_s = format_srt_timestamp(cue.start_ns + cue.duration_ns)
+        let body = if lang == "en" { cue.text_en } else { cue.text_ar }
+        out.push("$idx\n$start_s --> $end_s\n$body\n\n")
+        idx += 1u64
+    }
+    out
+}
+
+/// Extracts `## Chapters` lines (`MM:SS Title`) from `metadata_seo.md`.
+pub fn extract_metadata_chapter_lines(metadata_md: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let in_chapters = false
+    for raw_line in metadata_md.lines() {
+        let line = raw_line.trim()
+        if line == "## Chapters" {
+            in_chapters = true
+            continue
+        }
+        if in_chapters {
+            if line.starts_with("## ") {
+                break
+            }
+            if !line.is_empty() {
+                out.push(line.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Cross-validates canonical `EpisodeSpec` against generated `metadata_seo.md`,
+/// `localization_manifest.json`, `captions/ar.srt`, and `captions/en.srt` with zero drift.
+pub fn validate_timeline_sync(
+    spec: EpisodeSpec,
+    artifacts: SyncArtifacts,
+) -> SyncReport {
+    let metadata_seo_md = artifacts.metadata_seo_md
+    let localization_json = artifacts.localization_json
+    let ar_srt = artifacts.ar_srt
+    let en_srt = artifacts.en_srt
+    let issues: Vec<SyncDriftIssue> = []
+
+    // 1. Validate chapter monotonicity and 00:00 start
+    if spec.chapters.is_empty() {
+        issues.push(SyncDriftIssue {
+            rule_id: "SYNC_NO_CHAPTERS",
+            file: "episode.json",
+            message: "episode.json must define at least one chapter",
+            hint: "add chapters starting at start_ns = 0",
+        })
+    } else {
+        if spec.chapters[0].start_ns != 0u64 {
+            issues.push(SyncDriftIssue {
+                rule_id: "SYNC_CHAPTER_ZERO",
+                file: "episode.json",
+                message: "first chapter must start at 00:00 (start_ns = 0)",
+                hint: "set chapters[0].start_ns = 0",
+            })
+        }
+        let prev_end: u64 = 0u64
+        for i in 0..spec.chapters.len() {
+            let ch = spec.chapters[i]
+            if ch.duration_ns == 0u64 {
+                issues.push(SyncDriftIssue {
+                    rule_id: "SYNC_ZERO_DURATION",
+                    file: "episode.json",
+                    message: "chapter '${ch.id}' has duration_ns == 0",
+                    hint: "set a positive chapter duration_ns",
+                })
+            }
+            if i > 0u64 && ch.start_ns < prev_end {
+                issues.push(SyncDriftIssue {
+                    rule_id: "SYNC_CHAPTER_OVERLAP",
+                    file: "episode.json",
+                    message: "chapter '${ch.id}' overlaps previous chapter",
+                    hint: "ensure chapters are strictly ordered and non-overlapping",
+                })
+            }
+            prev_end = ch.start_ns + ch.duration_ns
+        }
+    }
+
+    // 2. Validate lip-sync cues fall inside their parent chapter bounds
+    for cue in spec.lip_sync_cues {
+        if cue.duration_ns == 0u64 {
+            issues.push(SyncDriftIssue {
+                rule_id: "SYNC_CUE_DURATION",
+                file: "episode.json",
+                message: "lip-sync cue '${cue.cue_id}' has duration_ns == 0",
+                hint: "set a positive duration_ns",
+            })
+        }
+        let found_ch = false
+        for ch in spec.chapters {
+            if ch.id == cue.chapter_id {
+                found_ch = true
+                let ch_end = ch.start_ns + ch.duration_ns
+                let cue_end = cue.start_ns + cue.duration_ns
+                if cue.start_ns < ch.start_ns || cue_end > ch_end {
+                    issues.push(SyncDriftIssue {
+                        rule_id: "SYNC_CUE_BOUNDS",
+                        file: "episode.json",
+                        message: "lip-sync cue '${cue.cue_id}' falls outside chapter '${ch.id}' bounds",
+                        hint: "align cue start_ns..end_ns within parent chapter boundaries",
+                    })
+                }
+                break
+            }
+        }
+        if !found_ch {
+            issues.push(SyncDriftIssue {
+                rule_id: "SYNC_CUE_ORPHAN",
+                file: "episode.json",
+                message: "lip-sync cue '${cue.cue_id}' references unknown chapter '${cue.chapter_id}'",
+                hint: "use an existing chapter_id from episode.json",
+            })
+        }
+    }
+
+    // 3. Check metadata_seo.md chapter lines match canonical spec 1:1
+    let md_chapters = extract_metadata_chapter_lines(metadata_seo_md)
+    if md_chapters.len() != spec.chapters.len() {
+        issues.push(SyncDriftIssue {
+            rule_id: "SYNC_MD_CHAPTER_COUNT",
+            file: "metadata_seo.md",
+            message: "metadata_seo.md has ${md_chapters.len()} chapters, expected ${spec.chapters.len()}",
+            hint: "rerun sync generator from episode.json",
+        })
+    } else {
+        for i in 0..spec.chapters.len() {
+            let expected = "${format_chapter_timestamp(spec.chapters[i].start_ns)} ${spec.chapters[i].title_ar}"
+            if md_chapters[i] != expected {
+                issues.push(SyncDriftIssue {
+                    rule_id: "SYNC_MD_CHAPTER_DRIFT",
+                    file: "metadata_seo.md",
+                    message: "chapter drift at index $i: found '${md_chapters[i]}', expected '$expected'",
+                    hint: "rerun sync generator from episode.json",
+                })
+            }
+        }
+    }
+
+    // 4. Check localization_manifest.json chapters match canonical spec 1:1
+    let loc = std.json.decode<LocalizationManifest>(localization_json) catch {
+        std.json.Bad { .. } => {
+            issues.push(SyncDriftIssue {
+                rule_id: "SYNC_LOC_JSON",
+                file: "localization_manifest.json",
+                message: "invalid JSON in localization_manifest.json",
+                hint: "regenerate localization_manifest.json from episode.json",
+            })
+            return SyncReport {
+                passed: false,
+                chapters_checked: spec.chapters.len(),
+                cues_checked: spec.lip_sync_cues.len(),
+                issues,
+            }
+        }
+    }
+    if loc.chapters.len() != spec.chapters.len() {
+        issues.push(SyncDriftIssue {
+            rule_id: "SYNC_LOC_CHAPTER_COUNT",
+            file: "localization_manifest.json",
+            message: "localization_manifest.json has ${loc.chapters.len()} chapters, expected ${spec.chapters.len()}",
+            hint: "rerun sync generator from episode.json",
+        })
+    } else {
+        for i in 0..spec.chapters.len() {
+            let c = spec.chapters[i]
+            let lc = loc.chapters[i]
+            let expected_ts = format_chapter_timestamp(c.start_ns)
+            if lc.id != c.id || lc.timestamp != expected_ts || lc.start_ns != c.start_ns || lc.title_ar != c.title_ar || lc.title_en != c.title_en {
+                issues.push(SyncDriftIssue {
+                    rule_id: "SYNC_LOC_CHAPTER_DRIFT",
+                    file: "localization_manifest.json",
+                    message: "localization chapter '${lc.id}' drifted from canonical episode.json",
+                    hint: "rerun sync generator from episode.json",
+                })
+            }
+        }
+    }
+
+    // 5. Check SRT caption tracks match canonical lip-sync cues exactly
+    let expected_ar_srt = generate_srt_captions(spec, "ar")
+    if ar_srt.trim() != expected_ar_srt.trim() {
+        issues.push(SyncDriftIssue {
+            rule_id: "SYNC_AR_SRT_DRIFT",
+            file: "captions/ar.srt",
+            message: "captions/ar.srt drifted from canonical lip_sync_cues",
+            hint: "rerun sync generator from episode.json",
+        })
+    }
+    let expected_en_srt = generate_srt_captions(spec, "en")
+    if en_srt.trim() != expected_en_srt.trim() {
+        issues.push(SyncDriftIssue {
+            rule_id: "SYNC_EN_SRT_DRIFT",
+            file: "captions/en.srt",
+            message: "captions/en.srt drifted from canonical lip_sync_cues",
+            hint: "rerun sync generator from episode.json",
+        })
+    }
+
+    SyncReport {
+        passed: issues.is_empty(),
+        chapters_checked: spec.chapters.len(),
+        cues_checked: spec.lip_sync_cues.len(),
+        issues,
+    }
+}
+
+priv fn compute_file_diff(path: str, expected: str) -> SyncFileDiff needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) ?? false
+    if !exists {
+        return SyncFileDiff {
+            path: path.clone(),
+            status: "create",
+            expected_bytes: expected.len(),
+            actual_bytes: 0u64,
+        }
+    }
+    let current_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None
+    }
+    let .Some(current) = current_opt else {
+        return SyncFileDiff {
+            path: path.clone(),
+            status: "update",
+            expected_bytes: expected.len(),
+            actual_bytes: 0u64,
+        }
+    }
+    let st = if current == expected { "unchanged" } else { "update" }
+    SyncFileDiff {
+        path: path.clone(),
+        status: st,
+        expected_bytes: expected.len(),
+        actual_bytes: current.len(),
+    }
+}
+
+/// Scaffolds or synchronizes an episode directory (`videos/<video-name>/`) from `EpisodeSpec`.
+/// Supports `dry_run: true` to inspect diffs without writing to disk.
+pub fn scaffold_or_sync_episode(
+    episode_dir: str,
+    spec: EpisodeSpec,
+    dry_run: bool,
+) -> ScaffoldResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ep_json = render_episode_spec_json(spec)
+    let seo_md = generate_metadata_seo(spec)
+    let eng_md = generate_engagement_kit(spec)
+    let cad_json = render_analytics_cadence_json(spec)
+    let loc_json = render_localization_manifest_json(spec)
+    let src_manifest = bs.editorial.SourcesManifest {
+        schema_version: "1.0.0",
+        episode_slug: spec.slug.clone(),
+        claims: spec.sources.clone(),
+    }
+    let src_json = bs.editorial.render_sources_manifest_json(src_manifest)
+    let thumb_manifest = generate_thumbnail_manifest(spec.slug, spec.thumbnail)
+    let thumb_json = render_thumbnail_manifest_json(thumb_manifest)
+    let ar_srt = generate_srt_captions(spec, "ar")
+    let en_srt = generate_srt_captions(spec, "en")
+
+    let p_ep = std.path.join(episode_dir, "episode.json")
+    let p_seo = std.path.join(episode_dir, "metadata_seo.md")
+    let p_eng = std.path.join(episode_dir, "engagement_kit.md")
+    let p_cad = std.path.join(episode_dir, "analytics_cadence.json")
+    let p_loc = std.path.join(episode_dir, "localization_manifest.json")
+    let p_src = std.path.join(episode_dir, "sources_manifest.json")
+    let p_thumb = std.path.join(episode_dir, "thumbnails/manifest.json")
+    let p_ar = std.path.join(episode_dir, "captions/ar.srt")
+    let p_en = std.path.join(episode_dir, "captions/en.srt")
+
+    let diffs: Vec<SyncFileDiff> = [
+        compute_file_diff(p_ep, ep_json),
+        compute_file_diff(p_seo, seo_md),
+        compute_file_diff(p_eng, eng_md),
+        compute_file_diff(p_cad, cad_json),
+        compute_file_diff(p_loc, loc_json),
+        compute_file_diff(p_src, src_json),
+        compute_file_diff(p_thumb, thumb_json),
+        compute_file_diff(p_ar, ar_srt),
+        compute_file_diff(p_en, en_srt),
+    ]
+
+    if !dry_run {
+        std.sys.Fs.make_dir_all(std.path.join(episode_dir, "clips"))?
+        std.sys.Fs.make_dir_all(std.path.join(episode_dir, "captions"))?
+        std.sys.Fs.make_dir_all(std.path.join(episode_dir, "thumbnails"))?
+        std.sys.write_text(p_ep, ep_json)?
+        std.sys.write_text(p_seo, seo_md)?
+        std.sys.write_text(p_eng, eng_md)?
+        std.sys.write_text(p_cad, cad_json)?
+        std.sys.write_text(p_loc, loc_json)?
+        std.sys.write_text(p_src, src_json)?
+        std.sys.write_text(p_thumb, thumb_json)?
+        std.sys.write_text(p_ar, ar_srt)?
+        std.sys.write_text(p_en, en_srt)?
+    }
+
+    ScaffoldResult {
+        episode_dir: episode_dir.clone(),
+        dry_run,
+        files: diffs,
+    }
+}
