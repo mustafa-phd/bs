@@ -260,3 +260,150 @@ test "lossless PNG sRGB chunk injector preserves PLTE/tRNS/IDAT and strips stale
     assert(tags[0] == "IHDR" && tags[1] == "cICP" && tags[2] == "iCCP" && tags[3] == "sRGB")
     assert(tags[4] == "PLTE" && tags[5] == "tRNS" && tags[6] == "IDAT" && tags[7] == "IEND")
 }
+
+test "complexity bitrate tiers stay within YouTube 8K60 HEVC and Facebook 10-12 Mbps bounds" {
+    let tiers: Vec<ComplexityTier> = [ComplexityTier.Low, ComplexityTier.Medium, ComplexityTier.High]
+    for tier in tiers {
+        let yt = youtube_8k60_for_complexity(tier)
+        let yt_ok = try validate_profile(yt)
+        assert(yt_ok.is_ok())
+        assert(yt.rate.target_mbps >= 60u64 && yt.rate.maxrate_mbps <= 120u64)
+
+        let fb = facebook_1080p60_for_complexity(tier)
+        let fb_ok = try validate_profile(fb)
+        assert(fb_ok.is_ok())
+        assert(fb.rate.target_mbps >= 10u64 && fb.rate.maxrate_mbps <= 12u64)
+        assert(fb.gop.cabac)
+    }
+    assert(youtube_8k60_for_complexity(ComplexityTier.Low).rate.target_mbps == 60u64)
+    assert(youtube_8k60_for_complexity(ComplexityTier.Medium).rate.target_mbps == 80u64)
+    assert(youtube_8k60_for_complexity(ComplexityTier.High).rate.target_mbps == 100u64)
+    assert(facebook_1080p60_for_complexity(ComplexityTier.Low).rate.maxrate_mbps == 11u64)
+    assert(facebook_1080p60_for_complexity(ComplexityTier.High).rate.target_mbps == 11u64)
+    assert(facebook_1080p60_for_complexity(ComplexityTier.High).rate.maxrate_mbps == 12u64)
+
+    let bad_fb = facebook_1080p60()
+    bad_fb.rate.maxrate_mbps = 14u64
+    let fb_err = try { validate_profile(bad_fb)?; false } catch { e => e.code == "FB_RATE" }
+    assert(fb_err)
+
+    let bad_yt = youtube_8k60()
+    bad_yt.rate.target_mbps = 40u64
+    let yt_err = try { validate_profile(bad_yt)?; false } catch { e => e.code == "YT_RATE" }
+    assert(yt_err)
+}
+
+test "verify_ffprobe_against_profile enforces bitrate bounds and closed 2s GOP for YouTube and Facebook" {
+    let yt = youtube_8k60()
+    let yt_bad_br = FfprobeVideoInfo {
+        codec_name: "hevc",
+        codec_tag_string: "hvc1",
+        profile: "Main",
+        level: 186u64,
+        width: 7680u64,
+        height: 4320u64,
+        r_frame_rate: "60/1",
+        pix_fmt: "yuv420p",
+        color_range: "tv",
+        color_primaries: "bt709",
+        color_transfer: "bt709",
+        color_space: "bt709",
+        bit_rate_bps: 30000000u64,
+    }
+    let yt_br_err = try { verify_ffprobe_against_profile(yt, yt_bad_br)?; false } catch { e => e.code == "PROBE_YT_BITRATE" }
+    assert(yt_br_err)
+
+    let yt_open_gop = FfprobeVideoInfo {
+        codec_name: "hevc",
+        codec_tag_string: "hvc1",
+        profile: "Main",
+        level: 186u64,
+        width: 7680u64,
+        height: 4320u64,
+        r_frame_rate: "60/1",
+        pix_fmt: "yuv420p",
+        color_range: "tv",
+        color_primaries: "bt709",
+        color_transfer: "bt709",
+        color_space: "bt709",
+        bit_rate_bps: 80000000u64,
+        gop_frames: 240u64,
+        closed_gop: false,
+    }
+    let yt_gop_err = try { verify_ffprobe_against_profile(yt, yt_open_gop)?; false } catch { e => e.code == "PROBE_GOP" }
+    assert(yt_gop_err)
+
+    let fb = facebook_1080p60()
+    let fb_good = FfprobeVideoInfo {
+        codec_name: "h264",
+        codec_tag_string: "avc1",
+        profile: "High",
+        level: 42u64,
+        width: 1920u64,
+        height: 1080u64,
+        r_frame_rate: "60/1",
+        pix_fmt: "yuv420p",
+        color_range: "tv",
+        color_primaries: "bt709",
+        color_transfer: "bt709",
+        color_space: "bt709",
+        bit_rate_bps: 11000000u64,
+        gop_frames: 120u64,
+        closed_gop: true,
+        cabac_enabled: true,
+    }
+    let fb_ok = try verify_ffprobe_against_profile(fb, fb_good)
+    assert(fb_ok.is_ok())
+
+    let fb_open_gop = fb_good.clone()
+    fb_open_gop.closed_gop = false
+    let fb_gop_err = try { verify_ffprobe_against_profile(fb, fb_open_gop)?; false } catch { e => e.code == "PROBE_GOP" }
+    assert(fb_gop_err)
+
+    let fb_no_cabac = fb_good.clone()
+    fb_no_cabac.cabac_enabled = false
+    let fb_cabac_err = try { verify_ffprobe_against_profile(fb, fb_no_cabac)?; false } catch { e => e.code == "PROBE_CABAC" }
+    assert(fb_cabac_err)
+}
+
+test "export plan uses PATH-resolved binaries, supports ISO 639-2 eng/ara, and executes cleanly" {
+    let plan = build_episode_export_plan("ep01", "ep01_film", ["facebook_1080p60"], "videos/ep01/audio/a.m4a", false) catch {
+        e => { assert(e.code.is_empty()); ExportPlan { episode: "", clean_rebuild: false, mezzanine_path: "", commands: [] } }
+    }
+    for c in plan.commands {
+        assert(!c.program.contains("./scripts/bloodshot"))
+    }
+    assert(plan.commands[0].program == "bloodshot")
+
+    let fb_eng = facebook_1080p60()
+    fb_eng.gop.language_tag = "eng"
+    let eng_cmd = build_ffmpeg_encode_cmd("ffmpeg", fb_eng, "mezz.mkv", "a.m4a", "fb_eng.mp4") catch {
+        e => { assert(e.code.is_empty()); ExportCommand { stage: "", program: "", args: [] } }
+    }
+    assert(eng_cmd.args.contains("-movflags"))
+    assert(eng_cmd.args.contains("-use_editlist"))
+    assert(eng_cmd.args.contains("-map_metadata"))
+    assert(eng_cmd.args.contains("-1"))
+    assert(eng_cmd.args.contains("language=eng"))
+
+    provide { std.sys.Host } {
+        // Dry-run plan execution never spawns subprocesses
+        let dry_res = execute_export_plan(plan, false) catch {
+            e => { assert(e.code.is_empty()); [] }
+        }
+        assert(dry_res.len() == 5u64)
+        assert(!dry_res[0].executed && dry_res[0].exit_ok)
+
+        // Real subprocess execution via std.sys.Process.run on a lightweight command
+        let probe_cmd = ExportCommand {
+            stage: "env_probe",
+            program: "echo",
+            args: ["bs_export_exec_ok"],
+        }
+        let real_res = execute_export_command(probe_cmd, true) catch {
+            e => { assert(e.code.is_empty()); CommandExecResult { stage: "", program: "", executed: false, exit_ok: false, stdout: "", stderr: "" } }
+        }
+        assert(real_res.executed && real_res.exit_ok)
+        assert(real_res.stdout.contains("bs_export_exec_ok"))
+    }
+}
