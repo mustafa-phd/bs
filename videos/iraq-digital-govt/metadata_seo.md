@@ -24,6 +24,8 @@ Iraq's Digital Economy Ministry: will Iraq Pass end paperwork or add delivery ap
 - YouTube Subtitle (AR): اختبار أرقام وزارة الاقتصاد الرقمي
 - Facebook Headline (AR): وزارة الاقتصاد الرقمي بالأرقام
 - Facebook Subtitle (AR): النقد والضرائب ومؤشر GTMI 2025
+- Challenger Headline (AR, 48h A/B): صفر نقد أم رسوم جديدة؟
+- Challenger Subtitle (AR, 48h A/B): تدقيق بيانات التجارة الإلكترونية بالعراق
 
 ## Chapters
 00:00 المقدمة
