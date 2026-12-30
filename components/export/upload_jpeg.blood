@@ -1,0 +1,121 @@
+/// YouTube <= 2,000,000 bytes upload JPEG builder and validator.
+/// Keeps optional upload JPEGs strictly outside `thumbnails/`, `assets/brand/`, and `assets/icons/`.
+namespace bs.export
+
+/// Maximum YouTube thumbnail upload JPEG size in bytes (2,000,000 bytes).
+pub const MAX_UPLOAD_JPEG_BYTES: u64 = 2000000u64
+
+/// Validates that an upload JPEG output path is strictly outside protected thumbnail and brand directories.
+pub fn validate_upload_jpeg_output_path(out_path: str) fails { ExportError } {
+    let lower = std.text.ascii_lower_str(out_path)
+    if lower.is_empty() {
+        fail ExportError { code: "UPLOAD_JPEG_PATH", message: "upload JPEG output path must not be empty" }
+    }
+    if !lower.ends_with(".jpg") && !lower.ends_with(".jpeg") {
+        fail ExportError { code: "UPLOAD_JPEG_EXT", message: "upload JPEG path '$out_path' must end with .jpg or .jpeg" }
+    }
+    if lower.contains("/thumbnails/") || lower.starts_with("thumbnails/") {
+        fail ExportError {
+            code: "UPLOAD_JPEG_PROTECTED",
+            message: "upload JPEG '$out_path' must stay strictly outside thumbnails/ (keep canonical PNGs there)",
+        }
+    }
+    if lower.contains("/assets/brand/") || lower.starts_with("assets/brand/")
+        || lower.contains("/assets/icons/") || lower.starts_with("assets/icons/")
+    {
+        fail ExportError {
+            code: "UPLOAD_JPEG_PROTECTED",
+            message: "upload JPEG '$out_path' must not write into assets/brand/ or assets/icons/",
+        }
+    }
+}
+
+/// Builds a deterministic FFmpeg command to transcode a canonical 4K sRGB PNG into a <= 2,000,000 B
+/// YouTube upload JPEG with stripped metadata and explicit quality level `qscale` (2..=31).
+pub fn build_upload_jpeg_cmd(
+    ffmpeg_bin: str,
+    source_png: str,
+    out_jpeg: str,
+    qscale: u64,
+) -> Vec<str> fails { ExportError } {
+    validate_upload_jpeg_output_path(out_jpeg)?
+    if qscale < 2u64 || qscale > 31u64 {
+        fail ExportError { code: "UPLOAD_JPEG_QSCALE", message: "qscale must be in 2..=31, got $qscale" }
+    }
+    [
+        ffmpeg_bin.clone(),
+        "-y",
+        "-i", source_png.clone(),
+        "-frames:v", "1",
+        "-vf", "scale=1280:720:flags=lanczos",
+        "-q:v", "$qscale",
+        "-map_metadata", "-1",
+        "-fflags", "+bitexact",
+        out_jpeg.clone(),
+    ]
+}
+
+priv fn jpeg_be_u16(data: [u8], off: u64) -> u64 {
+    data[off].to_u64() * 256u64 + data[off + 1u64].to_u64()
+}
+
+priv fn jpeg_range_has_c2pa(data: [u8], start: u64, end: u64) -> bool {
+    if end < start + 4u64 {
+        return false
+    }
+    let lim = end - 3u64
+    for i in start..lim {
+        let b0 = data[i]
+        let b1 = data[i + 1u64]
+        let b2 = data[i + 2u64]
+        let b3 = data[i + 3u64]
+        let is_c2pa = (b0 == 99u8 || b0 == 67u8)
+            && b1 == 50u8
+            && (b2 == 112u8 || b2 == 80u8)
+            && (b3 == 97u8 || b3 == 65u8)
+        let is_jumb = (b0 == 106u8 || b0 == 74u8)
+            && (b1 == 117u8 || b1 == 85u8)
+            && (b2 == 109u8 || b2 == 77u8)
+            && (b3 == 98u8 || b3 == 66u8)
+        if is_c2pa || is_jumb {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates a YouTube upload JPEG buffer: SOI marker, <= 2,000,000 bytes, path outside `thumbnails/`,
+/// and zero APP11 C2PA/JUMBF segments.
+pub fn verify_upload_jpeg_bytes(out_path: str, data: [u8]) -> u64 fails { ExportError } {
+    validate_upload_jpeg_output_path(out_path)?
+    if data.len() < 4u64 || data[0] != 255u8 || data[1] != 216u8 {
+        fail ExportError { code: "UPLOAD_JPEG_INVALID", message: "'$out_path' is missing JPEG SOI header" }
+    }
+    if data.len() > MAX_UPLOAD_JPEG_BYTES {
+        fail ExportError {
+            code: "UPLOAD_JPEG_TOO_LARGE",
+            message: "'$out_path' is ${data.len()} bytes, exceeding YouTube 2,000,000 byte limit",
+        }
+    }
+    let off: u64 = 2u64
+    while off + 4u64 <= data.len() {
+        if data[off] != 255u8 {
+            break
+        }
+        let marker = data[off + 1u64]
+        if marker == 217u8 || marker == 218u8 {
+            break
+        }
+        let seg_len = jpeg_be_u16(data, off + 2u64)
+        if seg_len < 2u64 || off + 2u64 + seg_len > data.len() {
+            break
+        }
+        let body = off + 4u64
+        let body_end = off + 2u64 + seg_len
+        if marker == 235u8 && jpeg_range_has_c2pa(data, body, body_end) {
+            fail ExportError { code: "UPLOAD_JPEG_C2PA", message: "'$out_path' contains forbidden APP11 C2PA/JUMBF payload" }
+        }
+        off = body_end
+    }
+    data.len()
+}

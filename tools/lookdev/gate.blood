@@ -55,6 +55,32 @@ pub fn frame_mean_relative_luminance(f: RgbFrame) -> f64 {
     if count == 0u64 { 0.0 } else { sum / count.to_f64() }
 }
 
+/// Computes mean sRGB color directly from rendered RGB24 frame pixels for WCAG 2.3.1
+/// general + saturated-red flash auditing.
+pub fn frame_mean_srgb(f: RgbFrame) -> bs.tokens.Srgb {
+    let n_pix = f.width * f.height
+    if n_pix == 0u64 { return bs.tokens.Srgb.rgb(0u8, 0u8, 0u8) }
+    let stride = if n_pix > 4096u64 { n_pix / 2048u64 } else { 1u64 }
+    let sum_r = 0u64
+    let sum_g = 0u64
+    let sum_b = 0u64
+    let count = 0u64
+    let p = 0u64
+    while p < n_pix {
+        let idx = p * 3u64
+        sum_r += f.pixels[idx].to_u64()
+        sum_g += f.pixels[idx + 1u64].to_u64()
+        sum_b += f.pixels[idx + 2u64].to_u64()
+        count += 1u64
+        p += stride
+    }
+    if count == 0u64 {
+        bs.tokens.Srgb.rgb(0u8, 0u8, 0u8)
+    } else {
+        bs.tokens.Srgb.rgb((sum_r / count).to_u8(), (sum_g / count).to_u8(), (sum_b / count).to_u8())
+    }
+}
+
 /// Extracts real rendered darkest background, brightest text foreground, and non-text UI accent
 /// colors from an `RgbFrame` for WCAG 2.2 AA/AAA, SC 1.4.11 non-text, and WCAG 3.0 APCA checks.
 pub fn sample_frame_contrast_colors(f: RgbFrame) -> (bs.tokens.Srgb, bs.tokens.Srgb, bs.tokens.Srgb) {
@@ -209,9 +235,9 @@ pub fn evaluate_visual_gate(
         summary: "ssim=${meas.ssim}, mean_de=${meas.mean_delta_e}, motion_de=$motion_de, clipped=${meas.clipped_pixels}",
     })
 
-    // Pillar 3 (25 pts): Real rendered-pixel WCAG 2.3.1 luminance transition audit (<= 2 flashes/sec)
+    // Pillar 3 (25 pts): Real rendered-pixel WCAG 2.3.1 general + saturated-red flash audit (<= 2 flashes/sec)
     let sample_fps = 12u64
-    let lums: Vec<f64> = []
+    let rgb_samples: Vec<bs.tokens.Srgb> = []
     for f_idx in 0u64..sample_fps {
         let ft_ns = std.f64.round((f_idx.to_f64() / sample_fps.to_f64()) * 1000000000.0).to_u64()
         let rf = render_calibration_preview(64u64, 36u64, ft_ns, params) catch {
@@ -220,41 +246,48 @@ pub fn evaluate_visual_gate(
                 RgbFrame.new(1u64, 1u64)
             }
         }
-        lums.push(frame_mean_relative_luminance(rf))
+        rgb_samples.push(frame_mean_srgb(rf))
     }
-    let flash = bs.motion.audit_wcag_flash_safety(lums, sample_fps)
-    let p3_ok = flash.pass_recommended && flash.pass_wcag_231
+    let flash = bs.motion.audit_wcag_rgb_flash_safety(rgb_samples, sample_fps)
+    let p3_ok = flash.pass_recommended && flash.pass_wcag_231 && flash.pass_saturated_red
     if !p3_ok {
-        defects.push("flash safety FAIL: ${flash.max_flashes_in_any_second} flashes/sec (limit <= 2)")
+        defects.push("flash safety FAIL: general=${flash.max_flashes_in_any_second}/s, red=${flash.max_red_flashes_in_any_second}/s (limit <= 2)")
     }
     pillars.push(GatePillarScore {
         name: "qa_flash_safety",
         score: if p3_ok { 25u64 } else { 0u64 },
         max_score: 25u64,
         passed: p3_ok,
-        summary: "max_flashes_per_sec=${flash.max_flashes_in_any_second} (real_pixel_samples=$sample_fps, limit<=2)",
+        summary: "general=${flash.max_flashes_in_any_second}/s, red=${flash.max_red_flashes_in_any_second}/s (real_pixel_samples=$sample_fps, limit<=2)",
     })
 
-    // Pillar 4 (25 pts): Real rendered-pixel WCAG 2.2 AA/AAA + SC 1.4.11 non-text + WCAG 3.0 APCA
+    // Pillar 4 (25 pts): Real rendered-pixel + declared overlay token WCAG 2.2 AA/AAA + SC 1.4.11 + APCA
     let (bg_px, fg_px, ui_px) = sample_frame_contrast_colors(cand_frame)
     let text_contrast = bs.tokens.evaluate_contrast(fg_px, bg_px)
     let ui_contrast = bs.tokens.evaluate_contrast(ui_px, bg_px)
     let non_text_ok = ui_contrast.wcag_ratio >= 3.0
+    let tok_primary = bs.tokens.evaluate_contrast(bs.tokens.color_ink_primary(), bs.tokens.color_bg_canvas())
+    let tok_secondary = bs.tokens.evaluate_contrast(bs.tokens.color_ink_secondary(), bs.tokens.color_bg_surface())
+    let tok_ui = bs.tokens.evaluate_contrast(bs.tokens.color_accent_cyan(), bs.tokens.color_bg_canvas())
+    let tokens_ok = tok_primary.pass_aa_normal && tok_primary.pass_apca_body
+        && tok_secondary.pass_aa_normal && tok_secondary.pass_apca_large
+        && tok_ui.wcag_ratio >= 3.0
     let p4_ok = text_contrast.pass_aa_large
         && text_contrast.pass_aa_normal
         && text_contrast.pass_aaa_normal
         && text_contrast.pass_apca_large
         && text_contrast.pass_apca_body
         && non_text_ok
+        && tokens_ok
     if !p4_ok {
-        defects.push("rendered contrast FAIL: text_wcag=${text_contrast.wcag_ratio}, text_apca=${text_contrast.apca_lc}, sc1411_ui=${ui_contrast.wcag_ratio}")
+        defects.push("rendered contrast FAIL: text_wcag=${text_contrast.wcag_ratio}, text_apca=${text_contrast.apca_lc}, sc1411_ui=${ui_contrast.wcag_ratio}, tokens_ok=$tokens_ok")
     }
     pillars.push(GatePillarScore {
         name: "contrast_wcag_apca",
         score: if p4_ok { 25u64 } else { 0u64 },
         max_score: 25u64,
         passed: p4_ok,
-        summary: "text_wcag=${text_contrast.wcag_ratio}, text_apca_lc=${text_contrast.apca_lc}, sc1411_ui=${ui_contrast.wcag_ratio}",
+        summary: "text_wcag=${text_contrast.wcag_ratio}, text_apca_lc=${text_contrast.apca_lc}, sc1411_ui=${ui_contrast.wcag_ratio}, tokens_ok=$tokens_ok",
     })
 
     let total = 0u64
@@ -283,6 +316,8 @@ pub struct EpisodeClipAudit {
     pub min_wcag_contrast: f64
     pub min_apca_abs_lc: f64
     pub max_flashes_per_sec: u64
+    pub max_red_flashes_per_sec: u64 = 0u64
+    pub pass_saturated_red: bool = true
     pub passed: bool
     pub defects: Vec<str>
 }
@@ -324,7 +359,7 @@ pub fn audit_episode_clips_for_lookdev(episode_dir: str) -> EpisodeClipAudit nee
     }
     png_names.sort()
 
-    let clip_lums: Vec<f64> = []
+    let clip_rgbs: Vec<bs.tokens.Srgb> = []
     let prev_frame_opt: Option<RgbFrame> = .None
     let prev_name = ""
 
@@ -358,13 +393,13 @@ pub fn audit_episode_clips_for_lookdev(episode_dir: str) -> EpisodeClipAudit nee
         }
         clips_decoded += 1u64
         let stats = bs.visuals.compute_png_pixel_stats(dec)
-        clip_lums.push(stats.mean_luminance)
         if stats.max_wcag_ratio < min_wcag { min_wcag = stats.max_wcag_ratio }
         if stats.max_apca_abs_lc < min_apca { min_apca = stats.max_apca_abs_lc }
         if stats.max_wcag_ratio < 4.5 || stats.max_apca_abs_lc < 60.0 {
             defects.push("low decoded pixel contrast in $name: wcag=${stats.max_wcag_ratio}, apca_lc=${stats.max_apca_abs_lc}")
         }
         let cur_frame = RgbFrame { width: dec.width, height: dec.height, pixels: dec.rgb }
+        clip_rgbs.push(frame_mean_srgb(cur_frame))
         if prev_frame_opt is .Some(pf) {
             if pf.width == cur_frame.width && pf.height == cur_frame.height {
                 let delta = measure_frames(pf, cur_frame)
@@ -381,9 +416,9 @@ pub fn audit_episode_clips_for_lookdev(episode_dir: str) -> EpisodeClipAudit nee
         min_wcag = 0.0
         min_apca = 0.0
     }
-    let flash_rep = bs.motion.audit_wcag_flash_safety(clip_lums, 1u64)
-    if !flash_rep.pass_recommended || !flash_rep.pass_wcag_231 {
-        defects.push("episode clip luminance sequence violates WCAG 2.3.1 (${flash_rep.max_flashes_in_any_second} flashes/sec)")
+    let flash_rep = bs.motion.audit_wcag_rgb_flash_safety(clip_rgbs, 1u64)
+    if !flash_rep.pass_recommended || !flash_rep.pass_wcag_231 || !flash_rep.pass_saturated_red {
+        defects.push("episode clip sequence violates WCAG 2.3.1 (general=${flash_rep.max_flashes_in_any_second}/s, red=${flash_rep.max_red_flashes_in_any_second}/s)")
     }
     EpisodeClipAudit {
         episode_dir: episode_dir.clone(),
@@ -394,6 +429,8 @@ pub fn audit_episode_clips_for_lookdev(episode_dir: str) -> EpisodeClipAudit nee
         min_wcag_contrast: min_wcag,
         min_apca_abs_lc: min_apca,
         max_flashes_per_sec: flash_rep.max_flashes_in_any_second,
+        max_red_flashes_per_sec: flash_rep.max_red_flashes_in_any_second,
+        pass_saturated_red: flash_rep.pass_saturated_red,
         passed: defects.is_empty(),
         defects,
     }

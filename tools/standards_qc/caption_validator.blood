@@ -50,6 +50,62 @@ priv fn has_forbidden_arabic_spelling(text: str) -> bool {
     false
 }
 
+/// Returns true if `text` contains at least one UAX #9 BiDi isolate open control (`LRI`/`RLI`/`FSI`).
+pub fn has_any_bidi_isolate(text: str) -> bool {
+    for ch in text.chars() {
+        let cp: u32 = ch
+        if cp == bs.rtl_qc.CHAR_LRI || cp == bs.rtl_qc.CHAR_RLI || cp == bs.rtl_qc.CHAR_FSI {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true if cue text lines (ignoring timestamp/markup lines) mix Arabic and Latin/ASCII digits.
+priv fn arabic_cues_have_mixed_ltr(content: str) -> bool {
+    let has_arabic = false
+    let has_ltr_in_cue = false
+    let lines: Vec<str> = []
+    for l in content.lines() {
+        lines.push(l.clone())
+    }
+    let idx: u64 = 0u64
+    while idx < lines.len() {
+        let trimmed = lines[idx].trim()
+        let is_cue_id = idx + 1u64 < lines.len() && lines[idx + 1u64].contains(" --> ")
+        idx += 1u64
+        if is_cue_id
+            || trimmed.is_empty()
+            || trimmed.starts_with("WEBVTT")
+            || trimmed.starts_with("Language:")
+            || trimmed.starts_with("Kind:")
+            || trimmed.starts_with("<")
+            || trimmed.contains(" --> ")
+        {
+            continue
+        }
+        // Skip pure SRT cue index lines (all ASCII digits)
+        let all_digits = for ch in trimmed.chars() {
+            let cp: u32 = ch
+            if cp < 48u32 || cp > 57u32 {
+                break false
+            }
+        } else { true }
+        if all_digits {
+            continue
+        }
+        for ch in trimmed.chars() {
+            let cp: u32 = ch
+            if (cp >= 1536u32 && cp <= 1791u32) || (cp >= 65136u32 && cp <= 65279u32) {
+                has_arabic = true
+            } else if (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32) || (cp >= 48u32 && cp <= 57u32) {
+                has_ltr_in_cue = true
+            }
+        }
+    }
+    has_arabic && has_ltr_in_cue
+}
+
 /// Validates a WebVTT caption string (`WEBVTT` header, `ISO 639-2` `ara`/`eng` tag, timestamps, BiDi isolates).
 pub fn validate_vtt_content(path: str, content: str) -> CaptionCheckResult {
     let errors: Vec<str> = []
@@ -66,12 +122,44 @@ pub fn validate_vtt_content(path: str, content: str) -> CaptionCheckResult {
     if !has_balanced_bidi_isolates(content) {
         errors.push("unbalanced UAX #9 BiDi isolate controls (LRI/RLI/FSI/PDI)")
     }
-    if content.contains("Language: ara") && has_forbidden_arabic_spelling(content) {
-        errors.push("Arabic WebVTT contains non-standard letters or forbidden Google transliteration (use كوكل)")
+    if content.contains("Language: ara") {
+        if arabic_cues_have_mixed_ltr(content) && !has_any_bidi_isolate(content) {
+            errors.push("Arabic WebVTT mixes LTR tokens without UAX #9 BiDi isolates (LRI/RLI/PDI)")
+        }
+        if has_forbidden_arabic_spelling(content) {
+            errors.push("Arabic WebVTT contains non-standard letters or forbidden Google transliteration (use كوكل)")
+        }
     }
     CaptionCheckResult {
         path: path.clone(),
         format: "vtt",
+        passed: errors.is_empty(),
+        errors,
+    }
+}
+
+/// Validates an SRT caption string (cue timestamps, balanced BiDi isolates, Arabic editorial rules).
+pub fn validate_srt_content(path: str, content: str) -> CaptionCheckResult {
+    let errors: Vec<str> = []
+    if !content.contains(" --> ") || !content.contains(",") {
+        errors.push("missing SRT comma-decimal cue timestamps")
+    }
+    if !has_balanced_bidi_isolates(content) {
+        errors.push("unbalanced UAX #9 BiDi isolate controls (LRI/RLI/FSI/PDI)")
+    }
+    let lower_path = std.text.ascii_lower_str(path)
+    let is_arabic = lower_path.ends_with("ar.srt") || lower_path.contains("_ar.") || lower_path.contains("/ar.")
+    if is_arabic {
+        if arabic_cues_have_mixed_ltr(content) && !has_any_bidi_isolate(content) {
+            errors.push("Arabic SRT mixes LTR tokens without UAX #9 BiDi isolates (LRI/RLI/PDI)")
+        }
+        if has_forbidden_arabic_spelling(content) {
+            errors.push("Arabic SRT contains non-standard letters or forbidden Google transliteration (use كوكل)")
+        }
+    }
+    CaptionCheckResult {
+        path: path.clone(),
+        format: "srt",
         passed: errors.is_empty(),
         errors,
     }
@@ -112,7 +200,7 @@ pub fn validate_ttml_content(path: str, content: str) -> CaptionCheckResult {
     }
 }
 
-/// Audits all `.vtt` and `.ttml` files in a captions directory (e.g. `videos/<ep>/captions`).
+/// Audits all `.vtt`, `.ttml`, and `.srt` files in a captions directory (e.g. `videos/<ep>/captions`).
 pub fn audit_captions_dir(dir: str) -> CaptionAuditReport needs { std.sys.Fs } {
     let results: Vec<CaptionCheckResult> = []
     let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => [] }
@@ -146,6 +234,21 @@ pub fn audit_captions_dir(dir: str) -> CaptionAuditReport needs { std.sys.Fs } {
                     format: "ttml",
                     passed: false,
                     errors: ["failed to read TTML file as UTF-8"],
+                },
+            }
+            if !r.passed { all_ok = false }
+            results.push(r)
+        } else if lower.ends_with(".srt") {
+            let txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text(full)?) } catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => .None
+            }
+            let r = match txt_opt {
+                .Some(txt) => validate_srt_content(full, txt),
+                .None => CaptionCheckResult {
+                    path: full.clone(),
+                    format: "srt",
+                    passed: false,
+                    errors: ["failed to read SRT file as UTF-8"],
                 },
             }
             if !r.passed { all_ok = false }
