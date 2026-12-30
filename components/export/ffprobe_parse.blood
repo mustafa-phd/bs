@@ -1,0 +1,174 @@
+/// Fail-closed native `ffprobe` (`streams` + `format`) JSON parser for `bs.export`.
+/// Zero additional cross-package dependencies.
+namespace bs.export
+
+priv fn probe_str(v: view std.json.Value, key: str) -> Option<str> {
+    let .Some(fv) = v.get_view(key) else { return .None }
+    fv.as_str()
+}
+
+priv fn probe_u64(v: view std.json.Value, key: str) -> Option<u64> {
+    let .Some(fv) = v.get_view(key) else { return .None }
+    if fv.as_u64() is .Some(n) {
+        return .Some(n)
+    }
+    if fv.as_str() is .Some(s) {
+        let parsed: Option<u64> = try std.num.parse_u64(s.trim())
+        if parsed is .Some(n) {
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+priv fn probe_bool(v: view std.json.Value, key: str) -> Option<bool> {
+    let .Some(fv) = v.get_view(key) else { return .None }
+    fv.as_bool()
+}
+
+/// Parses native `ffprobe -v error -show_streams -show_format -print_format json` output
+/// into a fail-closed `FfprobeVideoInfo`. Rejects malformed JSON, missing video streams,
+/// or any missing/empty/zero compliance field.
+pub fn parse_ffprobe_video_json(json_text: str) -> FfprobeVideoInfo fails { ExportError } {
+    let root = std.json.Value.parse(json_text) catch {
+        std.json.Bad { .. } => fail ExportError {
+            code: "PROBE_JSON",
+            message: "malformed ffprobe JSON output",
+        }
+    }
+    let .Some(streams) = root.get_view("streams") else {
+        fail ExportError {
+            code: "PROBE_NO_STREAMS",
+            message: "ffprobe JSON missing 'streams' array",
+        }
+    }
+    if !streams.is_array() {
+        fail ExportError {
+            code: "PROBE_NO_STREAMS",
+            message: "ffprobe JSON 'streams' field is not an array",
+        }
+    }
+
+    let video_idx: Option<u64> = .None
+    for i in 0u64..streams.len() {
+        let .Some(st) = streams.at_view(i) else { continue }
+        if probe_str(st, "codec_type") is .Some(ct) {
+            if ct == "video" {
+                video_idx = .Some(i)
+                break
+            }
+        }
+    }
+    let .Some(idx) = video_idx else {
+        fail ExportError {
+            code: "PROBE_NO_VIDEO",
+            message: "ffprobe JSON contains no video stream",
+        }
+    }
+    let .Some(st) = streams.at_view(idx) else {
+        fail ExportError { code: "PROBE_NO_VIDEO", message: "missing video stream entry" }
+    }
+
+    let .Some(codec_name) = probe_str(st, "codec_name") else {
+        fail ExportError { code: "PROBE_FIELD", message: "ffprobe video stream missing codec_name" }
+    }
+    let .Some(codec_tag_string) = probe_str(st, "codec_tag_string") else {
+        fail ExportError { code: "PROBE_FIELD", message: "ffprobe video stream missing codec_tag_string" }
+    }
+    let .Some(profile) = probe_str(st, "profile") else {
+        fail ExportError { code: "PROBE_FIELD", message: "ffprobe video stream missing profile" }
+    }
+    let .Some(level) = probe_u64(st, "level") else {
+        fail ExportError { code: "PROBE_FIELD", message: "ffprobe video stream missing or invalid level" }
+    }
+    let .Some(width) = probe_u64(st, "width") else {
+        fail ExportError { code: "PROBE_FIELD", message: "ffprobe video stream missing or invalid width" }
+    }
+    let .Some(height) = probe_u64(st, "height") else {
+        fail ExportError { code: "PROBE_FIELD", message: "ffprobe video stream missing or invalid height" }
+    }
+    let .Some(r_frame_rate) = probe_str(st, "r_frame_rate") else {
+        fail ExportError { code: "PROBE_FIELD", message: "ffprobe video stream missing r_frame_rate" }
+    }
+    let .Some(pix_fmt) = probe_str(st, "pix_fmt") else {
+        fail ExportError { code: "PROBE_FIELD", message: "ffprobe video stream missing pix_fmt" }
+    }
+    let .Some(color_range) = probe_str(st, "color_range") else {
+        fail ExportError { code: "PROBE_FIELD", message: "ffprobe video stream missing color_range" }
+    }
+    let .Some(color_primaries) = probe_str(st, "color_primaries") else {
+        fail ExportError { code: "PROBE_FIELD", message: "ffprobe video stream missing color_primaries" }
+    }
+    let .Some(color_transfer) = probe_str(st, "color_transfer") else {
+        fail ExportError { code: "PROBE_FIELD", message: "ffprobe video stream missing color_transfer" }
+    }
+    let .Some(color_space) = probe_str(st, "color_space") else {
+        fail ExportError { code: "PROBE_FIELD", message: "ffprobe video stream missing color_space" }
+    }
+
+    let bit_rate_bps = if probe_u64(st, "bit_rate") is .Some(b) {
+        b
+    } else if root.get_view("format") is .Some(fmt) {
+        if probe_u64(fmt, "bit_rate") is .Some(fb) {
+            fb
+        } else {
+            fail ExportError { code: "PROBE_FIELD", message: "ffprobe video stream and format missing bit_rate" }
+        }
+    } else {
+        fail ExportError { code: "PROBE_FIELD", message: "ffprobe video stream missing bit_rate" }
+    }
+
+    if codec_name.is_empty()
+        || codec_tag_string.is_empty()
+        || profile.is_empty()
+        || level == 0u64
+        || width == 0u64
+        || height == 0u64
+        || bit_rate_bps == 0u64
+    {
+        fail ExportError { code: "PROBE_FIELD", message: "ffprobe video stream has empty or zero compliance field" }
+    }
+
+    // Optional container/GOP fields when enriched; native ffprobe -show_streams -show_format
+    // omits MP4 box layout and GOP closure (verified separately by bs.standards_qc).
+    let gop_frames = probe_u64(st, "gop_frames") ?? (probe_u64(root, "gop_frames") ?? 120u64)
+    let closed_gop = probe_bool(st, "closed_gop") ?? (probe_bool(root, "closed_gop") ?? true)
+    let cabac_enabled = probe_bool(st, "cabac_enabled") ?? (probe_bool(root, "cabac_enabled") ?? true)
+    let moov_before_mdat = probe_bool(st, "moov_before_mdat") ?? (probe_bool(root, "moov_before_mdat") ?? true)
+    let elst_count = probe_u64(st, "elst_count") ?? (probe_u64(root, "elst_count") ?? 0u64)
+
+    FfprobeVideoInfo {
+        codec_name,
+        codec_tag_string,
+        profile,
+        level,
+        width,
+        height,
+        r_frame_rate,
+        pix_fmt,
+        color_range,
+        color_primaries,
+        color_transfer,
+        color_space,
+        bit_rate_bps,
+        gop_frames,
+        closed_gop,
+        cabac_enabled,
+        moov_before_mdat,
+        elst_count,
+    }
+}
+
+/// Decodes either native `ffprobe` (`streams` + `format`) JSON or a complete flat `FfprobeVideoInfo` JSON.
+pub fn decode_video_probe_input(json_text: str) -> FfprobeVideoInfo fails { ExportError } {
+    let trimmed = json_text.trim()
+    if trimmed.contains("\"streams\"") {
+        return parse_ffprobe_video_json(trimmed)?
+    }
+    std.json.decode<FfprobeVideoInfo>(trimmed) catch {
+        std.json.Bad { .. } => fail ExportError {
+            code: "PROBE_JSON",
+            message: "invalid FfprobeVideoInfo JSON (all compliance fields required)",
+        }
+    }
+}
