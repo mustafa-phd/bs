@@ -1,9 +1,11 @@
-/// Bloodshot chapter-spec cross-validator: parses shot duration and title metadata from
-/// `chapters/episode_facts.blood` and verifies broadcast duration parity (<= 0.5s tolerance)
-/// and shot ID/topic alignment against `episode.json`.
+/// Bloodshot chapter-spec cross-validator: parses shot duration, chapter ID, and Arabic overlay
+/// metadata from `chapters/episode_facts.blood` and `chapters/ch*.blood`, verifies broadcast
+/// duration parity (<= 0.5s tolerance), shot ID/topic alignment against `episode.json`, and
+/// balanced UAX #9 BiDi isolates around Latin runs in Arabic overlays.
 namespace bs.seo
 
 pub const BLOODSHOT_DURATION_TOLERANCE_S: f64 = 0.5
+pub const CHAPTER_FILE_MARKER: str = "// @bs_chapter_file: "
 
 pub struct BloodshotShotMeta {
     pub chapter_id: str
@@ -11,6 +13,7 @@ pub struct BloodshotShotMeta {
     pub title_ar: str
     pub duration_s: f64
     pub broadcast_duration_s: f64
+    pub source_file: str = "chapters/episode_facts.blood"
 }
 
 priv fn extract_quoted_field(line: str, key: str) -> str {
@@ -35,9 +38,122 @@ priv fn extract_f64_field(line: str, key: str) -> Option<f64> {
     .Some(val)
 }
 
-/// Parses Bloodshot `Ch01ShotSpec { ... }` blocks from `episode_facts.blood` source text.
+priv fn hex_digit_val(b: u8) -> i64 {
+    if b >= 48u8 && b <= 57u8 {
+        (b - 48u8).to_i64()
+    } else if b >= 65u8 && b <= 70u8 {
+        (b - 55u8).to_i64()
+    } else if b >= 97u8 && b <= 102u8 {
+        (b - 87u8).to_i64()
+    } else {
+        -1i64
+    }
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Decodes Blood `\u{XXXX}` Unicode escapes inside extracted string literals.
+priv fn decode_blood_unicode_escapes(raw: str) -> str {
+    if !raw.contains("\\u{") {
+        return raw.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i + 3u64 < n && raw.byte(i) == 92u8 && raw.byte(i + 1u64) == 117u8 && raw.byte(i + 2u64) == 123u8 {
+            let close = raw.find_from("}", i + 3u64) catch { NotFound => n }
+            if close < n && close > i + 3u64 && close - (i + 3u64) <= 6u64 {
+                let acc: u32 = 0u32
+                let ok = true
+                let k = i + 3u64
+                while k < close {
+                    let hv = hex_digit_val(raw.byte(k))
+                    if hv < 0i64 {
+                        ok = false
+                        break
+                    }
+                    acc = (acc << 4u32) | hv.to_u32()
+                    k += 1u64
+                }
+                if ok && acc <= 0x10FFFFu32 {
+                    push_utf8_scalar(mut out, acc)
+                    i = close + 1u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(raw.byte(i))
+        i += 1u64
+    }
+    out.to_str() catch { std.Malformed { .. } => raw.clone() }
+}
+
+priv fn match_arabic_overlay_field(line: str) -> str {
+    if line.starts_with("title_ar:") { return "title_ar" }
+    if line.starts_with("subtitle_ar:") { return "subtitle_ar" }
+    if line.starts_with("bullet_1_ar:") { return "bullet_1_ar" }
+    if line.starts_with("bullet_2_ar:") { return "bullet_2_ar" }
+    if line.starts_with("bullet_3_ar:") { return "bullet_3_ar" }
+    if line.starts_with("metric_primary_ar:") { return "metric_primary_ar" }
+    if line.starts_with("metric_secondary_ar:") { return "metric_secondary_ar" }
+    if line.starts_with("reengage_question_ar:") { return "reengage_question_ar" }
+    ""
+}
+
+priv fn check_bidi_isolates_in_arabic(text: str) -> str {
+    let depth: i64 = 0i64
+    let has_arabic = false
+    let has_unisolated_latin = false
+    for ch in text.chars() {
+        let cp: u32 = ch
+        if cp == bs.rtl_qc.CHAR_LRI || cp == bs.rtl_qc.CHAR_RLI || cp == bs.rtl_qc.CHAR_FSI {
+            depth += 1i64
+        } else if cp == bs.rtl_qc.CHAR_PDI {
+            depth -= 1i64
+            if depth < 0i64 {
+                return "unbalanced"
+            }
+        } else if (cp >= 0x0600u32 && cp <= 0x06FFu32) || (cp >= 0xFE70u32 && cp <= 0xFEFFu32) {
+            has_arabic = true
+        } else if (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32) {
+            if depth == 0i64 {
+                has_unisolated_latin = true
+            }
+        }
+    }
+    if depth != 0i64 {
+        return "unbalanced"
+    }
+    if has_arabic && has_unisolated_latin {
+        return "unisolated_latin"
+    }
+    ""
+}
+
+/// Parses Bloodshot `Ch01ShotSpec { ... }` and `ChapterShotSpec { ... }` blocks from chapter
+/// source text, honoring `chapter_id:` (falling back to `"ch-01"` for `Ch01ShotSpec`), tracking
+/// `// @bs_chapter_file:` markers, and deduplicating by `(chapter_id, shot_id)`.
 pub fn parse_bloodshot_chapter_shots(source: str) -> Vec<BloodshotShotMeta> {
     let out: Vec<BloodshotShotMeta> = []
+    let seen_keys: Vec<str> = []
+    let cur_file = "chapters/episode_facts.blood"
     let in_block = false
     let cur_chapter = "ch-01"
     let cur_shot_id = ""
@@ -47,6 +163,10 @@ pub fn parse_bloodshot_chapter_shots(source: str) -> Vec<BloodshotShotMeta> {
 
     for raw_line in source.lines() {
         let line = raw_line.trim()
+        if line.starts_with(CHAPTER_FILE_MARKER) {
+            cur_file = line[CHAPTER_FILE_MARKER.len()..line.len()].trim().clone()
+            continue
+        }
         if line.contains("ShotSpec {") && !line.starts_with("pub struct") {
             in_block = true
             cur_chapter = "ch-01"
@@ -61,21 +181,31 @@ pub fn parse_bloodshot_chapter_shots(source: str) -> Vec<BloodshotShotMeta> {
         }
         if line == "}," || line == "}" {
             if !cur_shot_id.is_empty() {
-                out.push(BloodshotShotMeta {
-                    chapter_id: cur_chapter.clone(),
-                    shot_id: cur_shot_id.clone(),
-                    title_ar: cur_title.clone(),
-                    duration_s: cur_dur,
-                    broadcast_duration_s: cur_bcast,
-                })
+                let key = "$cur_chapter|$cur_shot_id"
+                if !seen_keys.contains(key) {
+                    seen_keys.push(key)
+                    out.push(BloodshotShotMeta {
+                        chapter_id: cur_chapter.clone(),
+                        shot_id: cur_shot_id.clone(),
+                        title_ar: cur_title.clone(),
+                        duration_s: cur_dur,
+                        broadcast_duration_s: cur_bcast,
+                        source_file: cur_file.clone(),
+                    })
+                }
             }
             in_block = false
             continue
         }
-        if line.starts_with("shot_id:") {
+        if line.starts_with("chapter_id:") {
+            let cid = extract_quoted_field(line, "chapter_id")
+            if !cid.is_empty() {
+                cur_chapter = cid
+            }
+        } else if line.starts_with("shot_id:") {
             cur_shot_id = extract_quoted_field(line, "shot_id")
         } else if line.starts_with("title_ar:") {
-            cur_title = extract_quoted_field(line, "title_ar")
+            cur_title = decode_blood_unicode_escapes(extract_quoted_field(line, "title_ar"))
         } else if line.starts_with("broadcast_duration_s:") {
             if extract_f64_field(line, "broadcast_duration_s") is .Some(v) {
                 cur_bcast = v
@@ -124,19 +254,80 @@ priv fn has_topic_overlap(title_ar: str, cue_text_ar: str) -> bool {
             continue
         }
         // Skip generic stop words
-        if w == "شنو" || w == "هل" || w == "في" || w == "من" || w == "إلى" || w == "على" || w == "عن" || w == "أمام" || w == "نحو" || w == "تكون" {
+        if w == "شنو" || w == "هل" || w == "في" || w == "من" || w == "إلى" || w == "على" || w == "عن" || w == "أمام" || w == "نحو" || w == "تكون" || w == "بين" || w == "بلا" || w == "دون" {
             continue
         }
         if norm_cue.contains(w) {
             return true
         }
+        // Also match stripping Arabic definite article `ال` prefix (e.g. `الاختبارات` vs `اختبارات`)
+        if w.starts_with("ال") && w.len() > 6u64 {
+            let bare = w[4..w.len()]
+            if norm_cue.contains(bare) {
+                return true
+            }
+        }
     }
     false
 }
 
+priv fn validate_chapter_overlay_bidi(
+    chapter_specs_blood: str,
+    mut issues: Vec<SyncDriftIssue>,
+) {
+    let cur_file = "chapters/episode_facts.blood"
+    let cur_chapter = "ch-01"
+    for raw_line in chapter_specs_blood.lines() {
+        let line = raw_line.trim()
+        if line.starts_with(CHAPTER_FILE_MARKER) {
+            cur_file = line[CHAPTER_FILE_MARKER.len()..line.len()].trim().clone()
+            cur_chapter = "ch-01"
+            continue
+        }
+        if line.starts_with("chapter_id:") {
+            let cid = extract_quoted_field(line, "chapter_id")
+            if !cid.is_empty() {
+                cur_chapter = cid
+            }
+        }
+        // Skip frozen Chapter 1 specs (`chapters/episode_facts.blood` / `chapters/ch01*`)
+        if cur_file == "chapters/episode_facts.blood" || cur_file.starts_with("chapters/ch01") {
+            if cur_chapter == "ch-01" {
+                continue
+            }
+        }
+        let field = match_arabic_overlay_field(line)
+        if field.is_empty() {
+            continue
+        }
+        let raw_val = extract_quoted_field(line, field)
+        if raw_val.is_empty() {
+            continue
+        }
+        let decoded = decode_blood_unicode_escapes(raw_val)
+        let err = check_bidi_isolates_in_arabic(decoded)
+        if err == "unbalanced" {
+            issues.push(SyncDriftIssue {
+                rule_id: "SYNC_BLOODSHOT_BIDI_UNBALANCED",
+                file: cur_file.clone(),
+                message: "unbalanced UAX #9 BiDi isolate controls in $field ('$raw_val') at $cur_file",
+                hint: "pair every \\u{2066}/\\u{2067}/\\u{2068} isolate open with a matching \\u{2069} PDI close",
+            })
+        } else if err == "unisolated_latin" {
+            issues.push(SyncDriftIssue {
+                rule_id: "SYNC_BLOODSHOT_BIDI_ISOLATE",
+                file: cur_file.clone(),
+                message: "Arabic overlay field $field mixes Latin tokens without UAX #9 BiDi isolates at $cur_file",
+                hint: "wrap Latin runs with \\u{2066}...\\u{2069} (LRI/PDI) or \\u{2068}...\\u{2069} (FSI/PDI)",
+            })
+        }
+    }
+}
+
 /// Cross-checks parsed Bloodshot chapter shot specs against `EpisodeSpec`:
 /// 1. Each implemented chapter's total broadcast duration matches `episode.json` within 0.5s.
-/// 2. Each shot ID maps to a corresponding cue ID in `episode.json` whose narration aligns with `title_ar`.
+/// 2. Chapter 1 `SXX*` shots map 1:1 to `ch01-sXX` cues; `ch-02`..`ch-14` shots align with chapter cues.
+/// 3. Arabic overlay fields in non-frozen chapters wrap Latin runs in balanced UAX #9 BiDi isolates.
 pub fn validate_bloodshot_chapter_specs(
     spec: EpisodeSpec,
     chapter_specs_blood: str,
@@ -146,89 +337,113 @@ pub fn validate_bloodshot_chapter_specs(
         return issues
     }
     let shots = parse_bloodshot_chapter_shots(chapter_specs_blood)
-    if shots.is_empty() {
-        return issues
-    }
-
-    // Collect distinct implemented chapters
-    let impl_chapters: Vec<str> = []
-    for sh in shots {
-        if !impl_chapters.contains(sh.chapter_id) {
-            impl_chapters.push(sh.chapter_id.clone())
-        }
-    }
-
-    for ch_id in impl_chapters {
-        let bcast_total: f64 = 0.0
+    if !shots.is_empty() {
+        // Collect distinct implemented chapters
+        let impl_chapters: Vec<str> = []
         for sh in shots {
-            if sh.chapter_id == ch_id {
-                let d = if sh.broadcast_duration_s > 0.0 { sh.broadcast_duration_s } else { sh.duration_s }
-                bcast_total += d
+            if !impl_chapters.contains(sh.chapter_id) {
+                impl_chapters.push(sh.chapter_id.clone())
             }
         }
-        // Find matching chapter in episode.json
-        let found_ch = false
-        for ch in spec.chapters {
-            if ch.id == ch_id {
-                found_ch = true
-                let ep_dur_s = ch.duration_ns.to_f64() / 1000000000.0
-                let diff = bcast_total - ep_dur_s
-                let abs_diff = if diff < 0.0 { -diff } else { diff }
-                if abs_diff > BLOODSHOT_DURATION_TOLERANCE_S {
-                    issues.push(SyncDriftIssue {
-                        rule_id: "SYNC_BLOODSHOT_DURATION_DRIFT",
-                        file: "chapters/episode_facts.blood",
-                        message: "chapter '$ch_id' Bloodshot broadcast duration (${bcast_total}s) drifts from episode.json (${ep_dur_s}s) by more than 0.5s",
-                        hint: "align broadcast_duration_s in chapters/episode_facts.blood with episode.json chapter duration_ns",
-                    })
+
+        for ch_id in impl_chapters {
+            let bcast_total: f64 = 0.0
+            let ch_file = "chapters/episode_facts.blood"
+            let saw_file = false
+            for sh in shots {
+                if sh.chapter_id == ch_id {
+                    if !saw_file {
+                        ch_file = sh.source_file.clone()
+                        saw_file = true
+                    }
+                    let d = if sh.broadcast_duration_s > 0.0 { sh.broadcast_duration_s } else { sh.duration_s }
+                    bcast_total += d
                 }
-                break
             }
-        }
-        if !found_ch {
-            issues.push(SyncDriftIssue {
-                rule_id: "SYNC_BLOODSHOT_UNKNOWN_CHAPTER",
-                file: "chapters/episode_facts.blood",
-                message: "Bloodshot spec references unknown chapter '$ch_id' not found in episode.json",
-                hint: "align chapter_id between chapters/episode_facts.blood and episode.json",
-            })
-        }
-
-        // Cross-check each shot ID and title topic alignment against episode.json cues
-        for sh in shots {
-            if sh.chapter_id != ch_id {
-                continue
-            }
-            let expected_cid = expected_cue_id_for_shot(ch_id, sh.shot_id)
-            if expected_cid.is_empty() {
-                continue
-            }
-            let matched_cue_text = ""
-            let found_cue = false
-            for cue in spec.lip_sync_cues {
-                if cue.chapter_id == ch_id && cue.cue_id == expected_cid {
-                    found_cue = true
-                    matched_cue_text = cue.text_ar.clone()
+            // Find matching chapter in episode.json
+            let found_ch = false
+            let ch_title_ar = ""
+            for ch in spec.chapters {
+                if ch.id == ch_id {
+                    found_ch = true
+                    ch_title_ar = ch.title_ar.clone()
+                    let ep_dur_s = ch.duration_ns.to_f64() / 1000000000.0
+                    let diff = bcast_total - ep_dur_s
+                    let abs_diff = if diff < 0.0 { -diff } else { diff }
+                    if abs_diff > BLOODSHOT_DURATION_TOLERANCE_S {
+                        issues.push(SyncDriftIssue {
+                            rule_id: "SYNC_BLOODSHOT_DURATION_DRIFT",
+                            file: ch_file.clone(),
+                            message: "chapter '$ch_id' Bloodshot broadcast duration (${bcast_total}s) drifts from episode.json (${ep_dur_s}s) by more than 0.5s",
+                            hint: "align duration_s / broadcast_duration_s in $ch_file with episode.json chapter duration_ns",
+                        })
+                    }
                     break
                 }
             }
-            if !found_cue {
+            if !found_ch {
                 issues.push(SyncDriftIssue {
-                    rule_id: "SYNC_BLOODSHOT_SHOT_ID_MISMATCH",
-                    file: "episode.json",
-                    message: "Bloodshot shot '${sh.shot_id}' expects cue_id '$expected_cid' in chapter '$ch_id', but it is missing from episode.json",
-                    hint: "align lip_sync_cues cue_id in episode.json with Bloodshot shot_id in chapters/episode_facts.blood",
+                    rule_id: "SYNC_BLOODSHOT_UNKNOWN_CHAPTER",
+                    file: ch_file.clone(),
+                    message: "Bloodshot spec references unknown chapter '$ch_id' not found in episode.json",
+                    hint: "align chapter_id between $ch_file and episode.json",
                 })
-            } else if !sh.title_ar.is_empty() && !has_topic_overlap(sh.title_ar, matched_cue_text) {
-                issues.push(SyncDriftIssue {
-                    rule_id: "SYNC_BLOODSHOT_SHOT_TOPIC_DRIFT",
-                    file: "episode.json",
-                    message: "cue '$expected_cid' narration does not align with Bloodshot shot '${sh.shot_id}' title '${sh.title_ar}'",
-                    hint: "update cue '$expected_cid' in episode.json to match the implemented Bloodshot shot topic",
-                })
+            }
+
+            // Build combined chapter cue text for chapter-level topic overlap (`ch-02`..`ch-14`)
+            let chapter_cues_text = ch_title_ar.clone()
+            for cue in spec.lip_sync_cues {
+                if cue.chapter_id == ch_id {
+                    chapter_cues_text.push(" ")
+                    chapter_cues_text.push(cue.text_ar)
+                }
+            }
+
+            // Cross-check each shot ID and title topic alignment against episode.json cues
+            for sh in shots {
+                if sh.chapter_id != ch_id {
+                    continue
+                }
+                let expected_cid = expected_cue_id_for_shot(ch_id, sh.shot_id)
+                if !expected_cid.is_empty() {
+                    let matched_cue_text = ""
+                    let found_cue = false
+                    for cue in spec.lip_sync_cues {
+                        if cue.chapter_id == ch_id && cue.cue_id == expected_cid {
+                            found_cue = true
+                            matched_cue_text = cue.text_ar.clone()
+                            break
+                        }
+                    }
+                    if !found_cue {
+                        issues.push(SyncDriftIssue {
+                            rule_id: "SYNC_BLOODSHOT_SHOT_ID_MISMATCH",
+                            file: "episode.json",
+                            message: "Bloodshot shot '${sh.shot_id}' expects cue_id '$expected_cid' in chapter '$ch_id', but it is missing from episode.json",
+                            hint: "align lip_sync_cues cue_id in episode.json with Bloodshot shot_id in ${sh.source_file}",
+                        })
+                    } else if !sh.title_ar.is_empty() && !has_topic_overlap(sh.title_ar, matched_cue_text) {
+                        issues.push(SyncDriftIssue {
+                            rule_id: "SYNC_BLOODSHOT_SHOT_TOPIC_DRIFT",
+                            file: "episode.json",
+                            message: "cue '$expected_cid' narration does not align with Bloodshot shot '${sh.shot_id}' title '${sh.title_ar}'",
+                            hint: "update cue '$expected_cid' in episode.json to match the implemented Bloodshot shot topic",
+                        })
+                    }
+                } else if found_ch && !sh.title_ar.is_empty() && !chapter_cues_text.trim().is_empty() {
+                    if !has_topic_overlap(sh.title_ar, chapter_cues_text) {
+                        issues.push(SyncDriftIssue {
+                            rule_id: "SYNC_BLOODSHOT_SHOT_TOPIC_DRIFT",
+                            file: sh.source_file.clone(),
+                            message: "chapter '$ch_id' lip_sync_cues do not align with Bloodshot shot '${sh.shot_id}' title '${sh.title_ar}'",
+                            hint: "align shot title_ar in ${sh.source_file} with chapter '$ch_id' cues in episode.json",
+                        })
+                    }
+                }
             }
         }
     }
 
+    validate_chapter_overlay_bidi(chapter_specs_blood, mut issues)
     issues
 }
