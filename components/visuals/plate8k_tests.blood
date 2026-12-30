@@ -1,0 +1,87 @@
+/// Unit tests for 8K (`7680x4320`) sRGB plate loader, flag/map guardrails,
+/// area-average downsampler, and `compile_visual_shot` hybrid backend adapter.
+namespace bs.visuals
+
+test "8K plate manifest validator accepts valid 7680x4320 sRGB plate and rejects flag or Iraq map" {
+    let manifest_json = "{\"schema_version\":\"1.0.0\",\"video_slug\":\"iraq-digital-govt\",\"assets\":[{\"id\":\"plate_8k_datacenter\",\"role\":\"background_8k\",\"path\":\"assets/plates/8k/datacenter.png\",\"width\":7680,\"height\":4320,\"color_space\":\"sRGB\",\"pix_fmt\":\"rgb24\",\"color_range\":\"pc\",\"hdr_enabled\":false},{\"id\":\"bad_flag\",\"role\":\"background_8k\",\"path\":\"assets/plates/8k/iraq_flag_sky.png\",\"width\":7680,\"height\":4320,\"color_space\":\"sRGB\",\"pix_fmt\":\"rgb24\",\"color_range\":\"pc\",\"hdr_enabled\":false},{\"id\":\"bad_map\",\"role\":\"background_8k\",\"path\":\"assets/plates/8k/iraq_map_bg.png\",\"width\":7680,\"height\":4320,\"color_space\":\"sRGB\",\"pix_fmt\":\"rgb24\",\"color_range\":\"pc\",\"hdr_enabled\":false}]}"
+    let idx_res = try parse_manifest_plate_index(manifest_json)
+    assert(idx_res.is_ok())
+    if idx_res is .Ok(idx) {
+        let ok_res = try lookup_registered_8k_plate(idx, "datacenter")
+        assert(ok_res.is_ok())
+        if ok_res is .Ok(ok_plate) {
+            assert(ok_plate.width_px == 7680u64 && ok_plate.height_px == 4320u64)
+            assert(ok_plate.source_path == "assets/plates/8k/datacenter.png")
+        }
+
+        let flag_res = try lookup_registered_8k_plate(idx, "bad_flag")
+        assert(flag_res.is_err())
+
+        let map_res = try lookup_registered_8k_plate(idx, "bad_map")
+        assert(map_res.is_err())
+    }
+}
+
+test "area-average RGB downsampler averages 6x6 blocks accurately and decodes PNG plates" {
+    // Build a 12x6 image where left 6x6 block is (60, 120, 180) and right 6x6 block is (120, 180, 240)
+    let src = Vec.filled(12u64 * 6u64 * 3u64, 0u8)
+    for y in 0u64..6u64 {
+        for x in 0u64..12u64 {
+            let off = (y * 12u64 + x) * 3u64
+            if x < 6u64 {
+                src[off] = 60u8
+                src[off + 1u64] = 120u8
+                src[off + 2u64] = 180u8
+            } else {
+                src[off] = 120u8
+                src[off + 1u64] = 180u8
+                src[off + 2u64] = 240u8
+            }
+        }
+    }
+    let dst_res = try downsample_rgb_area_average(src.view_of(), 12u64, 6u64, 2u64, 1u64)
+    assert(dst_res.is_ok())
+    if dst_res is .Ok(dst) {
+        assert(dst.len() == 6u64)
+        assert(dst[0] == 60u8 && dst[1] == 120u8 && dst[2] == 180u8)
+        assert(dst[3] == 120u8 && dst[4] == 180u8 && dst[5] == 240u8)
+    }
+
+    // Encode a 12x6 PNG and decode + downsample to 2x1
+    let png = encode_rgb_png(12u64, 6u64, src)
+    let loaded_res = try decode_and_downsample_plate_png("test_plate", "assets/plates/8k/test_plate.png", png.view_of(), false, 2u64, 1u64)
+    assert(loaded_res.is_ok())
+    if loaded_res is .Ok(loaded) {
+        assert(loaded.src_width == 12u64 && loaded.dst_width == 2u64)
+        assert(loaded.rgb[0] == 60u8 && loaded.rgb[3] == 120u8)
+    }
+
+    // Reject flag path during PNG decode
+    let bad = try decode_and_downsample_plate_png("flag", "assets/plates/iraq_flag.png", png.view_of(), false, 2u64, 1u64)
+    assert(bad.is_err())
+}
+
+test "compile_visual_shot maps HeroProp3D + LightingRig3D + Plate8KSpec to preview and bloodshot" {
+    let controls = bs.params.ShotControls {}
+    let prop = build_server_tower_prop(controls)
+    let rig = build_studio_three_point_rig(prop.position_m, controls, LightingLookControls {}, true)
+    let plate = Plate8KSpec {
+        id: "plate_8k_datacenter",
+        source_path: "assets/plates/8k/datacenter.png",
+        width_px: 7680u64,
+        height_px: 4320u64,
+        sampled_bg: color_indigo_deep(),
+        is_environment_plate: true,
+    }
+    let cpu_res = try compile_visual_shot("ch03_s01", prop, rig, plate, .PreviewCpu)
+    assert(cpu_res.is_ok())
+    if cpu_res is .Ok(cpu) {
+        assert(cpu.backend == "preview" && cpu.scene_packet.sdf_count == 1u64)
+    }
+
+    let native_res = try compile_visual_shot("ch03_s01", prop, rig, plate, .BloodshotNative)
+    assert(native_res.is_ok())
+    if native_res is .Ok(native) {
+        assert(native.backend == "bloodshot" && native.uses_openpbr && native.uses_agx)
+    }
+}

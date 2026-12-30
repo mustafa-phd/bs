@@ -1,0 +1,217 @@
+/// Hybrid Bloodshot / Deterministic CPU Preview Backend Adapter (`bs.scene`).
+/// Translates `Scene3D`, `Mesh3D`, `GltfAsset`, `SdfGrid`, and `Light3D` behind one
+/// unified scene contract so episode chapters author scenes once and switch cleanly
+/// between `--backend preview` (fast deterministic 1280x720 CPU) and
+/// `--backend bloodshot` (native Bloodshot OpenPBR / SDF / glTF / AgX runtime contract).
+namespace bs.scene
+
+/// Render backend selection shared by `components/scene`, `components/visuals`, and episodes.
+@derive(Copy, Eq, std.Json)
+pub enum RenderBackend {
+    PreviewCpu
+    BloodshotNative
+}
+
+/// Parses a CLI backend flag (`"preview"` or `"bloodshot"`).
+pub fn parse_render_backend(raw: str) -> RenderBackend {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower == "bloodshot" || lower == "native" || lower == "gpu" {
+        .BloodshotNative
+    } else {
+        .PreviewCpu
+    }
+}
+
+/// Canonical string label for a `RenderBackend`.
+pub fn render_backend_name(b: RenderBackend) -> str {
+    match b {
+        .BloodshotNative => "bloodshot"
+        .PreviewCpu => "preview"
+    }
+}
+
+/// Unified render target and solver configuration for a backend pass.
+@derive(Copy, std.Json)
+pub struct BackendConfig {
+    pub backend: RenderBackend = .PreviewCpu
+    pub width_px: u64 = 1280u64
+    pub height_px: u64 = 720u64
+    pub spp: u64 = 16u64
+    pub bounces: u64 = 8u64
+    pub deep_linear_16bit: bool = true
+    pub agx_grade: bool = true
+}
+
+pub fn BackendConfig.preview_hd() -> BackendConfig {
+    BackendConfig {
+        backend: .PreviewCpu,
+        width_px: 1280u64,
+        height_px: 720u64,
+        spp: 4u64,
+        bounces: 4u64,
+        deep_linear_16bit: false,
+        agx_grade: true,
+    }
+}
+
+pub fn BackendConfig.bloodshot_hd() -> BackendConfig {
+    BackendConfig {
+        backend: .BloodshotNative,
+        width_px: 1280u64,
+        height_px: 720u64,
+        spp: 32u64,
+        bounces: 8u64,
+        deep_linear_16bit: true,
+        agx_grade: true,
+    }
+}
+
+pub fn BackendConfig.bloodshot_8k() -> BackendConfig {
+    BackendConfig {
+        backend: .BloodshotNative,
+        width_px: 7680u64,
+        height_px: 4320u64,
+        spp: 64u64,
+        bounces: 8u64,
+        deep_linear_16bit: true,
+        agx_grade: true,
+    }
+}
+
+/// Lowered mesh/glTF/SDF command targeting either `bloodshot` or `preview` execution.
+@derive(std.Json)
+pub struct BackendDrawCommand {
+    pub kind: str
+    pub id: str
+    pub target_api: str
+    pub triangles: u64
+    pub scale_m: f64
+    pub asset_path: str
+    pub voxel_count: u64
+}
+
+/// Lowered scene packet produced by `SceneBackendAdapter.compile_scene`.
+@derive(std.Json)
+pub struct CompiledScenePacket {
+    pub scene_name: str
+    pub backend: str
+    pub width_px: u64
+    pub height_px: u64
+    pub spp: u64
+    pub bounces: u64
+    pub exposure: f64
+    pub firefly_limit: f64
+    pub deep_linear_16bit: bool
+    pub agx_grade: bool
+    pub commands: Vec<BackendDrawCommand>
+    pub light_count: u64
+    pub gltf_count: u64
+    pub sdf_count: u64
+    pub total_triangles: u64
+}
+
+/// Stateless adapter translating `bs.scene.Scene3D` into a `CompiledScenePacket`
+/// for either the native `bloodshot` runtime contract or deterministic CPU preview.
+@derive(Copy, std.Json)
+pub struct SceneBackendAdapter {
+    pub config: BackendConfig
+}
+
+pub fn SceneBackendAdapter.new(config: BackendConfig) -> SceneBackendAdapter {
+    SceneBackendAdapter { config }
+}
+
+pub fn SceneBackendAdapter.for_backend(backend: RenderBackend) -> SceneBackendAdapter {
+    let cfg = match backend {
+        .BloodshotNative => BackendConfig.bloodshot_hd()
+        .PreviewCpu => BackendConfig.preview_hd()
+    }
+    SceneBackendAdapter { config: cfg }
+}
+
+/// Lowers a `Scene3D` (meshes, `glTF` assets, `SdfGrid` volumes, and studio lights)
+/// into a deterministic `CompiledScenePacket`.
+pub fn SceneBackendAdapter.compile_scene(a: SceneBackendAdapter, scene: Scene3D) -> CompiledScenePacket {
+    let is_native = a.config.backend == .BloodshotNative
+    let cmds: Vec<BackendDrawCommand> = []
+    let total_tris = 0u64
+
+    for m in scene.meshes {
+        total_tris += m.triangles
+        cmds.push(BackendDrawCommand {
+            kind: "mesh3d",
+            id: m.name.clone(),
+            target_api: if is_native { "bloodshot.Scene3D.add_mesh" } else { "cpu.preview.raster_mesh" },
+            triangles: m.triangles,
+            scale_m: m.scale_m,
+            asset_path: "",
+            voxel_count: 0u64,
+        })
+    }
+
+    for g in scene.gltf_assets {
+        cmds.push(BackendDrawCommand {
+            kind: "gltf_asset",
+            id: g.path.clone(),
+            target_api: if is_native { "bloodshot.Scene3D.import_gltf" } else { "cpu.preview.gltf_proxy" },
+            triangles: 0u64,
+            scale_m: g.scale_m,
+            asset_path: g.path.clone(),
+            voxel_count: 0u64,
+        })
+    }
+
+    let sdf_idx = 0u64
+    for s in scene.sdf_grids {
+        let vox = s.voxel_count()
+        cmds.push(BackendDrawCommand {
+            kind: "sdf_grid",
+            id: "sdf_${sdf_idx}",
+            target_api: if is_native { "bloodshot.SdfGrid.upload_volume" } else { "cpu.preview.sdf_march" },
+            triangles: 0u64,
+            scale_m: s.voxel_size_m,
+            asset_path: "",
+            voxel_count: vox,
+        })
+        sdf_idx += 1u64
+    }
+
+    CompiledScenePacket {
+        scene_name: scene.name.clone(),
+        backend: render_backend_name(a.config.backend),
+        width_px: a.config.width_px,
+        height_px: a.config.height_px,
+        spp: a.config.spp,
+        bounces: if scene.bounces > 0u64 { scene.bounces } else { a.config.bounces },
+        exposure: scene.exposure,
+        firefly_limit: scene.firefly_limit,
+        deep_linear_16bit: a.config.deep_linear_16bit,
+        agx_grade: a.config.agx_grade,
+        commands: cmds,
+        light_count: scene.lights.len(),
+        gltf_count: scene.gltf_assets.len(),
+        sdf_count: scene.sdf_grids.len(),
+        total_triangles: total_tris,
+    }
+}
+
+/// Validates that a compiled scene packet satisfies studio render invariants on either backend.
+pub fn validate_compiled_scene_packet(pkt: CompiledScenePacket) -> Vec<str> {
+    let errs: Vec<str> = []
+    if pkt.scene_name.is_empty() {
+        errs.push("compiled scene packet must have a non-empty scene_name")
+    }
+    if pkt.width_px == 0u64 || pkt.height_px == 0u64 {
+        errs.push("compiled scene packet dimensions must be non-zero")
+    }
+    if pkt.commands.is_empty() {
+        errs.push("compiled scene packet '${pkt.scene_name}' contains zero geometry/glTF/SDF commands")
+    }
+    if pkt.light_count == 0u64 {
+        errs.push("compiled scene packet '${pkt.scene_name}' must include studio lighting")
+    }
+    if pkt.backend == "bloodshot" && !pkt.agx_grade {
+        errs.push("bloodshot backend requires AgX CinemaGrade enabled")
+    }
+    errs
+}
