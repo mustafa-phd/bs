@@ -1,0 +1,373 @@
+/// Solution 3: Local Hybrid Semantic Shot-to-Image Matcher and 100/100 Pre-Render Gate
+/// (`6182e229-b61b-45dd-b7cf-edc339e76197`).
+/// Deterministic offline 5-category 100-point rubric:
+///   1. Semantic relevance (30 pts)
+///   2. Technical compliance (25 pts)
+///   3. Accessibility contrast: WCAG 2.2 AA/AAA + WCAG 3.0 APCA (20 pts)
+///   4. RTL framing & 10% safe margins + YouTube timestamp exclusion (15 pts)
+///   5. License & provenance integrity (10 pts)
+/// Blocks Bloodshot rendering strictly below 100/100.
+namespace bs.media
+
+/// Pinned local semantic model checkpoint & seed for deterministic scoring.
+pub const SEMANTIC_MODEL_VERSION: str = "hybrid-vlm-local-v1.0.0"
+pub const SEMANTIC_MODEL_SEED: u64 = 20261230u64
+pub const SEMANTIC_SIMILARITY_THRESHOLD: f64 = 0.78
+pub const SHARPNESS_MIN_THRESHOLD: f64 = 0.70
+
+/// sRGB color triplet for WCAG 2.2 & APCA contrast measurements.
+@derive(Copy, Eq, std.Json)
+pub struct SrgbColor {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+}
+
+/// Axis-aligned bounding box in normalized `[0.0, 1.0]` frame coordinates.
+@derive(Copy, std.Json)
+pub struct NormRect {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+}
+
+/// Single shot input evaluated by the 100-point pre-render gate.
+@derive(std.Json)
+pub struct ShotGateInput {
+    pub shot_id: str
+    pub prompt_tokens: Vec<str>
+    pub candidate_tags: Vec<str>
+    pub negative_terms: Vec<str>
+    pub embedding_similarity: f64
+    pub width: u64
+    pub height: u64
+    pub color_space: str
+    pub pix_fmt: str
+    pub color_range: str
+    pub hdr_enabled: bool
+    pub is_environment_hdri: bool
+    pub sharpness: f64
+    pub fg_color: SrgbColor
+    pub bg_color: SrgbColor
+    pub require_aaa: bool
+    pub content_rect: NormRect
+    pub primary_right_weight: f64
+    pub left_text_clutter: f64
+    pub license: str
+    pub creator: str
+    pub source_url: str
+    pub sha256: str
+}
+
+/// Per-category rubric score breakdown.
+@derive(std.Json)
+pub struct RubricCategoryScore {
+    pub category: str
+    pub points: u64
+    pub max_points: u64
+    pub passed: bool
+    pub measured: str
+    pub target: str
+    pub remediation: str
+}
+
+/// Per-shot 100-point gate result.
+@derive(std.Json)
+pub struct ShotScoreResult {
+    pub shot_id: str
+    pub total_score: u64
+    pub max_score: u64
+    pub passed: bool
+    pub categories: Vec<RubricCategoryScore>
+}
+
+/// Structured episode audit report (`videos/<video-name>/shot_gate_report.json`).
+@derive(std.Json)
+pub struct ShotGateReport {
+    pub schema_version: str
+    pub video_slug: str
+    pub model_version: str
+    pub seed: u64
+    pub manifest_sha256: str
+    pub min_shot_score: u64
+    pub pass_rate_pct: f64
+    pub passed: bool
+    pub shots: Vec<ShotScoreResult>
+}
+
+priv fn srgb_to_lin(v: u8) -> f64 {
+    let c = v.to_f64() / 255.0
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        std.f64.pow((c + 0.055) / 1.055, 2.4)
+    }
+}
+
+/// WCAG 2.2 contrast ratio `[1.0, 21.0]`.
+pub fn wcag22_contrast_ratio(fg: SrgbColor, bg: SrgbColor) -> f64 {
+    let l1 = 0.2126 * srgb_to_lin(fg.r) + 0.7152 * srgb_to_lin(fg.g) + 0.0722 * srgb_to_lin(fg.b)
+    let l2 = 0.2126 * srgb_to_lin(bg.r) + 0.7152 * srgb_to_lin(bg.g) + 0.0722 * srgb_to_lin(bg.b)
+    let hi = if l1 > l2 { l1 } else { l2 }
+    let lo = if l1 > l2 { l2 } else { l1 }
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// WCAG 3.0 APCA absolute lightness contrast `|Lc|` (`0..108`).
+pub fn apca_abs_lc(text: SrgbColor, bg: SrgbColor) -> f64 {
+    let yt_raw = 0.2126729 * std.f64.pow(text.r.to_f64() / 255.0, 2.4)
+        + 0.7151522 * std.f64.pow(text.g.to_f64() / 255.0, 2.4)
+        + 0.0721750 * std.f64.pow(text.b.to_f64() / 255.0, 2.4)
+    let yb_raw = 0.2126729 * std.f64.pow(bg.r.to_f64() / 255.0, 2.4)
+        + 0.7151522 * std.f64.pow(bg.g.to_f64() / 255.0, 2.4)
+        + 0.0721750 * std.f64.pow(bg.b.to_f64() / 255.0, 2.4)
+
+    let yt = if yt_raw > 0.022 { yt_raw } else { yt_raw + std.f64.pow(0.022 - yt_raw, 1.414) }
+    let yb = if yb_raw > 0.022 { yb_raw } else { yb_raw + std.f64.pow(0.022 - yb_raw, 1.414) }
+    let diff = if yb > yt { yb - yt } else { yt - yb }
+    if diff < 0.0005 {
+        return 0.0
+    }
+    let lc = if yb > yt {
+        let sapc = (std.f64.pow(yb, 0.56) - std.f64.pow(yt, 0.57)) * 1.14
+        if sapc < 0.1 { 0.0 } else { (sapc - 0.027) * 100.0 }
+    } else {
+        let sapc = (std.f64.pow(yb, 0.65) - std.f64.pow(yt, 0.62)) * 1.14
+        if sapc > -0.1 { 0.0 } else { (sapc + 0.027) * 100.0 }
+    }
+    if lc < 0.0 { -lc } else { lc }
+}
+
+/// Computes deterministic hybrid semantic score combining local embedding similarity (70%)
+/// and exact prompt-token/tag overlap (30%).
+pub fn compute_hybrid_semantic_score(
+    prompt_tokens: Vec<str>,
+    candidate_tags: Vec<str>,
+    embedding_similarity: f64,
+) -> f64 {
+    let hits: u64 = 0u64
+    for pt in prompt_tokens {
+        let found = false
+        for ct in candidate_tags {
+            if std.text.eq_ignore_ascii_case(pt, ct) {
+                found = true
+            }
+        }
+        if found {
+            hits += 1u64
+        }
+    }
+    let tag_overlap = if prompt_tokens.is_empty() {
+        1.0
+    } else {
+        hits.to_f64() / prompt_tokens.len().to_f64()
+    }
+    let clamped_emb = if embedding_similarity < 0.0 {
+        0.0
+    } else if embedding_similarity > 1.0 {
+        1.0
+    } else {
+        embedding_similarity
+    }
+    clamped_emb * 0.70 + tag_overlap * 0.30
+}
+
+/// Category 1 (30 pts): Semantic relevance + negative exclusion check.
+pub fn score_semantic_relevance(s: ShotGateInput) -> RubricCategoryScore {
+    let neg_hit = ""
+    for neg in s.negative_terms {
+        for tag in s.candidate_tags {
+            if std.text.eq_ignore_ascii_case(neg, tag) {
+                neg_hit = neg.clone()
+            }
+        }
+    }
+    let sim = compute_hybrid_semantic_score(s.prompt_tokens, s.candidate_tags, s.embedding_similarity)
+    let ok = neg_hit.is_empty() && sim >= SEMANTIC_SIMILARITY_THRESHOLD
+    RubricCategoryScore {
+        category: "semantic_relevance",
+        points: if ok { 30u64 } else { 0u64 },
+        max_points: 30u64,
+        passed: ok,
+        measured: "hybrid_sim=${sim} neg_hit='${neg_hit}'",
+        target: "hybrid_sim>=0.78 and neg_hit=''",
+        remediation: if ok { "" } else { "Select a background whose tags and local VLM similarity >= 0.78 with zero negative exclusions" },
+    }
+}
+
+/// Category 2 (25 pts): Technical compliance (8K/4K 16:9, SDR BT.709 yuv420p tv, sharpness).
+pub fn score_technical_compliance(s: ShotGateInput) -> RubricCategoryScore {
+    let res_ok = (s.width == 7680u64 && s.height == 4320u64)
+        || (s.width == 3840u64 && s.height == 2160u64)
+    let color_ok = if s.is_environment_hdri {
+        true
+    } else {
+        !s.hdr_enabled
+            && s.color_space == "ITU-R BT.709"
+            && s.pix_fmt == "yuv420p"
+            && s.color_range == "tv"
+    }
+    let sharp_ok = s.sharpness >= SHARPNESS_MIN_THRESHOLD
+    let ok = res_ok && color_ok && sharp_ok
+    RubricCategoryScore {
+        category: "technical_compliance",
+        points: if ok { 25u64 } else { 0u64 },
+        max_points: 25u64,
+        passed: ok,
+        measured: "${s.width}x${s.height} cs=${s.color_space} fmt=${s.pix_fmt} range=${s.color_range} hdr=${s.hdr_enabled} sharp=${s.sharpness}",
+        target: "7680x4320 or 3840x2160 SDR ITU-R BT.709 yuv420p tv, sharp>=0.70",
+        remediation: if ok { "" } else { "Replace with a sharp 8K/4K 16:9 SDR ITU-R BT.709 (yuv420p, tv range) plate" },
+    }
+}
+
+/// Category 3 (20 pts): Accessibility contrast (WCAG 2.2 AA/AAA + WCAG 3.0 APCA).
+pub fn score_accessibility_contrast(s: ShotGateInput) -> RubricCategoryScore {
+    let wcag = wcag22_contrast_ratio(s.fg_color, s.bg_color)
+    let apca = apca_abs_lc(s.fg_color, s.bg_color)
+    let wcag_target = if s.require_aaa { 7.0 } else { 4.5 }
+    let ok = wcag >= wcag_target && apca >= 75.0
+    RubricCategoryScore {
+        category: "accessibility_contrast",
+        points: if ok { 20u64 } else { 0u64 },
+        max_points: 20u64,
+        passed: ok,
+        measured: "wcag=${wcag} apca_lc=${apca}",
+        target: "wcag>=${wcag_target} and apca_lc>=75.0",
+        remediation: if ok { "" } else { "Darken background scrim or adjust foreground ink to satisfy WCAG 2.2 AA/AAA and APCA Lc>=75" },
+    }
+}
+
+/// Category 4 (15 pts): RTL framing, 10% safe margins (80% active area), YouTube timestamp exclusion.
+pub fn score_rtl_framing(s: ShotGateInput) -> RubricCategoryScore {
+    let r = s.content_rect
+    let safe_ok = r.x >= 0.10 && r.y >= 0.10 && (r.x + r.w) <= 0.90 && (r.y + r.h) <= 0.90
+    // YouTube bottom-right timestamp exclusion: x >= 0.78 and y >= 1760/2160 (~0.8148)
+    let ts_y = 1760.0 / 2160.0
+    let ts_intrudes = (r.x + r.w) > 0.78 && (r.y + r.h) > ts_y
+    let rtl_ok = s.primary_right_weight >= 0.55 && s.left_text_clutter <= 0.35
+    let ok = safe_ok && !ts_intrudes && rtl_ok
+    RubricCategoryScore {
+        category: "rtl_framing_safe_margins",
+        points: if ok { 15u64 } else { 0u64 },
+        max_points: 15u64,
+        passed: ok,
+        measured: "safe=${safe_ok} ts_intrudes=${ts_intrudes} right_w=${s.primary_right_weight} left_clutter=${s.left_text_clutter}",
+        target: "within 10% safe margins, outside YouTube timestamp zone, right_w>=0.55, left_clutter<=0.35",
+        remediation: if ok { "" } else { "Keep active content within 10% safe margins, clear bottom-right timestamp zone, and anchor primary visual right" },
+    }
+}
+
+/// Category 5 (10 pts): License & provenance integrity.
+pub fn score_license_provenance(s: ShotGateInput) -> RubricCategoryScore {
+    let ok = is_allowed_open_license(s.license)
+        && !s.creator.is_empty()
+        && !s.source_url.is_empty()
+        && is_valid_sha256_hex(s.sha256)
+    RubricCategoryScore {
+        category: "license_provenance",
+        points: if ok { 10u64 } else { 0u64 },
+        max_points: 10u64,
+        passed: ok,
+        measured: "license=${s.license} creator_set=${!s.creator.is_empty()} sha256_ok=${is_valid_sha256_hex(s.sha256)}",
+        target: "allowlisted open license, creator+source_url present, valid 64-hex SHA-256",
+        remediation: if ok { "" } else { "Record an allowlisted open license, creator attribution, source URL, and 64-hex SHA-256" },
+    }
+}
+
+/// Evaluates a single shot against all 5 rubric categories (100 points total).
+pub fn evaluate_shot(s: ShotGateInput) -> ShotScoreResult {
+    let cats: Vec<RubricCategoryScore> = [
+        score_semantic_relevance(s),
+        score_technical_compliance(s),
+        score_accessibility_contrast(s),
+        score_rtl_framing(s),
+        score_license_provenance(s),
+    ]
+    let total: u64 = 0u64
+    for c in cats {
+        total += c.points
+    }
+    ShotScoreResult {
+        shot_id: s.shot_id.clone(),
+        total_score: total,
+        max_score: 100u64,
+        passed: total == 100u64,
+        categories: cats,
+    }
+}
+
+/// Evaluates an entire episode shot list; blocks execution strictly below 100/100 on any shot.
+pub fn evaluate_episode_shot_gate(
+    video_slug: str,
+    manifest_sha256: str,
+    shots: Vec<ShotGateInput>,
+) -> ShotGateReport {
+    let results: Vec<ShotScoreResult> = []
+    let min_score: u64 = if shots.is_empty() { 0u64 } else { 100u64 }
+    let passed_count: u64 = 0u64
+
+    for s in shots {
+        let r = evaluate_shot(s)
+        if r.total_score < min_score {
+            min_score = r.total_score
+        }
+        if r.passed {
+            passed_count += 1u64
+        }
+        results.push(r)
+    }
+
+    let pass_rate = if shots.is_empty() {
+        0.0
+    } else {
+        (passed_count.to_f64() / shots.len().to_f64()) * 100.0
+    }
+
+    ShotGateReport {
+        schema_version: "1.0.0",
+        video_slug: video_slug.clone(),
+        model_version: SEMANTIC_MODEL_VERSION,
+        seed: SEMANTIC_MODEL_SEED,
+        manifest_sha256: manifest_sha256.clone(),
+        min_shot_score: min_score,
+        pass_rate_pct: pass_rate,
+        passed: !shots.is_empty() && passed_count == shots.len() && min_score == 100u64,
+        shots: results,
+    }
+}
+
+/// Render guard: refuses to allow Bloodshot `render` if `shot_gate_report.json` is missing,
+/// stale (manifest SHA-256 mismatch), or contains any shot scoring below 100/100.
+pub fn can_proceed_to_bloodshot_render(
+    report: Option<ShotGateReport>,
+    expected_manifest_sha256: str,
+) -> bool {
+    let .Some(rep) = report else { return false }
+    if !rep.passed {
+        return false
+    }
+    if rep.min_shot_score < 100u64 || rep.shots.is_empty() {
+        return false
+    }
+    if rep.manifest_sha256 != expected_manifest_sha256 {
+        return false
+    }
+    true
+}
+
+/// Formats a human-readable pass/fail table for `ShotGateReport`.
+pub fn format_shot_gate_text(rep: ShotGateReport) -> str {
+    let status = if rep.passed { "PASS" } else { "BLOCKED" }
+    let out = "Shot Gate [$status] ${rep.video_slug}: min=${rep.min_shot_score}/100 pass_rate=${rep.pass_rate_pct}% model=${rep.model_version}\n"
+    for s in rep.shots {
+        let mark = if s.passed { "PASS" } else { "FAIL" }
+        out.push("  [${s.shot_id}] $mark (${s.total_score}/${s.max_score})\n")
+        for c in s.categories {
+            if !c.passed {
+                out.push("    - ${c.category}: ${c.points}/${c.max_points} | measured=${c.measured} | fix=${c.remediation}\n")
+            }
+        }
+    }
+    out
+}

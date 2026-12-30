@@ -1,0 +1,206 @@
+/// Local CLI entrypoint for `bs.media`:
+///   scaffold <repo_root> <video_slug> <title_ar>
+///   preflight-manifest <asset_manifest.json> [--json]
+///   hygiene <repo_root> [protected_path...]
+///   score-shots <shots_bundle.json> [--json]
+///   schema <asset_manifest|localization_manifest>
+namespace bs.media
+
+@derive(std.Json)
+pub struct ShotGateBundleInput {
+    pub video_slug: str
+    pub manifest_sha256: str
+    pub shots: Vec<ShotGateInput>
+}
+
+@derive(std.Json)
+pub struct BuildManifestBundle {
+    pub plan: ShotPlan
+    pub candidates: Vec<MediaCandidate>
+}
+
+priv fn write_line(msg: str) needs { std.sys.Stdio } {
+    let line = "$msg\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line)) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout write failed")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.is_empty() {
+            write_line("Usage: bs.media <scaffold|preflight-manifest|preflight-localization|hygiene|providers|build-manifest|score-shots|verify-render-guard|schema> [args...]")
+            return 0u8
+        }
+        match args[0] {
+            "scaffold" => {
+                if args.len() < 4u64 {
+                    std.sys.Stdio.eprintln("Usage: bs.media scaffold <repo_root> <video_slug> <title_ar>")
+                    return 2u8
+                }
+                let res = scaffold_episode_layout(args[1], args[2], args[3]) catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("FAIL: could not scaffold episode directory")
+                        return 1u8
+                    }
+                }
+                write_line(std.json.encode(res))
+                0u8
+            }
+            "preflight-manifest" => {
+                if args.len() < 2u64 {
+                    std.sys.Stdio.eprintln("Usage: bs.media preflight-manifest <asset_manifest.json> [--json]")
+                    return 2u8
+                }
+                let raw = std.sys.Fs.read_text(args[1]) catch {
+                    std.sys.IoError { .. } | std.Malformed { .. } => {
+                        std.sys.Stdio.eprintln("FAIL: cannot read ${args[1]}")
+                        return 1u8
+                    }
+                }
+                let manifest = std.json.decode<AssetManifest>(raw) catch {
+                    std.json.Bad { .. } => {
+                        std.sys.Stdio.eprintln("FAIL: invalid AssetManifest JSON")
+                        return 2u8
+                    }
+                }
+                let rep = validate_asset_manifest(manifest)
+                let as_json = args.len() > 2u64 && args[2] == "--json"
+                if as_json {
+                    write_line(std.json.encode(rep))
+                } else {
+                    let st = if rep.passed { "CLEAN" } else { "FAIL" }
+                    write_line("Media Preflight [$st] ${rep.video_slug}: checked=${rep.checked_assets} defects=${rep.diagnostics.len()}")
+                    for d in rep.diagnostics {
+                        write_line("  [${d.code}] ${d.asset_id}: ${d.message} -> ${d.remediation}")
+                    }
+                }
+                if rep.passed { 0u8 } else { 1u8 }
+            }
+            "preflight-localization" => {
+                if args.len() < 2u64 {
+                    std.sys.Stdio.eprintln("Usage: bs.media preflight-localization <localization_manifest.json>")
+                    return 2u8
+                }
+                let raw = std.sys.Fs.read_text(args[1]) catch {
+                    std.sys.IoError { .. } | std.Malformed { .. } => {
+                        std.sys.Stdio.eprintln("FAIL: cannot read ${args[1]}")
+                        return 1u8
+                    }
+                }
+                let loc = std.json.decode<LocalizationManifest>(raw) catch {
+                    std.json.Bad { .. } => {
+                        std.sys.Stdio.eprintln("FAIL: invalid LocalizationManifest JSON")
+                        return 2u8
+                    }
+                }
+                let diags = validate_localization_manifest(loc)
+                write_line(std.json.encode(diags))
+                if diags.is_empty() { 0u8 } else { 1u8 }
+            }
+            "hygiene" => {
+                if args.len() < 2u64 {
+                    std.sys.Stdio.eprintln("Usage: bs.media hygiene <repo_root> [protected_path...]")
+                    return 2u8
+                }
+                let protected: Vec<str> = []
+                for i in 2..args.len() {
+                    protected.push(args[i].clone())
+                }
+                let diags = validate_repo_hygiene(args[1], protected)
+                write_line(std.json.encode(diags))
+                if diags.is_empty() { 0u8 } else { 1u8 }
+            }
+            "providers" => {
+                write_line(std.json.encode(builtin_provider_adapters()))
+                0u8
+            }
+            "build-manifest" => {
+                if args.len() < 2u64 {
+                    std.sys.Stdio.eprintln("Usage: bs.media build-manifest <plan_and_candidates.json>")
+                    return 2u8
+                }
+                let raw = std.sys.Fs.read_text(args[1]) catch {
+                    std.sys.IoError { .. } | std.Malformed { .. } => {
+                        std.sys.Stdio.eprintln("FAIL: cannot read ${args[1]}")
+                        return 1u8
+                    }
+                }
+                let b = std.json.decode<BuildManifestBundle>(raw) catch {
+                    std.json.Bad { .. } => {
+                        std.sys.Stdio.eprintln("FAIL: invalid BuildManifestBundle JSON")
+                        return 2u8
+                    }
+                }
+                let m = build_media_manifest(b.plan, b.candidates)
+                write_line(std.json.encode(m))
+                if m.resolution_compliance_pct == 100.0 && m.provenance_coverage_pct == 100.0 { 0u8 } else { 1u8 }
+            }
+            "score-shots" => {
+                if args.len() < 2u64 {
+                    std.sys.Stdio.eprintln("Usage: bs.media score-shots <shots_bundle.json> [--json]")
+                    return 2u8
+                }
+                let raw = std.sys.Fs.read_text(args[1]) catch {
+                    std.sys.IoError { .. } | std.Malformed { .. } => {
+                        std.sys.Stdio.eprintln("FAIL: cannot read ${args[1]}")
+                        return 1u8
+                    }
+                }
+                let bundle = std.json.decode<ShotGateBundleInput>(raw) catch {
+                    std.json.Bad { .. } => {
+                        std.sys.Stdio.eprintln("FAIL: invalid ShotGateBundleInput JSON")
+                        return 2u8
+                    }
+                }
+                let rep = evaluate_episode_shot_gate(bundle.video_slug, bundle.manifest_sha256, bundle.shots)
+                let as_json = args.len() > 2u64 && args[2] == "--json"
+                if as_json {
+                    write_line(std.json.encode(rep))
+                } else {
+                    write_line(format_shot_gate_text(rep))
+                }
+                if rep.passed { 0u8 } else { 1u8 }
+            }
+            "verify-render-guard" => {
+                if args.len() < 3u64 {
+                    std.sys.Stdio.eprintln("Usage: bs.media verify-render-guard <shot_gate_report.json> <manifest_sha256>")
+                    return 2u8
+                }
+                let raw = std.sys.Fs.read_text(args[1]) catch {
+                    std.sys.IoError { .. } | std.Malformed { .. } => {
+                        std.sys.Stdio.eprintln("BLOCKED: missing shot_gate_report.json at ${args[1]}")
+                        return 1u8
+                    }
+                }
+                let rep = std.json.decode<ShotGateReport>(raw) catch {
+                    std.json.Bad { .. } => {
+                        std.sys.Stdio.eprintln("BLOCKED: invalid ShotGateReport JSON")
+                        return 1u8
+                    }
+                }
+                if can_proceed_to_bloodshot_render(.Some(rep), args[2]) {
+                    write_line("READY: 100/100 shot gate verified for render")
+                    0u8
+                } else {
+                    std.sys.Stdio.eprintln("BLOCKED: shot gate report is stale or below 100/100")
+                    1u8
+                }
+            }
+            "schema" => {
+                let kind = if args.len() > 1u64 { args[1] } else { "asset_manifest" }
+                if kind == "localization_manifest" {
+                    write_line(localization_manifest_schema_json())
+                } else {
+                    write_line(asset_manifest_schema_json())
+                }
+                0u8
+            }
+            _ => {
+                std.sys.Stdio.eprintln("unknown subcommand: ${args[0]}")
+                2u8
+            }
+        }
+    }
+}

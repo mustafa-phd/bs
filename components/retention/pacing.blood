@@ -1,0 +1,588 @@
+/// Solution 4: Declarative Beat-Locked Pacing Graph Module in Blood
+/// (`b5bbcf90-d70e-4d3e-a598-444339ddc39b`).
+/// Compiles `PacingSpec` once against a single `BeatGrid` into an immutable `PacingPlan`,
+/// derives `Seq` cues, `Scene.cuts`/`whips`/`holds`, and `Score`/`MixGraph` audio cues with
+/// zero nanosecond drift at 60fps, provides O(log N) deterministic `t_ns` lookup,
+/// enforces `-14.0 LUFS` / `-1.0 dBTP` / `-1.5 dBTP` AAC headroom with dialogue auto-ducking,
+/// and blocks execution below 100/100 cadence or on WCAG 2.3.1 flash violations (`> 2` flashes/s).
+namespace bs.retention
+
+pub const NS_PER_SEC: u64 = 1000000000u64
+
+/// Unified musical tempo mirroring `bloodshot.BeatGrid`.
+@derive(Copy, std.Json)
+pub struct BeatGrid {
+    pub bpm: f64
+    pub phase_s: f64 = 0.0
+}
+
+pub fn BeatGrid.period_s(g: BeatGrid) -> f64 {
+    if g.bpm > 0.0 && std.f64.is_finite(g.bpm) { 60.0 / g.bpm } else { 0.5 }
+}
+
+pub fn BeatGrid.beat_ns(g: BeatGrid, beat: u64) -> u64 {
+    let s = g.phase_s + beat.to_f64() * g.period_s()
+    if s <= 0.0 { 0u64 } else { std.f64.round(s * 1000000000.0).to_u64() }
+}
+
+/// Snaps an arbitrary timestamp `t_ns` to the nearest beat on `BeatGrid`.
+pub fn BeatGrid.snap_ns(g: BeatGrid, t_ns: u64) -> u64 {
+    let period_ns = g.period_s() * 1000000000.0
+    if period_ns <= 0.0 {
+        return t_ns
+    }
+    let phase_ns = if g.phase_s <= 0.0 { 0.0 } else { g.phase_s * 1000000000.0 }
+    let rel = t_ns.to_f64() - phase_ns
+    if rel <= 0.0 {
+        return g.beat_ns(0u64)
+    }
+    let nearest_beat = std.f64.round(rel / period_ns).to_u64()
+    g.beat_ns(nearest_beat)
+}
+
+/// Runtime-tunable `FilmParams` overrides applied via `--set key=value` without recompiling.
+@derive(Copy, std.Json)
+pub struct PacingParams {
+    pub bpm: f64 = 120.0
+    pub hook_window_s: u64 = 20u64
+    pub interrupt_interval_s: u64 = 6u64
+    pub focus_burst_s: u64 = 30u64
+    pub chapter_reset_s: u64 = 180u64
+    pub ending_guard_s: u64 = 8u64
+}
+
+/// Parses `--set key=value` overrides onto `PacingParams`.
+pub fn apply_pacing_param_overrides(base: PacingParams, overrides: Vec<str>) -> PacingParams {
+    let p = base
+    for ov in overrides {
+        let parts = ov.split("=")
+        if parts.len() != 2u64 {
+            continue
+        }
+        let k = parts[0].trim()
+        let v = parts[1].trim()
+        match k {
+            "bpm" => {
+                if (try std.num.parse_f64(v)) is .Ok(val) {
+                    if val > 0.0 { p.bpm = val }
+                }
+            }
+            "hook_window_s" => {
+                let parsed: Option<u64> = try std.num.parse_u64(v)
+                if parsed is .Some(val) { p.hook_window_s = val }
+            }
+            "interrupt_interval_s" => {
+                let parsed: Option<u64> = try std.num.parse_u64(v)
+                if parsed is .Some(val) { p.interrupt_interval_s = val }
+            }
+            "focus_burst_s" => {
+                let parsed: Option<u64> = try std.num.parse_u64(v)
+                if parsed is .Some(val) { p.focus_burst_s = val }
+            }
+            "chapter_reset_s" => {
+                let parsed: Option<u64> = try std.num.parse_u64(v)
+                if parsed is .Some(val) { p.chapter_reset_s = val }
+            }
+            "ending_guard_s" => {
+                let parsed: Option<u64> = try std.num.parse_u64(v)
+                if parsed is .Some(val) { p.ending_guard_s = val }
+            }
+            _ => ()
+        }
+    }
+    p
+}
+
+/// Dialogue span used for deterministic auto-ducking (`>= 20 dB` speech separation).
+@derive(Copy, std.Json)
+pub struct DialogueSpan {
+    pub start_ns: u64
+    pub end_ns: u64
+}
+
+/// Declarative episode pacing specification authored per episode.
+@derive(std.Json)
+pub struct PacingSpec {
+    pub video_slug: str
+    pub duration_ns: u64
+    pub fps: u64 = 60u64
+    pub dialogue_spans: Vec<DialogueSpan>
+    pub early_ending_cue_ns: Option<u64> = .None
+}
+
+/// Sorted beat-locked timeline event inside `PacingPlan`.
+/// `kind`: "hook_0_20s", "interrupt_4_8s", "focus_burst_25_35s", "chapter_reset_150_210s", "ending_window"
+@derive(std.Json)
+pub struct PacingEvent {
+    pub id: str
+    pub kind: str
+    pub t_ns: u64
+    pub duration_ns: u64
+    pub causes_flash: bool
+}
+
+/// Derived Bloodshot `Seq` cue.
+@derive(std.Json)
+pub struct SeqCue {
+    pub label: str
+    pub start_ns: u64
+    pub duration_ns: u64
+}
+
+/// Derived Bloodshot `Scene.cuts`, `Scene.whips`, or `Scene.holds` transition declaration.
+@derive(std.Json)
+pub struct SceneTransition {
+    pub transition_type: str
+    pub t_ns: u64
+    pub label: str
+}
+
+/// Derived Bloodshot `Score` / `audio.sfx.Track` cue locked to exact `PacingPlan` `t_ns`.
+@derive(std.Json)
+pub struct ScoreCue {
+    pub sfx_name: str
+    pub bus: str
+    pub t_ns: u64
+    pub gain_db: f64
+}
+
+/// Unified `MixGraph` mastering configuration (`ITU-R BS.1770-4`, `AAC-LC 48 kHz`).
+@derive(std.Json)
+pub struct MixGraphPlan {
+    pub sample_rate_hz: u64 = 48000u64
+    pub codec: str = "aac_lc"
+    pub target_lufs: f64 = -14.0
+    pub true_peak_ceiling_dbtp: f64 = -1.0
+    pub aac_headroom_dbtp: f64 = -1.5
+    pub bed_nominal_db: f64 = -12.0
+    pub bed_ducked_db: f64 = -22.0
+    pub silence_stays_silent: bool = true
+}
+
+/// Compiled immutable pacing plan generated once at film startup.
+@derive(std.Json)
+pub struct PacingPlan {
+    pub video_slug: str
+    pub duration_ns: u64
+    pub fps: u64
+    pub grid: BeatGrid
+    pub events: Vec<PacingEvent>
+    pub seq_cues: Vec<SeqCue>
+    pub transitions: Vec<SceneTransition>
+    pub score_cues: Vec<ScoreCue>
+    pub dialogue_spans: Vec<DialogueSpan>
+    pub mix: MixGraphPlan
+    pub early_ending_cue_ns: Option<u64>
+    pub ending_guard_s: u64
+}
+
+/// Deterministic `t_ns -> Frame` lookup snapshot returned in `O(log N)` time.
+@derive(std.Json)
+pub struct PacingFrameState {
+    pub t_ns: u64
+    pub active_event_id: str
+    pub active_phase: str
+    pub is_dialogue_active: bool
+    pub bed_gain_db: f64
+}
+
+/// Cadence verification finding.
+@derive(std.Json)
+pub struct CadenceDefect {
+    pub code: str
+    pub t_ns: u64
+    pub message: str
+}
+
+/// Pure Blood 0..=100 pacing preflight verdict.
+@derive(std.Json)
+pub struct PacingVerifyReport {
+    pub video_slug: str
+    pub score: u64
+    pub passed: bool
+    pub max_flashes_per_sec: u64
+    pub defects: Vec<CadenceDefect>
+}
+
+/// Compiles `PacingSpec` + `PacingParams` once against a single `BeatGrid` into a sorted `PacingPlan`.
+pub fn compile_pacing_plan(spec: PacingSpec, params: PacingParams) -> PacingPlan {
+    let grid = BeatGrid { bpm: params.bpm, phase_s: 0.0 }
+    let events: Vec<PacingEvent> = []
+    let seq_cues: Vec<SeqCue> = []
+    let transitions: Vec<SceneTransition> = []
+    let score_cues: Vec<ScoreCue> = []
+
+    let hook_dur_ns = params.hook_window_s * NS_PER_SEC
+    let clamped_hook = if hook_dur_ns > spec.duration_ns { spec.duration_ns } else { hook_dur_ns }
+    events.push(PacingEvent {
+        id: "hook_01",
+        kind: "hook_0_20s",
+        t_ns: 0u64,
+        duration_ns: clamped_hook,
+        causes_flash: false,
+    })
+    seq_cues.push(SeqCue { label: "Hook", start_ns: 0u64, duration_ns: clamped_hook })
+    score_cues.push(ScoreCue { sfx_name: "hook_rise", bus: "sfx", t_ns: 0u64, gain_db: -6.0 })
+
+    // Schedule 4-8s pattern interrupts across the full timeline
+    let int_step_ns = if params.interrupt_interval_s == 0u64 { 6u64 * NS_PER_SEC } else { params.interrupt_interval_s * NS_PER_SEC }
+    let t: u64 = int_step_ns
+    let int_idx: u64 = 1u64
+    while t < spec.duration_ns {
+        let snapped = grid.snap_ns(t)
+        if snapped < spec.duration_ns {
+            let ev_id = "interrupt_${int_idx}"
+            events.push(PacingEvent {
+                id: ev_id.clone(),
+                kind: "interrupt_4_8s",
+                t_ns: snapped,
+                duration_ns: NS_PER_SEC / 2u64,
+                causes_flash: false,
+            })
+            seq_cues.push(SeqCue { label: ev_id.clone(), start_ns: snapped, duration_ns: NS_PER_SEC / 2u64 })
+            let tr_type = if int_idx % 2u64 == 0u64 { "Scene.whips" } else { "Scene.cuts" }
+            transitions.push(SceneTransition { transition_type: tr_type, t_ns: snapped, label: ev_id.clone() })
+            score_cues.push(ScoreCue { sfx_name: "pattern_tick", bus: "sfx", t_ns: snapped, gain_db: -8.0 })
+            int_idx += 1u64
+        }
+        t += int_step_ns
+    }
+
+    // Schedule 25-35s focus bursts
+    let burst_step_ns = if params.focus_burst_s == 0u64 { 30u64 * NS_PER_SEC } else { params.focus_burst_s * NS_PER_SEC }
+    let bt: u64 = burst_step_ns
+    let burst_idx: u64 = 1u64
+    while bt < spec.duration_ns {
+        let snapped = grid.snap_ns(bt)
+        if snapped < spec.duration_ns {
+            let ev_id = "focus_burst_${burst_idx}"
+            events.push(PacingEvent {
+                id: ev_id.clone(),
+                kind: "focus_burst_25_35s",
+                t_ns: snapped,
+                duration_ns: 2u64 * NS_PER_SEC,
+                causes_flash: false,
+            })
+            transitions.push(SceneTransition { transition_type: "Scene.holds", t_ns: snapped, label: ev_id.clone() })
+            score_cues.push(ScoreCue { sfx_name: "focus_swell", bus: "sfx", t_ns: snapped, gain_db: -7.0 })
+            burst_idx += 1u64
+        }
+        bt += burst_step_ns
+    }
+
+    // Schedule 2.5-3.5m (150-210s) chapter re-engagement resets for episodes >= 150s
+    let ch_step_ns = if params.chapter_reset_s == 0u64 { 180u64 * NS_PER_SEC } else { params.chapter_reset_s * NS_PER_SEC }
+    let ct: u64 = ch_step_ns
+    let ch_idx: u64 = 1u64
+    while ct < spec.duration_ns {
+        let snapped = grid.snap_ns(ct)
+        if snapped < spec.duration_ns {
+            let ev_id = "chapter_reset_${ch_idx}"
+            events.push(PacingEvent {
+                id: ev_id.clone(),
+                kind: "chapter_reset_150_210s",
+                t_ns: snapped,
+                duration_ns: 3u64 * NS_PER_SEC,
+                causes_flash: false,
+            })
+            seq_cues.push(SeqCue { label: ev_id.clone(), start_ns: snapped, duration_ns: 3u64 * NS_PER_SEC })
+            score_cues.push(ScoreCue { sfx_name: "chapter_chime", bus: "sfx", t_ns: snapped, gain_db: -6.0 })
+            ch_idx += 1u64
+        }
+        ct += ch_step_ns
+    }
+
+    // Schedule ending window (final `ending_guard_s` seconds)
+    let guard_ns = params.ending_guard_s * NS_PER_SEC
+    let end_start_ns = if spec.duration_ns > guard_ns { spec.duration_ns - guard_ns } else { 0u64 }
+    let snapped_end = grid.snap_ns(end_start_ns)
+    events.push(PacingEvent {
+        id: "ending_window",
+        kind: "ending_window",
+        t_ns: snapped_end,
+        duration_ns: if spec.duration_ns > snapped_end { spec.duration_ns - snapped_end } else { 0u64 },
+        causes_flash: false,
+    })
+
+    // Sort events deterministically by `t_ns` ascending (stable insertion sort)
+    let n = events.len()
+    for i in 1..n {
+        let j = i
+        while j > 0u64 && events[j - 1u64].t_ns > events[j].t_ns {
+            let tmp = events[j - 1u64].clone()
+            events[j - 1u64] = events[j].clone()
+            events[j] = tmp
+            j -= 1u64
+        }
+    }
+
+    PacingPlan {
+        video_slug: spec.video_slug.clone(),
+        duration_ns: spec.duration_ns,
+        fps: spec.fps,
+        grid,
+        events,
+        seq_cues,
+        transitions,
+        score_cues,
+        dialogue_spans: spec.dialogue_spans.clone(),
+        mix: MixGraphPlan {},
+        early_ending_cue_ns: spec.early_ending_cue_ns,
+        ending_guard_s: params.ending_guard_s,
+    }
+}
+
+/// Deterministic auto-ducking bed gain in dB at `t_ns`.
+/// Silence stays silent (`-96.0 dB`) outside active dialogue/bed; during dialogue, bed ducks to `-22.0 dB`.
+pub fn compute_duck_db_at_ns(plan: PacingPlan, t_ns: u64) -> f64 {
+    for span in plan.dialogue_spans {
+        if t_ns >= span.start_ns && t_ns < span.end_ns {
+            return plan.mix.bed_ducked_db
+        }
+    }
+    if plan.mix.silence_stays_silent && plan.score_cues.is_empty() {
+        return -96.0
+    }
+    plan.mix.bed_nominal_db
+}
+
+/// Pure `O(log N)` binary-search lookup from `t_ns` to the active `PacingFrameState`.
+/// Guarantees identical results for forward playback, backward seeks, and shutter taps.
+pub fn lookup_state_at_ns(plan: PacingPlan, t_ns: u64) -> PacingFrameState {
+    let dialogue_active = false
+    for span in plan.dialogue_spans {
+        if t_ns >= span.start_ns && t_ns < span.end_ns {
+            dialogue_active = true
+        }
+    }
+    let bed_db = compute_duck_db_at_ns(plan, t_ns)
+
+    if plan.events.is_empty() {
+        return PacingFrameState {
+            t_ns,
+            active_event_id: "",
+            active_phase: "idle",
+            is_dialogue_active: dialogue_active,
+            bed_gain_db: bed_db,
+        }
+    }
+
+    // Binary search for the last event with `event.t_ns <= t_ns`
+    let lo: u64 = 0u64
+    let hi: u64 = plan.events.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if plan.events[mid].t_ns <= t_ns {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let idx = if lo == 0u64 { 0u64 } else { lo - 1u64 }
+    let ev = plan.events[idx]
+    PacingFrameState {
+        t_ns,
+        active_event_id: ev.id.clone(),
+        active_phase: ev.kind.clone(),
+        is_dialogue_active: dialogue_active,
+        bed_gain_db: bed_db,
+    }
+}
+
+/// Counts maximum flashes in any sliding 1-second (`1_000_000_000 ns`) window (WCAG 2.3.1).
+pub fn max_flashes_in_sliding_second(events: Vec<PacingEvent>) -> u64 {
+    let flash_times: Vec<u64> = []
+    for ev in events {
+        if ev.causes_flash {
+            flash_times.push(ev.t_ns)
+        }
+    }
+    let max_c: u64 = 0u64
+    for i in 0..flash_times.len() {
+        let start = flash_times[i]
+        let count: u64 = 0u64
+        for j in 0..flash_times.len() {
+            if flash_times[j] >= start && flash_times[j] - start < NS_PER_SEC {
+                count += 1u64
+            }
+        }
+        if count > max_c {
+            max_c = count
+        }
+    }
+    max_c
+}
+
+/// Pure Blood preflight cadence verifier (0..=100, blocks execution strictly below 100/100).
+/// Checks:
+/// - 0-20s hook window
+/// - 4-8s pattern interrupt cadence (no gap > 8s)
+/// - 25-35s focus burst cadence (no gap > 35s)
+/// - 2.5-3.5m chapter reset cadence on episodes >= 150s
+/// - No early ending signal before final `ending_guard_s` seconds
+/// - WCAG 2.3.1 flash spacing (`<= 2` flashes per sliding second)
+/// - Audio mastering compliance (`-14.0 LUFS`, `-1.0 dBTP`, `-1.5 dBTP` AAC headroom, `48 kHz`)
+pub fn verify_pacing_plan(plan: PacingPlan) -> PacingVerifyReport {
+    let defects: Vec<CadenceDefect> = []
+    let score: u64 = 100u64
+
+    // 1. Hook 0-20s
+    let has_hook = false
+    for ev in plan.events {
+        if ev.kind == "hook_0_20s" && ev.t_ns == 0u64 && ev.duration_ns > 0u64 && ev.duration_ns <= 20u64 * NS_PER_SEC {
+            has_hook = true
+        }
+    }
+    if !has_hook {
+        score = if score >= 20u64 { score - 20u64 } else { 0u64 }
+        defects.push(CadenceDefect {
+            code: "HOOK_WINDOW_MISSING",
+            t_ns: 0u64,
+            message: "missing valid 0-20s hook window",
+        })
+    }
+
+    // 2. Pattern interrupts (4-8s)
+    let prev_int_ns: u64 = 0u64
+    let int_gap_bad = false
+    for ev in plan.events {
+        if ev.kind == "interrupt_4_8s" {
+            if ev.t_ns >= prev_int_ns {
+                let gap = ev.t_ns - prev_int_ns
+                if gap > 8u64 * NS_PER_SEC {
+                    int_gap_bad = true
+                    defects.push(CadenceDefect {
+                        code: "INTERRUPT_GAP_OVER_8S",
+                        t_ns: ev.t_ns,
+                        message: "pattern interrupt gap ${gap / 1000000u64}ms exceeds 8000ms limit",
+                    })
+                }
+                prev_int_ns = ev.t_ns
+            }
+        }
+    }
+    if plan.duration_ns > prev_int_ns && (plan.duration_ns - prev_int_ns) > 8u64 * NS_PER_SEC {
+        int_gap_bad = true
+        defects.push(CadenceDefect {
+            code: "INTERRUPT_TAIL_GAP",
+            t_ns: prev_int_ns,
+            message: "trailing gap without pattern interrupt exceeds 8000ms",
+        })
+    }
+    if int_gap_bad {
+        score = if score >= 20u64 { score - 20u64 } else { 0u64 }
+    }
+
+    // 3. Focus bursts (25-35s)
+    let prev_burst_ns: u64 = 0u64
+    let burst_bad = false
+    for ev in plan.events {
+        if ev.kind == "focus_burst_25_35s" {
+            if ev.t_ns >= prev_burst_ns {
+                let gap = ev.t_ns - prev_burst_ns
+                if gap > 35u64 * NS_PER_SEC {
+                    burst_bad = true
+                    defects.push(CadenceDefect {
+                        code: "FOCUS_BURST_OVER_35S",
+                        t_ns: ev.t_ns,
+                        message: "focus burst interval ${gap / 1000000u64}ms exceeds 35000ms limit",
+                    })
+                }
+                prev_burst_ns = ev.t_ns
+            }
+        }
+    }
+    if plan.duration_ns > prev_burst_ns && (plan.duration_ns - prev_burst_ns) > 35u64 * NS_PER_SEC {
+        burst_bad = true
+        defects.push(CadenceDefect {
+            code: "FOCUS_BURST_TAIL_GAP",
+            t_ns: prev_burst_ns,
+            message: "trailing focus burst interval exceeds 35000ms",
+        })
+    }
+    if burst_bad {
+        score = if score >= 20u64 { score - 20u64 } else { 0u64 }
+    }
+
+    // 4. Chapter re-engagement (2.5-3.5m / 150-210s) for episodes >= 150s
+    if plan.duration_ns >= 150u64 * NS_PER_SEC {
+        let prev_ch_ns: u64 = 0u64
+        let ch_count: u64 = 0u64
+        let ch_bad = false
+        for ev in plan.events {
+            if ev.kind == "chapter_reset_150_210s" {
+                if ev.t_ns >= prev_ch_ns {
+                    let gap = ev.t_ns - prev_ch_ns
+                    if gap < 150u64 * NS_PER_SEC || gap > 210u64 * NS_PER_SEC {
+                        ch_bad = true
+                        defects.push(CadenceDefect {
+                            code: "CHAPTER_RESET_WINDOW",
+                            t_ns: ev.t_ns,
+                            message: "chapter reset interval ${gap / NS_PER_SEC}s outside 150..210s",
+                        })
+                    }
+                    prev_ch_ns = ev.t_ns
+                    ch_count += 1u64
+                }
+            }
+        }
+        if ch_count == 0u64 || ch_bad {
+            score = if score >= 20u64 { score - 20u64 } else { 0u64 }
+            if ch_count == 0u64 {
+                defects.push(CadenceDefect {
+                    code: "CHAPTER_RESET_MISSING",
+                    t_ns: 150u64 * NS_PER_SEC,
+                    message: "episode >= 150s requires at least one 2.5-3.5m chapter re-engagement reset",
+                })
+            }
+        }
+    }
+
+    // 5. Early ending signal rejection
+    let guard_ns = plan.ending_guard_s * NS_PER_SEC
+    let earliest_allowed_close = if plan.duration_ns > guard_ns { plan.duration_ns - guard_ns } else { 0u64 }
+    if plan.early_ending_cue_ns is .Some(cue_ns) {
+        if cue_ns < earliest_allowed_close {
+            score = if score >= 20u64 { score - 20u64 } else { 0u64 }
+            defects.push(CadenceDefect {
+                code: "EARLY_ENDING_SIGNAL",
+                t_ns: cue_ns,
+                message: "closing signal at ${cue_ns / NS_PER_SEC}s precedes final ${plan.ending_guard_s}s guard window",
+            })
+        }
+    }
+
+    // 6. WCAG 2.3.1 flash safety (<= 2 flashes per sliding second)
+    let max_flashes = max_flashes_in_sliding_second(plan.events)
+    if max_flashes > 2u64 {
+        score = if score >= 20u64 { score - 20u64 } else { 0u64 }
+        defects.push(CadenceDefect {
+            code: "WCAG_231_FLASH_LIMIT",
+            t_ns: 0u64,
+            message: "detected ${max_flashes} flashes/s (exceeds WCAG 2.3.1 limit of <= 2 flashes/s)",
+        })
+    }
+
+    // 7. Audio mastering compliance
+    let mix_ok = plan.mix.target_lufs == -14.0
+        && plan.mix.true_peak_ceiling_dbtp <= -1.0
+        && plan.mix.aac_headroom_dbtp <= -1.5
+        && plan.mix.sample_rate_hz == 48000u64
+        && (0.0 - plan.mix.bed_ducked_db) >= 20.0
+    if !mix_ok {
+        score = if score >= 10u64 { score - 10u64 } else { 0u64 }
+        defects.push(CadenceDefect {
+            code: "AUDIO_MASTER_NONCOMPLIANT",
+            t_ns: 0u64,
+            message: "MixGraph must target -14.0 LUFS, <= -1.0 dBTP, <= -1.5 dBTP AAC, 48 kHz, >= 20 dB ducking",
+        })
+    }
+
+    PacingVerifyReport {
+        video_slug: plan.video_slug.clone(),
+        score,
+        passed: score == 100u64 && defects.is_empty(),
+        max_flashes_per_sec: max_flashes,
+        defects,
+    }
+}

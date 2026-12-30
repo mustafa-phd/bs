@@ -1,0 +1,193 @@
+/// Unit tests for `bs.retention`:
+/// - Solution 4: Beat-locked PacingPlan, O(log N) backward seek determinism, auto-ducking & BS.1770-4,
+///               cadence verifier 100/100 pass and defect rejection
+/// - Solution 5: Parametric hook/chapter/closing-guard templates, --set overrides, Arabic editorial rules
+/// - Solution 6: analytics_cadence.json validator (short episode <150s, sparse ending, out-of-order)
+///               and drop-off correlator aligned to Bloodshot --dump-layout beats
+namespace bs.retention
+
+test "compiled pacing plan passes 100/100 cadence verifier and deterministic backward seek" {
+    let spec = PacingSpec {
+        video_slug: "ep01_google_tpu",
+        duration_ns: 240u64 * NS_PER_SEC,
+        fps: 60u64,
+        dialogue_spans: [
+            DialogueSpan { start_ns: 2u64 * NS_PER_SEC, end_ns: 18u64 * NS_PER_SEC },
+            DialogueSpan { start_ns: 60u64 * NS_PER_SEC, end_ns: 95u64 * NS_PER_SEC },
+        ],
+        early_ending_cue_ns: .None,
+    }
+    let params = apply_pacing_param_overrides(PacingParams {}, ["bpm=120", "interrupt_interval_s=6", "focus_burst_s=30"])
+    let plan = compile_pacing_plan(spec, params)
+    let rep = verify_pacing_plan(plan)
+    assert(rep.passed)
+    assert(rep.score == 100u64)
+    assert(rep.max_flashes_per_sec == 0u64)
+
+    // Backward seek determinism: forward vs reverse queries produce identical state
+    let s_fwd = lookup_state_at_ns(plan, 10u64 * NS_PER_SEC)
+    let s_late = lookup_state_at_ns(plan, 185u64 * NS_PER_SEC)
+    let s_back = lookup_state_at_ns(plan, 10u64 * NS_PER_SEC)
+    assert(s_fwd.active_event_id == s_back.active_event_id)
+    assert(s_fwd.active_phase == s_back.active_phase)
+    assert(s_fwd.is_dialogue_active && s_fwd.bed_gain_db == -22.0)
+    assert(!s_late.is_dialogue_active && s_late.bed_gain_db == -12.0)
+}
+
+test "pacing verifier rejects >8s interrupt gap, >35s burst, early ending, and >2 flashes/s" {
+    let spec = PacingSpec {
+        video_slug: "ep01_bad_pacing",
+        duration_ns: 200u64 * NS_PER_SEC,
+        fps: 60u64,
+        dialogue_spans: [],
+        early_ending_cue_ns: .Some(140u64 * NS_PER_SEC),
+    }
+    let bad_params = PacingParams {
+        bpm: 120.0,
+        hook_window_s: 20u64,
+        interrupt_interval_s: 12u64,
+        focus_burst_s: 45u64,
+        chapter_reset_s: 180u64,
+        ending_guard_s: 8u64,
+    }
+    let plan = compile_pacing_plan(spec, bad_params)
+    // Inject 3 flashes within 600ms (violates WCAG 2.3.1 <= 2 flashes/s)
+    plan.events.push(PacingEvent { id: "fl1", kind: "interrupt_4_8s", t_ns: 10000000000u64, duration_ns: 100000000u64, causes_flash: true })
+    plan.events.push(PacingEvent { id: "fl2", kind: "interrupt_4_8s", t_ns: 10300000000u64, duration_ns: 100000000u64, causes_flash: true })
+    plan.events.push(PacingEvent { id: "fl3", kind: "interrupt_4_8s", t_ns: 10600000000u64, duration_ns: 100000000u64, causes_flash: true })
+
+    let rep = verify_pacing_plan(plan)
+    assert(!rep.passed)
+    assert(rep.score < 100u64)
+    assert(rep.max_flashes_per_sec == 3u64)
+    assert(rep.defects.len() >= 4u64)
+}
+
+test "parametric hook, chapter re-engagement, and closing-guard templates pass with serious Arabic copy" {
+    let grid = BeatGrid { bpm: 120.0, phase_s: 0.0 }
+    let params = apply_template_overrides(TemplateParams {}, ["title_pt=50", "body_pt=28", "camera_focal_x=0.66"])
+    let dur = 360u64 * NS_PER_SEC
+
+    let hook = hook_intro_seq(
+        "كيف تصمم كوكل معالجات الذكاء الاصطناعي",
+        "تحليل هندسي للأداء واستهلاك الطاقة في مراكز البيانات.",
+        "سنستعرض المعمارية والتبريد وكفاءة التشغيل خطوة بخطوة.",
+        grid,
+        params,
+    )
+    let ch = chapter_reengage_seq(
+        1u64,
+        "انتقال البيانات بين الوحدات",
+        "ما الفارق العملي بين الربط الضوئي والنحاسي في الخوادم؟",
+        180u64,
+        grid,
+        params,
+    )
+    let cl = closing_guard_seq(
+        "خلاصة المعايير الهندسية للحلقة",
+        dur,
+        354u64 * NS_PER_SEC,
+        grid,
+        params,
+    )
+
+    assert(validate_template_sequence(hook, dur, params).is_empty())
+    assert(validate_template_sequence(ch, dur, params).is_empty())
+    assert(validate_template_sequence(cl, dur, params).is_empty())
+    assert(!cl.suppress_fade_out)
+}
+
+test "template validator rejects forbidden Arabic letters, غوغل, sensationalism, <24pt text, and premature closing" {
+    let defs_bad_copy = validate_arabic_editorial_copy("غوغل على المحك مع پروكسي")
+    assert(defs_bad_copy.len() == 3u64)
+
+    let grid = BeatGrid { bpm: 120.0, phase_s: 0.0 }
+    let bad_params = TemplateParams { title_pt: 52.0, body_pt: 18.0, closing_guard_s: 8u64 }
+    let dur = 300u64 * NS_PER_SEC
+
+    let bad_hook = hook_intro_seq("عنوان تقني", "نص صغير جدا", "خارطة طريق", grid, bad_params)
+    assert(!validate_template_sequence(bad_hook, dur, bad_params).is_empty())
+
+    let early_close = closing_guard_seq("خاتمة مبكرة", dur, 260u64 * NS_PER_SEC, grid, TemplateParams {})
+    assert(early_close.suppress_fade_out)
+    assert(!validate_template_sequence(early_close, dur, TemplateParams {}).is_empty())
+}
+
+test "analytics_cadence validator handles valid telemetry, short <150s episodes, sparse endings, and errors" {
+    assert(analytics_cadence_schema_json().contains("AnalyticsCadence"))
+
+    // Short episode (< 150s) with zero chapter_reset_150_210s markers passes cleanly
+    let short_ep = AnalyticsCadence {
+        schema_version: "1.0.0",
+        video_slug: "ep_short_90s",
+        duration_ns: 90u64 * NS_PER_SEC,
+        fps: 60u64,
+        beat_grid_bpm: 120.0,
+        retention_points: [
+            RetentionPoint { t_ns: 0u64, retention_pct: 100.0 },
+            RetentionPoint { t_ns: 30u64 * NS_PER_SEC, retention_pct: 82.0 },
+            RetentionPoint { t_ns: 85u64 * NS_PER_SEC, retention_pct: 71.0 },
+        ],
+        beat_markers: [
+            BeatMarker { beat_id: "hook_01", kind: "hook_0_20s", t_ns: 0u64 },
+            BeatMarker { beat_id: "int_01", kind: "interrupt_4_8s", t_ns: 6u64 * NS_PER_SEC },
+            BeatMarker { beat_id: "fb_01", kind: "focus_burst_25_35s", t_ns: 30u64 * NS_PER_SEC },
+            BeatMarker { beat_id: "end_01", kind: "ending_window", t_ns: 82u64 * NS_PER_SEC },
+        ],
+        cadence_score: .Some(100u64),
+    }
+    let rep_short = validate_analytics_cadence(short_ep)
+    assert(rep_short.passed)
+    assert(rep_short.warnings.is_empty())
+
+    // Out-of-order timestamp and >100% retention fail validation
+    let bad_ep = short_ep.clone()
+    bad_ep.retention_points = [
+        RetentionPoint { t_ns: 20u64 * NS_PER_SEC, retention_pct: 105.0 },
+        RetentionPoint { t_ns: 10u64 * NS_PER_SEC, retention_pct: 80.0 },
+    ]
+    let rep_bad = validate_analytics_cadence(bad_ep)
+    assert(!rep_bad.passed)
+    assert(rep_bad.errors.len() >= 2u64)
+
+    // Sparse ending window produces a warning rather than crashing
+    let sparse_ep = short_ep.clone()
+    sparse_ep.retention_points = [
+        RetentionPoint { t_ns: 0u64, retention_pct: 100.0 },
+        RetentionPoint { t_ns: 20u64 * NS_PER_SEC, retention_pct: 90.0 },
+    ]
+    let rep_sparse = validate_analytics_cadence(sparse_ep)
+    assert(rep_sparse.passed)
+    assert(rep_sparse.warnings.len() == 1u64)
+}
+
+test "retention drop-off correlator maps steep drop-offs to nearest Bloodshot dump-layout beat ID" {
+    let cad = AnalyticsCadence {
+        schema_version: "1.0.0",
+        video_slug: "ep01_correlate",
+        duration_ns: 180u64 * NS_PER_SEC,
+        fps: 60u64,
+        beat_grid_bpm: 120.0,
+        retention_points: [
+            RetentionPoint { t_ns: 0u64, retention_pct: 100.0 },
+            RetentionPoint { t_ns: 10u64 * NS_PER_SEC, retention_pct: 96.0 },
+            RetentionPoint { t_ns: 14u64 * NS_PER_SEC, retention_pct: 80.0 },
+            RetentionPoint { t_ns: 60u64 * NS_PER_SEC, retention_pct: 75.0 },
+        ],
+        beat_markers: [
+            BeatMarker { beat_id: "hook_01", kind: "hook_0_20s", t_ns: 0u64 },
+        ],
+        cadence_score: .Some(100u64),
+    }
+    let beats: Vec<DumpLayoutBeat> = [
+        DumpLayoutBeat { beat_id: "beat_hook_thesis", seq_label: "Hook", t_ns: 0u64 },
+        DumpLayoutBeat { beat_id: "beat_interrupt_02", seq_label: "Interrupt2", t_ns: 12u64 * NS_PER_SEC },
+        DumpLayoutBeat { beat_id: "beat_focus_01", seq_label: "Focus1", t_ns: 30u64 * NS_PER_SEC },
+    ]
+
+    let corr = correlate_retention_dropoffs(cad, beats, 2.0)
+    assert(corr.windows_analyzed == 3u64)
+    assert(corr.dropoffs.len() == 1u64)
+    assert(corr.dropoffs[0].nearest_beat_id == "beat_interrupt_02")
+    assert(corr.dropoffs[0].beat_offset_ms == 0i64)
+}

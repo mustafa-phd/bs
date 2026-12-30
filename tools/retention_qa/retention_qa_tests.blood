@@ -1,0 +1,155 @@
+/// Unit tests for `bs.retention_qa`:
+/// - All 5 retention gates (R1-R5, 20 pts each = 100/100)
+/// - Bloodshot `--lint --json` CLEAN enforcement and failure handling
+/// - Bloodshot `--dump-layout --json` JSON parser
+/// - WCAG 2.3.1 sliding-second flash-limit rejection & `image flash-limit --mode contrast` remediation
+/// - Audio loudness (`-14.0 LUFS`, `-1.0 dBTP`, `48 kHz` `AAC-LC`) & WCAG 2.2/APCA contrast checks
+namespace bs.retention_qa
+
+priv fn make_compliant_bundle() -> RetentionQaBundle {
+    let events: Vec<DumpLayoutEvent> = [
+        DumpLayoutEvent { id: "hook_01", source: "Seq", kind: "hook_0_20s", t_ns: 0u64, duration_ns: 20u64 * NS_PER_SEC, causes_flash: false },
+    ]
+    let t: u64 = 6u64 * NS_PER_SEC
+    let idx: u64 = 1u64
+    while t < 180u64 * NS_PER_SEC {
+        events.push(DumpLayoutEvent {
+            id: "int_${idx}",
+            source: "Scene.cuts",
+            kind: "interrupt_4_8s",
+            t_ns: t,
+            duration_ns: 500000000u64,
+            causes_flash: false,
+        })
+        t += 6u64 * NS_PER_SEC
+        idx += 1u64
+    }
+    let bt: u64 = 30u64 * NS_PER_SEC
+    let bidx: u64 = 1u64
+    while bt < 180u64 * NS_PER_SEC {
+        events.push(DumpLayoutEvent {
+            id: "fb_${bidx}",
+            source: "Scene.holds",
+            kind: "focus_burst_25_35s",
+            t_ns: bt,
+            duration_ns: 2u64 * NS_PER_SEC,
+            causes_flash: false,
+        })
+        bt += 30u64 * NS_PER_SEC
+        bidx += 1u64
+    }
+    events.push(DumpLayoutEvent {
+        id: "ch_01",
+        source: "Seq",
+        kind: "chapter_reset_150_210s",
+        t_ns: 165u64 * NS_PER_SEC,
+        duration_ns: 3u64 * NS_PER_SEC,
+        causes_flash: false,
+    })
+    events.push(DumpLayoutEvent {
+        id: "end_01",
+        source: "Seq",
+        kind: "ending_window",
+        t_ns: 174u64 * NS_PER_SEC,
+        duration_ns: 6u64 * NS_PER_SEC,
+        causes_flash: false,
+    })
+
+    RetentionQaBundle {
+        video_slug: "ep01_compliant",
+        lint: BloodshotLintReport { status: "CLEAN", frames_checked: 10800u64, defects: [] },
+        timeline: DumpLayoutTimeline {
+            video_slug: "ep01_compliant",
+            duration_ns: 180u64 * NS_PER_SEC,
+            fps: 60u64,
+            beat_grid_bpm: 120.0,
+            events,
+        },
+        audio: AudioQaMetrics {
+            integrated_lufs: -14.0,
+            true_peak_dbtp: -1.5,
+            sample_rate_hz: 48000u64,
+            codec: "AAC-LC",
+        },
+        contrast: ContrastQaMetrics {
+            min_wcag22_ratio: 11.4,
+            min_apca_abs_lc: 94.0,
+            require_aaa: true,
+        },
+        ending_guard_s: 8u64,
+    }
+}
+
+test "passing fixture episode scores 100/100 with CLEAN lint and <=2 flashes/s" {
+    let rep = run_retention_qa_gate(make_compliant_bundle())
+    assert(rep.passed)
+    assert(rep.cadence_score == 100u64 && rep.max_score == 100u64)
+    assert(rep.lint_clean)
+    assert(rep.flash_safety.passed && rep.flash_safety.max_flashes_per_sec == 0u64)
+    assert(rep.audio_compliant && rep.contrast_compliant)
+    assert(format_retention_qa_text(rep).contains("PASS"))
+}
+
+test "failing any single retention gate R1..R5 drops score to 80/100 and blocks execution" {
+    // R1: Remove hook
+    let b1 = make_compliant_bundle()
+    b1.timeline.events[0].kind = "other"
+    let r1 = run_retention_qa_gate(b1)
+    assert(!r1.passed && r1.cadence_score == 80u64 && !r1.gates[0].passed)
+
+    // R2: Remove an interrupt so gap is 12s (> 8s)
+    let b2 = make_compliant_bundle()
+    b2.timeline.events[2].kind = "other"
+    let r2 = run_retention_qa_gate(b2)
+    assert(!r2.passed && r2.cadence_score == 80u64 && !r2.gates[1].passed)
+
+    // R5: Inject premature closing signal at 120s (before final 8s)
+    let b5 = make_compliant_bundle()
+    b5.timeline.events.push(DumpLayoutEvent {
+        id: "premature_close",
+        source: "Seq",
+        kind: "early_ending_signal",
+        t_ns: 120u64 * NS_PER_SEC,
+        duration_ns: NS_PER_SEC,
+        causes_flash: false,
+    })
+    let r5 = run_retention_qa_gate(b5)
+    assert(!r5.passed && r5.cadence_score == 80u64 && !r5.gates[4].passed)
+}
+
+test "Bloodshot --lint --json failure blocks gate immediately even at 100/100 cadence" {
+    let lint_raw = "{\"status\":\"DIRTY\",\"frames_checked\":120,\"defects\":[{\"code\":\"SAFE_MARGIN\",\"frame\":45,\"message\":\"exceeds 10% safe margin\"}]}"
+    let parsed_lint = parse_lint_json(lint_raw)?
+    assert(!is_lint_clean(parsed_lint))
+
+    let b = make_compliant_bundle()
+    b.lint = parsed_lint
+    let rep = run_retention_qa_gate(b)
+    assert(!rep.passed)
+    assert(!rep.lint_clean)
+    assert(rep.cadence_score == 100u64)
+    assert(!rep.safety_errors.is_empty())
+}
+
+test "dump-layout JSON parser and WCAG 2.3.1 flash-limit rejection with contrast-mode remediation" {
+    let raw_tl = "{\"video_slug\":\"ep_flash\",\"duration_ns\":60000000000,\"fps\":60,\"beat_grid_bpm\":120.0,\"events\":[{\"id\":\"f1\",\"source\":\"Scene.cuts\",\"kind\":\"interrupt_4_8s\",\"t_ns\":10000000000,\"duration_ns\":100000000,\"causes_flash\":true},{\"id\":\"f2\",\"source\":\"Scene.cuts\",\"kind\":\"interrupt_4_8s\",\"t_ns\":10250000000,\"duration_ns\":100000000,\"causes_flash\":true},{\"id\":\"f3\",\"source\":\"Scene.cuts\",\"kind\":\"interrupt_4_8s\",\"t_ns\":10500000000,\"duration_ns\":100000000,\"causes_flash\":true}]}"
+    let tl = parse_dump_layout_json(raw_tl)?
+    let fl = analyze_flash_safety(tl.events)
+    assert(!fl.passed)
+    assert(fl.max_flashes_per_sec == 3u64)
+    assert(fl.remediation.contains("image flash-limit"))
+    assert(fl.remediation.contains("--mode contrast"))
+}
+
+test "audio loudness and WCAG/APCA contrast violations block gate" {
+    let b_audio = make_compliant_bundle()
+    b_audio.audio.integrated_lufs = -11.0
+    b_audio.audio.true_peak_dbtp = -0.3
+    let r_audio = run_retention_qa_gate(b_audio)
+    assert(!r_audio.passed && !r_audio.audio_compliant)
+
+    let b_contrast = make_compliant_bundle()
+    b_contrast.contrast.min_apca_abs_lc = 52.0
+    let r_contrast = run_retention_qa_gate(b_contrast)
+    assert(!r_contrast.passed && !r_contrast.contrast_compliant)
+}
