@@ -1,0 +1,220 @@
+/// Retention Gates R4 (chapter boundary alignment & re-engagement) and R5 (no early ending
+/// signals, including Modern Standard Arabic and Iraqi-dialect closing cues + mid-roll CTA exemption).
+namespace bs.retention_qa
+
+priv fn abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn is_near_chapter_boundary(t_ns: u64, chapters: Vec<ChapterSpan>) -> bool {
+    let tol = 10u64 * NS_PER_SEC
+    for ch in chapters {
+        if ch.start_ns > 0u64 && abs_diff_u64(t_ns, ch.start_ns) <= tol {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_internal_long_chapter_reset(t_ns: u64, chapters: Vec<ChapterSpan>) -> bool {
+    for ch in chapters {
+        if ch.duration_ns > 210u64 * NS_PER_SEC && t_ns > ch.start_ns && t_ns < ch.start_ns + ch.duration_ns {
+            return true
+        }
+    }
+    false
+}
+
+/// R4 (20 pts): 2.5-3.5m (150-210s) & major-chapter re-engagements (auto-pass for short episodes < 150s).
+/// Checks:
+/// - Inter-reset intervals <= 210s (and >= 150s unless aligned to a chapter boundary or internal split of a >210s chapter)
+/// - Trailing gap from last `chapter_reset_150_210s` to `duration_ns` <= 210s (`CHAPTER_RESET_TAIL_GAP`)
+/// - Any chapter in `tl.chapters` with `duration_ns > 210s` contains internal reset(s) keeping all sub-spans <= 210s
+/// - Every non-initial chapter start in `tl.chapters` sits within 10s of a `chapter_reset_150_210s` (`CHAPTER_BOUNDARY_DRIFT`)
+pub fn eval_gate_r4_chapter_reengage(tl: DumpLayoutTimeline) -> RetentionGateResult {
+    if tl.duration_ns < 150u64 * NS_PER_SEC {
+        return RetentionGateResult {
+            gate_id: "R4",
+            name: "2.5-3.5m Chapter Re-engagement",
+            points: 20u64,
+            max_points: 20u64,
+            passed: true,
+            failing_timestamps_ms: [],
+            detail: "episode under 150s; chapter reset not required",
+            remediation: "",
+        }
+    }
+
+    let fails: Vec<u64> = []
+    let prev_ns: u64 = 0u64
+    let count: u64 = 0u64
+    let reset_times: Vec<u64> = []
+    let tail_gap_failed = false
+    let chapter_span_failed = false
+    let boundary_drift_failed = false
+
+    for ev in tl.events {
+        if ev.kind == "chapter_reset_150_210s" {
+            if ev.t_ns >= prev_ns {
+                let gap = ev.t_ns - prev_ns
+                let short_ok = gap < 150u64 * NS_PER_SEC
+                    && (is_near_chapter_boundary(ev.t_ns, tl.chapters)
+                        || is_internal_long_chapter_reset(ev.t_ns, tl.chapters))
+                if gap > 210u64 * NS_PER_SEC || (gap < 150u64 * NS_PER_SEC && !short_ok) {
+                    fails.push(ev.t_ns / 1000000u64)
+                }
+                prev_ns = ev.t_ns
+                reset_times.push(ev.t_ns)
+                count += 1u64
+            }
+        }
+    }
+    if count == 0u64 {
+        fails.push(150000u64)
+    } else if tl.duration_ns > prev_ns && (tl.duration_ns - prev_ns) > 210u64 * NS_PER_SEC {
+        tail_gap_failed = true
+        fails.push(prev_ns / 1000000u64)
+    }
+
+    let align_tol = 10u64 * NS_PER_SEC
+    for ch in tl.chapters {
+        if ch.start_ns > 0u64 {
+            let aligned = false
+            for rt in reset_times {
+                if abs_diff_u64(rt, ch.start_ns) <= align_tol {
+                    aligned = true
+                }
+            }
+            if !aligned {
+                boundary_drift_failed = true
+                fails.push(ch.start_ns / 1000000u64)
+            }
+        }
+        if ch.duration_ns > 210u64 * NS_PER_SEC {
+            let ch_end = ch.start_ns + ch.duration_ns
+            let sub_prev = ch.start_ns
+            let internal_count: u64 = 0u64
+            let span_bad = false
+            for rt in reset_times {
+                if rt > ch.start_ns && rt < ch_end {
+                    if rt - sub_prev > 210u64 * NS_PER_SEC {
+                        span_bad = true
+                    }
+                    sub_prev = rt
+                    internal_count += 1u64
+                }
+            }
+            if internal_count == 0u64 || (ch_end > sub_prev && ch_end - sub_prev > 210u64 * NS_PER_SEC) {
+                span_bad = true
+            }
+            if span_bad {
+                chapter_span_failed = true
+                fails.push(ch.start_ns / 1000000u64)
+            }
+        }
+    }
+
+    let ok = count > 0u64 && fails.is_empty()
+    let detail = if ok {
+        "checked ${count} chapter re-engagement resets across ${tl.duration_ns / NS_PER_SEC}s"
+    } else if boundary_drift_failed && tail_gap_failed {
+        "CHAPTER_BOUNDARY_DRIFT and CHAPTER_RESET_TAIL_GAP"
+    } else if boundary_drift_failed {
+        "CHAPTER_BOUNDARY_DRIFT: non-initial chapter start(s) drifted > 10s from chapter_reset_150_210s"
+    } else if tail_gap_failed && chapter_span_failed {
+        "CHAPTER_RESET_TAIL_GAP and chapter > 210s missing internal reset"
+    } else if tail_gap_failed {
+        "CHAPTER_RESET_TAIL_GAP: trailing gap ${(tl.duration_ns - prev_ns) / NS_PER_SEC}s exceeds 210s"
+    } else if chapter_span_failed {
+        "chapter span > 210s lacks internal chapter_reset_150_210s keeping sub-spans <= 210s"
+    } else {
+        "checked ${count} chapter re-engagement resets with window violations"
+    }
+    RetentionGateResult {
+        gate_id: "R4",
+        name: "2.5-3.5m Chapter Re-engagement",
+        points: if ok { 20u64 } else { 0u64 },
+        max_points: 20u64,
+        passed: ok,
+        failing_timestamps_ms: fails,
+        detail,
+        remediation: if ok { "" } else { "Align chapter_reset_150_210s visual shifts within 10s of each chapter start and keep all spans <= 210s" },
+    }
+}
+
+/// R5 (20 pts): Absence of early ending signals before the final `ending_guard_s` seconds,
+/// checking timeline events and Modern Standard Arabic + Iraqi-dialect narration cues from `script_segments.json`.
+pub fn eval_gate_r5_no_early_ending(tl: DumpLayoutTimeline, ending_guard_s: u64) -> RetentionGateResult {
+    let guard_ns = ending_guard_s * NS_PER_SEC
+    let earliest_close = if tl.duration_ns > guard_ns { tl.duration_ns - guard_ns } else { 0u64 }
+    let fails: Vec<u64> = []
+    let matched_phrase = ""
+
+    for ev in tl.events {
+        if ev.kind == "ending_window" || ev.kind == "early_ending_signal" {
+            if ev.t_ns < earliest_close {
+                fails.push(ev.t_ns / 1000000u64)
+            }
+        }
+    }
+
+    let closing_phrases: Vec<str> = [
+        "في الختام",
+        "ختاما",
+        "ختاماً",
+        "شكراً للمتابعة",
+        "شكرا للمتابعة",
+        "شكراً لمشاهدتكم",
+        "شكرا لمشاهدتكم",
+        "لا تنسوا الاشتراك",
+        "إلى اللقاء",
+        "الى اللقاء",
+        "وصلنا إلى النهاية",
+        "وصلنا الى النهاية",
+        "اشتركوا من هسه",
+        "فاشتركوا من هسه",
+        "الحسم:",
+        "وبالفيديو الجاي",
+        "بالفيديو الجاي",
+        "خلصنا الحساب",
+        "الخلاصة",
+        "نلتقيكم",
+    ]
+    let final_quarter_start = (tl.duration_ns * 3u64) / 4u64
+    for cue in tl.script_cues {
+        let is_mid_roll_exempt = cue.r5_exempt
+            && cue.cta_kind == "mid_roll_subscribe"
+            && cue.t_ns < final_quarter_start
+        if cue.t_ns < earliest_close && !is_mid_roll_exempt {
+            let cue_flagged = false
+            for phrase in closing_phrases {
+                if !cue_flagged && cue.text_ar.contains(phrase) {
+                    cue_flagged = true
+                    fails.push(cue.t_ns / 1000000u64)
+                    if matched_phrase.is_empty() {
+                        matched_phrase = "${phrase} (${cue.segment_id})"
+                    }
+                }
+            }
+        }
+    }
+
+    let ok = fails.is_empty()
+    let detail = if ok {
+        "no premature closing cues before final ${ending_guard_s}s"
+    } else if !matched_phrase.is_empty() {
+        "premature Arabic closing phrase detected before final ${ending_guard_s}s: $matched_phrase"
+    } else {
+        "premature closing signal detected before final ${ending_guard_s}s"
+    }
+    RetentionGateResult {
+        gate_id: "R5",
+        name: "No Early Ending Signals",
+        points: if ok { 20u64 } else { 0u64 },
+        max_points: 20u64,
+        passed: ok,
+        failing_timestamps_ms: fails,
+        detail,
+        remediation: if ok { "" } else { "Delay closing cues, fade-outs, wrap-up cards, and Arabic closing phrases until the final ${ending_guard_s}s" },
+    }
+}
