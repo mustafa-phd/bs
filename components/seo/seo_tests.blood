@@ -103,17 +103,20 @@ test "pure-Blood 1280x720 HD layout preview PNG encodes valid PNG signature, IHD
     assert found_cicp && found_iccp
 }
 
-test "WebVTT and TTML 1.0 emitters use ISO 639-2 tags, RTL BiDi isolates, and pass validate_ttml" {
+test "WebVTT and TTML 1.0 emitters use BCP 47 tags, WebVTT escaping, RTL BiDi isolates, and pass validate_ttml" {
     let spec = sample_episode_spec("ep-captions")
+    spec.lip_sync_cues[0].text_en = "Iraq & Digital <Gov> > Legacy"
     let ar_vtt = generate_vtt_captions(spec, "ara")
     let en_vtt = generate_vtt_captions(spec, "eng")
     let ar_ttml = generate_ttml_captions(spec, "ara")
     let en_ttml = generate_ttml_captions(spec, "eng")
 
-    assert ar_vtt.starts_with("WEBVTT") && ar_vtt.contains("Language: ara") && ar_vtt.contains("00:00:02.000 --> 00:00:07.000")
-    assert en_vtt.starts_with("WEBVTT") && en_vtt.contains("Language: eng") && en_vtt.contains("00:00:02.000 --> 00:00:07.000")
-    assert ar_ttml.contains("xml:lang=\"ara\"") && ar_ttml.contains("http://www.w3.org/ns/ttml")
-    assert en_ttml.contains("xml:lang=\"eng\"") && en_ttml.contains("begin=\"00:00:02.000\"")
+    assert ar_vtt.starts_with("WEBVTT") && ar_vtt.contains("Language: ar\n") && !ar_vtt.contains("Language: ara") && ar_vtt.contains("00:00:02.000 --> 00:00:07.000")
+    assert en_vtt.starts_with("WEBVTT") && en_vtt.contains("Language: en\n") && !en_vtt.contains("Language: eng") && en_vtt.contains("00:00:02.000 --> 00:00:07.000")
+    assert en_vtt.contains("Iraq &amp; Digital &lt;Gov&gt; &gt; Legacy")
+    assert !en_vtt.contains("Iraq & Digital")
+    assert ar_ttml.contains("xml:lang=\"ar\"") && !ar_ttml.contains("xml:lang=\"ara\"") && ar_ttml.contains("http://www.w3.org/ns/ttml")
+    assert en_ttml.contains("xml:lang=\"en\"") && !en_ttml.contains("xml:lang=\"eng\"") && en_ttml.contains("begin=\"00:00:02.000\"")
     let ar_ok = try { bs.security.validate_ttml(ar_ttml)?; true } catch { bs.security.SecurityError { .. } => false }
     let en_ok = try { bs.security.validate_ttml(en_ttml)?; true } catch { bs.security.SecurityError { .. } => false }
     assert ar_ok && en_ok
@@ -123,6 +126,8 @@ test "WebVTT and TTML 1.0 emitters use ISO 639-2 tags, RTL BiDi isolates, and pa
     let loc_json = render_localization_manifest_json(spec)
     let ar_srt = generate_srt_captions(spec, "ar")
     let en_srt = generate_srt_captions(spec, "en")
+    // SRT stays plain text (not HTML/XML escaped)
+    assert en_srt.contains("Iraq & Digital <Gov> > Legacy")
     let ok = validate_timeline_sync(
         spec,
         SyncArtifacts {
@@ -296,4 +301,192 @@ test "generate_engagement_kit emits clean UTF-8, end-screen final 20s, info card
     assert eng.contains("## Facebook First Comment\n")
     assert eng.contains(spec.youtube_url)
     assert eng.contains("first comment")
+}
+
+test "chapter_spec_validator parses multi-chapter specs, deduplicates, checks duration drift, cue alignment, and BiDi isolates" {
+    let spec = sample_episode_spec("ep-multi-ch")
+    let combined_ok: Vec<str> = [
+        "// @bs_chapter_file: chapters/episode_facts.blood",
+        "Ch01ShotSpec {",
+        "  shot_id: \"S01Hook\",",
+        "  title_ar: \"مقدمة في واقع الخدمات الرقمية\",",
+        "  duration_s: 4.0,",
+        "  broadcast_duration_s: 60.0,",
+        "},",
+        "// @bs_chapter_file: chapters/ch01.blood",
+        "Ch01ShotSpec {",
+        "  shot_id: \"S01Hook\",",
+        "  title_ar: \"مقدمة في واقع الخدمات الرقمية\",",
+        "  duration_s: 4.0,",
+        "  broadcast_duration_s: 60.0,",
+        "},",
+        "// @bs_chapter_file: chapters/ch02.blood",
+        "ChapterShotSpec {",
+        "  chapter_id: \"ch-02\",",
+        "  shot_id: \"ch02_s01_cloud\",",
+        "  title_ar: \"بنية البوابات الحكومية و\\u{2066}Commercis\\u{2069}\",",
+        "  duration_s: 90.0,",
+        "},",
+    ]
+    let src_ok = std.text.join(combined_ok, "\n")
+    let parsed = parse_bloodshot_chapter_shots(src_ok)
+    // Deduplicated: S01Hook only appears once, plus ch02_s01_cloud
+    assert parsed.len() == 2u64
+    assert parsed[0].chapter_id == "ch-01"
+    assert parsed[1].chapter_id == "ch-02"
+    assert parsed[1].source_file == "chapters/ch02.blood"
+
+    // Fix ch-01 cue ID to match S01Hook -> ch01-s01
+    spec.lip_sync_cues[0].cue_id = "ch01-s01"
+    let issues_ok = validate_bloodshot_chapter_specs(spec, src_ok)
+    assert issues_ok.is_empty()
+
+    // Duration drift in ch02.blood names chapters/ch02.blood
+    let src_drift = src_ok.replace("duration_s: 90.0,", "duration_s: 88.0,")
+    let issues_drift = validate_bloodshot_chapter_specs(spec, src_drift)
+    let saw_drift_file = false
+    for iss in issues_drift {
+        if iss.rule_id == "SYNC_BLOODSHOT_DURATION_DRIFT" && iss.file == "chapters/ch02.blood" {
+            saw_drift_file = true
+        }
+    }
+    assert saw_drift_file
+
+    // Unisolated Latin token in ch02.blood triggers SYNC_BLOODSHOT_BIDI_ISOLATE
+    let src_no_bidi = src_ok.replace("\\u{2066}Commercis\\u{2069}", "Commercis")
+    let issues_no_bidi = validate_bloodshot_chapter_specs(spec, src_no_bidi)
+    let saw_bidi = false
+    for iss in issues_no_bidi {
+        if iss.rule_id == "SYNC_BLOODSHOT_BIDI_ISOLATE" && iss.file == "chapters/ch02.blood" {
+            saw_bidi = true
+        }
+    }
+    assert saw_bidi
+
+    // Unbalanced BiDi isolate triggers SYNC_BLOODSHOT_BIDI_UNBALANCED
+    let src_unbal = src_ok.replace("\\u{2066}Commercis\\u{2069}", "\\u{2066}Commercis")
+    let issues_unbal = validate_bloodshot_chapter_specs(spec, src_unbal)
+    let saw_unbal = false
+    for iss in issues_unbal {
+        if iss.rule_id == "SYNC_BLOODSHOT_BIDI_UNBALANCED" && iss.file == "chapters/ch02.blood" {
+            saw_unbal = true
+        }
+    }
+    assert saw_unbal
+
+    // Topic drift in ch-02 triggers SYNC_BLOODSHOT_SHOT_TOPIC_DRIFT
+    let src_topic = src_ok.replace("بنية البوابات الحكومية و\\u{2066}Commercis\\u{2069}", "زراعة النخيل والري الزراعي")
+    let issues_topic = validate_bloodshot_chapter_specs(spec, src_topic)
+    let saw_topic = false
+    for iss in issues_topic {
+        if iss.rule_id == "SYNC_BLOODSHOT_SHOT_TOPIC_DRIFT" && iss.file == "chapters/ch02.blood" {
+            saw_topic = true
+        }
+    }
+    assert saw_topic
+}
+
+priv fn inject_conflicting_srgb_chunk(png_bytes: [u8]) -> Vec<u8> {
+    // Insert a valid 1-byte sRGB chunk (perceptual=0) immediately after IHDR (offset 33)
+    let out = std.bytes.Bytes.with_capacity(png_bytes.len() + 13u64)
+    out.push_bytes(png_bytes[0..33])
+    out.push_u32_be(1u32)
+    out.push_bytes([115u8, 82u8, 71u8, 66u8, 0u8])
+    // Standard CRC-32 for "sRGB" + 0x00 is 0xAECE1CE9
+    out.push_u32_be(0xAECE1CE9u32)
+    out.push_bytes(png_bytes[33..png_bytes.len()])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "normalize_thumbnail_png_chunks and verify_thumbnail_png_strict enforce W3C §11.3.3.5, CRC-32, and IEND" {
+    let spec = sample_episode_spec("ep-strict-png")
+    let base_png = encode_layout_preview_png(320u64, 180u64, spec.thumbnail)
+    // Inject a conflicting sRGB chunk alongside iCCP to verify W3C PNG §11.3.3.5 rejection
+    let dual_png = inject_conflicting_srgb_chunk(base_png.view_of())
+    let dual_errs = verify_thumbnail_png_strict(dual_png.view_of(), 320u64, 180u64, "dual.png")
+    assert !dual_errs.is_empty()
+    let saw_srgb_conflict = false
+    for e in dual_errs {
+        if e.contains("THUMB_PNG_CONFLICTING_SRGB") { saw_srgb_conflict = true }
+    }
+    assert saw_srgb_conflict
+
+    // Normalizing strips sRGB while keeping cICP (1/13/0/1) + iCCP + valid CRCs + IEND
+    let strict_png = normalize_thumbnail_png_chunks(dual_png.view_of())?
+    let ok_errs = verify_thumbnail_png_strict(strict_png.view_of(), 320u64, 180u64, "strict.png")
+    assert ok_errs.is_empty()
+
+    // Corrupting a byte inside IHDR triggers CRC-32 failure
+    let corrupt = strict_png.clone()
+    corrupt[25] = corrupt[25] ^ 0xFFu8
+    let crc_errs = verify_thumbnail_png_strict(corrupt.view_of(), 320u64, 180u64, "corrupt.png")
+    let saw_crc = false
+    for e in crc_errs {
+        if e.contains("THUMB_PNG_CRC") { saw_crc = true }
+    }
+    assert saw_crc
+}
+
+priv fn make_small_cover_png(cover: PlatformCoverManifest, accent: bs.tokens.Srgb, intrude_ts: bool) -> Vec<u8> fails { bs.png.PngError } {
+    let w = cover.width
+    let h = cover.height
+    let rgb = Vec.filled(w * h * 3u64, 0u8)
+    let bg = bs.tokens.Srgb.rgb(18u8, 0u8, 43u8)
+    let vis = cover.primary_visual_box
+    let hb = cover.rendered_boxes[0].bounds
+    let sb = cover.rendered_boxes[1].bounds
+    let ts = cover.timestamp_exclusion_box
+    for y in 0u64..h {
+        let fy = y.to_f64()
+        let row = y * w * 3u64
+        for x in 0u64..w {
+            let fx = x.to_f64()
+            let px = bg
+            if fx >= vis.x && fx < vis.right() && fy >= vis.y && fy < vis.bottom() { px = accent }
+            if fx >= hb.x && fx < hb.right() && fy >= hb.y && fy < hb.bottom() && (y % 4u64 == 0u64) {
+                px = bs.tokens.Srgb.rgb(255u8, 255u8, 255u8)
+            }
+            if fx >= sb.x && fx < sb.right() && fy >= sb.y && fy < sb.bottom() && (y % 4u64 == 0u64) {
+                px = bs.tokens.Srgb.rgb(255u8, 247u8, 230u8)
+            }
+            if intrude_ts && fx >= ts.x && fx < ts.right() && fy >= ts.y && fy < ts.bottom() {
+                px = bs.tokens.Srgb.rgb(255u8, 255u8, 255u8)
+            }
+            let idx = row + x * 3u64
+            rgb[idx] = px.r
+            rgb[idx + 1u64] = px.g
+            rgb[idx + 2u64] = px.b
+        }
+    }
+    let raw = bs.png.encode_rgb_png(w, h, rgb)
+    normalize_thumbnail_png_chunks(raw.view_of())?
+}
+
+test "verify_cover_pixels and verify_platform_differentiation catch SHA-256, timestamp intrusion, and duplicates" {
+    let spec = sample_episode_spec("ep-px")
+    let yt_cov = build_platform_cover("youtube", "youtube_4k.png", 320u64, 180u64, spec.thumbnail)
+    let fb_cov = build_platform_cover("facebook", "facebook_1080p.png", 320u64, 180u64, spec.thumbnail)
+    let yt_png = make_small_cover_png(yt_cov, bs.tokens.Srgb.rgb(240u8, 180u8, 41u8), false)?
+    let fb_png = make_small_cover_png(fb_cov, bs.tokens.Srgb.rgb(56u8, 189u8, 248u8), false)?
+    yt_cov.sha256 = bs.security.sha256_bytes(yt_png.view_of())
+    fb_cov.sha256 = bs.security.sha256_bytes(fb_png.view_of())
+
+    assert verify_cover_pixels(yt_png.view_of(), yt_cov, true).is_empty()
+    assert verify_cover_pixels(fb_png.view_of(), fb_cov, true).is_empty()
+    assert verify_platform_differentiation(yt_png.view_of(), fb_png.view_of()).is_empty()
+
+    // Duplicate covers fail differentiation
+    let dup_errs = verify_platform_differentiation(yt_png.view_of(), yt_png.view_of())
+    assert !dup_errs.is_empty()
+
+    // Timestamp intrusion fails pixel QC even when manifest claims clean boxes
+    let bad_ts_png = make_small_cover_png(yt_cov, bs.tokens.Srgb.rgb(240u8, 180u8, 41u8), true)?
+    let bad_cov = yt_cov.clone()
+    bad_cov.sha256 = bs.security.sha256_bytes(bad_ts_png.view_of())
+    let ts_errs = verify_cover_pixels(bad_ts_png.view_of(), bad_cov, true)
+    let saw_ts = false
+    for e in ts_errs {
+        if e.contains("THUMB_PIXEL_TIMESTAMP_ZONE") { saw_ts = true }
+    }
+    assert saw_ts
 }

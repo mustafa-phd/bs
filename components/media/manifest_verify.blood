@@ -1,0 +1,259 @@
+/// Offline `media_manifest.json` verifier (`verify-media-manifest` subcommand).
+/// Verifies on-disk existence, path containment, symlink safety, exact SHA-256 digests,
+/// open-license & allowlisted URLs, policy compliance, SDR/HDRI geometry rules, and 100% coverage.
+namespace bs.media
+
+/// Verification report emitted by `verify_media_manifest()`.
+@derive(std.Json)
+pub struct MediaManifestVerifyReport {
+    pub video_slug: str
+    pub passed: bool
+    pub checked_mappings: u64
+    pub unique_files_verified: u64
+    pub resolution_compliance_pct: f64
+    pub provenance_coverage_pct: f64
+    pub diagnostics: Vec<PreflightDiagnostic>
+}
+
+/// Offline verification of a `MediaManifest` against disk under `repo_root` and `HostAllowlist`.
+pub fn verify_media_manifest(
+    repo_root: str,
+    m: MediaManifest,
+    list: bs.security.HostAllowlist,
+) -> MediaManifestVerifyReport needs { std.sys.Fs } {
+    let diags: Vec<PreflightDiagnostic> = []
+    if m.schema_version != "1.0.0" {
+        diags.push(PreflightDiagnostic {
+            code: "SCHEMA_VERSION",
+            asset_id: m.video_slug.clone(),
+            message: "unsupported media_manifest schema_version '${m.schema_version}'",
+            remediation: "Set schema_version to '1.0.0'",
+        })
+    }
+    if m.video_slug.is_empty() {
+        diags.push(PreflightDiagnostic {
+            code: "EMPTY_VIDEO_SLUG",
+            asset_id: "",
+            message: "media_manifest video_slug must not be empty",
+            remediation: "Set video_slug to the episode directory name",
+        })
+    }
+    if m.mappings.is_empty() {
+        diags.push(PreflightDiagnostic {
+            code: "EMPTY_MAPPINGS",
+            asset_id: m.video_slug.clone(),
+            message: "media_manifest contains zero shot mappings",
+            remediation: "Run bs.media fetch-media to populate shot mappings",
+        })
+    }
+    if m.resolution_compliance_pct < 100.0 {
+        diags.push(PreflightDiagnostic {
+            code: "RESOLUTION_COMPLIANCE_BELOW_100",
+            asset_id: m.video_slug.clone(),
+            message: "resolution_compliance_pct is ${m.resolution_compliance_pct}, expected 100.0",
+            remediation: "Ensure every shot maps to a compliant 4K/8K SDR plate or CC0 HDRI",
+        })
+    }
+    if m.provenance_coverage_pct < 100.0 {
+        diags.push(PreflightDiagnostic {
+            code: "PROVENANCE_COVERAGE_BELOW_100",
+            asset_id: m.video_slug.clone(),
+            message: "provenance_coverage_pct is ${m.provenance_coverage_pct}, expected 100.0",
+            remediation: "Ensure every shot carries verified open-license provenance and SHA-256",
+        })
+    }
+
+    // Cache SHA-256 verification per unique (asset_path, sha256) pair to avoid redundant disk hashing
+    let verified_cache = Map.new<str, str>()
+    let unique_verified: u64 = 0u64
+
+    for sm in m.mappings {
+        if !is_supported_provider(sm.provider) {
+            diags.push(PreflightDiagnostic {
+                code: "UNSUPPORTED_PROVIDER",
+                asset_id: sm.shot_id.clone(),
+                message: "unsupported provider '${sm.provider}'",
+                remediation: "Use an allowlisted open-license provider",
+            })
+        }
+        if !is_allowed_open_license(sm.license) {
+            diags.push(PreflightDiagnostic {
+                code: "UNVERIFIED_OPEN_LICENSE",
+                asset_id: sm.shot_id.clone(),
+                message: "license '${sm.license}' is not on the open-license allowlist",
+                remediation: "Use CC0, CC-BY, CC-BY-SA, Public-Domain, Pexels, Pixabay, or Unsplash",
+            })
+        }
+        if sm.creator.is_empty() {
+            diags.push(PreflightDiagnostic {
+                code: "MISSING_CREATOR",
+                asset_id: sm.shot_id.clone(),
+                message: "shot mapping '${sm.shot_id}' is missing creator attribution",
+                remediation: "Populate creator attribution in media_manifest.json",
+            })
+        }
+        if (try list.validate_url(sm.source_url)) is .Err(e) {
+            diags.push(PreflightDiagnostic {
+                code: "URL_ALLOWLIST_FAIL",
+                asset_id: sm.shot_id.clone(),
+                message: "[${e.code}] ${e.message}",
+                remediation: "Use an HTTPS URL from assets/image-source-domains.json",
+            })
+        }
+        if is_forbidden_background_text(sm.shot_id)
+            || is_forbidden_background_text(sm.asset_path)
+            || is_forbidden_background_text(sm.source_url)
+        {
+            diags.push(PreflightDiagnostic {
+                code: "POLICY_FORBIDDEN_BACKGROUND",
+                asset_id: sm.shot_id.clone(),
+                message: "shot mapping '${sm.shot_id}' references forbidden Iraq flag or map",
+                remediation: "Replace with a neutral architectural or institutional background",
+            })
+        }
+        if !is_valid_sha256_hex(sm.sha256) {
+            diags.push(PreflightDiagnostic {
+                code: "INVALID_SHA256",
+                asset_id: sm.shot_id.clone(),
+                message: "invalid sha256 digest '${sm.sha256}'",
+                remediation: "Recompute 64-char hex SHA-256 of the cached media file",
+            })
+        }
+
+        // Geometry & SDR/HDRI rules
+        let is_hdri = sm.bloodshot_interface == "Color2D.upload_env_hdr"
+        if is_hdri {
+            if !sm.asset_path.starts_with("assets/hdri/") {
+                diags.push(PreflightDiagnostic {
+                    code: "HDRI_PATH_INVALID",
+                    asset_id: sm.shot_id.clone(),
+                    message: "HDRI asset_path '${sm.asset_path}' must live under assets/hdri/",
+                    remediation: "Store cached HDRIs under assets/hdri/",
+                })
+            }
+            if sm.width < 2048u64 || sm.height < 1024u64 {
+                diags.push(PreflightDiagnostic {
+                    code: "HDRI_RESOLUTION_LOW",
+                    asset_id: sm.shot_id.clone(),
+                    message: "HDRI ${sm.width}x${sm.height} is below 2048x1024 minimum",
+                    remediation: "Use a >= 2K CC0 HDRI from Poly Haven",
+                })
+            }
+        } else {
+            if !sm.asset_path.starts_with("assets/plates/") {
+                diags.push(PreflightDiagnostic {
+                    code: "PLATE_PATH_INVALID",
+                    asset_id: sm.shot_id.clone(),
+                    message: "plate asset_path '${sm.asset_path}' must live under assets/plates/",
+                    remediation: "Store cached plates under assets/plates/",
+                })
+            }
+            if !is_aspect_16_9(sm.width, sm.height) || sm.width < 3840u64 || sm.height < 2160u64 {
+                diags.push(PreflightDiagnostic {
+                    code: "PLATE_RESOLUTION_INVALID",
+                    asset_id: sm.shot_id.clone(),
+                    message: "plate ${sm.width}x${sm.height} must be 16:9 and >= 3840x2160",
+                    remediation: "Normalize plate to 3840x2160 or 7680x4320 16:9",
+                })
+            }
+            if sm.color_space != "ITU-R BT.709" {
+                diags.push(PreflightDiagnostic {
+                    code: "PLATE_COLORSPACE_INVALID",
+                    asset_id: sm.shot_id.clone(),
+                    message: "plate color_space '${sm.color_space}' must be 'ITU-R BT.709'",
+                    remediation: "Normalize plate to SDR ITU-R BT.709",
+                })
+            }
+        }
+
+        // On-disk containment, existence, and exact SHA-256 verification (cached per unique path+digest)
+        let cache_key = "${sm.asset_path}|${sm.sha256}"
+        if verified_cache.lookup(cache_key) is .Some(cached_err) {
+            if !cached_err.is_empty() {
+                diags.push(PreflightDiagnostic {
+                    code: "ON_DISK_VERIFY_FAIL",
+                    asset_id: sm.shot_id.clone(),
+                    message: cached_err,
+                    remediation: "Re-fetch or restore '${sm.asset_path}' matching sha256",
+                })
+            }
+        } else {
+            let err_msg = match verify_asset_file_sha256(repo_root, sm.asset_path, sm.sha256) {
+                .Some(e) => e
+                .None => {
+                    unique_verified += 1u64
+                    ""
+                }
+            }
+            verified_cache.insert(cache_key, err_msg.clone())
+            if !err_msg.is_empty() {
+                let code = if err_msg.contains("SHA256_MISMATCH") {
+                    "SHA256_MISMATCH"
+                } else {
+                    "ON_DISK_VERIFY_FAIL"
+                }
+                diags.push(PreflightDiagnostic {
+                    code,
+                    asset_id: sm.shot_id.clone(),
+                    message: err_msg,
+                    remediation: "Re-fetch or restore '${sm.asset_path}' matching sha256",
+                })
+            }
+        }
+    }
+
+    MediaManifestVerifyReport {
+        video_slug: m.video_slug.clone(),
+        passed: diags.is_empty(),
+        checked_mappings: m.mappings.len(),
+        unique_files_verified: unique_verified,
+        resolution_compliance_pct: m.resolution_compliance_pct,
+        provenance_coverage_pct: m.provenance_coverage_pct,
+        diagnostics: diags,
+    }
+}
+
+/// CLI handler for `bs.media verify-media-manifest <manifest_path> [--repo-root <dir>] [--allowlist <path>] [--json]`.
+pub fn run_verify_media_manifest_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    if args.len() < 2u64 {
+        std.sys.Stdio.eprintln("Usage: bs.media verify-media-manifest <manifest_path> [--repo-root <dir>] [--allowlist <path>] [--json]")
+        return 2u8
+    }
+    let raw = std.sys.Fs.read_text(args[1]) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("FAIL: cannot read ${args[1]}")
+            return 1u8
+        }
+    }
+    let manifest = std.json.decode<MediaManifest>(raw) catch {
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("FAIL: invalid MediaManifest JSON at ${args[1]}")
+            return 2u8
+        }
+    }
+    let repo_root_flag = flag_value(args, "--repo-root")
+    let repo_root = if repo_root_flag.is_empty() { "." } else { repo_root_flag }
+    let allowlist_flag = flag_value(args, "--allowlist")
+    let allowlist_path = if allowlist_flag.is_empty() {
+        std.path.join(repo_root, DEFAULT_ALLOWLIST_PATH)
+    } else {
+        allowlist_flag
+    }
+    let list = load_media_allowlist(allowlist_path) catch {
+        e => {
+            std.sys.Stdio.eprintln("FAIL: [${e.code}] ${e.message}")
+            return 1u8
+        }
+    }
+    let rep = verify_media_manifest(repo_root, manifest, list)
+    if args.contains("--json") {
+        write_line(std.json.encode(rep))
+    } else {
+        let st = if rep.passed { "CLEAN" } else { "FAIL" }
+        write_line("Media Manifest Verify [$st] ${rep.video_slug}: mappings=${rep.checked_mappings} unique_files=${rep.unique_files_verified} res=${rep.resolution_compliance_pct}% prov=${rep.provenance_coverage_pct}% defects=${rep.diagnostics.len()}")
+        for d in rep.diagnostics {
+            write_line("  [${d.code}] ${d.asset_id}: ${d.message} -> ${d.remediation}")
+        }
+    }
+    if rep.passed { 0u8 } else { 1u8 }
+}

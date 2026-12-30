@@ -1,0 +1,266 @@
+/// Content-addressed media cache, policy guard (no Iraq flag/map backgrounds),
+/// and ffmpeg/ffprobe normalization for 4K/8K SDR BT.709 plates and CC0 HDRIs.
+namespace bs.media
+
+/// Probed pixel dimensions returned by `ffprobe`.
+@derive(Copy, Eq, std.Json)
+pub struct ProbeDimensions {
+    pub width: u64
+    pub height: u64
+}
+
+/// Returns true if `text` references an Iraqi flag or map of Iraq (forbidden in video shot backgrounds).
+pub fn is_forbidden_background_text(text: str) -> bool {
+    is_forbidden_theme_flag_term(text) || is_forbidden_theme_map_term(text)
+}
+
+/// Enforces studio visual policy on a `MediaCandidate`, rejecting any Iraqi flag or Iraq map background.
+pub fn check_candidate_policy(c: MediaCandidate) -> Option<str> {
+    if is_forbidden_background_text(c.candidate_id)
+        || is_forbidden_background_text(c.source_url)
+        || is_forbidden_background_text(c.creator)
+    {
+        return .Some("POLICY_FORBIDDEN_BACKGROUND: candidate '${c.candidate_id}' references forbidden Iraq flag or map")
+    }
+    for tag in c.tags {
+        if is_forbidden_background_text(tag) {
+            return .Some("POLICY_FORBIDDEN_BACKGROUND: candidate '${c.candidate_id}' has forbidden tag '$tag'")
+        }
+    }
+    .None
+}
+
+/// Normalizes external provider license strings (e.g. Wikimedia extmetadata) to canonical allowlist tokens.
+pub fn normalize_license_label(raw: str) -> str {
+    let trimmed = raw.trim()
+    if is_allowed_open_license(trimmed) {
+        return trimmed
+    }
+    let lower = std.text.ascii_lower_str(trimmed)
+    if lower.contains("cc0") || lower == "cc-zero" {
+        return "CC0"
+    }
+    if lower.contains("public domain") || lower == "pd" || lower.starts_with("pd-") {
+        return "Public-Domain"
+    }
+    if lower.contains("cc by-sa 4.0") || lower.contains("cc-by-sa-4.0") {
+        return "CC-BY-SA-4.0"
+    }
+    if lower.contains("cc by-sa 3.0") || lower.contains("cc-by-sa-3.0") {
+        return "CC-BY-SA-3.0"
+    }
+    if lower.contains("cc by 4.0") || lower.contains("cc-by-4.0") {
+        return "CC-BY-4.0"
+    }
+    if lower.contains("cc by 3.0") || lower.contains("cc-by-3.0") {
+        return "CC-BY-3.0"
+    }
+    if lower == "cc by" || lower == "cc-by" {
+        return "CC-BY"
+    }
+    trimmed
+}
+
+/// Parses `WIDTHxHEIGHT` output from `ffprobe -of csv=s=x:p=0`.
+pub fn parse_ffprobe_dimensions(raw_out: str) -> Option<ProbeDimensions> {
+    let trimmed = raw_out.trim()
+    let line = trimmed.split("\n")[0].trim()
+    let parts = line.split("x")
+    if parts.len() < 2u64 {
+        return .None
+    }
+    let w = std.num.parse_u64(parts[0].trim()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    let h = std.num.parse_u64(parts[1].trim()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    if w == 0u64 || h == 0u64 {
+        return .None
+    }
+    .Some(ProbeDimensions { width: w, height: h })
+}
+
+/// Runs `ffprobe` to inspect image width and height.
+pub fn probe_media_dimensions(file_path: str) -> ProbeDimensions needs { std.sys.Process } fails { bs.security.SecurityError } {
+    let cmd = std.sys.command("ffprobe")
+    cmd.args.push("-v")
+    cmd.args.push("error")
+    cmd.args.push("-select_streams")
+    cmd.args.push("v:0")
+    cmd.args.push("-show_entries")
+    cmd.args.push("stream=width,height")
+    cmd.args.push("-of")
+    cmd.args.push("csv=s=x:p=0")
+    cmd.args.push(file_path.clone())
+    let out = std.sys.Process.run(cmd) catch {
+        _ => fail bs.security.SecurityError {
+            code: "FFPROBE_FAIL",
+            message: "ffprobe failed on $file_path",
+        }
+    }
+    let .Some(dims) = parse_ffprobe_dimensions(out.stdout) else {
+        fail bs.security.SecurityError {
+            code: "FFPROBE_PARSE",
+            message: "unable to parse ffprobe dimensions from '${out.stdout.trim()}'",
+        }
+    }
+    dims
+}
+
+/// Normalizes a downloaded photographic image to an exact 16:9 4K or 8K SDR BT.709 PNG
+/// with stripped EXIF/C2PA/side-data metadata (`-map_metadata -1`).
+pub fn normalize_plate_to_sdr_png(
+    input_path: str,
+    out_png_path: str,
+    target_w: u64,
+    target_h: u64,
+) needs { std.sys.Process } fails { bs.security.SecurityError } {
+    let vf = "scale=${target_w}:${target_h}:force_original_aspect_ratio=increase,crop=${target_w}:${target_h},setsar=1"
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args.push("-y")
+    cmd.args.push("-v")
+    cmd.args.push("error")
+    cmd.args.push("-i")
+    cmd.args.push(input_path.clone())
+    cmd.args.push("-vf")
+    cmd.args.push(vf)
+    cmd.args.push("-frames:v")
+    cmd.args.push("1")
+    cmd.args.push("-map_metadata")
+    cmd.args.push("-1")
+    cmd.args.push("-pix_fmt")
+    cmd.args.push("rgb24")
+    cmd.args.push("-color_primaries")
+    cmd.args.push("bt709")
+    cmd.args.push("-color_trc")
+    cmd.args.push("bt709")
+    cmd.args.push("-colorspace")
+    cmd.args.push("bt709")
+    cmd.args.push("-compression_level")
+    cmd.args.push("9")
+    cmd.args.push(out_png_path.clone())
+    let _ = std.sys.Process.run(cmd) catch {
+        _ => fail bs.security.SecurityError {
+            code: "FFMPEG_NORM_FAIL",
+            message: "ffmpeg normalization failed for $input_path",
+        }
+    }
+}
+
+/// Normalizes `temp_raw_path` to a 16:9 4K (`3840x2160`) or 8K (`7680x4320`) SDR BT.709 PNG,
+/// computes its real SHA-256 digest, and stores it at `cache_path_for_candidate()` under `assets/plates/`.
+pub fn store_normalized_plate(
+    repo_root: str,
+    temp_raw_path: str,
+    temp_png_path: str,
+    meta: MediaCandidate,
+    max_bytes: u64,
+) -> MediaCandidate needs { std.sys.Fs, std.sys.Process } fails { bs.security.SecurityError } {
+    if check_candidate_policy(meta) is .Some(err) {
+        fail bs.security.SecurityError { code: "POLICY_REJECTED", message: err }
+    }
+    let probed = probe_media_dimensions(temp_raw_path)?
+    let use_8k = probed.width >= 7680u64 && probed.height >= 4320u64
+    let out_w = if use_8k { 7680u64 } else { 3840u64 }
+    let out_h = if use_8k { 4320u64 } else { 2160u64 }
+    normalize_plate_to_sdr_png(temp_raw_path, temp_png_path, out_w, out_h)?
+
+    let png_bytes = std.sys.Fs.read(temp_png_path) catch {
+        std.sys.IoError { .. } => fail bs.security.SecurityError {
+            code: "CACHE_READ_FAIL",
+            message: "cannot read normalized plate at $temp_png_path",
+        }
+    }
+    if use_8k && max_bytes > 0u64 && png_bytes.len() > max_bytes {
+        out_w = 3840u64
+        out_h = 2160u64
+        normalize_plate_to_sdr_png(temp_raw_path, temp_png_path, out_w, out_h)?
+        png_bytes = std.sys.Fs.read(temp_png_path) catch {
+            std.sys.IoError { .. } => fail bs.security.SecurityError {
+                code: "CACHE_READ_FAIL",
+                message: "cannot read fallback 4K plate at $temp_png_path",
+            }
+        }
+    }
+    if png_bytes.is_empty() || (max_bytes > 0u64 && png_bytes.len() > max_bytes) {
+        fail bs.security.SecurityError {
+            code: "CACHE_SIZE_FAIL",
+            message: "normalized plate size ${png_bytes.len()} out of bounds (max $max_bytes)",
+        }
+    }
+    let digest = bs.security.sha256_bytes(png_bytes.view_of())
+    let updated = meta.clone()
+    updated.width = out_w
+    updated.height = out_h
+    updated.color_space = "ITU-R BT.709"
+    updated.pix_fmt = "yuv420p"
+    updated.color_range = "tv"
+    updated.hdr_enabled = false
+    updated.sha256 = digest
+    updated.byte_size = png_bytes.len()
+
+    let rel_path = cache_path_for_candidate(updated)
+    let dest_abs = bs.security.check_contained_path(repo_root, rel_path)?
+    let plates_dir = bs.security.check_contained_path(repo_root, "assets/plates")?
+    std.sys.Fs.make_dir_all(plates_dir) catch {
+        std.sys.IoError { .. } => fail bs.security.SecurityError {
+            code: "CACHE_MKDIR_FAIL",
+            message: "cannot create assets/plates directory",
+        }
+    }
+    std.sys.Fs.write(dest_abs, png_bytes) catch {
+        std.sys.IoError { .. } => fail bs.security.SecurityError {
+            code: "CACHE_WRITE_FAIL",
+            message: "cannot write cached plate to $rel_path",
+        }
+    }
+    updated
+}
+
+/// Validates and stores a downloaded CC0 HDRI file at `cache_path_for_candidate()` under `assets/hdri/`.
+pub fn store_cached_hdri(
+    repo_root: str,
+    temp_raw_path: str,
+    meta: MediaCandidate,
+    max_bytes: u64,
+) -> MediaCandidate needs { std.sys.Fs } fails { bs.security.SecurityError } {
+    if check_candidate_policy(meta) is .Some(err) {
+        fail bs.security.SecurityError { code: "POLICY_REJECTED", message: err }
+    }
+    let raw_bytes = std.sys.Fs.read(temp_raw_path) catch {
+        std.sys.IoError { .. } => fail bs.security.SecurityError {
+            code: "CACHE_READ_FAIL",
+            message: "cannot read downloaded HDRI at $temp_raw_path",
+        }
+    }
+    if raw_bytes.is_empty() || (max_bytes > 0u64 && raw_bytes.len() > max_bytes) {
+        fail bs.security.SecurityError {
+            code: "CACHE_SIZE_FAIL",
+            message: "downloaded HDRI size ${raw_bytes.len()} out of bounds (max $max_bytes)",
+        }
+    }
+    let digest = bs.security.sha256_bytes(raw_bytes.view_of())
+    let updated = meta.clone()
+    updated.role = "environment_hdri"
+    updated.hdr_enabled = true
+    updated.sha256 = digest
+    updated.byte_size = raw_bytes.len()
+
+    let rel_path = cache_path_for_candidate(updated)
+    let dest_abs = bs.security.check_contained_path(repo_root, rel_path)?
+    let hdri_dir = bs.security.check_contained_path(repo_root, "assets/hdri")?
+    std.sys.Fs.make_dir_all(hdri_dir) catch {
+        std.sys.IoError { .. } => fail bs.security.SecurityError {
+            code: "CACHE_MKDIR_FAIL",
+            message: "cannot create assets/hdri directory",
+        }
+    }
+    std.sys.Fs.write(dest_abs, raw_bytes) catch {
+        std.sys.IoError { .. } => fail bs.security.SecurityError {
+            code: "CACHE_WRITE_FAIL",
+            message: "cannot write cached HDRI to $rel_path",
+        }
+    }
+    updated
+}

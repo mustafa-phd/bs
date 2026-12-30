@@ -1,8 +1,8 @@
 /// Local SRT, WebVTT, and TTML 1.0 caption validator: verifies headers/namespaces,
-/// `ISO 639-2` language tags (`ara`, `eng`), balanced UAX #9 `RTL BiDi Isolates`
-/// (`LRI`/`RLI`/`FSI`/`PDI`), standard Arabic letters + `كوكل` spelling, `bs.security.validate_ttml`,
-/// cue timing/duration bounds (1.0..7.0s, zero overlaps), SDH cue preservation, and >= 98%
-/// Arabic & English script word coverage against `script_segments.json`.
+/// BCP 47 language tags (`ar`, `en`) for WebVTT/TTML 1.0, WebVTT entity escaping, balanced UAX #9
+/// `RTL BiDi Isolates` (`LRI`/`RLI`/`FSI`/`PDI`), standard Arabic letters + `كوكل` spelling,
+/// `bs.security.validate_ttml`, cue timing/duration bounds (1.0..7.0s, zero overlaps), SDH cue
+/// preservation, and >= 98% Arabic & English script word coverage against `script_segments.json`.
 namespace bs.standards_qc
 
 @derive(std.Json)
@@ -44,15 +44,7 @@ pub fn has_balanced_bidi_isolates(text: str) -> bool {
 }
 
 priv fn has_forbidden_arabic_spelling(text: str) -> bool {
-    if text.contains("غوغل") || text.contains("جوجل") || text.contains("قوقل") { return true }
-    for ch in text.chars() {
-        let cp: u32 = ch
-        // Non-standard Persian/Urdu letters (پ چ ژ گ ڤ ک ی)
-        if cp == 1662u32 || cp == 1670u32 || cp == 1688u32 || cp == 1711u32 || cp == 1700u32 || cp == 1705u32 || cp == 1740u32 {
-            return true
-        }
-    }
-    false
+    bs.editorial_core.has_any_violation(text, bs.editorial_core.EditorialProfile.caption())
 }
 
 /// Returns true if `text` contains at least one UAX #9 BiDi isolate open control (`LRI`/`RLI`/`FSI`).
@@ -125,9 +117,87 @@ priv fn basename_lower(path: str) -> str {
     }
 }
 
+priv fn extract_vtt_language_header(content: str) -> str {
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim()
+        if trimmed.is_empty() {
+            break
+        }
+        if trimmed.starts_with("Language:") {
+            return trimmed[9..trimmed.len()].trim().clone()
+        }
+    }
+    ""
+}
+
+priv fn is_valid_vtt_entity_at(line: str, amp_pos: u64) -> bool {
+    let rest = line[amp_pos..line.len()]
+    rest.starts_with("&amp;")
+        || rest.starts_with("&lt;")
+        || rest.starts_with("&gt;")
+        || rest.starts_with("&lrm;")
+        || rest.starts_with("&rlm;")
+        || rest.starts_with("&nbsp;")
+}
+
+priv fn validate_vtt_cue_escaping(content: str, mut errors: Vec<str>) {
+    let lines: Vec<str> = []
+    for l in content.lines() {
+        lines.push(l.clone())
+    }
+    let in_header = true
+    let idx: u64 = 0u64
+    let escape_errs: u64 = 0u64
+    while idx < lines.len() {
+        let line_no = idx + 1u64
+        let trimmed = lines[idx].trim()
+        let is_cue_id = idx + 1u64 < lines.len() && lines[idx + 1u64].contains(" --> ")
+        idx += 1u64
+        if in_header {
+            if trimmed.is_empty() {
+                in_header = false
+            }
+            continue
+        }
+        if trimmed.is_empty() || is_cue_id || trimmed.contains(" --> ") {
+            continue
+        }
+        let n = trimmed.len()
+        let i: u64 = 0u64
+        while i < n {
+            let b = trimmed.byte(i)
+            if b == 38u8 {
+                if !is_valid_vtt_entity_at(trimmed, i) {
+                    if escape_errs < 20u64 {
+                        errors.push("WebVTT cue line $line_no contains unescaped '&' (use &amp;)")
+                        escape_errs += 1u64
+                    }
+                    break
+                }
+            } else if b == 60u8 {
+                if escape_errs < 20u64 {
+                    errors.push("WebVTT cue line $line_no contains unescaped '<' (use &lt;)")
+                    escape_errs += 1u64
+                }
+                break
+            } else if b == 62u8 {
+                if escape_errs < 20u64 {
+                    errors.push("WebVTT cue line $line_no contains unescaped '>' (use &gt;)")
+                    escape_errs += 1u64
+                }
+                break
+            }
+            i += 1u64
+        }
+    }
+}
+
 priv fn infer_caption_lang(path: str, content: str) -> str {
-    if content.contains("Language: ara") || content.contains("xml:lang=\"ara\"") { return "ara" }
-    if content.contains("Language: eng") || content.contains("xml:lang=\"eng\"") { return "eng" }
+    let vtt_lang = extract_vtt_language_header(content)
+    if vtt_lang == "ar" || vtt_lang == "ara" { return "ara" }
+    if vtt_lang == "en" || vtt_lang == "eng" { return "eng" }
+    if content.contains("xml:lang=\"ar\"") || content.contains("xml:lang=\"ara\"") { return "ara" }
+    if content.contains("xml:lang=\"en\"") || content.contains("xml:lang=\"eng\"") { return "eng" }
     let base = basename_lower(path)
     if base.starts_with("ar.") || base.starts_with("ar_") || base.starts_with("ara.") || base.starts_with("ara_") { return "ara" }
     if base.starts_with("en.") || base.starts_with("en_") || base.starts_with("eng.") || base.starts_with("eng_") { return "eng" }
@@ -188,20 +258,23 @@ pub fn validate_srt_content(path: str, content: str) -> CaptionCheckResult {
     CaptionCheckResult { path: path.clone(), format: "srt", passed: errors.is_empty(), errors }
 }
 
-/// Validates a WebVTT caption string (`WEBVTT` header, `ISO 639-2` `ara`/`eng` tag, cue timing/duration bounds <= 7.0s, BiDi isolates).
+/// Validates a WebVTT caption string (`WEBVTT` header, BCP 47 `ar`/`en` tag, cue entity escaping,
+/// cue timing/duration bounds <= 7.0s, BiDi isolates).
 pub fn validate_vtt_content(path: str, content: str) -> CaptionCheckResult {
     let errors: Vec<str> = []
     if !content.starts_with("WEBVTT") { errors.push("missing WEBVTT header") }
-    if !(content.contains("Language: ara") || content.contains("Language: eng")) {
-        errors.push("missing ISO 639-2 Language header (ara or eng)")
+    let vtt_lang = extract_vtt_language_header(content)
+    if vtt_lang != "ar" && vtt_lang != "en" {
+        errors.push("missing or non-BCP-47 WebVTT Language header (expected 'Language: ar' or 'Language: en', got '$vtt_lang')")
     }
     if !content.contains(" --> ") || !content.contains(".") {
         errors.push("missing WebVTT dot-decimal cue timestamps")
     }
+    validate_vtt_cue_escaping(content, mut errors)
     if !has_balanced_bidi_isolates(content) {
         errors.push("unbalanced UAX #9 BiDi isolate controls (LRI/RLI/FSI/PDI)")
     }
-    if content.contains("Language: ara") {
+    if vtt_lang == "ar" {
         if arabic_cues_have_mixed_ltr(content) && !has_any_bidi_isolate(content) {
             errors.push("Arabic WebVTT mixes LTR tokens without UAX #9 BiDi isolates (LRI/RLI/PDI)")
         }
@@ -213,7 +286,8 @@ pub fn validate_vtt_content(path: str, content: str) -> CaptionCheckResult {
     CaptionCheckResult { path: path.clone(), format: "vtt", passed: errors.is_empty(), errors }
 }
 
-/// Validates a TTML 1.0 caption string (`bs.security.validate_ttml`, `TTML 1.0` namespace, `ISO 639-2`, cue timing/duration bounds <= 7.0s, BiDi isolates).
+/// Validates a TTML 1.0 caption string (`bs.security.validate_ttml`, `TTML 1.0` namespace, BCP 47
+/// `xml:lang="ar"|"en"`, cue timing/duration bounds <= 7.0s, BiDi isolates).
 pub fn validate_ttml_content(path: str, content: str) -> CaptionCheckResult {
     let errors: Vec<str> = []
     let sec_ok = try { bs.security.validate_ttml(content)?; true } catch {
@@ -226,8 +300,8 @@ pub fn validate_ttml_content(path: str, content: str) -> CaptionCheckResult {
         if !content.contains("http://www.w3.org/ns/ttml") {
             errors.push("missing TTML 1.0 namespace http://www.w3.org/ns/ttml")
         }
-        if !(content.contains("xml:lang=\"ara\"") || content.contains("xml:lang=\"eng\"")) {
-            errors.push("missing ISO 639-2 xml:lang attribute (ara or eng)")
+        if !(content.contains("xml:lang=\"ar\"") || content.contains("xml:lang=\"en\"")) {
+            errors.push("missing BCP 47 xml:lang attribute (expected xml:lang=\"ar\" or xml:lang=\"en\")")
         }
         if !content.contains("begin=\"") || !content.contains("end=\"") {
             errors.push("missing TTML <p begin=... end=...> timed cues")
@@ -235,7 +309,7 @@ pub fn validate_ttml_content(path: str, content: str) -> CaptionCheckResult {
         if !has_balanced_bidi_isolates(content) {
             errors.push("unbalanced UAX #9 BiDi isolate controls (LRI/RLI/FSI/PDI)")
         }
-        if content.contains("xml:lang=\"ara\"") && has_forbidden_arabic_spelling(content) {
+        if content.contains("xml:lang=\"ar\"") && has_forbidden_arabic_spelling(content) {
             errors.push("Arabic TTML contains non-standard letters or forbidden Google transliteration (use كوكل)")
         }
         validate_parsed_cues("ttml", bs.seo.parse_ttml_cues(content), mut errors)
@@ -280,7 +354,12 @@ pub fn validate_caption_against_script(
         if !expected_words.is_empty() {
             let actual_counts: Map<str, u64> = Map.new()
             for c in cues {
-                for w in bs.seo.tokenize_caption_words(c.text) {
+                let cue_text = if file.format == "vtt" {
+                    bs.seo.unescape_xml_entities(c.text)
+                } else {
+                    c.text
+                }
+                for w in bs.seo.tokenize_caption_words(cue_text) {
                     actual_counts.insert(w.clone(), (actual_counts.lookup(w) ?? 0u64) + 1u64)
                 }
             }
@@ -298,7 +377,7 @@ pub fn validate_caption_against_script(
                 errors.push("${file.format} ($lang) script word coverage is $pct% ($covered/$total words; required >= 98%)")
             }
         }
-        let norm = if file.format == "ttml" {
+        let norm = if file.format == "ttml" || file.format == "vtt" {
             bs.seo.strip_bidi_controls(bs.seo.unescape_xml_entities(file.content))
         } else {
             bs.seo.strip_bidi_controls(file.content)

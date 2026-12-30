@@ -1,0 +1,199 @@
+/// Unit and integration tests for live media fetcher guards, policy rejection,
+/// cache path determinism, and offline `verify_media_manifest()`.
+namespace bs.media
+
+priv const FETCH_TEST_SHA: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+test "guarded fetcher blocks SSRF, non-HTTPS, and unlisted URLs before executing curl" {
+    provide { std.sys.Host } {
+        let root = if (std.sys.Fs.exists(DEFAULT_ALLOWLIST_PATH) ?? false) { "." } else { "../.." }
+        let list = load_media_allowlist(std.path.join(root, DEFAULT_ALLOWLIST_PATH))?
+
+        // Non-HTTPS, private IPs, metadata, and unlisted domains fail immediately in HostAllowlist
+        assert((try guarded_http_get_text("http://commons.wikimedia.org/w/api.php", list, [])).is_err())
+        assert((try guarded_http_get_text("https://127.0.0.1/secret", list, [])).is_err())
+        assert((try guarded_http_get_text("https://169.254.169.254/latest/meta-data/", list, [])).is_err())
+        assert((try guarded_http_get_text("https://evil.example.com/plate.png", list, [])).is_err())
+        assert((try guarded_download_file("https://10.0.0.1/internal.png", list, "/tmp/unused.png")).is_err())
+
+        // Redirect header & body parsing helpers
+        let raw_redir = "HTTP/2 302 \r\nlocation: https://upload.wikimedia.org/a.jpg\r\n\r\nbody"
+        let (hdrs, body) = split_http_headers_and_body(raw_redir)
+        assert(body == "body")
+        let (status, loc) = parse_http_status_and_location(hdrs)
+        assert(status == 302u64)
+        assert(loc is .Some(u) && u == "https://upload.wikimedia.org/a.jpg")
+    }
+}
+
+test "policy guard rejects Iraqi flag and Iraq map backgrounds and normalizes open licenses" {
+    assert(is_forbidden_background_text("Iraqi flag over Baghdad"))
+    assert(is_forbidden_background_text("map of Iraq vector"))
+    assert(is_forbidden_background_text("علم العراق"))
+    assert(is_forbidden_background_text("خريطة العراق"))
+    assert(!is_forbidden_background_text("Baghdad modern architecture skyline"))
+
+    let flag_cand = MediaCandidate {
+        candidate_id: "wiki_flag_of_iraq_1",
+        provider: "wikimedia_commons",
+        role: "background_8k",
+        source_url: "https://upload.wikimedia.org/wikipedia/commons/flag_of_iraq.jpg",
+        creator: "Author",
+        license: "CC0",
+        width: 3840u64,
+        height: 2160u64,
+        color_space: "ITU-R BT.709",
+        pix_fmt: "yuv420p",
+        color_range: "tv",
+        hdr_enabled: false,
+        sha256: FETCH_TEST_SHA,
+        tags: ["skyline"],
+        sharpness_score: 0.9,
+        byte_size: 1000000u64,
+    }
+    assert(check_candidate_policy(flag_cand).is_some())
+
+    let map_tag_cand = flag_cand.clone()
+    map_tag_cand.candidate_id = "wiki_clean_1"
+    map_tag_cand.source_url = "https://upload.wikimedia.org/wikipedia/commons/skyline.jpg"
+    map_tag_cand.tags = ["iraq_map"]
+    assert(check_candidate_policy(map_tag_cand).is_some())
+
+    let clean_cand = map_tag_cand.clone()
+    clean_cand.tags = ["skyline", "architecture"]
+    assert(check_candidate_policy(clean_cand).is_none())
+
+    // License normalization & ffprobe dimension parser
+    assert(normalize_license_label("CC BY-SA 4.0") == "CC-BY-SA-4.0")
+    assert(normalize_license_label("CC BY 3.0") == "CC-BY-3.0")
+    assert(normalize_license_label("Public domain") == "Public-Domain")
+    assert(normalize_license_label("CC0 1.0") == "CC0")
+
+    let dims = parse_ffprobe_dimensions("5472x3648\n")
+    assert(dims is .Some(d) && d.width == 5472u64 && d.height == 3648u64)
+    assert(parse_ffprobe_dimensions("invalid").is_none())
+}
+
+test "cache_path_for_candidate is deterministic for plates and HDRIs" {
+    let plate = MediaCandidate {
+        candidate_id: "p1",
+        provider: "wikimedia_commons",
+        role: "background_8k",
+        source_url: "https://upload.wikimedia.org/a.jpg",
+        creator: "C",
+        license: "CC0",
+        width: 3840u64,
+        height: 2160u64,
+        color_space: "ITU-R BT.709",
+        pix_fmt: "yuv420p",
+        color_range: "tv",
+        hdr_enabled: false,
+        sha256: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+        tags: [],
+        sharpness_score: 0.9,
+        byte_size: 1024u64,
+    }
+    assert(cache_path_for_candidate(plate) == "assets/plates/wikimedia_commons_abcdef012345.png")
+    assert(cache_path_for_candidate(plate) == cache_path_for_candidate(plate))
+
+    let hdri = plate.clone()
+    hdri.provider = "poly_haven"
+    hdri.role = "environment_hdri"
+    assert(cache_path_for_candidate(hdri) == "assets/hdri/poly_haven_abcdef012345.hdr")
+}
+
+test "verify_media_manifest passes on compliant on-disk assets and catches tampering, bad license, and policy violations" {
+    provide { std.sys.Host } {
+        let root_repo = if (std.sys.Fs.exists(DEFAULT_ALLOWLIST_PATH) ?? false) { "." } else { "../.." }
+        let list = load_media_allowlist(std.path.join(root_repo, DEFAULT_ALLOWLIST_PATH))?
+
+        let tmp = std.r#test.TempDir.with_prefix("bs_manifest_ver_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let troot = tmp.path()
+        std.sys.Fs.make_dir_all(std.path.join(troot, "assets/plates"))?
+        std.sys.Fs.make_dir_all(std.path.join(troot, "assets/hdri"))?
+
+        let plate_payload = "PNG_4K_TEST_PAYLOAD"
+        let plate_sha = bs.security.sha256_str(plate_payload)
+        let plate_rel = "assets/plates/wikimedia_commons_${plate_sha[0..12]}.png"
+        std.sys.write_text(std.path.join(troot, plate_rel), plate_payload)?
+
+        let hdri_payload = "HDRI_2K_CC0_PAYLOAD"
+        let hdri_sha = bs.security.sha256_str(hdri_payload)
+        let hdri_rel = "assets/hdri/poly_haven_${hdri_sha[0..12]}.hdr"
+        std.sys.write_text(std.path.join(troot, hdri_rel), hdri_payload)?
+
+        let ok_manifest = MediaManifest {
+            schema_version: "1.0.0",
+            video_slug: "test-ep",
+            mappings: [
+                ShotMapping {
+                    shot_id: "shot_01",
+                    asset_path: plate_rel.clone(),
+                    bloodshot_interface: "Tex2D",
+                    provider: "wikimedia_commons",
+                    source_url: "https://upload.wikimedia.org/wikipedia/commons/test.jpg",
+                    creator: "Photographer",
+                    license: "CC-BY-SA-4.0",
+                    sha256: plate_sha.clone(),
+                    width: 3840u64,
+                    height: 2160u64,
+                    color_space: "ITU-R BT.709",
+                    is_8k: false,
+                },
+                ShotMapping {
+                    shot_id: "env_01",
+                    asset_path: hdri_rel.clone(),
+                    bloodshot_interface: "Color2D.upload_env_hdr",
+                    provider: "poly_haven",
+                    source_url: "https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/2k/studio_2k.hdr",
+                    creator: "Poly Haven",
+                    license: "CC0",
+                    sha256: hdri_sha.clone(),
+                    width: 2048u64,
+                    height: 1024u64,
+                    color_space: "Linear-sRGB",
+                    is_8k: false,
+                },
+            ],
+            resolution_compliance_pct: 100.0,
+            provenance_coverage_pct: 100.0,
+        }
+        let ok_rep = verify_media_manifest(troot, ok_manifest, list)
+        assert(ok_rep.passed)
+        assert(ok_rep.unique_files_verified == 2u64)
+
+        // Tampered SHA-256 fails
+        let bad_sha = ok_manifest.clone()
+        bad_sha.mappings[0].sha256 = FETCH_TEST_SHA
+        let bad_sha_rep = verify_media_manifest(troot, bad_sha, list)
+        assert(!bad_sha_rep.passed)
+
+        // Disallowed license, SSRF URL, low resolution, and Iraq flag policy violation all fail
+        let bad_meta = ok_manifest.clone()
+        bad_meta.mappings[0].license = "All-Rights-Reserved"
+        bad_meta.mappings[0].source_url = "https://127.0.0.1/evil.png"
+        bad_meta.mappings[0].width = 1280u64
+        bad_meta.mappings[0].height = 720u64
+        bad_meta.mappings[0].shot_id = "iraq_flag_bg"
+        bad_meta.resolution_compliance_pct = 50.0
+        let bad_meta_rep = verify_media_manifest(troot, bad_meta, list)
+        assert(!bad_meta_rep.passed)
+        assert(bad_meta_rep.diagnostics.len() >= 5u64)
+    }
+}
+
+test "live videos/iraq-digital-govt/media_manifest.json passes verify_media_manifest at 100pct" {
+    provide { std.sys.Host } {
+        let root = if (std.sys.Fs.exists(DEFAULT_ALLOWLIST_PATH) ?? false) { "." } else { "../.." }
+        let m_path = std.path.join(root, "videos/iraq-digital-govt/media_manifest.json")
+        let raw = std.sys.Fs.read_text(m_path)?
+        let manifest = std.json.decode<MediaManifest>(raw)?
+        let list = load_media_allowlist(std.path.join(root, DEFAULT_ALLOWLIST_PATH))?
+        let rep = verify_media_manifest(root, manifest, list)
+        assert(rep.passed)
+        assert(rep.checked_mappings == 149u64)
+        assert(rep.resolution_compliance_pct == 100.0)
+        assert(rep.provenance_coverage_pct == 100.0)
+    }
+}
