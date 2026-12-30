@@ -1,0 +1,387 @@
+/// Blood export runner: command builders for Bloodshot deep-linear render + preflight/qa/measure,
+/// FFmpeg lossless mezzanine & platform MP4 encoding with container hygiene, `ffprobe` stream
+/// verification, and clean-rebuild `ExportPlan` orchestration.
+namespace bs.export
+
+/// Structured external command (program + args), testable without spawning processes.
+@derive(Eq, std.Json)
+pub struct ExportCommand {
+    pub stage: str
+    pub program: str
+    pub args: Vec<str>
+}
+
+/// Complete clean-rebuild export plan for one episode across requested platform profiles.
+@derive(std.Json)
+pub struct ExportPlan {
+    pub episode: str
+    pub clean_rebuild: bool = true
+    pub mezzanine_path: str
+    pub commands: Vec<ExportCommand>
+}
+
+/// Parsed `ffprobe` video stream summary for post-encode verification.
+@derive(Eq, std.Json)
+pub struct FfprobeVideoInfo {
+    pub codec_name: str
+    pub codec_tag_string: str
+    pub profile: str
+    pub level: u64
+    pub width: u64
+    pub height: u64
+    pub r_frame_rate: str
+    pub pix_fmt: str
+    pub color_range: str
+    pub color_primaries: str
+    pub color_transfer: str
+    pub color_space: str
+    pub bit_rate_bps: u64
+    pub moov_before_mdat: bool = true
+    pub elst_count: u64 = 0u64
+}
+
+/// Builds Bloodshot CPU preflight command (`./scripts/bloodshot verify <film>`).
+pub fn build_bloodshot_verify_cmd(bloodshot_bin: str, film: str) -> ExportCommand {
+    ExportCommand {
+        stage: "bloodshot_verify",
+        program: bloodshot_bin.clone(),
+        args: ["verify", film.clone()],
+    }
+}
+
+/// Builds Bloodshot deep-linear 16-bit render command (`CanvasSpec { deep: true }`, `CinemaGrade`, `--preset print`).
+pub fn build_bloodshot_mezzanine_cmd(
+    bloodshot_bin: str,
+    film: str,
+    mezzanine_path: str,
+    spec: DeepRenderSpec,
+) -> ExportCommand {
+    ExportCommand {
+        stage: "bloodshot_render_deep",
+        program: bloodshot_bin.clone(),
+        args: [
+            "render",
+            film.clone(),
+            mezzanine_path.clone(),
+            "--size",
+            "${spec.width_px}x${spec.height_px}",
+            "--fps",
+            "${spec.fps}",
+            "--deep",
+            "--grade",
+            spec.cinema_grade.clone(),
+            "--preset",
+            spec.preset.clone(),
+        ],
+    }
+}
+
+/// Builds local Bloodshot QA command (`./scripts/bloodshot qa <media> --strict-peak`).
+pub fn build_bloodshot_qa_cmd(bloodshot_bin: str, media_path: str, check_audio: bool) -> ExportCommand {
+    let args: Vec<str> = ["qa", media_path.clone()]
+    if check_audio {
+        args.push("--audio")
+        args.push("--strict-peak")
+    }
+    ExportCommand {
+        stage: "bloodshot_qa",
+        program: bloodshot_bin.clone(),
+        args,
+    }
+}
+
+/// Builds Bloodshot `measure` command comparing a rendered still against a reference still.
+pub fn build_bloodshot_measure_cmd(
+    bloodshot_bin: str,
+    reference_png: str,
+    candidate_png: str,
+) -> ExportCommand {
+    ExportCommand {
+        stage: "bloodshot_measure",
+        program: bloodshot_bin.clone(),
+        args: ["measure", reference_png.clone(), candidate_png.clone(), "--json"],
+    }
+}
+
+/// Builds FFmpeg lossless mezzanine transcode command (`ffv1` or `prores_ks`).
+pub fn build_mezzanine_bridge_cmd(
+    ffmpeg_bin: str,
+    input_frames: str,
+    mezzanine_path: str,
+    mezz: MezzanineSpec,
+    fps: u64,
+) -> ExportCommand {
+    let args: Vec<str> = [
+        "-y",
+        "-framerate",
+        "$fps",
+        "-i",
+        input_frames.clone(),
+        "-c:v",
+        mezz.codec.clone(),
+        "-pix_fmt",
+        mezz.pix_fmt.clone(),
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-colorspace",
+        "bt709",
+        "-color_range",
+        "tv",
+        mezzanine_path.clone(),
+    ]
+    ExportCommand {
+        stage: "ffmpeg_mezzanine",
+        program: ffmpeg_bin.clone(),
+        args,
+    }
+}
+
+/// Builds FFmpeg platform encode + container hygiene command from a lossless mezzanine
+/// and optional pre-mastered `AAC-LC 48 kHz` audio file (`-c:a copy` when provided).
+pub fn build_ffmpeg_encode_cmd(
+    ffmpeg_bin: str,
+    profile: ExportProfile,
+    mezzanine_path: str,
+    premastered_audio_path: str,
+    output_path: str,
+) -> ExportCommand fails { ExportError } {
+    validate_profile(profile)?
+
+    let args: Vec<str> = ["-y", "-i", mezzanine_path.clone()]
+    if !premastered_audio_path.is_empty() {
+        args.push("-i")
+        args.push(premastered_audio_path.clone())
+        args.push("-map")
+        args.push("0:v:0")
+        args.push("-map")
+        args.push("1:a:0")
+    }
+
+    // Scale + SDR ITU-R BT.709 pixel format & range
+    args.push("-vf")
+    args.push("scale=${profile.width}:${profile.height}:flags=lanczos:in_color_matrix=bt709:out_color_matrix=bt709:out_range=tv")
+    args.push("-r")
+    args.push("${profile.fps}")
+    args.push("-c:v")
+    args.push(profile.codec.clone())
+    args.push("-tag:v")
+    args.push(profile.codec_tag.clone())
+    args.push("-pix_fmt")
+    args.push(profile.color.pix_fmt.clone())
+
+    // Explicit SDR BT.709 VUI & MP4 colr nclx (1/1/1/0)
+    args.push("-color_primaries")
+    args.push(profile.color.color_primaries.clone())
+    args.push("-color_trc")
+    args.push(profile.color.color_trc.clone())
+    args.push("-colorspace")
+    args.push(profile.color.colorspace.clone())
+    args.push("-color_range")
+    args.push(profile.color.color_range.clone())
+
+    // Rate control & GOP
+    args.push("-b:v")
+    args.push(profile.rate.target_bitrate.clone())
+    args.push("-maxrate")
+    args.push(profile.rate.maxrate.clone())
+    args.push("-bufsize")
+    args.push(profile.rate.bufsize.clone())
+    args.push("-g")
+    args.push("${profile.gop.gop_frames}")
+    args.push("-keyint_min")
+    args.push("${profile.gop.gop_frames}")
+    args.push("-sc_threshold")
+    args.push("${profile.gop.sc_threshold}")
+    args.push("-bf")
+    args.push("${profile.gop.b_frames}")
+    args.push("-refs")
+    args.push("${profile.gop.refs}")
+
+    if profile.codec == "libx265" {
+        args.push("-profile:v")
+        args.push("main")
+        args.push("-x265-params")
+        args.push("level-idc=62:open-gop=0:scenecut=0:bframes=${profile.gop.b_frames}:ref=${profile.gop.refs}:colorprim=bt709:transfer=bt709:colormatrix=bt709:range=limited")
+    } else {
+        args.push("-profile:v")
+        args.push("high")
+        args.push("-level:v")
+        args.push(profile.level.clone())
+        args.push("-flags")
+        args.push("+cgop")
+    }
+
+    // Audio hook: stream-copy pre-mastered AAC-LC or configure AAC-LC 48 kHz stereo
+    if !premastered_audio_path.is_empty() && profile.audio.copy_premastered {
+        args.push("-c:a")
+        args.push("copy")
+    } else {
+        args.push("-c:a")
+        args.push(profile.audio.codec.clone())
+        args.push("-profile:a")
+        args.push(profile.audio.profile.clone())
+        args.push("-ar")
+        args.push("${profile.audio.sample_rate_hz}")
+        args.push("-ac")
+        args.push("${profile.audio.channels}")
+        args.push("-b:a")
+        args.push(profile.audio.bitrate.clone())
+    }
+
+    // Container hygiene pass: +faststart+negative_cts_offsets, zero elst, mdhd ara, strip metadata/C2PA
+    args.push("-movflags")
+    args.push(profile.gop.movflags.clone())
+    args.push("-use_editlist")
+    args.push("0")
+    args.push("-map_metadata")
+    args.push("-1")
+    args.push("-map_chapters")
+    args.push("-1")
+    args.push("-metadata:s:v:0")
+    args.push("language=${profile.gop.language_tag}")
+    args.push("-metadata:s:a:0")
+    args.push("language=${profile.gop.language_tag}")
+    args.push(output_path.clone())
+
+    ExportCommand {
+        stage: "ffmpeg_encode_${profile.name}",
+        program: ffmpeg_bin.clone(),
+        args,
+    }
+}
+
+/// Builds `ffprobe` inspection command for stream verification.
+pub fn build_ffprobe_cmd(ffprobe_bin: str, media_path: str) -> ExportCommand {
+    ExportCommand {
+        stage: "ffprobe_verify",
+        program: ffprobe_bin.clone(),
+        args: [
+            "-v",
+            "error",
+            "-show_streams",
+            "-show_format",
+            "-print_format",
+            "json",
+            media_path.clone(),
+        ],
+    }
+}
+
+/// Verifies `ffprobe` video stream telemetry against an `ExportProfile`.
+pub fn verify_ffprobe_against_profile(
+    profile: ExportProfile,
+    info: FfprobeVideoInfo,
+) fails { ExportError } {
+    validate_profile(profile)?
+    let expected_codec = if profile.codec == "libx265" { "hevc" } else { "h264" }
+    if info.codec_name != expected_codec {
+        fail ExportError {
+            code: "PROBE_CODEC",
+            message: "expected codec '$expected_codec', got '${info.codec_name}'",
+        }
+    }
+    if info.codec_tag_string != profile.codec_tag {
+        fail ExportError {
+            code: "PROBE_TAG",
+            message: "expected tag '${profile.codec_tag}', got '${info.codec_tag_string}'",
+        }
+    }
+    if info.profile != profile.profile || info.level != profile.ffprobe_level {
+        fail ExportError {
+            code: "PROBE_PROFILE_LEVEL",
+            message: "expected ${profile.profile}@${profile.ffprobe_level}, got ${info.profile}@${info.level}",
+        }
+    }
+    if info.width != profile.width || info.height != profile.height {
+        fail ExportError {
+            code: "PROBE_RESOLUTION",
+            message: "expected ${profile.width}x${profile.height}, got ${info.width}x${info.height}",
+        }
+    }
+    if info.r_frame_rate != "60/1" && info.r_frame_rate != "60" {
+        fail ExportError {
+            code: "PROBE_FPS",
+            message: "expected 60fps (60/1), got '${info.r_frame_rate}'",
+        }
+    }
+    if info.pix_fmt != "yuv420p" {
+        fail ExportError {
+            code: "PROBE_PIX_FMT",
+            message: "expected yuv420p, got '${info.pix_fmt}'",
+        }
+    }
+    if info.color_range != "tv" {
+        fail ExportError {
+            code: "PROBE_RANGE",
+            message: "expected tv color_range, got '${info.color_range}'",
+        }
+    }
+    if info.color_primaries != "bt709" || info.color_transfer != "bt709" || info.color_space != "bt709" {
+        fail ExportError {
+            code: "PROBE_BT709",
+            message: "expected bt709 color signaling, got ${info.color_primaries}/${info.color_transfer}/${info.color_space}",
+        }
+    }
+    if !info.moov_before_mdat {
+        fail ExportError {
+            code: "PROBE_FASTSTART",
+            message: "MP4 moov atom must precede mdat (+faststart)",
+        }
+    }
+    if info.elst_count != 0u64 {
+        fail ExportError {
+            code: "PROBE_ELST",
+            message: "MP4 must contain zero elst atoms, found ${info.elst_count}",
+        }
+    }
+    if profile.name == "facebook_1080p60" {
+        if info.bit_rate_bps < 9000000u64 || info.bit_rate_bps > 12500000u64 {
+            fail ExportError {
+                code: "PROBE_FB_BITRATE",
+                message: "facebook_1080p60 bitrate ${info.bit_rate_bps} bps outside 10-12 Mbps envelope",
+            }
+        }
+    }
+}
+
+/// Builds a full clean-rebuild `ExportPlan` for an episode under `videos/<episode>/`.
+pub fn build_episode_export_plan(
+    episode: str,
+    film: str,
+    target_profiles: Vec<str>,
+    premastered_audio: str,
+    force_overwrite: bool,
+) -> ExportPlan fails { ExportError } {
+    let policy = OverwritePolicy { is_frozen: false, force_overwrite }
+    let mezz_path = validate_output_path(
+        episode,
+        "videos/$episode/mezzanine/${episode}_deep_16bit.mkv",
+        policy,
+    )?
+    let cmds: Vec<ExportCommand> = []
+    cmds.push(build_bloodshot_verify_cmd("./scripts/bloodshot", film))
+    let yt = youtube_8k60()
+    cmds.push(build_bloodshot_mezzanine_cmd("./scripts/bloodshot", film, mezz_path, yt.deep_render))
+
+    for pname in target_profiles {
+        let prof = profile_by_name(pname)?
+        validate_profile(prof)?
+        let out_path = validate_output_path(
+            episode,
+            "videos/$episode/exports/${episode}_${prof.name}.mp4",
+            policy,
+        )?
+        cmds.push(build_ffmpeg_encode_cmd("ffmpeg", prof, mezz_path, premastered_audio, out_path)?)
+        cmds.push(build_ffprobe_cmd("ffprobe", out_path))
+        cmds.push(build_bloodshot_qa_cmd("./scripts/bloodshot", out_path, !premastered_audio.is_empty()))
+    }
+
+    ExportPlan {
+        episode: episode.clone(),
+        clean_rebuild: true,
+        mezzanine_path: mezz_path,
+        commands: cmds,
+    }
+}

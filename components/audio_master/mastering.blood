@@ -1,0 +1,503 @@
+/// Two-pass ITU-R BS.1770-4 audio mastering pipeline (`-14.0 LUFS`, `-1.0 dBTP` ceiling,
+/// `-1.5 dBTP` AAC headroom), 24-bit 48 kHz `pcm_s24le` archival stems, `AAC-LC 48 kHz`
+/// (`384k` YouTube, `256k` Facebook & MLA) with `--audio-copy`, and pure-Blood RIFF/WAVE
+/// + ADM (`axml`/`chna`) inspection.
+namespace bs.audio_master
+
+/// Error returned when audio mastering parameters, WAV stems, or loudness telemetry fail compliance.
+@derive(Eq, std.Json)
+pub struct AudioError {
+    pub code: str
+    pub message: str
+}
+
+/// Canonical ITU-R BS.1770-4 audio mastering contract (`A1`–`A6`).
+@derive(std.Json)
+pub struct AudioMasterSpec {
+    pub standard: str = "ITU-R BS.1770-4"
+    pub two_pass: bool = true
+    pub target_lufs: f64 = -14.0
+    pub mastering_tolerance_lu: f64 = 0.5
+    pub qc_tolerance_lu: f64 = 1.0
+    pub master_ceiling_dbtp: f64 = -1.0
+    pub aac_headroom_dbtp: f64 = -1.5
+    pub min_speech_separation_db: f64 = 20.0
+    pub sample_rate_hz: u64 = 48000u64
+    pub channels: u64 = 2u64
+    pub stem_codec: str = "pcm_s24le"
+    pub stem_bit_depth: u64 = 24u64
+    pub delivery_codec: str = "aac"
+    pub delivery_profile: str = "aac_low"
+    pub youtube_bitrate: str = "384k"
+    pub facebook_bitrate: str = "256k"
+    pub mla_bitrate: str = "256k"
+    pub exclude_adm: bool = true
+    pub exclude_atmos: bool = true
+}
+
+pub fn AudioMasterSpec.canonical() -> AudioMasterSpec {
+    AudioMasterSpec {}
+}
+
+/// FFmpeg pass-1 `loudnorm` measurement output used to drive pass-2 linear normalization.
+@derive(std.Json)
+pub struct LoudnormMeasurement {
+    pub input_i: str
+    pub input_tp: str
+    pub input_lra: str
+    pub input_thresh: str
+    pub target_offset: str
+}
+
+/// Post-encode audio telemetry verified by local QC gates (`Q7` and `Q8`).
+@derive(std.Json)
+pub struct AudioTelemetry {
+    pub standard: str = "ITU-R BS.1770-4"
+    pub integrated_lufs: f64
+    pub true_peak_dbtp: f64
+    pub speech_separation_db: f64
+    pub sample_rate_hz: u64
+    pub channels: u64
+    pub codec: str
+    pub profile: str
+    pub bitrate_kbps: u64
+    pub has_adm_metadata: bool = false
+}
+
+/// Archival 24-bit 48 kHz PCM WAV stem paths inside `videos/<episode>/stems/`.
+@derive(Eq, std.Json)
+pub struct StemSet {
+    pub dialogue_wav: str
+    pub sfx_bus_wav: str
+    pub me_stem_wav: str
+}
+
+pub fn StemSet.for_episode(episode: str) -> StemSet fails { AudioError } {
+    let ep = episode.trim()
+    if ep.is_empty() || ep.contains("/") || ep.contains("\\") || ep.contains("..") {
+        fail AudioError { code: "INVALID_EPISODE", message: "invalid episode name: '$episode'" }
+    }
+    StemSet {
+        dialogue_wav: "videos/$ep/stems/dialogue_ar_iq.wav",
+        sfx_bus_wav: "videos/$ep/stems/sfx_bus_48khz.wav",
+        me_stem_wav: "videos/$ep/stems/me_stem_48khz.wav",
+    }
+}
+
+/// Structured command plan for FFmpeg / Bloodshot audio mastering stages.
+@derive(Eq, std.Json)
+pub struct AudioCommand {
+    pub stage: str
+    pub program: str
+    pub args: Vec<str>
+}
+
+/// Parsed RIFF/WAVE header inspection result.
+@derive(Copy, Eq, std.Json)
+pub struct WavHeaderInfo {
+    pub audio_format: u64
+    pub channels: u64
+    pub sample_rate_hz: u64
+    pub bits_per_sample: u64
+    pub data_bytes: u64
+    pub has_adm_chunk: bool
+}
+
+/// Named path bundle for FFmpeg sidechain-ducking mix command.
+@derive(Eq, std.Json)
+pub struct DuckMixPaths {
+    pub dialogue_wav: str
+    pub music_wav: str
+    pub out_mix_wav: str
+}
+
+/// Named path bundle for FFmpeg AAC-LC encoding command.
+@derive(Eq, std.Json)
+pub struct AacEncodePaths {
+    pub master_wav: str
+    pub out_m4a: str
+    pub bitrate: str
+}
+
+/// Named path bundle for FFmpeg `--audio-copy` muxing command.
+@derive(Eq, std.Json)
+pub struct MuxCopyPaths {
+    pub video_mp4: str
+    pub aac_m4a: str
+    pub out_mp4: str
+}
+
+/// Validates an `AudioMasterSpec` against all six audio clauses (`A1`–`A6`).
+pub fn validate_master_spec(spec: AudioMasterSpec) fails { AudioError } {
+    if spec.standard != "ITU-R BS.1770-4" {
+        fail AudioError {
+            code: "A2_STANDARD",
+            message: "loudness standard must be 'ITU-R BS.1770-4', got '${spec.standard}'",
+        }
+    }
+    if !spec.two_pass || spec.target_lufs != -14.0 {
+        fail AudioError {
+            code: "A2_TARGET",
+            message: "must use two-pass normalization targeting -14.0 LUFS",
+        }
+    }
+    if spec.master_ceiling_dbtp > -1.0 || spec.aac_headroom_dbtp > -1.5 {
+        fail AudioError {
+            code: "A3_HEADROOM",
+            message: "must enforce <= -1.0 dBTP ceiling and <= -1.5 dBTP AAC headroom",
+        }
+    }
+    if spec.min_speech_separation_db < 20.0 {
+        fail AudioError {
+            code: "A4_SEPARATION",
+            message: "WCAG 2.2 SC 1.4.7 requires >= 20.0 dB speech-to-background separation",
+        }
+    }
+    if spec.sample_rate_hz != 48000u64 || spec.channels != 2u64 {
+        fail AudioError {
+            code: "A1_FORMAT",
+            message: "audio must be 48000 Hz stereo",
+        }
+    }
+    if spec.stem_codec != "pcm_s24le" || spec.stem_bit_depth != 24u64 {
+        fail AudioError {
+            code: "A5_STEMS",
+            message: "archival stems must be 24-bit pcm_s24le",
+        }
+    }
+    if spec.delivery_codec != "aac" || spec.delivery_profile != "aac_low" {
+        fail AudioError {
+            code: "A1_AAC",
+            message: "delivery codec must be AAC-LC (aac / aac_low)",
+        }
+    }
+    if spec.youtube_bitrate != "384k" || spec.facebook_bitrate != "256k" || spec.mla_bitrate != "256k" {
+        fail AudioError {
+            code: "A1_BITRATES",
+            message: "delivery bitrates must be 384k (YouTube) and 256k (Facebook/MLA)",
+        }
+    }
+    if !spec.exclude_adm || !spec.exclude_atmos {
+        fail AudioError {
+            code: "A6_EXCLUSIONS",
+            message: "ITU-R BS.2076-3 ADM and Atmos payloads must be excluded",
+        }
+    }
+}
+
+/// Verifies post-encode audio telemetry against `AudioMasterSpec` (`Q7` & `Q8`).
+pub fn validate_audio_telemetry(
+    spec: AudioMasterSpec,
+    t: AudioTelemetry,
+    target_platform: str,
+) fails { AudioError } {
+    validate_master_spec(spec)?
+    if t.has_adm_metadata {
+        fail AudioError {
+            code: "A6_ADM_DETECTED",
+            message: "ITU-R BS.2076-3 ADM metadata detected and rejected",
+        }
+    }
+    if t.standard != "ITU-R BS.1770-4" {
+        fail AudioError {
+            code: "A2_STANDARD",
+            message: "expected ITU-R BS.1770-4 telemetry, got '${t.standard}'",
+        }
+    }
+    let lufs_diff = if t.integrated_lufs > spec.target_lufs {
+        t.integrated_lufs - spec.target_lufs
+    } else {
+        spec.target_lufs - t.integrated_lufs
+    }
+    if lufs_diff > spec.qc_tolerance_lu {
+        fail AudioError {
+            code: "Q7_LOUDNESS",
+            message: "integrated loudness ${t.integrated_lufs} LUFS exceeds -14.0 +/- ${spec.qc_tolerance_lu} LU",
+        }
+    }
+    if t.true_peak_dbtp > spec.master_ceiling_dbtp {
+        fail AudioError {
+            code: "Q7_TRUE_PEAK",
+            message: "true peak ${t.true_peak_dbtp} dBTP exceeds ${spec.master_ceiling_dbtp} dBTP ceiling",
+        }
+    }
+    if t.speech_separation_db < spec.min_speech_separation_db {
+        fail AudioError {
+            code: "Q8_SPEECH_SEPARATION",
+            message: "speech separation ${t.speech_separation_db} dB is below 20.0 dB (WCAG 2.2 SC 1.4.7)",
+        }
+    }
+    if t.codec != "aac" || t.profile != "aac_low" || t.sample_rate_hz != 48000u64 || t.channels != 2u64 {
+        fail AudioError {
+            code: "Q7_CODEC_FORMAT",
+            message: "expected AAC-LC 48000 Hz stereo, got ${t.codec}/${t.profile} ${t.sample_rate_hz} Hz ${t.channels}ch",
+        }
+    }
+    let expected_kbps = if target_platform == "youtube" { 384u64 } else { 256u64 }
+    if t.bitrate_kbps < expected_kbps {
+        fail AudioError {
+            code: "Q7_BITRATE",
+            message: "$target_platform AAC-LC bitrate ${t.bitrate_kbps}k is below required ${expected_kbps}k",
+        }
+    }
+}
+
+/// Builds FFmpeg sidechain-ducking mix command keeping background >= 20 dB under dialogue
+/// and bouncing an unmastered 48 kHz 24-bit `pcm_s24le` stereo WAV.
+pub fn build_ducking_mix_cmd(
+    ffmpeg_bin: str,
+    paths: DuckMixPaths,
+    duck: DuckingConfig,
+) -> AudioCommand {
+    let filter = "[1:a]volume=${duck.music_idle_db}dB[bed];[bed][0:a]sidechaincompress=threshold=${duck.dialogue_threshold_db}dB:ratio=${duck.ratio}:attack=${duck.attack_ms}:release=${duck.release_ms}:makeup=0[ducked];[0:a][ducked]amix=inputs=2:duration=longest:normalize=0[out]"
+    AudioCommand {
+        stage: "ffmpeg_ducking_mix",
+        program: ffmpeg_bin.clone(),
+        args: [
+            "-y",
+            "-i",
+            paths.dialogue_wav.clone(),
+            "-i",
+            paths.music_wav.clone(),
+            "-filter_complex",
+            filter,
+            "-map",
+            "[out]",
+            "-c:a",
+            "pcm_s24le",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            paths.out_mix_wav.clone(),
+        ],
+    }
+}
+
+/// Builds FFmpeg pass-1 ITU-R BS.1770-4 `loudnorm` measurement command (`TP=-1.5` AAC headroom).
+pub fn build_loudnorm_pass1_cmd(
+    ffmpeg_bin: str,
+    input_wav: str,
+    spec: AudioMasterSpec,
+) -> AudioCommand {
+    let filt = "loudnorm=I=${spec.target_lufs}:TP=${spec.aac_headroom_dbtp}:LRA=11:print_format=json"
+    AudioCommand {
+        stage: "ffmpeg_loudnorm_pass1",
+        program: ffmpeg_bin.clone(),
+        args: ["-hide_banner", "-i", input_wav.clone(), "-af", filt, "-f", "null", "-"],
+    }
+}
+
+/// Builds FFmpeg pass-2 linear ITU-R BS.1770-4 `loudnorm` mastering command to 24-bit 48 kHz WAV.
+pub fn build_loudnorm_pass2_cmd(
+    ffmpeg_bin: str,
+    input_wav: str,
+    out_master_wav: str,
+    spec: AudioMasterSpec,
+    m: LoudnormMeasurement,
+) -> AudioCommand {
+    let filt = "loudnorm=I=${spec.target_lufs}:TP=${spec.aac_headroom_dbtp}:LRA=11:measured_I=${m.input_i}:measured_TP=${m.input_tp}:measured_LRA=${m.input_lra}:measured_thresh=${m.input_thresh}:offset=${m.target_offset}:linear=true:print_format=summary"
+    AudioCommand {
+        stage: "ffmpeg_loudnorm_pass2",
+        program: ffmpeg_bin.clone(),
+        args: [
+            "-y",
+            "-i",
+            input_wav.clone(),
+            "-af",
+            filt,
+            "-c:a",
+            "pcm_s24le",
+            "-ar",
+            "${spec.sample_rate_hz}",
+            "-ac",
+            "${spec.channels}",
+            out_master_wav.clone(),
+        ],
+    }
+}
+
+/// Builds FFmpeg `AAC-LC 48 kHz` stereo encode command (`384k` YouTube or `256k` Facebook/MLA).
+pub fn build_aac_encode_cmd(
+    ffmpeg_bin: str,
+    paths: AacEncodePaths,
+) -> AudioCommand {
+    AudioCommand {
+        stage: "ffmpeg_aac_encode_${paths.bitrate}",
+        program: ffmpeg_bin.clone(),
+        args: [
+            "-y",
+            "-i",
+            paths.master_wav.clone(),
+            "-c:a",
+            "aac",
+            "-profile:a",
+            "aac_low",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-b:a",
+            paths.bitrate.clone(),
+            "-movflags",
+            "+faststart",
+            paths.out_m4a.clone(),
+        ],
+    }
+}
+
+/// Builds FFmpeg mux command copying verified AAC-LC stream (`-c:a copy`) with zero re-encoding.
+pub fn build_audio_copy_mux_cmd(
+    ffmpeg_bin: str,
+    paths: MuxCopyPaths,
+) -> AudioCommand {
+    AudioCommand {
+        stage: "ffmpeg_mux_audio_copy",
+        program: ffmpeg_bin.clone(),
+        args: [
+            "-y",
+            "-i",
+            paths.video_mp4.clone(),
+            "-i",
+            paths.aac_m4a.clone(),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "copy",
+            "-movflags",
+            "+faststart+negative_cts_offsets",
+            "-use_editlist",
+            "0",
+            paths.out_mp4.clone(),
+        ],
+    }
+}
+
+/// Options for local Bloodshot audio QA (`--strict-peak` and `--loop`).
+@derive(Copy, Eq, std.Json)
+pub struct AudioQaMode {
+    pub strict_peak: bool = true
+    pub loop_check: bool = false
+}
+
+/// Builds local Bloodshot audio QA command (`./scripts/bloodshot qa --audio [--strict-peak] [--loop]`).
+pub fn build_bloodshot_audio_qa_cmd(
+    bloodshot_bin: str,
+    media_path: str,
+    mode: AudioQaMode,
+) -> AudioCommand {
+    let args: Vec<str> = ["qa", "--audio"]
+    if mode.strict_peak {
+        args.push("--strict-peak")
+    }
+    if mode.loop_check {
+        args.push("--loop")
+    }
+    args.push(media_path.clone())
+    AudioCommand {
+        stage: "bloodshot_qa_audio",
+        program: bloodshot_bin.clone(),
+        args,
+    }
+}
+
+/// Decodes a `LoudnormMeasurement` JSON block emitted by FFmpeg pass 1.
+pub fn parse_loudnorm_json(json_text: str) -> LoudnormMeasurement fails { AudioError } {
+    std.json.decode<LoudnormMeasurement>(json_text) catch {
+        _ => fail AudioError { code: "LOUDNORM_JSON", message: "failed to parse FFmpeg loudnorm JSON" }
+    }
+}
+
+priv fn read_u16_le(data: [u8], off: u64) -> u64 {
+    data[off].to_u64() + data[off + 1].to_u64() * 256u64
+}
+
+priv fn read_u32_le(data: [u8], off: u64) -> u64 {
+    data[off].to_u64()
+        + data[off + 1].to_u64() * 256u64
+        + data[off + 2].to_u64() * 65536u64
+        + data[off + 3].to_u64() * 16777216u64
+}
+
+priv fn eq_fourcc(data: [u8], off: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    data[off] == a && data[off + 1] == b && data[off + 2] == c && data[off + 3] == d
+}
+
+/// Pure-Blood RIFF/WAVE header inspector verifying `48 kHz` 24-bit stereo PCM (`pcm_s24le`)
+/// and detecting forbidden `ITU-R BS.2076-3` ADM chunks (`axml` / `chna`).
+pub fn inspect_wav_bytes(data: [u8]) -> WavHeaderInfo fails { AudioError } {
+    if data.len() < 44u64 {
+        fail AudioError { code: "WAV_TOO_SHORT", message: "WAV buffer shorter than 44 bytes" }
+    }
+    // "RIFF" = 82, 73, 70, 70; "WAVE" = 87, 65, 86, 69
+    if !eq_fourcc(data, 0u64, 82u8, 73u8, 70u8, 70u8) || !eq_fourcc(data, 8u64, 87u8, 65u8, 86u8, 69u8) {
+        fail AudioError { code: "WAV_MAGIC", message: "missing RIFF/WAVE header" }
+    }
+
+    let found_fmt = false
+    let audio_format: u64 = 0u64
+    let channels: u64 = 0u64
+    let sample_rate_hz: u64 = 0u64
+    let bits_per_sample: u64 = 0u64
+    let data_bytes: u64 = 0u64
+    let has_adm = false
+
+    let off: u64 = 12u64
+    while off + 8u64 <= data.len() {
+        let chunk_size = read_u32_le(data, off + 4u64)
+        let payload = off + 8u64
+        if payload + chunk_size > data.len() {
+            break
+        }
+        // "fmt " = 102, 109, 116, 32
+        if eq_fourcc(data, off, 102u8, 109u8, 116u8, 32u8) && chunk_size >= 16u64 {
+            found_fmt = true
+            audio_format = read_u16_le(data, payload)
+            channels = read_u16_le(data, payload + 2u64)
+            sample_rate_hz = read_u32_le(data, payload + 4u64)
+            bits_per_sample = read_u16_le(data, payload + 14u64)
+        }
+        // "data" = 100, 97, 116, 97
+        if eq_fourcc(data, off, 100u8, 97u8, 116u8, 97u8) {
+            data_bytes = chunk_size
+        }
+        // "axml" = 97, 120, 109, 108 | "chna" = 99, 104, 110, 97 (ITU-R BS.2076-3 ADM)
+        if eq_fourcc(data, off, 97u8, 120u8, 109u8, 108u8) || eq_fourcc(data, off, 99u8, 104u8, 110u8, 97u8) {
+            has_adm = true
+        }
+        let pad = if chunk_size % 2u64 == 1u64 { 1u64 } else { 0u64 }
+        off = payload + chunk_size + pad
+    }
+
+    if !found_fmt {
+        fail AudioError { code: "WAV_NO_FMT", message: "WAV missing fmt chunk" }
+    }
+    WavHeaderInfo {
+        audio_format,
+        channels,
+        sample_rate_hz,
+        bits_per_sample,
+        data_bytes,
+        has_adm_chunk: has_adm,
+    }
+}
+
+/// Validates a parsed `WavHeaderInfo` against archival stem clause `A5` and ADM exclusion `A6`.
+pub fn validate_stem_wav(info: WavHeaderInfo) fails { AudioError } {
+    if info.has_adm_chunk {
+        fail AudioError { code: "A6_ADM_WAV", message: "WAV contains forbidden ITU-R BS.2076-3 ADM chunk (axml/chna)" }
+    }
+    if info.audio_format != 1u64 {
+        fail AudioError { code: "A5_PCM", message: "stem must be uncompressed PCM (format=1), got ${info.audio_format}" }
+    }
+    if info.sample_rate_hz != 48000u64 || info.channels != 2u64 || info.bits_per_sample != 24u64 {
+        fail AudioError {
+            code: "A5_STEM_SPEC",
+            message: "stem must be 48000 Hz 24-bit stereo, got ${info.sample_rate_hz} Hz ${info.bits_per_sample}-bit ${info.channels}ch",
+        }
+    }
+}

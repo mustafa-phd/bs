@@ -1,0 +1,176 @@
+/// Unit tests for `bs.audio_master`: beat-grid synchronization, WCAG 2.2 SC 1.4.7 ducking,
+/// silence hygiene, seamless loops, two-pass ITU-R BS.1770-4 mastering, and WAV/ADM inspection.
+namespace bs.audio_master
+
+priv fn make_synthetic_wav(sample_rate: u32, channels: u16, bits: u16, with_adm: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let data_len: u32 = 12u32
+    let adm_extra: u32 = if with_adm { 12u32 } else { 0u32 }
+    let riff_size: u32 = 36u32 + data_len + adm_extra
+    b.push_str("RIFF")
+    b.push_u32_le(riff_size)
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    b.push_u32_le(16u32)
+    b.push_u16_le(1u16) // PCM
+    b.push_u16_le(channels)
+    b.push_u32_le(sample_rate)
+    let byte_rate: u32 = sample_rate * channels.to_u32() * (bits.to_u32() / 8u32)
+    b.push_u32_le(byte_rate)
+    let block_align: u16 = channels * (bits / 8u16)
+    b.push_u16_le(block_align)
+    b.push_u16_le(bits)
+    b.push_str("data")
+    b.push_u32_le(data_len)
+    for _ in 0..12 {
+        b.push_byte(0u8)
+    }
+    if with_adm {
+        b.push_str("axml")
+        b.push_u32_le(4u32)
+        b.push_str("<ad>")
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "beat clock aligns visual ns and 48 kHz audio samples deterministically" {
+    let clock = BeatClock.new(120.0)
+    assert(clock.period_s() == 0.5)
+    assert(clock.beat_ns(3u64) == 1500000000u64)
+    assert(clock.beat_sample(3u64) == 72000u64)
+
+    let g = BeatSyncGraph.on(clock)
+    g.schedule("narration_open", "dialogue", 0u64, 0.0)
+    g.schedule("impact_hit", "sfx", 3u64, -6.0)
+    assert(g.cues.len() == 2)
+    assert(g.cues[1].start_sample == 72000u64)
+}
+
+test "dialogue sidechain ducking meets WCAG 2.2 SC 1.4.7 >= 20 dB separation" {
+    let duck = DuckingConfig.wcag_default()
+    assert(duck.speech_separation_db() >= 20.0)
+    // Active dialogue (-18 dBFS >= -36 dBFS) triggers ducking to -22 dB
+    assert(duck.music_gain_db(-18.0) == -22.0)
+    // Silent dialogue (-60 dBFS < -36 dBFS) restores idle bed (-12 dB)
+    assert(duck.music_gain_db(-60.0) == -12.0)
+}
+
+test "silence hygiene and seamless loop seam verification" {
+    let silent: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
+    assert(is_digital_silence(silent))
+
+    let hissy: Vec<f64> = [0.0, 0.002, 0.0, -0.001]
+    assert(!is_digital_silence(hissy))
+
+    let smooth_loop: Vec<f64> = [0.001, 0.4, -0.3, 0.002]
+    assert(is_seamless_loop(smooth_loop, 0.01))
+
+    let clicked_loop: Vec<f64> = [0.0, 0.5, 0.8, 0.75]
+    assert(!is_seamless_loop(clicked_loop, 0.01))
+}
+
+test "two-pass BS.1770-4 loudnorm commands and JSON parsing" {
+    let spec = AudioMasterSpec.canonical()
+    let spec_res = try validate_master_spec(spec)
+    assert(spec_res.is_ok())
+
+    let p1 = build_loudnorm_pass1_cmd("ffmpeg", "videos/ep01/stems/mix.wav", spec)
+    assert(p1.args.contains("loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json") || p1.args.contains("loudnorm=I=-14.0:TP=-1.5:LRA=11:print_format=json"))
+
+    let raw = "{\"input_i\":\"-17.8\",\"input_tp\":\"-2.4\",\"input_lra\":\"5.2\",\"input_thresh\":\"-28.1\",\"target_offset\":\"0.3\"}"
+    let m = parse_loudnorm_json(raw) catch { e => { assert(e.code.is_empty()); LoudnormMeasurement { input_i: "", input_tp: "", input_lra: "", input_thresh: "", target_offset: "" } } }
+    assert(m.input_i == "-17.8" && m.target_offset == "0.3")
+
+    let p2 = build_loudnorm_pass2_cmd("ffmpeg", "mix.wav", "master.wav", spec, m)
+    assert(p2.args.contains("pcm_s24le") && p2.args.contains("48000"))
+
+    let aac = build_aac_encode_cmd("ffmpeg", AacEncodePaths { master_wav: "master.wav", out_m4a: "yt.m4a", bitrate: "384k" })
+    assert(aac.args.contains("aac_low") && aac.args.contains("384k"))
+
+    let mux = build_audio_copy_mux_cmd("ffmpeg", MuxCopyPaths { video_mp4: "v.mp4", aac_m4a: "yt.m4a", out_mp4: "out.mp4" })
+    assert(mux.args.contains("copy"))
+
+    let qa = build_bloodshot_audio_qa_cmd("./scripts/bloodshot", "master.wav", AudioQaMode { strict_peak: true, loop_check: true })
+    assert(qa.args.contains("--strict-peak") && qa.args.contains("--loop"))
+}
+
+test "audio telemetry validation passes compliant master and rejects defects" {
+    let spec = AudioMasterSpec.canonical()
+    let good = AudioTelemetry {
+        standard: "ITU-R BS.1770-4",
+        integrated_lufs: -14.0,
+        true_peak_dbtp: -1.4,
+        speech_separation_db: 22.0,
+        sample_rate_hz: 48000u64,
+        channels: 2u64,
+        codec: "aac",
+        profile: "aac_low",
+        bitrate_kbps: 384u64,
+        has_adm_metadata: false,
+    }
+    let ok_res = try validate_audio_telemetry(spec, good, "youtube")
+    assert(ok_res.is_ok())
+
+    let clipped = AudioTelemetry {
+        standard: "ITU-R BS.1770-4",
+        integrated_lufs: -14.0,
+        true_peak_dbtp: -0.4,
+        speech_separation_db: 22.0,
+        sample_rate_hz: 48000u64,
+        channels: 2u64,
+        codec: "aac",
+        profile: "aac_low",
+        bitrate_kbps: 384u64,
+        has_adm_metadata: false,
+    }
+    let clip_err = try { validate_audio_telemetry(spec, clipped, "youtube")?; false } catch { e => e.code == "Q7_TRUE_PEAK" }
+    assert(clip_err)
+
+    let low_sep = AudioTelemetry {
+        standard: "ITU-R BS.1770-4",
+        integrated_lufs: -14.0,
+        true_peak_dbtp: -1.5,
+        speech_separation_db: 14.0,
+        sample_rate_hz: 48000u64,
+        channels: 2u64,
+        codec: "aac",
+        profile: "aac_low",
+        bitrate_kbps: 256u64,
+        has_adm_metadata: false,
+    }
+    let sep_err = try { validate_audio_telemetry(spec, low_sep, "facebook")?; false } catch { e => e.code == "Q8_SPEECH_SEPARATION" }
+    assert(sep_err)
+
+    let adm_bad = AudioTelemetry {
+        standard: "ITU-R BS.1770-4",
+        integrated_lufs: -14.0,
+        true_peak_dbtp: -1.5,
+        speech_separation_db: 22.0,
+        sample_rate_hz: 48000u64,
+        channels: 2u64,
+        codec: "aac",
+        profile: "aac_low",
+        bitrate_kbps: 384u64,
+        has_adm_metadata: true,
+    }
+    let adm_err = try { validate_audio_telemetry(spec, adm_bad, "youtube")?; false } catch { e => e.code == "A6_ADM_DETECTED" }
+    assert(adm_err)
+}
+
+test "pure-Blood WAV stem inspector validates 48kHz 24-bit PCM and rejects ADM axml chunks" {
+    let valid_wav = make_synthetic_wav(48000u32, 2u16, 24u16, false)
+    let info = inspect_wav_bytes(valid_wav) catch { e => { assert(e.code.is_empty()); WavHeaderInfo { audio_format: 0u64, channels: 0u64, sample_rate_hz: 0u64, bits_per_sample: 0u64, data_bytes: 0u64, has_adm_chunk: false } } }
+    let ok = try validate_stem_wav(info)
+    assert(ok.is_ok())
+
+    let adm_wav = make_synthetic_wav(48000u32, 2u16, 24u16, true)
+    let adm_info = inspect_wav_bytes(adm_wav) catch { e => { assert(e.code.is_empty()); WavHeaderInfo { audio_format: 0u64, channels: 0u64, sample_rate_hz: 0u64, bits_per_sample: 0u64, data_bytes: 0u64, has_adm_chunk: false } } }
+    assert(adm_info.has_adm_chunk)
+    let adm_err = try { validate_stem_wav(adm_info)?; false } catch { e => e.code == "A6_ADM_WAV" }
+    assert(adm_err)
+
+    let bad_16bit = make_synthetic_wav(44100u32, 2u16, 16u16, false)
+    let info16 = inspect_wav_bytes(bad_16bit) catch { e => { assert(e.code.is_empty()); WavHeaderInfo { audio_format: 0u64, channels: 0u64, sample_rate_hz: 0u64, bits_per_sample: 0u64, data_bytes: 0u64, has_adm_chunk: false } } }
+    let bit_err = try { validate_stem_wav(info16)?; false } catch { e => e.code == "A5_STEM_SPEC" }
+    assert(bit_err)
+}

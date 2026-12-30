@@ -1,0 +1,147 @@
+/// CLI entry point for `bs.audio_master` (`validate-spec`, `plan`, `verify-telemetry`, `check-wav`).
+namespace bs.audio_master
+
+priv fn write_line(msg: str) needs { std.sys.Stdio } {
+    let line = "$msg\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line)) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout write failed")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.is_empty() {
+            write_line("Usage: bs.audio_master <validate-spec|plan <episode>|verify-telemetry <platform> <json>|check-wav <path>>")
+            return 0u8
+        }
+        match args[0] {
+            "validate-spec" => {
+                let spec = AudioMasterSpec.canonical()
+                validate_master_spec(spec) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
+                        return 1u8
+                    }
+                }
+                write_line("CLEAN: ${spec.standard} ${spec.target_lufs} LUFS / ${spec.master_ceiling_dbtp} dBTP (AAC headroom ${spec.aac_headroom_dbtp} dBTP)")
+                0u8
+            }
+            "plan" => {
+                if args.len() < 2 {
+                    std.sys.Stdio.eprintln("Usage: bs.audio_master plan <episode>")
+                    return 2u8
+                }
+                let ep = args[1]
+                let stems = StemSet.for_episode(ep) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
+                        return 1u8
+                    }
+                }
+                let spec = AudioMasterSpec.canonical()
+                let duck = DuckingConfig.wcag_default()
+                if duck.speech_separation_db() < spec.min_speech_separation_db {
+                    std.sys.Stdio.eprintln("FAIL [DUCK]: separation below 20 dB")
+                    return 1u8
+                }
+                let _ = duck.music_gain_db(-18.0)
+                let mix_wav = "videos/$ep/stems/mix_unmastered_48khz.wav"
+                let master_wav = "videos/$ep/stems/master_bs1770_4.wav"
+                let yt_m4a = "videos/$ep/stems/audio_youtube_384k.m4a"
+                let fb_m4a = "videos/$ep/stems/audio_facebook_256k.m4a"
+                let sample_m = parse_loudnorm_json("{\"input_i\":\"-18.2\",\"input_tp\":\"-3.1\",\"input_lra\":\"6.4\",\"input_thresh\":\"-28.5\",\"target_offset\":\"0.2\"}") catch {
+                    e => {
+                        std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
+                        return 1u8
+                    }
+                }
+                let cmds: Vec<AudioCommand> = [
+                    build_ducking_mix_cmd("ffmpeg", DuckMixPaths { dialogue_wav: stems.dialogue_wav, music_wav: stems.me_stem_wav, out_mix_wav: mix_wav.clone() }, duck),
+                    build_loudnorm_pass1_cmd("ffmpeg", mix_wav, spec),
+                    build_loudnorm_pass2_cmd("ffmpeg", mix_wav, master_wav, spec, sample_m),
+                    build_aac_encode_cmd("ffmpeg", AacEncodePaths { master_wav: master_wav.clone(), out_m4a: yt_m4a.clone(), bitrate: spec.youtube_bitrate }),
+                    build_aac_encode_cmd("ffmpeg", AacEncodePaths { master_wav: master_wav.clone(), out_m4a: fb_m4a, bitrate: spec.facebook_bitrate }),
+                    build_audio_copy_mux_cmd("ffmpeg", MuxCopyPaths { video_mp4: "videos/$ep/exports/${ep}_yt_video.mp4", aac_m4a: yt_m4a, out_mp4: "videos/$ep/exports/${ep}_youtube_8k60.mp4" }),
+                    build_bloodshot_audio_qa_cmd("./scripts/bloodshot", master_wav, AudioQaMode {}),
+                ]
+                write_line(std.json.encode(cmds))
+                0u8
+            }
+            "beat-grid" => {
+                let bpm = if args.len() > 1 {
+                    std.num.parse_f64(args[1]) catch {
+                        std.Malformed { .. } => {
+                            std.sys.Stdio.eprintln("FAIL [BPM]: invalid BPM value '${args[1]}'")
+                            return 2u8
+                        }
+                    }
+                } else {
+                    120.0
+                }
+                let g = BeatSyncGraph.on(BeatClock.new(bpm))
+                g.schedule("narration_open", "dialogue", 0u64, 0.0)
+                g.schedule("music_downbeat", "music", 0u64, -12.0)
+                g.schedule("accent_hit", "sfx", 4u64, -6.0)
+                let silence_ok = is_digital_silence([0.0, 0.0])
+                let loop_ok = is_seamless_loop([0.0, 0.1, 0.0], 0.01)
+                if !silence_ok || !loop_ok {
+                    std.sys.Stdio.eprintln("FAIL [HYGIENE]: silence or loop check failed")
+                    return 1u8
+                }
+                write_line(std.json.encode(g))
+                0u8
+            }
+            "verify-telemetry" => {
+                if args.len() < 3 {
+                    std.sys.Stdio.eprintln("Usage: bs.audio_master verify-telemetry <youtube|facebook|mla> <json>")
+                    return 2u8
+                }
+                let t = std.json.decode<AudioTelemetry>(args[2]) catch {
+                    _ => {
+                        std.sys.Stdio.eprintln("FAIL [JSON]: invalid AudioTelemetry JSON")
+                        return 2u8
+                    }
+                }
+                validate_audio_telemetry(AudioMasterSpec.canonical(), t, args[1]) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
+                        return 1u8
+                    }
+                }
+                write_line("CLEAN: ${args[1]} audio telemetry compliant (${t.integrated_lufs} LUFS, ${t.true_peak_dbtp} dBTP)")
+                0u8
+            }
+            "check-wav" => {
+                if args.len() < 2 {
+                    std.sys.Stdio.eprintln("Usage: bs.audio_master check-wav <path.wav>")
+                    return 2u8
+                }
+                let raw = std.sys.Fs.read(args[1]) catch {
+                    _ => {
+                        std.sys.Stdio.eprintln("FAIL [READ]: unable to read ${args[1]}")
+                        return 1u8
+                    }
+                }
+                let info = inspect_wav_bytes(raw) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
+                        return 1u8
+                    }
+                }
+                validate_stem_wav(info) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
+                        return 1u8
+                    }
+                }
+                write_line("CLEAN: WAV stem 48000 Hz 24-bit stereo PCM, zero ADM (${info.data_bytes} data bytes)")
+                0u8
+            }
+            _ => {
+                std.sys.Stdio.eprintln("unknown subcommand: ${args[0]}")
+                2u8
+            }
+        }
+    }
+}

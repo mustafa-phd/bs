@@ -1,0 +1,326 @@
+/// Unit tests for `bs.standards_qc`: positive + negative fixtures for all 10 gates (Q1-Q10),
+/// synthetic MP4/PNG/JPEG binary parsers, and deterministic 100/100 -> 90/100 scoring.
+namespace bs.standards_qc
+
+priv fn push_box(mut b: std.bytes.Bytes, kind: str, payload: [u8]) {
+    let total: u32 = (8u64 + payload.len()).to_u32()
+    b.push_u32_be(total)
+    b.push_str(kind)
+    b.push_bytes(payload)
+}
+
+priv fn make_synthetic_mp4(
+    moov_first: bool,
+    with_elst: bool,
+    with_c2pa: bool,
+    full_range_colr: bool,
+) -> Vec<u8> {
+    // colr nclx (1/1/1/0 or 1/1/1/1)
+    let colr_body = std.bytes.Bytes.new()
+    colr_body.push_str("nclx")
+    colr_body.push_u16_be(1u16)
+    colr_body.push_u16_be(1u16)
+    colr_body.push_u16_be(1u16)
+    colr_body.push_byte(if full_range_colr { 128u8 } else { 0u8 })
+    let colr_box = std.bytes.Bytes.new()
+    push_box(mut colr_box, "colr", colr_body.view_of())
+
+    // hvc1 sample entry: 78 zero bytes + colr box
+    let hvc1_body = std.bytes.Bytes.new()
+    for _ in 0..78 { hvc1_body.push_byte(0u8) }
+    hvc1_body.push_bytes(colr_box.view_of())
+    let hvc1_box = std.bytes.Bytes.new()
+    push_box(mut hvc1_box, "hvc1", hvc1_body.view_of())
+
+    // stsd: 8 header bytes + hvc1 box
+    let stsd_body = std.bytes.Bytes.new()
+    for _ in 0..7 { stsd_body.push_byte(0u8) }
+    stsd_body.push_byte(1u8)
+    stsd_body.push_bytes(hvc1_box.view_of())
+    let stsd_box = std.bytes.Bytes.new()
+    push_box(mut stsd_box, "stsd", stsd_body.view_of())
+
+    // mdhd v0: 20 zero bytes + packed "ara" (0x0641 = (1<<10)|(18<<5)|1) + 2 pre_defined bytes
+    let mdhd_body = std.bytes.Bytes.new()
+    for _ in 0..20 { mdhd_body.push_byte(0u8) }
+    mdhd_body.push_u16_be(1601u16) // 'a'(1)*1024 + 'r'(18)*32 + 'a'(1) = 1601
+    mdhd_body.push_u16_be(0u16)
+    let mdhd_box = std.bytes.Bytes.new()
+    push_box(mut mdhd_box, "mdhd", mdhd_body.view_of())
+
+    // moov containing mdhd + stsd (+ optional elst)
+    let moov_body = std.bytes.Bytes.new()
+    moov_body.push_bytes(mdhd_box.view_of())
+    moov_body.push_bytes(stsd_box.view_of())
+    if with_elst {
+        let elst_body = std.bytes.Bytes.new()
+        for _ in 0..8 { elst_body.push_byte(0u8) }
+        push_box(mut moov_body, "elst", elst_body.view_of())
+    }
+
+    let out = std.bytes.Bytes.new()
+    let ftyp_body = std.bytes.Bytes.new()
+    ftyp_body.push_str("isom")
+    push_box(mut out, "ftyp", ftyp_body.view_of())
+
+    let mdat_body = std.bytes.Bytes.new()
+    mdat_body.push_str("FAKEVIDEOFRAMES")
+
+    if moov_first {
+        push_box(mut out, "moov", moov_body.view_of())
+        push_box(mut out, "mdat", mdat_body.view_of())
+    } else {
+        push_box(mut out, "mdat", mdat_body.view_of())
+        push_box(mut out, "moov", moov_body.view_of())
+    }
+    if with_c2pa {
+        let c2pa_body = std.bytes.Bytes.new()
+        c2pa_body.push_str("c2pa_jumbf_payload")
+        push_box(mut out, "jumb", c2pa_body.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn push_png_chunk(mut b: std.bytes.Bytes, kind: str, payload: [u8]) {
+    b.push_u32_be(payload.len().to_u32())
+    b.push_str(kind)
+    b.push_bytes(payload)
+    b.push_u32_be(0u32) // synthetic CRC placeholder
+}
+
+priv fn make_synthetic_png(w: u32, h: u32, with_cicp: bool, with_iccp: bool, with_c2pa: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    // PNG signature
+    b.push_byte(137u8)
+    b.push_byte(80u8)
+    b.push_byte(78u8)
+    b.push_byte(71u8)
+    b.push_byte(13u8)
+    b.push_byte(10u8)
+    b.push_byte(26u8)
+    b.push_byte(10u8)
+
+    let ihdr = std.bytes.Bytes.new()
+    ihdr.push_u32_be(w)
+    ihdr.push_u32_be(h)
+    ihdr.push_byte(8u8)
+    ihdr.push_byte(6u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    push_png_chunk(mut b, "IHDR", ihdr.view_of())
+
+    if with_cicp {
+        let cicp = std.bytes.Bytes.new()
+        cicp.push_byte(1u8)
+        cicp.push_byte(13u8)
+        cicp.push_byte(0u8)
+        cicp.push_byte(1u8)
+        push_png_chunk(mut b, "cICP", cicp.view_of())
+    }
+    if with_iccp {
+        let iccp = std.bytes.Bytes.new()
+        iccp.push_str("sRGB")
+        iccp.push_byte(0u8)
+        iccp.push_byte(0u8)
+        push_png_chunk(mut b, "iCCP", iccp.view_of())
+    }
+    if with_c2pa {
+        let cabx = std.bytes.Bytes.new()
+        cabx.push_str("c2pa")
+        push_png_chunk(mut b, "caBX", cabx.view_of())
+    }
+    let iend = std.bytes.Bytes.new()
+    push_png_chunk(mut b, "IEND", iend.view_of())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_synthetic_jpeg(w: u16, h: u16, with_c2pa: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(255u8)
+    b.push_byte(216u8) // SOI
+    if with_c2pa {
+        b.push_byte(255u8)
+        b.push_byte(235u8) // APP11
+        b.push_u16_be(6u16)
+        b.push_str("jumb")
+    }
+    // SOF0
+    b.push_byte(255u8)
+    b.push_byte(192u8)
+    b.push_u16_be(8u16)
+    b.push_byte(8u8)
+    b.push_u16_be(h)
+    b.push_u16_be(w)
+    b.push_byte(3u8)
+    // EOI
+    b.push_byte(255u8)
+    b.push_byte(217u8)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_compliant_bundle() -> QcGateBundle {
+    let mp4_raw = make_synthetic_mp4(true, false, false, false)
+    let png_raw = make_synthetic_png(3840u32, 2160u32, true, true, false)
+    let jpg_raw = make_synthetic_jpeg(3840u16, 2160u16, false)
+
+    QcGateBundle {
+        episode: "ep01_demo",
+        video: VideoStreamSpec {
+            target_platform: "youtube",
+            codec_name: "hevc",
+            codec_tag: "hvc1",
+            profile: "Main",
+            level: 186u64,
+            width: 7680u64,
+            height: 4320u64,
+            fps: 60u64,
+            pix_fmt: "yuv420p",
+            color_range: "tv",
+            color_primaries: "bt709",
+            color_transfer: "bt709",
+            color_space: "bt709",
+            bit_rate_bps: 80000000u64,
+            hdr_tags_present: false,
+            imf_package: false,
+        },
+        mp4: inspect_mp4_bytes(mp4_raw),
+        png: inspect_png_bytes(png_raw),
+        png_role: "thumb_4k",
+        jpeg_path: "videos/ep01_demo/youtube_upload.jpg",
+        jpeg: inspect_jpeg_bytes(jpg_raw),
+        brand: BrandAssetCaps {
+            youtube_banner_bytes: 3200000u64,
+            youtube_avatar_bytes: 1200000u64,
+            facebook_banner_w: 1640u64,
+            facebook_banner_h: 924u64,
+        },
+        audio: AudioQcInput {
+            standard: "ITU-R BS.1770-4",
+            target_platform: "youtube",
+            integrated_lufs: -14.0,
+            true_peak_dbtp: -1.4,
+            aac_headroom_dbtp: -1.5,
+            codec: "aac",
+            profile: "aac_low",
+            sample_rate_hz: 48000u64,
+            channels: 2u64,
+            bitrate_kbps: 384u64,
+            speech_separation_db: 22.0,
+            stem_codec: "pcm_s24le",
+            stem_sample_rate_hz: 48000u64,
+            stem_bit_depth: 24u64,
+            stem_channels: 2u64,
+            has_adm_metadata: false,
+        },
+        layout: LayoutAccessibilityInput {
+            frame_w: 3840.0,
+            frame_h: 2160.0,
+            box_x: 500.0,
+            box_y: 300.0,
+            box_w: 2200.0,
+            box_h: 600.0,
+            is_rtl: true,
+            title_pt: 52.0,
+            min_text_pt: 28.0,
+            fg_r: 245u8,
+            fg_g: 247u8,
+            fg_b: 250u8,
+            bg_r: 12u8,
+            bg_g: 16u8,
+            bg_b: 24u8,
+        },
+        bloodshot: BloodshotPreflightInput {
+            verify_clean: true,
+            lint_defects: 0u64,
+            qa_clean: true,
+            measure_ok: true,
+            preview_720p_exists: true,
+            flashes_per_sec: 1u64,
+        },
+    }
+}
+
+test "compliant episode bundle scores deterministic 100/100 across all 10 gates" {
+    let rep = run_qc_gates(make_compliant_bundle(), "", "1.0.0")
+    assert(rep.passed)
+    assert(rep.total_score == 100u64 && rep.max_score == 100u64)
+    assert(rep.gates.len() == 10)
+    let txt = format_report_text(rep)
+    assert(txt.contains("100/100"))
+}
+
+test "injecting single defect into Q1..Q5 drops score from 100 to 90" {
+    // Q1: wrong codec
+    let b1 = make_compliant_bundle()
+    b1.video.codec_name = "vp9"
+    let r1 = run_qc_gates(b1, "", "1.0.0")
+    assert(!r1.passed && r1.total_score == 90u64 && !r1.gates[0].passed)
+
+    // Q2: full-range colr nclx (1/1/1/1)
+    let b2 = make_compliant_bundle()
+    b2.mp4 = inspect_mp4_bytes(make_synthetic_mp4(true, false, false, true))
+    let r2 = run_qc_gates(b2, "", "1.0.0")
+    assert(!r2.passed && r2.total_score == 90u64 && !r2.gates[1].passed)
+
+    // Q3: mdat before moov (+faststart missing) and elst present
+    let b3 = make_compliant_bundle()
+    b3.mp4 = inspect_mp4_bytes(make_synthetic_mp4(false, true, false, false))
+    let r3 = run_qc_gates(b3, "", "1.0.0")
+    assert(!r3.passed && r3.total_score == 90u64 && !r3.gates[2].passed)
+
+    // Q4: C2PA JUMBF present in PNG
+    let b4 = make_compliant_bundle()
+    b4.png = inspect_png_bytes(make_synthetic_png(3840u32, 2160u32, true, true, true))
+    let r4 = run_qc_gates(b4, "", "1.0.0")
+    assert(!r4.passed && r4.total_score == 90u64 && !r4.gates[3].passed)
+
+    // Q5: missing PNG cICP chunk
+    let b5 = make_compliant_bundle()
+    b5.png = inspect_png_bytes(make_synthetic_png(3840u32, 2160u32, false, true, false))
+    let r5 = run_qc_gates(b5, "", "1.0.0")
+    assert(!r5.passed && r5.total_score == 90u64 && !r5.gates[4].passed)
+}
+
+test "injecting single defect into Q6..Q10 drops score from 100 to 90" {
+    // Q6: upload JPEG inside thumbnails/ directory
+    let b6 = make_compliant_bundle()
+    b6.jpeg_path = "videos/ep01_demo/thumbnails/upload.jpg"
+    let r6 = run_qc_gates(b6, "", "1.0.0")
+    assert(!r6.passed && r6.total_score == 90u64 && !r6.gates[5].passed)
+
+    // Q7: true peak exceeds -1.0 dBTP
+    let b7 = make_compliant_bundle()
+    b7.audio.true_peak_dbtp = -0.3
+    let r7 = run_qc_gates(b7, "", "1.0.0")
+    assert(!r7.passed && r7.total_score == 90u64 && !r7.gates[6].passed)
+
+    // Q8: ADM metadata present
+    let b8 = make_compliant_bundle()
+    b8.audio.has_adm_metadata = true
+    let r8 = run_qc_gates(b8, "", "1.0.0")
+    assert(!r8.passed && r8.total_score == 90u64 && !r8.gates[7].passed)
+
+    // Q9: element intrudes on bottom-right YouTube timestamp exclusion zone
+    let b9 = make_compliant_bundle()
+    b9.layout.box_x = 3000.0
+    b9.layout.box_y = 1800.0
+    b9.layout.box_w = 400.0
+    b9.layout.box_h = 100.0
+    let r9 = run_qc_gates(b9, "", "1.0.0")
+    assert(!r9.passed && r9.total_score == 90u64 && !r9.gates[8].passed)
+
+    // Q10: WCAG 2.3.1 flash rate > 2 flashes/sec
+    let b10 = make_compliant_bundle()
+    b10.bloodshot.flashes_per_sec = 4u64
+    let r10 = run_qc_gates(b10, "", "1.0.0")
+    assert(!r10.passed && r10.total_score == 90u64 && !r10.gates[9].passed)
+}
+
+test "single-gate filter and JPEG APP11 C2PA detection" {
+    let rep = run_qc_gates(make_compliant_bundle(), "Q5", "1.0.0")
+    assert(rep.passed && rep.gates.len() == 1 && rep.total_score == 10u64 && rep.max_score == 10u64)
+
+    let c2pa_jpg = inspect_jpeg_bytes(make_synthetic_jpeg(1920u16, 1080u16, true))
+    assert(c2pa_jpg.valid_jpeg && c2pa_jpg.has_c2pa && c2pa_jpg.width == 1920u64 && c2pa_jpg.height == 1080u64)
+}

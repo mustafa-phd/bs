@@ -1,0 +1,160 @@
+/// Unit tests for `bs.export` profiles, HDR/IMF exclusions, path guardrails,
+/// FFmpeg/Bloodshot command builders, and `ffprobe` stream validation.
+namespace bs.export
+
+test "all three canonical platform profiles pass validation" {
+    let profiles = all_profiles()
+    assert(profiles.len() == 3)
+    for p in profiles {
+        let res = try validate_profile(p)
+        assert(res.is_ok())
+    }
+    let yt = youtube_8k60()
+    assert(yt.width == 7680u64 && yt.height == 4320u64 && yt.fps == 60u64)
+    assert(yt.codec == "libx265" && yt.codec_tag == "hvc1" && yt.ffprobe_level == 186u64)
+    assert(yt.deep_render.deep && yt.deep_render.cinema_grade == "studio_neutral")
+
+    let fb = facebook_1080p60()
+    assert(fb.width == 1920u64 && fb.height == 1080u64 && fb.codec == "libx264")
+    assert(fb.profile == "High" && fb.level == "4.2" && fb.rate.target_mbps == 10u64 && fb.rate.maxrate_mbps == 12u64)
+
+    let pv = mobile_preview_720p()
+    assert(pv.width == 1280u64 && pv.height == 720u64 && pv.color.color_range == "tv")
+}
+
+test "HDR and IMF target requests are rejected before encoding" {
+    let pq_err = try { validate_target_request("mp4", "smpte2084", "bt709")?; false } catch { e => e.code == "HDR_EXCLUDED" }
+    assert(pq_err)
+
+    let hlg_err = try { validate_target_request("mp4", "arib-std-b67", "bt709")?; false } catch { e => e.code == "HDR_EXCLUDED" }
+    assert(hlg_err)
+
+    let bt2020_err = try { validate_target_request("mp4", "bt709", "bt2020nc")?; false } catch { e => e.code == "WIDE_GAMUT_EXCLUDED" }
+    assert(bt2020_err)
+
+    let imf_err = try { validate_target_request("SMPTE ST 2067-204 IMF", "bt709", "bt709")?; false } catch { e => e.code == "IMF_EXCLUDED" }
+    assert(imf_err)
+}
+
+test "output path guardrails block dist, assets/brand, traversal, and frozen overwrites" {
+    let normal = OverwritePolicy {}
+    let frozen = OverwritePolicy { is_frozen: true, force_overwrite: false }
+    let forced = OverwritePolicy { is_frozen: true, force_overwrite: true }
+
+    let ok_res = try validate_output_path("ep01", "videos/ep01/exports/yt.mp4", normal)
+    assert(ok_res.is_ok())
+
+    let dist_blocked = try { validate_output_path("ep01", "dist/yt.mp4", normal)?; false } catch { e => e.code == "FORBIDDEN_DIST" }
+    assert(dist_blocked)
+
+    let brand_blocked = try { validate_output_path("ep01", "assets/brand/banner.png", normal)?; false } catch { e => e.code == "PROTECTED_PATH" }
+    assert(brand_blocked)
+
+    let outside_blocked = try { validate_output_path("ep01", "videos/ep02/exports/yt.mp4", normal)?; false } catch { e => e.code == "OUTSIDE_EPISODE_DIR" }
+    assert(outside_blocked)
+
+    let frozen_blocked = try { validate_output_path("ep01", "videos/ep01/exports/yt.mp4", frozen)?; false } catch { e => e.code == "FROZEN_OUTPUT" }
+    assert(frozen_blocked)
+
+    let forced_res = try validate_output_path("ep01", "videos/ep01/exports/yt.mp4", forced)
+    assert(forced_res.is_ok())
+}
+
+test "ffmpeg encode command includes BT.709, faststart, zero editlist, ara, and audio-copy" {
+    let yt = youtube_8k60()
+    let cmd = build_ffmpeg_encode_cmd(
+        "ffmpeg",
+        yt,
+        "videos/ep01/mezzanine/ep01_deep.mkv",
+        "videos/ep01/audio/master_384k.m4a",
+        "videos/ep01/exports/ep01_youtube_8k60.mp4",
+    ) catch { e => { assert(e.code.is_empty()); ExportCommand { stage: "", program: "", args: [] } } }
+
+    assert(cmd.program == "ffmpeg")
+    assert(cmd.args.contains("libx265"))
+    assert(cmd.args.contains("hvc1"))
+    assert(cmd.args.contains("yuv420p"))
+    assert(cmd.args.contains("bt709"))
+    assert(cmd.args.contains("tv"))
+    assert(cmd.args.contains("+faststart+negative_cts_offsets"))
+    assert(cmd.args.contains("-use_editlist"))
+    assert(cmd.args.contains("language=ara"))
+    assert(cmd.args.contains("copy"))
+}
+
+test "ffprobe validation passes compliant streams and rejects defects" {
+    let yt = youtube_8k60()
+    let good_yt = FfprobeVideoInfo {
+        codec_name: "hevc",
+        codec_tag_string: "hvc1",
+        profile: "Main",
+        level: 186u64,
+        width: 7680u64,
+        height: 4320u64,
+        r_frame_rate: "60/1",
+        pix_fmt: "yuv420p",
+        color_range: "tv",
+        color_primaries: "bt709",
+        color_transfer: "bt709",
+        color_space: "bt709",
+        bit_rate_bps: 80000000u64,
+        moov_before_mdat: true,
+        elst_count: 0u64,
+    }
+    let yt_res = try verify_ffprobe_against_profile(yt, good_yt)
+    assert(yt_res.is_ok())
+
+    let bad_range = FfprobeVideoInfo {
+        codec_name: "hevc",
+        codec_tag_string: "hvc1",
+        profile: "Main",
+        level: 186u64,
+        width: 7680u64,
+        height: 4320u64,
+        r_frame_rate: "60/1",
+        pix_fmt: "yuv420p",
+        color_range: "pc",
+        color_primaries: "bt709",
+        color_transfer: "bt709",
+        color_space: "bt709",
+        bit_rate_bps: 80000000u64,
+        moov_before_mdat: true,
+        elst_count: 0u64,
+    }
+    let range_err = try { verify_ffprobe_against_profile(yt, bad_range)?; false } catch { e => e.code == "PROBE_RANGE" }
+    assert(range_err)
+
+    let bad_elst = FfprobeVideoInfo {
+        codec_name: "hevc",
+        codec_tag_string: "hvc1",
+        profile: "Main",
+        level: 186u64,
+        width: 7680u64,
+        height: 4320u64,
+        r_frame_rate: "60/1",
+        pix_fmt: "yuv420p",
+        color_range: "tv",
+        color_primaries: "bt709",
+        color_transfer: "bt709",
+        color_space: "bt709",
+        bit_rate_bps: 80000000u64,
+        moov_before_mdat: true,
+        elst_count: 1u64,
+    }
+    let elst_err = try { verify_ffprobe_against_profile(yt, bad_elst)?; false } catch { e => e.code == "PROBE_ELST" }
+    assert(elst_err)
+}
+
+test "clean rebuild export plan chains verify, deep render, encode, ffprobe, and qa" {
+    let plan = build_episode_export_plan(
+        "ep01",
+        "ep01_film",
+        ["youtube_8k60", "facebook_1080p60", "mobile_preview_720p"],
+        "videos/ep01/audio/master.m4a",
+        false,
+    ) catch { e => { assert(e.code.is_empty()); ExportPlan { episode: "", clean_rebuild: false, mezzanine_path: "", commands: [] } } }
+    assert(plan.clean_rebuild)
+    assert(plan.mezzanine_path == "videos/ep01/mezzanine/ep01_deep_16bit.mkv")
+    // 1 verify + 1 deep render + 3 profiles * (encode + ffprobe + qa) = 11 commands
+    assert(plan.commands.len() == 11)
+}
