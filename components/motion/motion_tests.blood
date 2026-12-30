@@ -1,0 +1,92 @@
+/// Unit and integration tests for `bs.motion`: CameraRig, Camera3D.photograph,
+/// physical springs, forbidden-easing guard, 2D/3D shutter rules, deterministic
+/// Take<F>/Solver<F> simulations, and WCAG 2.3.1 flash safety.
+namespace bs.motion
+
+test "CameraRig forbids MacroLens and Camera3D.photograph enforces SI metres and DOF" {
+    let rig = CameraRig.framed(480.0, 270.0, 1.35, 0.0)
+    let cam3d = Camera3D.photograph(
+        bs.scene.Vec3.new(0.0, 0.2, 1.5),
+        bs.scene.Vec3.zero(),
+        bs.scene.Vec3.zero(),
+        0.024,
+        0.065,
+        2.8,
+    )
+    assert(validate_cameras(rig, cam3d).is_empty())
+
+    let bad_rig = CameraRig { center_x: 480.0, center_y: 270.0, zoom: 1.5, roll_deg: 0.0, use_macro_lens: true }
+    assert(!validate_cameras(bad_rig, cam3d).is_empty())
+}
+
+test "physical springs settle deterministically and reject Smoothstep/smoother on spatial channels" {
+    let s0 = eval_spring(SpringSpec.editorial_crisp(), 0.0)
+    let s_mid = eval_spring(SpringSpec.editorial_crisp(), 0.15)
+    let s_end = eval_spring(SpringSpec.editorial_crisp(), 1.2)
+    assert(s0.position == 0.0)
+    assert(s_mid.position > 0.3 && s_mid.velocity > 0.0)
+    assert(s_end.position > 0.99 && s_end.position <= 1.01)
+
+    let ok_channels: Vec<MotionChannelSpec> = [
+        MotionChannelSpec { channel_id: "pos", property: "position", easing_kind: "spring_crisp" },
+    ]
+    assert(validate_motion_channels(ok_channels).is_empty())
+
+    let bad_channels: Vec<MotionChannelSpec> = [
+        MotionChannelSpec { channel_id: "glide", property: "camera_glide", easing_kind: "Smoothstep" },
+    ]
+    assert(!validate_motion_channels(bad_channels).is_empty())
+}
+
+test "2D ShutterMode.Auto bridges fast moves and 3D Scene3D stays at 1 outer tap" {
+    let cfg = Shutter2DConfig.cinema_180()
+    // Fast move: 4000 px/s at 60fps 180-deg shutter -> ~33.3 px displacement (> 16 * 1.5 = 24 px)
+    let fast_blur = plan_2d_shutter_blur(cfg, 4000.0, 0.0, 60u64)
+    assert(fast_blur.taps == 16u64)
+    assert(fast_blur.enabled)
+    assert(fast_blur.px_per_tap > 1.5)
+
+    // Slow move: 240 px/s -> ~2.0 px displacement -> 2 taps, no bridge needed
+    let slow_blur = plan_2d_shutter_blur(cfg, 240.0, 0.0, 60u64)
+    assert(slow_blur.taps >= 1u64 && slow_blur.taps <= 16u64)
+    assert(!slow_blur.enabled)
+
+    let pass3d = begin_scene3d_shutter(500000000u64, 60u64, 180.0)
+    assert(pass3d.outer_taps == 1u64)
+    assert(validate_shutter_passes(cfg, pass3d).is_empty())
+}
+
+test "deterministic Take<XpbdWorld>, DustSim, and motion shot survive backward seeks" {
+    let c = bs.params.ShotControls { bpm: 120.0, seed: 101u64 }
+    let cam = CameraLookControls.defaults()
+    let f1 = eval_motion_shot(0u64, c, cam)
+    let f2 = eval_motion_shot(500000000u64, c, cam)
+    let f3 = eval_motion_shot(1500000000u64, c, cam)
+    // Backward seek to 500ms must match f2 bit-for-bit
+    let f2_back = eval_motion_shot(500000000u64, c, cam)
+
+    assert(f1.status == "CLEAN")
+    assert(f2.status == "CLEAN")
+    assert(f3.status == "CLEAN")
+    assert(std.json.encode(f2) == std.json.encode(f2_back))
+    assert(f2.dust_count == 16u64)
+    assert(f2.declarations.cuts.len() == 1u64)
+    assert(f2.declarations.whips.len() == 1u64)
+    assert(f2.declarations.holds.len() == 1u64)
+}
+
+test "WCAG 2.3.1 flash audit passes steady motion and catches rapid strobing" {
+    let steady: Vec<f64> = []
+    for i in 0..60 {
+        steady.push(0.12 + i.to_f64() * 0.002)
+    }
+    let ok_rep = audit_wcag_flash_safety(steady, 60u64)
+    assert(ok_rep.pass_recommended && ok_rep.pass_wcag_231)
+
+    let strobe: Vec<f64> = []
+    for i in 0..60 {
+        strobe.push(if i % 4 < 2 { 0.05 } else { 0.90 })
+    }
+    let bad_rep = audit_wcag_flash_safety(strobe, 60u64)
+    assert(!bad_rep.pass_recommended && !bad_rep.pass_wcag_231)
+}

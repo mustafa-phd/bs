@@ -1,0 +1,226 @@
+/// Unified Blood-native look-dev harness and 100/100 visual QA gate CLI (`bs.lookdev.main`).
+/// Subcommands:
+///   check-tools                                         -> probe blood/clang/bloodshot/ffmpeg/ffprobe/glslc
+///   params [--params --json] [--set k=v...]             -> print FilmParams schema or tuned JSON
+///   preflight [--at f0,f30,f60] [--set k=v...]          -> run CPU preflight (--lint --json CLEAN)
+///   lookdev --out DIR [--at ...] [--set ...] [--pick x,y] [--crop x,y,w,h]
+///   preview-hd --out DIR [--at f0,f30,f60]              -> render 1280x720 PNG stills + contact strip
+///   measure [--set k=v...]                              -> compute SSIM & DeltaE vs default reference
+///   gate [--out DIR] [--at f0,f30,f60] [--set k=v...]   -> run strict 100/100 visual QA gate
+namespace bs.lookdev
+
+priv fn write_line(msg: str) needs { std.sys.Stdio } {
+    let line = "$msg\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line)) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout write failed")
+    }
+}
+
+priv fn collect_flag_values(args: Vec<str>, flag: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == flag {
+            out.push(args[i + 1u64].clone())
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn find_flag(args: Vec<str>, flag: str, fallback: str) -> str {
+    let i = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == flag {
+            return args[i + 1u64].clone()
+        }
+        i += 1u64
+    }
+    fallback.clone()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.is_empty() {
+            write_line("Usage: bs.lookdev <check-tools|params|preflight|lookdev|preview-hd|measure|gate> [flags...]")
+            return 0u8
+        }
+        let sub = args[0]
+        let sets = collect_flag_values(args, "--set")
+        let params_json = find_flag(args, "--params-json", "")
+        let at_spec = find_flag(args, "--at", "f0,f30,f60")
+        let out_dir = find_flag(args, "--out", "/tmp/bs-lookdev-preview")
+
+        match sub {
+            "check-tools" => {
+                let rep = check_local_toolchain()
+                write_line(std.json.encode(rep))
+                if rep.core_ready { 0u8 } else { 1u8 }
+            }
+            "params" => {
+                let params = LookdevParams.load_from_cli(params_json, sets) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("params FAIL: ${e.message}")
+                        return 2u8
+                    }
+                }
+                write_line(params.to_params_json())
+                0u8
+            }
+            "preflight" => {
+                let params = LookdevParams.load_from_cli(params_json, sets) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("preflight FAIL: ${e.message}")
+                        return 2u8
+                    }
+                }
+                let ts = parse_at_timestamps_ns(at_spec, 60u64) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("preflight FAIL: ${e.message}")
+                        return 2u8
+                    }
+                }
+                let rep = run_preflight_lint(params, ts)
+                write_line(std.json.encode(rep))
+                if rep.status == "CLEAN" { 0u8 } else { 1u8 }
+            }
+            "lookdev" | "preview-hd" => {
+                let params = LookdevParams.load_from_cli(params_json, sets) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("$sub FAIL: ${e.message}")
+                        return 2u8
+                    }
+                }
+                let ts = parse_at_timestamps_ns(at_spec, 60u64) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("$sub FAIL: ${e.message}")
+                        return 2u8
+                    }
+                }
+                std.sys.Fs.make_dir_all(out_dir) catch {
+                    _ => {
+                        std.sys.Stdio.eprintln("$sub FAIL: unable to create output dir $out_dir")
+                        return 1u8
+                    }
+                }
+                let tiles: Vec<RgbFrame> = []
+                let last_frame = RgbFrame.new(1u64, 1u64)
+                for i in 0..ts.len() {
+                    let t_ns = ts[i]
+                    let frame = render_calibration_preview(1280u64, 720u64, t_ns, params) catch {
+                        e => {
+                            std.sys.Stdio.eprintln("$sub FAIL: ${e.message}")
+                            return 1u8
+                        }
+                    }
+                    let png_path = std.path.join(out_dir, "still_${i}.png")
+                    write_png_file(frame, png_path) catch {
+                        _ => {
+                            std.sys.Stdio.eprintln("$sub FAIL: unable to write $png_path")
+                            return 1u8
+                        }
+                    }
+                    tiles.push(downsample_frame(frame, 4u64))
+                    last_frame = frame
+                }
+                let strip = build_contact_strip(tiles)
+                let strip_path = std.path.join(out_dir, "contact_strip.png")
+                write_png_file(strip, strip_path) catch {
+                    _ => {
+                        std.sys.Stdio.eprintln("$sub FAIL: unable to write $strip_path")
+                        return 1u8
+                    }
+                }
+                let crop_spec = find_flag(args, "--crop", "")
+                if !crop_spec.is_empty() {
+                    let reg = parse_crop_region(crop_spec) catch {
+                        e => {
+                            std.sys.Stdio.eprintln("crop FAIL: ${e.message}")
+                            return 2u8
+                        }
+                    }
+                    let cropped = crop_frame(last_frame, reg) catch {
+                        e => {
+                            std.sys.Stdio.eprintln("crop FAIL: ${e.message}")
+                            return 2u8
+                        }
+                    }
+                    let crop_path = std.path.join(out_dir, "crop.png")
+                    write_png_file(cropped, crop_path) catch {
+                        _ => {
+                            std.sys.Stdio.eprintln("crop FAIL: unable to write $crop_path")
+                            return 1u8
+                        }
+                    }
+                }
+                let pick_spec = find_flag(args, "--pick", "")
+                if !pick_spec.is_empty() {
+                    let coord = parse_pick_coord(pick_spec) catch {
+                        e => {
+                            std.sys.Stdio.eprintln("pick FAIL: ${e.message}")
+                            return 2u8
+                        }
+                    }
+                    let pick = pick_pixel(last_frame, coord.x, coord.y) catch {
+                        e => {
+                            std.sys.Stdio.eprintln("pick FAIL: ${e.message}")
+                            return 2u8
+                        }
+                    }
+                    write_line(std.json.encode(pick))
+                } else {
+                    write_line("OK: wrote ${ts.len()} HD 1280x720 stills + $strip_path")
+                }
+                0u8
+            }
+            "measure" => {
+                let ref_params = LookdevParams.defaults()
+                let cand_params = LookdevParams.load_from_cli(params_json, sets) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("measure FAIL: ${e.message}")
+                        return 2u8
+                    }
+                }
+                let ref_f = render_calibration_preview(640u64, 360u64, 500000000u64, ref_params) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("measure FAIL: ${e.message}")
+                        return 1u8
+                    }
+                }
+                let cand_f = render_calibration_preview(640u64, 360u64, 500000000u64, cand_params) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("measure FAIL: ${e.message}")
+                        return 1u8
+                    }
+                }
+                let rep = measure_frames(ref_f, cand_f)
+                write_line(std.json.encode(rep))
+                if rep.pass { 0u8 } else { 1u8 }
+            }
+            "gate" => {
+                let params = LookdevParams.load_from_cli(params_json, sets) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("gate FAIL: ${e.message}")
+                        return 2u8
+                    }
+                }
+                let ts = parse_at_timestamps_ns(at_spec, 60u64) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("gate FAIL: ${e.message}")
+                        return 2u8
+                    }
+                }
+                let card = evaluate_visual_gate(params, ts, 640u64, 360u64)
+                write_line(std.json.encode(card))
+                if card.passed { 0u8 } else { 1u8 }
+            }
+            _ => {
+                std.sys.Stdio.eprintln("unknown lookdev subcommand: $sub")
+                2u8
+            }
+        }
+    }
+}

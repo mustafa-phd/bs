@@ -1,0 +1,123 @@
+/// Physical timing and spacing built on `bs.timing.BeatGrid` and `bs.timing.Seq`.
+/// Provides analytic spring and force-based ballistic spacing while explicitly
+/// excluding `Smoothstep` and `smoother` from position, scale, and camera glides.
+namespace bs.motion
+
+/// Physical spring specification (`stiffness`, `damping`, `mass`) for deterministic `t_s -> (x, v)`.
+@derive(Copy, std.Json)
+pub struct SpringSpec {
+    pub stiffness: f64 = 180.0
+    pub damping: f64 = 24.0
+    pub mass: f64 = 1.0
+}
+
+/// Critically damped institutional spring (zero overshoot, crisp settle).
+pub fn SpringSpec.editorial_crisp() -> SpringSpec {
+    SpringSpec { stiffness: 225.0, damping: 30.0, mass: 1.0 }
+}
+
+/// Slightly underdamped physical impulse spring for weighted 3D hero props.
+pub fn SpringSpec.hero_settle() -> SpringSpec {
+    SpringSpec { stiffness: 160.0, damping: 20.0, mass: 1.0 }
+}
+
+/// Heavy camera dolly spring for smooth continuous motion without artificial smoothstep glides.
+pub fn SpringSpec.camera_dolly() -> SpringSpec {
+    SpringSpec { stiffness: 64.0, damping: 16.0, mass: 1.0 }
+}
+
+/// Evaluated spring state at time `t_s` (`position` in `[0..1+]`, `velocity` in units/sec).
+@derive(Copy, std.Json)
+pub struct SpringSample {
+    pub position: f64
+    pub velocity: f64
+}
+
+/// Analytically solves a unit-step damped harmonic oscillator from `0.0 -> 1.0` at `t_s >= 0`.
+/// Pure function of `t_s`: identical on forward playback, backward seeks, and shutter taps.
+pub fn eval_spring(spec: SpringSpec, t_s: f64) -> SpringSample {
+    if t_s <= 0.0 {
+        return SpringSample { position: 0.0, velocity: 0.0 }
+    }
+    let m = if spec.mass > 0.001 { spec.mass } else { 1.0 }
+    let k = if spec.stiffness > 0.001 { spec.stiffness } else { 100.0 }
+    let c = if spec.damping >= 0.0 { spec.damping } else { 0.0 }
+
+    let omega0 = std.f64.sqrt(k / m)
+    let zeta = c / (2.0 * std.f64.sqrt(k * m))
+
+    if zeta < 0.999 {
+        // Underdamped
+        let omega_d = omega0 * std.f64.sqrt(1.0 - zeta * zeta)
+        let decay = std.f64.exp(-zeta * omega0 * t_s)
+        let cos_t = std.f64.cos(omega_d * t_s)
+        let sin_t = std.f64.sin(omega_d * t_s)
+        let ratio = (zeta * omega0) / omega_d
+        let x = 1.0 - decay * (cos_t + ratio * sin_t)
+        let v = decay * ((omega0 * omega0) / omega_d) * sin_t
+        SpringSample { position: x, velocity: v }
+    } else if zeta <= 1.001 {
+        // Critically damped
+        let decay = std.f64.exp(-omega0 * t_s)
+        let x = 1.0 - decay * (1.0 + omega0 * t_s)
+        let v = decay * omega0 * omega0 * t_s
+        SpringSample { position: x, velocity: v }
+    } else {
+        // Overdamped
+        let disc = std.f64.sqrt(zeta * zeta - 1.0)
+        let r1 = -omega0 * (zeta - disc)
+        let r2 = -omega0 * (zeta + disc)
+        let denom = r1 - r2
+        let e1 = std.f64.exp(r1 * t_s)
+        let e2 = std.f64.exp(r2 * t_s)
+        let x = 1.0 - (r1 * e2 - r2 * e1) / denom
+        let v = (r1 * r2 * (e1 - e2)) / denom
+        SpringSample { position: x, velocity: v }
+    }
+}
+
+/// Evaluates a beat-locked spring transition starting at `start_beat` on `grid`.
+pub fn eval_beat_spring(grid: bs.timing.BeatGrid, start_beat: u64, spec: SpringSpec, t_ns: u64) -> SpringSample {
+    let start_ns = grid.beat_ns(start_beat)
+    if t_ns <= start_ns {
+        return SpringSample { position: 0.0, velocity: 0.0 }
+    }
+    let dt_s = (t_ns - start_ns).to_f64() / 1000000000.0
+    eval_spring(spec, dt_s)
+}
+
+/// Force-based ballistic impulse curve (initial velocity decelerating under constant friction).
+pub fn eval_ballistic_decel(t_s: f64, duration_s: f64) -> f64 {
+    if t_s <= 0.0 || duration_s <= 0.0 {
+        return 0.0
+    }
+    let u = std.num.clamp(t_s / duration_s, 0.0, 1.0)
+    // Constant deceleration x(u) = 2u - u^2 (physical v0 - a*t)
+    2.0 * u - u * u
+}
+
+/// Motion channel declaration used to audit that no position, scale, or camera glide
+/// uses forbidden `Smoothstep` or `smoother` curves.
+@derive(std.Json)
+pub struct MotionChannelSpec {
+    pub channel_id: str
+    pub property: str
+    pub easing_kind: str
+}
+
+/// Validates that position, scale, and camera glide channels never use `Smoothstep` or `smoother`.
+pub fn validate_motion_channels(channels: Vec<MotionChannelSpec>) -> Vec<str> {
+    let errors: Vec<str> = []
+    for ch in channels {
+        let lower_easing = std.text.ascii_lower_str(ch.easing_kind)
+        let lower_prop = std.text.ascii_lower_str(ch.property)
+        let is_spatial = lower_prop == "position"
+            || lower_prop == "scale"
+            || lower_prop == "camera"
+            || lower_prop == "camera_glide"
+        if is_spatial && (lower_easing.contains("smoothstep") || lower_easing.contains("smoother")) {
+            errors.push("channel '${ch.channel_id}' uses forbidden '${ch.easing_kind}' on '${ch.property}'; use physical spring or ballistic spacing")
+        }
+    }
+    errors
+}

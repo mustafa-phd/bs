@@ -1,0 +1,182 @@
+/// Composable deterministic simulation templates (`Take<F>`, `Solver<F>`, `TimeMap`,
+/// `XpbdWorld.add_woven_mesh`, and `DustSim`) driven strictly by `sample.t_ns` and
+/// explicit seeds so backward seeks, verifier runs, and shutter taps stay bit-identical.
+namespace bs.motion
+
+/// Deterministic SplitMix64 hash for seeded simulation variation (zero global RNG).
+@overflow(wrap)
+pub fn sim_hash(x: u64) -> u64 {
+    let z = x + 0x9e3779b97f4a7c15u64
+    let z1 = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
+    let z2 = (z1 ^ (z1 >> 27)) * 0x94d049bb133111ebu64
+    z2 ^ (z2 >> 31)
+}
+
+/// Deterministic unit float in `[0.0, 1.0)` derived from `(seed, index)`.
+pub fn sim_unit_f64(seed: u64, index: u64) -> f64 {
+    let h = sim_hash(seed ^ sim_hash(index + 1u64))
+    let mant = (h >> 11)
+    mant.to_f64() / 9007199254740992.0
+}
+
+/// Beat-locked deterministic time remapping mirroring `bloodshot.TimeMap`.
+@derive(Copy, std.Json)
+pub struct TimeMap {
+    pub start_ns: u64 = 0u64
+    pub rate: f64 = 1.0
+    pub clamp_end_ns: u64 = 0u64
+}
+
+pub fn TimeMap.realtime() -> TimeMap {
+    TimeMap {}
+}
+
+/// Maps wall-clock `sample_t_ns` to deterministic simulation time in nanoseconds.
+pub fn TimeMap.map_ns(tm: TimeMap, sample_t_ns: u64) -> u64 {
+    if sample_t_ns <= tm.start_ns {
+        return 0u64
+    }
+    let dt = (sample_t_ns - tm.start_ns).to_f64() * std.num.clamp(tm.rate, 0.01, 8.0)
+    let mapped = std.f64.round(dt).to_u64()
+    if tm.clamp_end_ns > 0u64 && mapped > tm.clamp_end_ns {
+        tm.clamp_end_ns
+    } else {
+        mapped
+    }
+}
+
+/// Generic composable solver descriptor mirroring `bloodshot.Solver<F>`.
+@derive(std.Json)
+pub struct Solver<F> {
+    pub name: str
+    pub seed: u64
+    pub dt_hz: u64 = 60u64
+    pub initial_state: F
+}
+
+/// Generic composable simulation take mirroring `bloodshot.Take<F>`, pairing a `Solver<F>`
+/// with a deterministic `TimeMap`.
+@derive(std.Json)
+pub struct Take<F> {
+    pub label: str
+    pub solver: Solver<F>
+    pub time_map: TimeMap
+}
+
+/// XPBD cloth solver config mirroring `bloodshot.XpbdConfig` at 60 Hz.
+@derive(Copy, std.Json)
+pub struct XpbdConfig {
+    pub substeps: u64 = 12u64
+    pub solver_iters: u64 = 1u64
+    pub self_collision: bool = true
+    pub gravity_m_s2: f64 = -9.81
+}
+
+/// Preset `(20, 1)` for 64x64 woven studio drapes at 60 Hz.
+pub fn XpbdConfig.drape_64() -> XpbdConfig {
+    XpbdConfig { substeps: 20u64, solver_iters: 1u64, self_collision: true, gravity_m_s2: -9.81 }
+}
+
+/// Preset `(24, 2)` for 64x64–96x96 hero silk drapes at 60 Hz.
+pub fn XpbdConfig.hero_drape() -> XpbdConfig {
+    XpbdConfig { substeps: 24u64, solver_iters: 2u64, self_collision: true, gravity_m_s2: -9.81 }
+}
+
+/// Preset `(26, 3)` for weighted-hem 64x64 cloth drops at 60 Hz.
+pub fn XpbdConfig.weighted_hem() -> XpbdConfig {
+    XpbdConfig { substeps: 26u64, solver_iters: 3u64, self_collision: true, gravity_m_s2: -9.81 }
+}
+
+/// Woven cloth mesh descriptor registered in `XpbdWorld.add_woven_mesh`.
+@derive(std.Json)
+pub struct WovenMeshSpec {
+    pub id: str
+    pub cols: u64 = 64u64
+    pub rows: u64 = 64u64
+    pub width_m: f64 = 1.2
+    pub height_m: f64 = 1.6
+    pub hem_weight_kg: f64 = 0.25
+}
+
+/// XPBD cloth world mirroring `bloodshot.XpbdWorld`.
+@derive(std.Json)
+pub struct XpbdWorld {
+    pub config: XpbdConfig
+    pub meshes: Vec<WovenMeshSpec> = []
+}
+
+pub fn XpbdWorld.new(config: XpbdConfig) -> XpbdWorld {
+    XpbdWorld { config, meshes: [] }
+}
+
+pub fn XpbdWorld.add_woven_mesh(mut w: XpbdWorld, move mesh: WovenMeshSpec) {
+    w.meshes.push(move mesh)
+}
+
+/// Deterministic cloth drape evaluation snapshot at `t_ns`.
+@derive(Copy, std.Json)
+pub struct ClothSample {
+    pub sim_t_ns: u64
+    pub hem_drop_m: f64
+    pub sway_x_m: f64
+    pub fold_energy: f64
+}
+
+/// Evaluates a `Take<XpbdWorld>` deterministically purely from `sample_t_ns`.
+pub fn eval_cloth_take(take: Take<XpbdWorld>, sample_t_ns: u64) -> ClothSample {
+    let sim_t_ns = take.time_map.map_ns(sample_t_ns)
+    let t_s = sim_t_ns.to_f64() / 1000000000.0
+    let settle = eval_spring(SpringSpec.hero_settle(), t_s)
+    let phase = sim_unit_f64(take.solver.seed, 0u64) * 6.283185307
+    let sway = std.f64.sin(t_s * 1.8 + phase) * 0.035 * std.f64.exp(-0.25 * t_s)
+    let drop = settle.position * 0.42
+    let energy = std.f64.abs(settle.velocity) * 0.5 + std.f64.abs(sway) * 2.0
+    ClothSample {
+        sim_t_ns,
+        hem_drop_m: drop,
+        sway_x_m: sway,
+        fold_energy: energy,
+    }
+}
+
+/// Seeded atmospheric dust simulation mirroring `bloodshot.DustSim`.
+@derive(Copy, std.Json)
+pub struct DustSim {
+    pub seed: u64 = 42u64
+    pub particle_count: u64 = 128u64
+    pub bounds_m: f64 = 2.5
+    pub drift_m_s: f64 = 0.06
+    pub turbulence: f64 = 0.15
+}
+
+/// Single deterministic dust mote sample at `t_ns`.
+@derive(Copy, std.Json)
+pub struct DustParticle {
+    pub id: u64
+    pub position: bs.scene.Vec3
+    pub radius_m: f64
+    pub alpha: f64
+}
+
+/// Evaluates `count` deterministic dust particles purely from `(sim, sample_t_ns)`.
+pub fn eval_dust_sim(sim: DustSim, sample_t_ns: u64, count: u64) -> Vec<DustParticle> {
+    let t_s = sample_t_ns.to_f64() / 1000000000.0
+    let n = if count < sim.particle_count { count } else { sim.particle_count }
+    let out: Vec<DustParticle> = []
+    for i in 0..n {
+        let ux = sim_unit_f64(sim.seed, i * 4u64 + 0u64) - 0.5
+        let uy = sim_unit_f64(sim.seed, i * 4u64 + 1u64) - 0.5
+        let uz = sim_unit_f64(sim.seed, i * 4u64 + 2u64) - 0.5
+        let phase = sim_unit_f64(sim.seed, i * 4u64 + 3u64) * 6.283185307
+        let x = ux * sim.bounds_m + std.f64.sin(t_s * 0.7 + phase) * sim.turbulence
+        let y = uy * sim.bounds_m + t_s * sim.drift_m_s
+        let z = uz * sim.bounds_m + std.f64.cos(t_s * 0.5 + phase) * sim.turbulence
+        out.push(DustParticle {
+            id: i,
+            position: bs.scene.Vec3.new(x, y, z),
+            radius_m: 0.002 + 0.003 * sim_unit_f64(sim.seed, i * 4u64 + 99u64),
+            alpha: 0.18 + 0.22 * (0.5 + 0.5 * std.f64.sin(t_s * 1.1 + phase)),
+        })
+    }
+    out
+}
