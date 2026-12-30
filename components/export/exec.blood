@@ -1,0 +1,110 @@
+/// Export toolchain binary resolution and `ExportCommand` / `ExportPlan` subprocess execution (`bs.export`).
+namespace bs.export
+
+/// Resolved external toolchain binary paths (env override or PATH lookup, never hardcoded `./scripts/`).
+@derive(Eq, std.Json)
+pub struct ToolchainBins {
+    pub bloodshot_bin: str = "bloodshot"
+    pub ffmpeg_bin: str = "ffmpeg"
+    pub ffprobe_bin: str = "ffprobe"
+    pub ssimulacra2_bin: str = "ssimulacra2"
+}
+
+/// Resolves a binary path from a primary or secondary env var, falling back to a bare PATH name.
+pub fn resolve_binary(primary_env: str, secondary_env: str, fallback: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty(primary_env) is .Some(v) {
+        return v
+    }
+    if !secondary_env.is_empty() {
+        if std.sys.Env.var_non_empty(secondary_env) is .Some(v) {
+            return v
+        }
+    }
+    fallback.clone()
+}
+
+/// Resolves `bloodshot`, `ffmpeg`, `ffprobe`, and `ssimulacra2` via env overrides or `PATH`.
+pub fn resolve_toolchain_bins() -> ToolchainBins needs { std.sys.Env } {
+    ToolchainBins {
+        bloodshot_bin: resolve_binary("BLOODSHOT_BIN", "BLOODSHOT", "bloodshot"),
+        ffmpeg_bin: resolve_binary("FFMPEG_BIN", "FFMPEG", "ffmpeg"),
+        ffprobe_bin: resolve_binary("FFPROBE_BIN", "FFPROBE", "ffprobe"),
+        ssimulacra2_bin: resolve_binary("SSIMULACRA2_BIN", "", "ssimulacra2"),
+    }
+}
+
+/// Result of executing (or dry-run planning) one `ExportCommand`.
+@derive(Eq, std.Json)
+pub struct CommandExecResult {
+    pub stage: str
+    pub program: str
+    pub executed: bool
+    pub exit_ok: bool
+    pub stdout: str
+    pub stderr: str
+}
+
+/// Executes an `ExportCommand` via `std.sys.Process.run` when `execute == true`, or returns
+/// a deterministic dry-run result when `execute == false` (safe for tests).
+pub fn execute_export_command(
+    cmd: ExportCommand,
+    execute: bool,
+) -> CommandExecResult needs { std.sys.Process } fails { ExportError } {
+    if !execute {
+        return CommandExecResult {
+            stage: cmd.stage.clone(),
+            program: cmd.program.clone(),
+            executed: false,
+            exit_ok: true,
+            stdout: "",
+            stderr: "",
+        }
+    }
+    let sys_cmd = std.sys.command(cmd.program)
+    sys_cmd.args = cmd.args.clone()
+    let out = std.sys.Process.run(sys_cmd) catch {
+        std.sys.IoError { .. } => fail ExportError {
+            code: "EXEC_IO",
+            message: "failed to spawn '${cmd.program}' for stage '${cmd.stage}'",
+        }
+        std.sys.Nonzero { output } => fail ExportError {
+            code: "EXEC_NONZERO",
+            message: "stage '${cmd.stage}' (${cmd.program}) exited non-zero: ${output.stderr}",
+        }
+    }
+    CommandExecResult {
+        stage: cmd.stage.clone(),
+        program: cmd.program.clone(),
+        executed: true,
+        exit_ok: true,
+        stdout: out.stdout,
+        stderr: out.stderr,
+    }
+}
+
+/// Executes every stage in an `ExportPlan` sequentially when `execute == true`,
+/// or returns dry-run results when `execute == false`.
+/// For every executed `ffprobe_verify` stage, parses stdout as native `ffprobe` JSON
+/// and enforces `verify_ffprobe_against_profile`, failing closed on mismatch or malformed JSON.
+pub fn execute_export_plan(
+    plan: ExportPlan,
+    execute: bool,
+) -> Vec<CommandExecResult> needs { std.sys.Process } fails { ExportError } {
+    let results: Vec<CommandExecResult> = []
+    let active_profile = ""
+    for cmd in plan.commands {
+        if cmd.stage.starts_with("ffmpeg_encode_") {
+            active_profile = cmd.stage[14u64..cmd.stage.len()]
+        }
+        let res = execute_export_command(cmd, execute)?
+        if execute && cmd.stage == "ffprobe_verify" {
+            let info = parse_ffprobe_video_json(res.stdout)?
+            if !active_profile.is_empty() {
+                let prof = profile_by_name(active_profile)?
+                verify_ffprobe_against_profile(prof, info)?
+            }
+        }
+        results.push(res)
+    }
+    results
+}

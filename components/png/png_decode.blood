@@ -1,5 +1,5 @@
 /// Canonical W3C PNG `IDAT` zlib pixel decoder (`bs.png`).
-/// Supports 8-bit non-interlaced Grayscale (0), RGB (2), GrayAlpha (4), and RGBA (6) PNGs
+/// Supports 8-bit and 16-bit non-interlaced Grayscale (0), RGB (2), GrayAlpha (4), and RGBA (6) PNGs
 /// across all 5 PNG scanline filters (None, Sub, Up, Average, Paeth).
 namespace bs.png
 
@@ -42,13 +42,22 @@ priv fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
     if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
 }
 
-priv fn color_type_bpp(color_type: u8) -> u64 fails { PngDecodeError } {
+priv fn color_type_channels(color_type: u8) -> u64 fails { PngDecodeError } {
     match color_type {
         0u8 => 1u64
         2u8 => 3u64
         4u8 => 2u64
         6u8 => 4u64
         _ => fail PngDecodeError { message: "unsupported PNG color_type=$color_type (expected 0, 2, 4, or 6)" }
+    }
+}
+
+priv fn read_sample_u8(row: [u8], off: u64, sample_bytes: u64) -> u8 {
+    if sample_bytes == 1u64 {
+        row[off]
+    } else {
+        let v = (row[off].to_u64() << 8u64) | row[off + 1u64].to_u64()
+        ((v * 255u64 + 32768u64) / 65535u64).to_u8()
     }
 }
 
@@ -62,13 +71,13 @@ priv struct InflatedPng {
     raw: Vec<u8>
 }
 
-pub const PNG_MAX_COMPRESSED_BYTES: u64 = 52428800u64
+pub const PNG_MAX_COMPRESSED_BYTES: u64 = 268435456u64
 pub const PNG_MAX_DIMENSION: u64 = 16384u64
-pub const PNG_MAX_PIXELS: u64 = 64000000u64
+pub const PNG_MAX_PIXELS: u64 = 120000000u64
 
 priv fn inflate_png_idat(data: [u8]) -> InflatedPng fails { PngDecodeError } {
     if data.len() > PNG_MAX_COMPRESSED_BYTES {
-        fail PngDecodeError { message: "PNG payload ${data.len()} bytes exceeds 50 MiB cap" }
+        fail PngDecodeError { message: "PNG payload ${data.len()} bytes exceeds 256 MiB cap" }
     }
     if data.len() < 33u64 {
         fail PngDecodeError { message: "PNG buffer too short (${data.len()} bytes)" }
@@ -114,22 +123,23 @@ priv fn inflate_png_idat(data: [u8]) -> InflatedPng fails { PngDecodeError } {
                 fail PngDecodeError { message: "PNG dimension exceeds 16384px cap (${width}x${height})" }
             }
             if width * height > PNG_MAX_PIXELS {
-                fail PngDecodeError { message: "PNG exceeds 64 MP decompression bomb cap (${width}x${height})" }
+                fail PngDecodeError { message: "PNG exceeds 120 MP decompression bomb cap (${width}x${height})" }
             }
-            if bit_depth != 8u8 {
-                fail PngDecodeError { message: "unsupported PNG bit_depth=$bit_depth (expected 8)" }
+            if bit_depth != 8u8 && bit_depth != 16u8 {
+                fail PngDecodeError { message: "unsupported PNG bit_depth=$bit_depth (expected 8 or 16)" }
             }
             if interlace != 0u8 {
                 fail PngDecodeError { message: "interlaced PNG not supported for pixel decode" }
             }
-            bpp = color_type_bpp(color_type)?
+            let channels = color_type_channels(color_type)?
+            bpp = channels * (bit_depth / 8u8).to_u64()
             saw_ihdr = true
         } else if tag_eq(data, tag_off, 73u8, 68u8, 65u8, 84u8) {
             if !saw_ihdr {
                 fail PngDecodeError { message: "IDAT chunk encountered before IHDR" }
             }
             if idat.len() + len > PNG_MAX_COMPRESSED_BYTES {
-                fail PngDecodeError { message: "cumulative IDAT bytes exceed 50 MiB cap" }
+                fail PngDecodeError { message: "cumulative IDAT bytes exceed 256 MiB cap" }
             }
             let expected_crc = read_u32_be(data, body + len).to_u32()
             let actual_crc = png_crc32_parts(data[tag_off..(tag_off + 4u64)], data[body..(body + len)])
@@ -195,9 +205,10 @@ priv fn unfilter_row(
     }
 }
 
-/// Decodes a PNG byte stream into an 8-bit RGB24 `DecodedPngRgb`.
+/// Decodes an 8-bit or 16-bit PNG byte stream into an 8-bit RGB24 `DecodedPngRgb`.
 pub fn decode_png_rgb(data: [u8]) -> DecodedPngRgb fails { PngDecodeError } {
     let inf = inflate_png_idat(data)?
+    let sb = (inf.bit_depth / 8u8).to_u64()
     let rgb = Vec.filled(inf.width * inf.height * 3u64, 0u8)
     let prev_row = Vec.filled(inf.stride, 0u8)
     let cur_row = Vec.filled(inf.stride, 0u8)
@@ -206,15 +217,16 @@ pub fn decode_png_rgb(data: [u8]) -> DecodedPngRgb fails { PngDecodeError } {
         let row_start = y * (1u64 + inf.stride)
         unfilter_row(inf.raw.view_of(), row_start, inf.stride, inf.bpp, prev_row.view_of(), mut cur_row, y)?
         let dst_row = y * inf.width * 3u64
+        let row_v = cur_row.view_of()
         for x in 0u64..inf.width {
             let s = x * inf.bpp
             let d = dst_row + x * 3u64
             if inf.color_type == 2u8 || inf.color_type == 6u8 {
-                rgb[d] = cur_row[s]
-                rgb[d + 1u64] = cur_row[s + 1u64]
-                rgb[d + 2u64] = cur_row[s + 2u64]
+                rgb[d] = read_sample_u8(row_v, s, sb)
+                rgb[d + 1u64] = read_sample_u8(row_v, s + sb, sb)
+                rgb[d + 2u64] = read_sample_u8(row_v, s + 2u64 * sb, sb)
             } else {
-                let g = cur_row[s]
+                let g = read_sample_u8(row_v, s, sb)
                 rgb[d] = g
                 rgb[d + 1u64] = g
                 rgb[d + 2u64] = g
@@ -225,9 +237,10 @@ pub fn decode_png_rgb(data: [u8]) -> DecodedPngRgb fails { PngDecodeError } {
     DecodedPngRgb { width: inf.width, height: inf.height, bit_depth: inf.bit_depth, color_type: inf.color_type, rgb }
 }
 
-/// Decodes a PNG byte stream into an 8-bit RGBA32 `DecodedPngRgba`.
+/// Decodes an 8-bit or 16-bit PNG byte stream into an 8-bit RGBA32 `DecodedPngRgba`.
 pub fn decode_png_rgba(data: [u8]) -> DecodedPngRgba fails { PngDecodeError } {
     let inf = inflate_png_idat(data)?
+    let sb = (inf.bit_depth / 8u8).to_u64()
     let rgba = Vec.filled(inf.width * inf.height * 4u64, 255u8)
     let prev_row = Vec.filled(inf.stride, 0u8)
     let cur_row = Vec.filled(inf.stride, 0u8)
@@ -236,27 +249,28 @@ pub fn decode_png_rgba(data: [u8]) -> DecodedPngRgba fails { PngDecodeError } {
         let row_start = y * (1u64 + inf.stride)
         unfilter_row(inf.raw.view_of(), row_start, inf.stride, inf.bpp, prev_row.view_of(), mut cur_row, y)?
         let dst_row = y * inf.width * 4u64
+        let row_v = cur_row.view_of()
         for x in 0u64..inf.width {
             let s = x * inf.bpp
             let d = dst_row + x * 4u64
             if inf.color_type == 6u8 {
-                rgba[d] = cur_row[s]
-                rgba[d + 1u64] = cur_row[s + 1u64]
-                rgba[d + 2u64] = cur_row[s + 2u64]
-                rgba[d + 3u64] = cur_row[s + 3u64]
+                rgba[d] = read_sample_u8(row_v, s, sb)
+                rgba[d + 1u64] = read_sample_u8(row_v, s + sb, sb)
+                rgba[d + 2u64] = read_sample_u8(row_v, s + 2u64 * sb, sb)
+                rgba[d + 3u64] = read_sample_u8(row_v, s + 3u64 * sb, sb)
             } else if inf.color_type == 2u8 {
-                rgba[d] = cur_row[s]
-                rgba[d + 1u64] = cur_row[s + 1u64]
-                rgba[d + 2u64] = cur_row[s + 2u64]
+                rgba[d] = read_sample_u8(row_v, s, sb)
+                rgba[d + 1u64] = read_sample_u8(row_v, s + sb, sb)
+                rgba[d + 2u64] = read_sample_u8(row_v, s + 2u64 * sb, sb)
                 rgba[d + 3u64] = 255u8
             } else if inf.color_type == 4u8 {
-                let g = cur_row[s]
+                let g = read_sample_u8(row_v, s, sb)
                 rgba[d] = g
                 rgba[d + 1u64] = g
                 rgba[d + 2u64] = g
-                rgba[d + 3u64] = cur_row[s + 1u64]
+                rgba[d + 3u64] = read_sample_u8(row_v, s + sb, sb)
             } else {
-                let g = cur_row[s]
+                let g = read_sample_u8(row_v, s, sb)
                 rgba[d] = g
                 rgba[d + 1u64] = g
                 rgba[d + 2u64] = g
