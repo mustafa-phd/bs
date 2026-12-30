@@ -4,15 +4,19 @@ on:
   pull_request:
     branches: [main]
     types: [opened, reopened, synchronize, ready_for_review]
+  push:
+    branches: [main]
+  schedule:
+    - cron: '*/15 * * * *'
   workflow_dispatch:
     inputs:
       pr_number:
-        description: 'Pull request number to merge'
-        required: true
+        description: 'Pull request number to merge (optional; omit to sweep all open PRs targeting main)'
+        required: false
         type: string
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.repository }}-${{ github.event.pull_request.base.ref || 'main' }}-pr-${{ github.event.pull_request.number || inputs.pr_number || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.repository }}-main
   cancel-in-progress: false
 
 permissions:
@@ -24,42 +28,60 @@ jobs:
     timeout-minutes: 10
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (!github.event.pull_request.draft &&
+      github.event_name == 'push' ||
+      github.event_name == 'schedule' ||
+      (github.event_name == 'pull_request' &&
+      !github.event.pull_request.draft &&
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.head.repo.full_name == github.repository)
     permissions:
       contents: write
       pull-requests: write
+      statuses: write
     steps:
       - name: Instant merge PR
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
-          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          TARGET_PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number || '' }}
+          TARGET_PR_URL: ${{ github.event.pull_request.html_url || '' }}
+          TARGET_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
           GH_TOKEN: ${{ secrets.AUTO_MERGE_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-
-          if [[ -z "${PR_NUMBER:-}" || ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
-            echo "::error title=Invalid PR number::PR_NUMBER must be a positive integer (got: '${PR_NUMBER:-}')." >&2
-            exit 1
-          fi
 
           if [ -z "${GH_TOKEN:-}" ]; then
             echo "::error title=Missing GitHub token::GH_TOKEN is empty; cannot authenticate to GitHub API." >&2
             exit 1
           fi
 
-          if [ -z "${PR_URL:-}" ]; then
-            PR_URL="https://github.com/${GITHUB_REPOSITORY}/pull/${PR_NUMBER}"
-          fi
+          RUN_START_EPOCH=$(date +%s)
+          SWEEP_TIME_BUDGET_SECONDS=420
+          PR_ROUND_TIME_BUDGET_SECONDS=480
+          MAX_SWEEP_PRS=10
+          MAX_MERGE_ROUNDS=4
+          STATUS_MARKER="<!-- instant-merge-status -->"
 
           GH_STDOUT=""
           GH_STDERR=""
           GH_RC=0
+
+          # Per-PR mutable state reset at the start of process_pr
+          PR_NUMBER=""
+          PR_URL=""
+          HEAD_SHA=""
           LAST_MERGE_ERROR=""
+          PR_STOP_REASON=""
+          PR_OUTCOME=""
+          TRY_MERGE_RESULT=""
+          LAST_SUCCESS_STATUS_SHA=""
+          state="" is_draft="" mergeable="" merge_state="" head_oid="" head_ref="" base_ref="" is_cross_repo=""
+
+          elapsed_seconds() {
+            local now
+            now=$(date +%s)
+            printf '%s' $(( now - RUN_START_EPOCH ))
+          }
 
           flatten_msg() {
             printf '%s' "$1" | tr '\r\n' '  ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//'
@@ -124,7 +146,112 @@ jobs:
             done
           }
 
-          state="" is_draft="" mergeable="" merge_state="" head_oid="" head_ref="" base_ref="" is_cross_repo=""
+          set_commit_status() {
+            local sha="$1"
+            local status_state="$2"
+            local description="$3"
+            local combined
+            local -a cmd
+
+            if [ -z "${sha:-}" ]; then
+              echo "WARNING: Cannot publish instant-merge commit status (${status_state}) for PR #${PR_NUMBER}: empty head SHA." >&2
+              return 0
+            fi
+
+            description="${description:0:140}"
+            cmd=(gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${sha}"
+              -f "state=${status_state}"
+              -f "context=instant-merge"
+              -f "description=${description}")
+            if [ -n "${GITHUB_RUN_ID:-}" ]; then
+              cmd+=(-f "target_url=${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}")
+            fi
+
+            if run_gh_with_retry "${cmd[@]}"; then
+              echo "Published commit status context=instant-merge state=${status_state} on ${sha}."
+            else
+              combined="${GH_STDERR}${GH_STDOUT:+$'\n'$GH_STDOUT}"
+              echo "WARNING: Failed to publish commit status (${status_state}) on ${sha} for PR #${PR_NUMBER} (exit=${GH_RC}): $(flatten_msg "$combined")" >&2
+            fi
+          }
+
+          ensure_success_status() {
+            local sha="$1"
+            local description="$2"
+            if [ -z "${sha:-}" ]; then
+              return 0
+            fi
+            if [ "$LAST_SUCCESS_STATUS_SHA" = "$sha" ]; then
+              return 0
+            fi
+            set_commit_status "$sha" "success" "$description"
+            LAST_SUCCESS_STATUS_SHA="$sha"
+          }
+
+          upsert_conflict_comment() {
+            local pr_num="$1"
+            local sha="$2"
+            local mergeable_val="$3"
+            local merge_state_val="$4"
+            local short_sha comment_body desired_b64 existing_line existing_id existing_b64 combined
+
+            short_sha="${sha:0:12}"
+            if [ -z "$short_sha" ]; then
+              short_sha="unknown"
+            fi
+
+            comment_body="${STATUS_MARKER}
+          ### Instant Merge Blocked: Merge Conflicts
+
+          This pull request cannot be automatically merged into \`main\` because it has merge conflicts (\`mergeable=${mergeable_val:-UNKNOWN}\`, \`mergeStateStatus=${merge_state_val:-UNKNOWN}\`, head commit \`${short_sha}\`).
+
+          Please rebase onto or merge \`main\`, resolve the conflicts, and push the updated branch to automatically resume instant merge."
+
+            desired_b64=$(printf '%s' "$comment_body" | base64 | tr -d '\r\n')
+            existing_id=""
+            existing_b64=""
+
+            if run_gh_with_retry gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${pr_num}/comments?per_page=100" \
+              --jq '.[] | select((.body // "") | contains("<!-- instant-merge-status -->")) | [(.id | tostring), ((.body // "") | @base64)] | @tsv'; then
+              if [ -n "$GH_STDOUT" ]; then
+                existing_line=$(printf '%s\n' "$GH_STDOUT" | head -n 1)
+                IFS=$'\t' read -r existing_id existing_b64 <<< "$existing_line"
+              fi
+            else
+              combined="${GH_STDERR}${GH_STDOUT:+$'\n'$GH_STDOUT}"
+              if is_auth_error "$combined"; then
+                fail_auth_error "gh api list comments #${pr_num}" "$combined"
+              fi
+              echo "WARNING: Failed to query existing comments on PR #${pr_num} (exit=${GH_RC}): $(flatten_msg "$combined")" >&2
+              return 0
+            fi
+
+            if [ -n "$existing_id" ]; then
+              if [ "$existing_b64" = "$desired_b64" ]; then
+                echo "Conflict status comment (id=${existing_id}) on PR #${pr_num} is already up to date."
+                return 0
+              fi
+              if run_gh_with_retry gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${existing_id}" -f "body=${comment_body}"; then
+                echo "Updated existing conflict status comment (id=${existing_id}) on PR #${pr_num}."
+              else
+                combined="${GH_STDERR}${GH_STDOUT:+$'\n'$GH_STDOUT}"
+                if is_auth_error "$combined"; then
+                  fail_auth_error "gh api update comment #${pr_num}" "$combined"
+                fi
+                echo "WARNING: Failed to update conflict status comment (id=${existing_id}) on PR #${pr_num} (exit=${GH_RC}): $(flatten_msg "$combined")" >&2
+              fi
+            else
+              if run_gh_with_retry gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${pr_num}/comments" -f "body=${comment_body}"; then
+                echo "Posted conflict status comment on PR #${pr_num}."
+              else
+                combined="${GH_STDERR}${GH_STDOUT:+$'\n'$GH_STDOUT}"
+                if is_auth_error "$combined"; then
+                  fail_auth_error "gh api create comment #${pr_num}" "$combined"
+                fi
+                echo "WARNING: Failed to post conflict status comment on PR #${pr_num} (exit=${GH_RC}): $(flatten_msg "$combined")" >&2
+              fi
+            fi
+          }
 
           fetch_pr_state() {
             local combined
@@ -146,13 +273,16 @@ jobs:
               fi
               echo "ERROR: Failed to fetch PR #${PR_NUMBER} state (exit=${GH_RC}):" >&2
               printf '%s\n' "$combined" >&2
-              echo "::error title=Failed to fetch PR state::gh pr view #${PR_NUMBER} failed (exit=${GH_RC}): $(flatten_msg "$combined")" >&2
-              exit 1
+              LAST_MERGE_ERROR="gh pr view failed (exit=${GH_RC}): $(flatten_msg "$combined")"
+              PR_STOP_REASON="FETCH_ERROR"
+              return 1
             fi
 
             if [ -z "$GH_STDOUT" ]; then
-              echo "::error title=Empty PR state response::gh pr view #${PR_NUMBER} returned empty output." >&2
-              exit 1
+              echo "ERROR: gh pr view #${PR_NUMBER} returned empty output." >&2
+              LAST_MERGE_ERROR="gh pr view returned empty output"
+              PR_STOP_REASON="FETCH_ERROR"
+              return 1
             fi
 
             IFS=$'\t' read -r state is_draft mergeable merge_state head_oid head_ref base_ref is_cross_repo <<< "$GH_STDOUT"
@@ -170,60 +300,86 @@ jobs:
               HEAD_SHA="$head_oid"
               echo "Initialized HEAD_SHA=${HEAD_SHA} from PR #${PR_NUMBER} (event=${EVENT_NAME:-unknown})."
             fi
+            return 0
           }
 
           check_terminal_or_benign_state() {
+            local status_sha
             if [ "$is_cross_repo" = "true" ]; then
               echo "PR #${PR_NUMBER} is from a cross-repository fork; skipping instant merge."
-              exit 0
+              PR_STOP_REASON="SKIP_FORK"
+              return 1
             fi
             if [ "$base_ref" != "main" ]; then
-              echo "::error title=Invalid PR base branch::PR #${PR_NUMBER} targets base branch '${base_ref}', but instant merge only permits 'main'." >&2
-              exit 1
+              echo "PR #${PR_NUMBER} targets base branch '${base_ref}', not 'main'; skipping instant merge." >&2
+              PR_STOP_REASON="SKIP_BASE"
+              return 1
             fi
-            if [ "$state" = "MERGED" ] || [ "$state" = "CLOSED" ]; then
-              echo "PR #${PR_NUMBER} is already ${state}; exiting cleanly."
-              exit 0
+            if [ "$state" = "MERGED" ]; then
+              echo "PR #${PR_NUMBER} is already MERGED; exiting cleanly."
+              PR_STOP_REASON="MERGED"
+              return 1
+            fi
+            if [ "$state" = "CLOSED" ]; then
+              echo "PR #${PR_NUMBER} is already CLOSED; exiting cleanly."
+              PR_STOP_REASON="CLOSED"
+              return 1
             fi
             if [ "$is_draft" = "true" ]; then
               echo "PR #${PR_NUMBER} is marked as draft; skipping instant merge until ready for review."
-              exit 0
+              PR_STOP_REASON="DRAFT"
+              return 1
             fi
             if [ "$mergeable" = "CONFLICTING" ] || [ "$merge_state" = "DIRTY" ]; then
-              echo "::error title=Instant merge failed (merge conflict)::PR #${PR_NUMBER} cannot be merged due to merge conflicts (mergeable=${mergeable}, mergeStateStatus=${merge_state}). Resolve conflicts and push to re-trigger." >&2
-              exit 1
+              status_sha="${head_oid:-$HEAD_SHA}"
+              echo "PR #${PR_NUMBER} has merge conflicts (mergeable=${mergeable}, mergeStateStatus=${merge_state}, headRefOid=${status_sha:-UNKNOWN})." >&2
+              upsert_conflict_comment "$PR_NUMBER" "$status_sha" "$mergeable" "$merge_state"
+              set_commit_status "$status_sha" "failure" "Instant merge blocked: merge conflicts with main. Resolve conflicts and push."
+              PR_STOP_REASON="CONFLICT"
+              return 1
             fi
+            return 0
           }
 
           merge_flags=()
-          if run_gh_with_retry gh api "repos/$GITHUB_REPOSITORY" --jq '
-            [
+          allow_auto_merge="false"
+          if run_gh_with_retry gh api "repos/$GITHUB_REPOSITORY" --jq '[
+            (.allow_auto_merge // false | tostring),
+            ([
               (if .allow_squash_merge then "--squash" else empty end),
               (if .allow_merge_commit then "--merge" else empty end),
               (if .allow_rebase_merge then "--rebase" else empty end)
-            ] | if length == 0 then ["--squash", "--merge", "--rebase"] else . end | .[]
-          '; then
+            ] | if length == 0 then ["--squash", "--merge", "--rebase"] else . end | join(" "))
+          ] | @tsv'; then
             if [ -n "$GH_STDOUT" ]; then
-              mapfile -t merge_flags <<< "$GH_STDOUT"
+              IFS=$'\t' read -r allow_auto_merge raw_merge_flags <<< "$GH_STDOUT"
+              if [ -n "${raw_merge_flags:-}" ]; then
+                read -r -a merge_flags <<< "$raw_merge_flags"
+              fi
             fi
           else
             combined="${GH_STDERR}${GH_STDOUT:+$'\n'$GH_STDOUT}"
             if is_auth_error "$combined"; then
               fail_auth_error "gh api repos/${GITHUB_REPOSITORY}" "$combined"
             fi
-            echo "WARNING: Failed to query repository merge settings (exit=${GH_RC}): $(flatten_msg "$combined"); using default merge strategies." >&2
+            echo "WARNING: Failed to query repository merge settings (exit=${GH_RC}): $(flatten_msg "$combined"); using default merge strategies and disabling --auto." >&2
           fi
 
           if [ "${#merge_flags[@]}" -eq 0 ]; then
             merge_flags=("--squash" "--merge" "--rebase")
           fi
+          echo "Repository merge settings: strategies=(${merge_flags[*]}), allow_auto_merge=${allow_auto_merge}."
 
           poll_mergeability() {
             local -a delays=(2 4 6 8 10 12)
             local idx delay
             for idx in $(seq 0 "${#delays[@]}"); do
-              fetch_pr_state
-              check_terminal_or_benign_state
+              if ! fetch_pr_state; then
+                return 1
+              fi
+              if ! check_terminal_or_benign_state; then
+                return 1
+              fi
 
               if [ -n "$head_oid" ]; then
                 HEAD_SHA="$head_oid"
@@ -255,8 +411,12 @@ jobs:
               fi
               echo "WARNING: update-branch returned exit=${GH_RC} for PR #${PR_NUMBER}: $(flatten_msg "$combined")" >&2
               LAST_MERGE_ERROR="update-branch failed: $(flatten_msg "$combined")"
-              fetch_pr_state
-              check_terminal_or_benign_state
+              if ! fetch_pr_state; then
+                return 1
+              fi
+              if ! check_terminal_or_benign_state; then
+                return 1
+              fi
               if [ -n "$head_oid" ] && [ "$head_oid" != "$orig_head_sha" ]; then
                 HEAD_SHA="$head_oid"
                 echo "PR #${PR_NUMBER} head already advanced (${orig_head_sha} -> ${HEAD_SHA}); continuing."
@@ -269,8 +429,12 @@ jobs:
 
             for delay in "${update_poll_delays[@]}"; do
               sleep "$delay"
-              fetch_pr_state
-              check_terminal_or_benign_state
+              if ! fetch_pr_state; then
+                return 1
+              fi
+              if ! check_terminal_or_benign_state; then
+                return 1
+              fi
 
               if [ -n "$head_oid" ] && [ "$head_oid" != "$orig_head_sha" ]; then
                 HEAD_SHA="$head_oid"
@@ -319,6 +483,7 @@ jobs:
             local extra_flag="${1:-}"
             local flag combined
             local -a cmd
+            TRY_MERGE_RESULT=""
 
             for flag in "${merge_flags[@]}"; do
               cmd=(gh pr merge "$PR_URL" "$flag")
@@ -329,19 +494,33 @@ jobs:
               if run_gh_with_retry "${cmd[@]}" --delete-branch --match-head-commit "$HEAD_SHA"; then
                 echo "Merge succeeded with strategy '${flag}${extra_flag:+ $extra_flag} --delete-branch'."
                 [ -n "$GH_STDOUT" ] && echo "$GH_STDOUT"
+                if [ -z "$extra_flag" ]; then
+                  TRY_MERGE_RESULT="MERGED"
+                else
+                  TRY_MERGE_RESULT="AUTO_MERGE_QUEUED"
+                fi
                 return 0
               fi
               combined="${GH_STDERR}${GH_STDOUT:+$'\n'$GH_STDOUT}"
               LAST_MERGE_ERROR=$(flatten_msg "$combined")
               echo "Merge attempt failed (${flag}${extra_flag:+ $extra_flag} --delete-branch, exit=${GH_RC}): ${LAST_MERGE_ERROR}" >&2
-              fetch_pr_state
+
+              if ! fetch_pr_state; then
+                TRY_MERGE_RESULT="STOPPED"
+                return 1
+              fi
               if [ "$state" = "MERGED" ]; then
                 echo "PR #${PR_NUMBER} is already MERGED despite --delete-branch failure; running best-effort head branch cleanup."
                 delete_head_branch
+                TRY_MERGE_RESULT="MERGED"
                 return 0
               fi
               if is_auth_error "$combined"; then
                 fail_auth_error "gh pr merge #${PR_NUMBER} (${flag}${extra_flag:+ $extra_flag})" "$combined"
+              fi
+              if ! check_terminal_or_benign_state; then
+                TRY_MERGE_RESULT="STOPPED"
+                return 1
               fi
 
               if run_gh_with_retry "${cmd[@]}" --match-head-commit "$HEAD_SHA"; then
@@ -349,86 +528,311 @@ jobs:
                 [ -n "$GH_STDOUT" ] && echo "$GH_STDOUT"
                 if [ -z "$extra_flag" ]; then
                   delete_head_branch
+                  TRY_MERGE_RESULT="MERGED"
+                else
+                  TRY_MERGE_RESULT="AUTO_MERGE_QUEUED"
                 fi
                 return 0
               fi
               combined="${GH_STDERR}${GH_STDOUT:+$'\n'$GH_STDOUT}"
               LAST_MERGE_ERROR=$(flatten_msg "$combined")
               echo "Merge attempt failed (${flag}${extra_flag:+ $extra_flag}, exit=${GH_RC}): ${LAST_MERGE_ERROR}" >&2
+
+              if ! fetch_pr_state; then
+                TRY_MERGE_RESULT="STOPPED"
+                return 1
+              fi
+              if [ "$state" = "MERGED" ]; then
+                echo "PR #${PR_NUMBER} is already MERGED despite fallback failure; running best-effort head branch cleanup."
+                delete_head_branch
+                TRY_MERGE_RESULT="MERGED"
+                return 0
+              fi
               if is_auth_error "$combined"; then
                 fail_auth_error "gh pr merge #${PR_NUMBER} (${flag}${extra_flag:+ $extra_flag})" "$combined"
+              fi
+              if ! check_terminal_or_benign_state; then
+                TRY_MERGE_RESULT="STOPPED"
+                return 1
               fi
             done
             return 1
           }
 
-          MAX_MERGE_ROUNDS=4
-          round=1
-          while [ "$round" -le "$MAX_MERGE_ROUNDS" ]; do
-            echo "=== Merge round ${round}/${MAX_MERGE_ROUNDS} for PR #${PR_NUMBER} ==="
-            poll_mergeability || true
+          finalize_stop_reason() {
+            local mode="$1"
+            case "$PR_STOP_REASON" in
+              SKIP_FORK|MERGED|CLOSED|DRAFT)
+                PR_OUTCOME="SKIPPED"
+                ;;
+              SKIP_BASE)
+                if [ "$mode" = "targeted" ]; then
+                  echo "::error title=Invalid PR base branch::PR #${PR_NUMBER} targets base branch '${base_ref}', but instant merge only permits 'main'." >&2
+                  PR_OUTCOME="INVALID_BASE"
+                else
+                  PR_OUTCOME="SKIPPED"
+                fi
+                ;;
+              CONFLICT)
+                if [ "$mode" = "targeted" ]; then
+                  echo "::error title=Instant merge failed (merge conflict)::PR #${PR_NUMBER} cannot be merged due to merge conflicts (mergeable=${mergeable}, mergeStateStatus=${merge_state}). Resolve conflicts and push to re-trigger." >&2
+                else
+                  echo "::warning title=Instant merge conflict reported::PR #${PR_NUMBER} has merge conflicts (mergeable=${mergeable}, mergeStateStatus=${merge_state}); reported comment and commit status, continuing sweep." >&2
+                fi
+                PR_OUTCOME="CONFLICT"
+                ;;
+              FETCH_ERROR)
+                if [ "$mode" = "targeted" ]; then
+                  echo "::error title=Failed to fetch PR state::PR #${PR_NUMBER}: ${LAST_MERGE_ERROR}" >&2
+                else
+                  echo "::warning title=Failed to fetch PR state::PR #${PR_NUMBER}: ${LAST_MERGE_ERROR}; continuing sweep." >&2
+                fi
+                PR_OUTCOME="FAILED"
+                ;;
+              *)
+                PR_OUTCOME="FAILED"
+                ;;
+            esac
+          }
 
-            if [ -z "${HEAD_SHA:-}" ]; then
-              echo "::error title=Missing PR head SHA::Unable to determine headRefOid for PR #${PR_NUMBER}." >&2
-              exit 1
-            fi
+          process_pr() {
+            local pr_num="$1"
+            local mode="$2"
+            local initial_url="${3:-}"
+            local initial_sha="${4:-}"
+            local round backoff
 
-            if [ "$merge_state" = "BEHIND" ]; then
-              update_behind_branch_and_poll || true
-              fetch_pr_state
-              check_terminal_or_benign_state
+            PR_NUMBER="$pr_num"
+            PR_URL="${initial_url:-https://github.com/${GITHUB_REPOSITORY}/pull/${PR_NUMBER}}"
+            HEAD_SHA="$initial_sha"
+            LAST_MERGE_ERROR=""
+            PR_STOP_REASON=""
+            PR_OUTCOME=""
+            TRY_MERGE_RESULT=""
+            LAST_SUCCESS_STATUS_SHA=""
+            state="" is_draft="" mergeable="" merge_state="" head_oid="" head_ref="" base_ref="" is_cross_repo=""
+
+            echo ">>> Processing PR #${PR_NUMBER} (mode=${mode}, elapsed=$(elapsed_seconds)s)"
+
+            round=1
+            while [ "$round" -le "$MAX_MERGE_ROUNDS" ]; do
+              if [ "$round" -gt 1 ] && [ "$(elapsed_seconds)" -ge "$PR_ROUND_TIME_BUDGET_SECONDS" ]; then
+                echo "Time budget reached ($(elapsed_seconds)s >= ${PR_ROUND_TIME_BUDGET_SECONDS}s) while processing PR #${PR_NUMBER}; stopping further rounds." >&2
+                PR_OUTCOME="FAILED"
+                return 0
+              fi
+
+              echo "=== Merge round ${round}/${MAX_MERGE_ROUNDS} for PR #${PR_NUMBER} ==="
+              poll_mergeability || true
+              if [ -n "$PR_STOP_REASON" ]; then
+                finalize_stop_reason "$mode"
+                return 0
+              fi
+
+              if [ -z "${HEAD_SHA:-}" ]; then
+                echo "ERROR: Unable to determine headRefOid for PR #${PR_NUMBER}." >&2
+                LAST_MERGE_ERROR="missing headRefOid"
+                PR_OUTCOME="FAILED"
+                return 0
+              fi
+
+              if [ "$merge_state" = "BEHIND" ]; then
+                update_behind_branch_and_poll || true
+                if [ -n "$PR_STOP_REASON" ]; then
+                  finalize_stop_reason "$mode"
+                  return 0
+                fi
+                if ! fetch_pr_state || ! check_terminal_or_benign_state; then
+                  finalize_stop_reason "$mode"
+                  return 0
+                fi
+                if [ -n "$head_oid" ]; then
+                  HEAD_SHA="$head_oid"
+                fi
+                if [ "$merge_state" = "BEHIND" ] && [ "$round" -lt "$MAX_MERGE_ROUNDS" ]; then
+                  backoff=$(( round * 5 ))
+                  echo "PR #${PR_NUMBER} is still BEHIND after round ${round}; retrying in ${backoff}s..."
+                  sleep "$backoff"
+                  round=$(( round + 1 ))
+                  continue
+                fi
+              fi
+
+              if [ "$mergeable" = "MERGEABLE" ] && [ "$merge_state" != "DIRTY" ]; then
+                ensure_success_status "$HEAD_SHA" "PR is mergeable with main."
+              fi
+
+              if try_merge ""; then
+                ensure_success_status "$HEAD_SHA" "PR merged cleanly into main."
+                echo "PR #${PR_NUMBER} merged immediately on round ${round}."
+                PR_OUTCOME="MERGED"
+                return 0
+              fi
+              if [ -n "$PR_STOP_REASON" ]; then
+                finalize_stop_reason "$mode"
+                return 0
+              fi
+
+              if ! fetch_pr_state || ! check_terminal_or_benign_state; then
+                finalize_stop_reason "$mode"
+                return 0
+              fi
               if [ -n "$head_oid" ]; then
                 HEAD_SHA="$head_oid"
               fi
-              if [ "$merge_state" = "BEHIND" ] && [ "$round" -lt "$MAX_MERGE_ROUNDS" ]; then
-                backoff=$(( round * 5 ))
-                echo "PR #${PR_NUMBER} is still BEHIND after round ${round}; retrying in ${backoff}s..."
+
+              if { [ "$merge_state" = "BEHIND" ] || [ "$mergeable" = "UNKNOWN" ] || [ "$merge_state" = "UNKNOWN" ]; } && [ "$round" -lt "$MAX_MERGE_ROUNDS" ]; then
+                backoff=$(( round * 4 ))
+                echo "PR #${PR_NUMBER} became ${merge_state:-UNKNOWN} (mergeable=${mergeable:-UNKNOWN}) during merge; retrying in ${backoff}s..."
                 sleep "$backoff"
                 round=$(( round + 1 ))
                 continue
               fi
-            fi
 
-            if try_merge ""; then
-              echo "PR #${PR_NUMBER} merged immediately on round ${round}."
-              exit 0
-            fi
+              if [ "$allow_auto_merge" = "true" ]; then
+                if try_merge "--auto"; then
+                  if [ "$TRY_MERGE_RESULT" = "MERGED" ]; then
+                    ensure_success_status "$HEAD_SHA" "PR merged cleanly into main."
+                    echo "PR #${PR_NUMBER} merged during --auto attempt on round ${round}."
+                    PR_OUTCOME="MERGED"
+                  else
+                    ensure_success_status "$HEAD_SHA" "PR queued for auto-merge."
+                    echo "PR #${PR_NUMBER} queued for auto-merge on round ${round}."
+                    PR_OUTCOME="AUTO_MERGE_QUEUED"
+                  fi
+                  return 0
+                fi
+                if [ -n "$PR_STOP_REASON" ]; then
+                  finalize_stop_reason "$mode"
+                  return 0
+                fi
 
-            fetch_pr_state
-            check_terminal_or_benign_state
-            if [ -n "$head_oid" ]; then
-              HEAD_SHA="$head_oid"
-            fi
+                if ! fetch_pr_state || ! check_terminal_or_benign_state; then
+                  finalize_stop_reason "$mode"
+                  return 0
+                fi
+                if [ -n "$head_oid" ]; then
+                  HEAD_SHA="$head_oid"
+                fi
+              else
+                echo "Skipping --auto fallback for PR #${PR_NUMBER} because repository allow_auto_merge=${allow_auto_merge}."
+              fi
 
-            if { [ "$merge_state" = "BEHIND" ] || [ "$mergeable" = "UNKNOWN" ] || [ "$merge_state" = "UNKNOWN" ]; } && [ "$round" -lt "$MAX_MERGE_ROUNDS" ]; then
-              backoff=$(( round * 4 ))
-              echo "PR #${PR_NUMBER} became ${merge_state:-UNKNOWN} (mergeable=${mergeable:-UNKNOWN}) during merge; retrying in ${backoff}s..."
-              sleep "$backoff"
+              if [ "$round" -lt "$MAX_MERGE_ROUNDS" ]; then
+                backoff=$(( round * 5 ))
+                echo "Merge round ${round}/${MAX_MERGE_ROUNDS} did not complete (state=${state:-UNKNOWN}, mergeable=${mergeable:-UNKNOWN}, mergeStateStatus=${merge_state:-UNKNOWN}); retrying in ${backoff}s..."
+                sleep "$backoff"
+              fi
               round=$(( round + 1 ))
-              continue
+            done
+
+            if ! fetch_pr_state || ! check_terminal_or_benign_state; then
+              finalize_stop_reason "$mode"
+              return 0
             fi
 
-            if try_merge "--auto"; then
-              echo "PR #${PR_NUMBER} queued for auto-merge on round ${round}."
-              exit 0
+            if [ "$mode" = "targeted" ]; then
+              echo "::error title=Instant merge failed::PR #${PR_NUMBER} remained unmerged after ${MAX_MERGE_ROUNDS} rounds (state=${state:-UNKNOWN}, mergeable=${mergeable:-UNKNOWN}, mergeStateStatus=${merge_state:-UNKNOWN}, headRefOid=${head_oid:-UNKNOWN}, last_error=${LAST_MERGE_ERROR:-none})." >&2
+            else
+              echo "::warning title=Instant merge incomplete in sweep::PR #${PR_NUMBER} remained unmerged after ${MAX_MERGE_ROUNDS} rounds (state=${state:-UNKNOWN}, mergeable=${mergeable:-UNKNOWN}, mergeStateStatus=${merge_state:-UNKNOWN}, headRefOid=${head_oid:-UNKNOWN}, last_error=${LAST_MERGE_ERROR:-none}); continuing sweep." >&2
+            fi
+            PR_OUTCOME="FAILED"
+            return 0
+          }
+
+          sweep_open_prs() {
+            local exclude_pr="${1:-}"
+            local combined pr_num processed=0 merged=0 conflicts=0 skipped=0 failed=0
+            local -a pr_numbers=()
+
+            echo "=== Starting open PR sweep on base 'main' (exclude='${exclude_pr:-none}', elapsed=$(elapsed_seconds)s) ==="
+            if ! run_gh_with_retry gh pr list \
+              --repo "$GITHUB_REPOSITORY" \
+              --state open \
+              --base main \
+              --limit 100 \
+              --json number,isDraft,isCrossRepository,createdAt \
+              --jq 'sort_by(.createdAt, .number) | .[] | select((.isDraft // false) == false and (.isCrossRepository // false) == false) | .number'; then
+              combined="${GH_STDERR}${GH_STDOUT:+$'\n'$GH_STDOUT}"
+              if is_auth_error "$combined"; then
+                fail_auth_error "gh pr list" "$combined"
+              fi
+              echo "::error title=Failed to list open PRs::gh pr list failed (exit=${GH_RC}): $(flatten_msg "$combined")" >&2
+              return 1
             fi
 
-            fetch_pr_state
-            check_terminal_or_benign_state
-            if [ -n "$head_oid" ]; then
-              HEAD_SHA="$head_oid"
+            if [ -n "$GH_STDOUT" ]; then
+              mapfile -t pr_numbers <<< "$GH_STDOUT"
             fi
 
-            if [ "$round" -lt "$MAX_MERGE_ROUNDS" ]; then
-              backoff=$(( round * 5 ))
-              echo "Merge round ${round}/${MAX_MERGE_ROUNDS} did not complete (state=${state:-UNKNOWN}, mergeable=${mergeable:-UNKNOWN}, mergeStateStatus=${merge_state:-UNKNOWN}); retrying in ${backoff}s..."
-              sleep "$backoff"
+            if [ "${#pr_numbers[@]}" -eq 0 ]; then
+              echo "No open non-draft same-repository PRs targeting 'main' to process."
+              return 0
             fi
-            round=$(( round + 1 ))
-          done
 
-          fetch_pr_state
-          check_terminal_or_benign_state
+            echo "Candidate open PRs (oldest first): ${pr_numbers[*]}"
 
-          echo "::error title=Instant merge failed::PR #${PR_NUMBER} remained unmerged after ${MAX_MERGE_ROUNDS} rounds (state=${state:-UNKNOWN}, mergeable=${mergeable:-UNKNOWN}, mergeStateStatus=${merge_state:-UNKNOWN}, headRefOid=${head_oid:-UNKNOWN}, last_error=${LAST_MERGE_ERROR:-none})." >&2
-          exit 1
+            for pr_num in "${pr_numbers[@]}"; do
+              if [ -z "$pr_num" ] || [ "$pr_num" = "$exclude_pr" ]; then
+                continue
+              fi
+              if [ "$processed" -ge "$MAX_SWEEP_PRS" ]; then
+                echo "Reached MAX_SWEEP_PRS=${MAX_SWEEP_PRS}; stopping sweep cleanly."
+                break
+              fi
+              if [ "$(elapsed_seconds)" -ge "$SWEEP_TIME_BUDGET_SECONDS" ]; then
+                echo "Reached sweep time budget ($(elapsed_seconds)s >= ${SWEEP_TIME_BUDGET_SECONDS}s); stopping sweep cleanly."
+                break
+              fi
+
+              processed=$(( processed + 1 ))
+              process_pr "$pr_num" "sweep"
+              case "$PR_OUTCOME" in
+                MERGED)
+                  merged=$(( merged + 1 ))
+                  ;;
+                CONFLICT)
+                  conflicts=$(( conflicts + 1 ))
+                  ;;
+                SKIPPED|AUTO_MERGE_QUEUED)
+                  skipped=$(( skipped + 1 ))
+                  ;;
+                *)
+                  failed=$(( failed + 1 ))
+                  ;;
+              esac
+            done
+
+            echo "=== Sweep complete: processed=${processed}, merged=${merged}, conflicts=${conflicts}, skipped_or_queued=${skipped}, failed=${failed}, elapsed=$(elapsed_seconds)s ==="
+            return 0
+          }
+
+          TARGET_PR_NUMBER=$(printf '%s' "${TARGET_PR_NUMBER:-}" | tr -d '[:space:]')
+
+          if [ -n "$TARGET_PR_NUMBER" ]; then
+            if [[ ! "$TARGET_PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+              echo "::error title=Invalid PR number::PR_NUMBER must be a positive integer (got: '${TARGET_PR_NUMBER}')." >&2
+              exit 1
+            fi
+
+            process_pr "$TARGET_PR_NUMBER" "targeted" "${TARGET_PR_URL:-}" "${TARGET_HEAD_SHA:-}"
+            case "$PR_OUTCOME" in
+              MERGED)
+                echo "Target PR #${TARGET_PR_NUMBER} merged; running in-run post-merge sweep."
+                sweep_open_prs "$TARGET_PR_NUMBER" || echo "WARNING: Post-merge sweep encountered an error after PR #${TARGET_PR_NUMBER} merged." >&2
+                exit 0
+                ;;
+              AUTO_MERGE_QUEUED|SKIPPED)
+                exit 0
+                ;;
+              *)
+                exit 1
+                ;;
+            esac
+          else
+            if [ "${EVENT_NAME:-}" = "pull_request" ]; then
+              echo "::error title=Invalid PR number::Missing PR number for pull_request event." >&2
+              exit 1
+            fi
+            sweep_open_prs ""
+          fi
