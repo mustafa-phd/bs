@@ -185,6 +185,7 @@ tune: standards test
 	fi
 
 qc: standards test
+	@$(BLOOD) $(DB_FLAGS) run bs.media.main -- check-plates assets/plates
 	@for ep in videos/*/episode.json; do \
 	  [ -f "$$ep" ] || continue; \
 	  ep_dir=$$(dirname "$$ep"); \
@@ -193,9 +194,16 @@ qc: standards test
 	  $(BLOOD) $(DB_FLAGS) run bs.lookdev.main -- gate --at "$(PREVIEW_STILLS)" --episode "$$ep_dir"; \
 	  $(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- editorial "$$ep_dir/metadata_seo.md"; \
 	  if [ -f "$$ep_dir/asset_manifest.json" ]; then \
-	    $(BLOOD) $(DB_FLAGS) run bs.media.main -- preflight-manifest "$$ep_dir/asset_manifest.json" --repo-root .; \
+	    $(BLOOD) $(DB_FLAGS) run bs.media.main -- preflight-manifest "$$ep_dir/asset_manifest.json" --repo-root . --strict-allowlist --json; \
+	    $(BLOOD) $(DB_FLAGS) run bs.media.main -- verify-provenance . "$$ep_dir/asset_manifest.json"; \
 	    manifest_sha=$$(sha256sum "$$ep_dir/asset_manifest.json" | awk '{print $$1}'); \
 	    $(BLOOD) $(DB_FLAGS) run bs.media.main -- verify-render-guard "$$ep_dir/shot_gate_report.json" "$$manifest_sha"; \
+	  fi; \
+	  if [ -f "$$ep_dir/media_manifest.json" ]; then \
+	    $(BLOOD) $(DB_FLAGS) run bs.media.main -- verify-media-manifest "$$ep_dir/media_manifest.json" --repo-root .; \
+	  fi; \
+	  if [ -f "$$ep_dir/media_themes.json" ]; then \
+	    $(BLOOD) $(DB_FLAGS) run bs.media.main -- validate-themes "$$ep_dir/media_themes.json"; \
 	  fi; \
 	  $(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-episode-mp4s "$$ep_dir"; \
 	  $(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-captions "$$ep_dir/captions"; \
