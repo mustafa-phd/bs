@@ -13,18 +13,25 @@ pub struct ParsedSrtCue {
 
 priv fn parse_srt_ts_ns(raw: str) -> Option<u64> {
     let s = raw.trim()
-    if s.len() != 12u64 {
-        return .None
+    if s.len() == 12u64 {
+        if s.byte(2) != 58u8 || s.byte(5) != 58u8 || (s.byte(8) != 44u8 && s.byte(8) != 46u8) {
+            return .None
+        }
+        let hh = std.num.parse_u64(s[0..2]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        let mm = std.num.parse_u64(s[3..5]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        let ss = std.num.parse_u64(s[6..8]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        let ms = std.num.parse_u64(s[9..12]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        let total_ms = ((hh * 3600u64 + mm * 60u64 + ss) * 1000u64) + ms
+        return .Some(total_ms * 1000000u64)
     }
-    if s.byte(2) != 58u8 || s.byte(5) != 58u8 || (s.byte(8) != 44u8 && s.byte(8) != 46u8) {
-        return .None
+    if s.len() == 9u64 && s.byte(2) == 58u8 && (s.byte(5) == 46u8 || s.byte(5) == 44u8) {
+        let mm = std.num.parse_u64(s[0..2]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        let ss = std.num.parse_u64(s[3..5]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        let ms = std.num.parse_u64(s[6..9]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        let total_ms = ((mm * 60u64 + ss) * 1000u64) + ms
+        return .Some(total_ms * 1000000u64)
     }
-    let hh = std.num.parse_u64(s[0..2]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
-    let mm = std.num.parse_u64(s[3..5]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
-    let ss = std.num.parse_u64(s[6..8]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
-    let ms = std.num.parse_u64(s[9..12]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
-    let total_ms = ((hh * 3600u64 + mm * 60u64 + ss) * 1000u64) + ms
-    .Some(total_ms * 1000000u64)
+    .None
 }
 
 /// Parses an SRT document into `Vec<ParsedSrtCue>`.
@@ -38,7 +45,12 @@ pub fn parse_srt_cues(srt: str) -> Vec<ParsedSrtCue> {
         let ln = lines[i].trim()
         let arrow = ln.find(" --> ") catch { NotFound => { i += 1u64; continue } }
         let start_opt = parse_srt_ts_ns(ln[0..arrow])
-        let end_opt = parse_srt_ts_ns(ln[(arrow + 5u64)..ln.len()])
+        let rhs = ln[(arrow + 5u64)..ln.len()].trim()
+        let end_tok = match (try rhs.find(" ")) {
+            .Ok(sp) => rhs[0..sp].clone(),
+            .Err(_) => rhs.clone(),
+        }
+        let end_opt = parse_srt_ts_ns(end_tok)
         if start_opt is .Some(s_ns) && end_opt is .Some(e_ns) {
             i += 1u64
             let body_lines: Vec<str> = []
@@ -57,6 +69,73 @@ pub fn parse_srt_cues(srt: str) -> Vec<ParsedSrtCue> {
         } else {
             i += 1u64
         }
+    }
+    out
+}
+
+/// Parses a WebVTT document into `Vec<ParsedSrtCue>`.
+pub fn parse_vtt_cues(vtt: str) -> Vec<ParsedSrtCue> {
+    parse_srt_cues(vtt)
+}
+
+priv fn extract_xml_attr(tag: str, attr: str) -> Option<str> {
+    let needle = "$attr=\""
+    let start = tag.find(needle) catch { NotFound => return .None }
+    let val_start = start + needle.len()
+    let val_end = tag.find_from("\"", val_start) catch { NotFound => return .None }
+    .Some(tag[val_start..val_end].clone())
+}
+
+/// Unescapes standard XML entities in TTML text payloads.
+pub fn unescape_xml_entities(raw: str) -> str {
+    raw
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// Parses TTML 1.0 `<p begin="..." end="...">...</p>` cues into `Vec<ParsedSrtCue>`.
+pub fn parse_ttml_cues(ttml: str) -> Vec<ParsedSrtCue> {
+    let out: Vec<ParsedSrtCue> = []
+    let pos: u64 = 0u64
+    let idx: u64 = 0u64
+    while pos < ttml.len() {
+        let p_start = ttml.find_from("<p ", pos) catch { NotFound => break }
+        let tag_end = ttml.find_from(">", p_start) catch { NotFound => break }
+        let close_p = ttml.find_from("</p>", tag_end + 1u64) catch { NotFound => break }
+        let tag = ttml[p_start..tag_end]
+        let begin_opt = extract_xml_attr(tag, "begin")
+        let end_opt = extract_xml_attr(tag, "end")
+        if begin_opt is .Some(b_raw) && end_opt is .Some(e_raw) {
+            let s_opt = parse_srt_ts_ns(b_raw)
+            let e_opt = parse_srt_ts_ns(e_raw)
+            if s_opt is .Some(s_ns) && e_opt is .Some(e_ns) {
+                let raw_body = ttml[(tag_end + 1u64)..close_p].clone()
+                let with_nl = raw_body
+                    .replace("<br/>", "\n")
+                    .replace("<br />", "\n")
+                    .replace("<br>", "\n")
+                let body = unescape_xml_entities(with_nl).trim()
+                let body_lines: Vec<str> = []
+                for ln in body.lines() {
+                    let t = ln.trim()
+                    if !t.is_empty() {
+                        body_lines.push(t.clone())
+                    }
+                }
+                idx += 1u64
+                out.push(ParsedSrtCue {
+                    index: idx,
+                    start_ns: s_ns,
+                    end_ns: e_ns,
+                    text: std.text.join(body_lines, "\n"),
+                    line_count: body_lines.len(),
+                })
+            }
+        }
+        pos = close_p + 4u64
     }
     out
 }
@@ -159,7 +238,8 @@ priv fn validate_srt_track_quality(
     }
 }
 
-priv fn strip_bidi_controls(raw: str) -> str {
+/// Strips UAX #9 BiDi isolate controls (U+2066..U+2069) for text matching.
+pub fn strip_bidi_controls(raw: str) -> str {
     let buf = std.bytes.Bytes.with_capacity(raw.len())
     for c in raw.chars() {
         let cp: u32 = c
