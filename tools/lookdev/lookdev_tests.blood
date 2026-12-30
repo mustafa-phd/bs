@@ -1,0 +1,118 @@
+/// Unit and integration tests for `bs.lookdev`: LookdevParams `--set`/`--params-json`,
+/// HD preview PNG encoding + `--pick`/`--crop`, SSIM/DeltaE `measure`, and 100/100 gate.
+namespace bs.lookdev
+
+test "LookdevParams supports --params --json, --set overrides, and frame/pick/crop parsing" {
+    let p = LookdevParams.defaults()
+    let schema = p.to_params_json()
+    assert(schema.contains("exposure_ev"))
+    assert(schema.contains("key_intensity"))
+    assert(schema.contains("roughness_delta"))
+    assert(schema.contains("focal_mm"))
+
+    p.apply_set("exposure_ev=0.5") catch { _ => assert(false) }
+    p.apply_set("key_intensity=6.0") catch { _ => assert(false) }
+    p.apply_set("roughness_delta=0.12") catch { _ => assert(false) }
+    assert(p.shot.exposure_ev == 0.5)
+    assert(p.lighting.key_intensity == 6.0)
+    assert(p.material.roughness_delta == 0.12)
+    assert(p.overrides_applied == 3u64)
+
+    let ts = parse_at_timestamps_ns("f0,f30,f60", 60u64) catch {
+        _ => {
+            assert(false)
+            return
+        }
+    }
+    assert(ts.len() == 3u64)
+    assert(ts[0] == 0u64)
+    assert(ts[1] == 500000000u64)
+    assert(ts[2] == 1000000000u64)
+
+    let pick = parse_pick_coord("640,360") catch {
+        _ => {
+            assert(false)
+            return
+        }
+    }
+    assert(pick.x == 640u64 && pick.y == 360u64)
+
+    let crop = parse_crop_region("100,100,320,180") catch {
+        _ => {
+            assert(false)
+            return
+        }
+    }
+    assert(crop.w == 320u64 && crop.h == 180u64)
+}
+
+test "HD calibration renderer produces valid cICP PNG, pick/crop, and responds to --set" {
+    let p_base = LookdevParams.defaults()
+    let p_bright = LookdevParams.defaults()
+    p_bright.apply_set("exposure_ev=1.0") catch { _ => assert(false) }
+
+    let f_base = render_calibration_preview(320u64, 180u64, 500000000u64, p_base) catch {
+        _ => {
+            assert(false)
+            return
+        }
+    }
+    let f_bright = render_calibration_preview(320u64, 180u64, 500000000u64, p_bright) catch {
+        _ => {
+            assert(false)
+            return
+        }
+    }
+
+    // PNG header + cICP chunk verification
+    let png = encode_png(f_base)
+    assert(png.len() > 64u64)
+    assert(png[0] == 137u8 && png[1] == 80u8 && png[2] == 78u8 && png[3] == 71u8)
+
+    // --pick x,y verifies non-clipped highlights and sensitivity to --set exposure_ev
+    let pick_base = pick_pixel(f_base, 240u64, 90u64) catch {
+        _ => {
+            assert(false)
+            return
+        }
+    }
+    let pick_bright = pick_pixel(f_bright, 240u64, 90u64) catch {
+        _ => {
+            assert(false)
+            return
+        }
+    }
+    assert(!pick_base.clipped && !pick_bright.clipped)
+    assert(pick_bright.luminance > pick_base.luminance)
+
+    // --crop verification
+    let cropped = crop_frame(f_base, CropRegion { x: 20u64, y: 20u64, w: 64u64, h: 36u64 }) catch {
+        _ => {
+            assert(false)
+            return
+        }
+    }
+    assert(cropped.width == 64u64 && cropped.height == 36u64)
+
+    // measure: identical frames give SSIM ~ 1.0 and DeltaE == 0.0
+    let same = measure_frames(f_base, f_base)
+    assert(same.pass && same.ssim >= 0.999 && same.mean_delta_e == 0.0)
+}
+
+test "100/100 visual QA gate passes on clean calibration shot and fails below 100 on defect" {
+    let p = LookdevParams.defaults()
+    let ts: Vec<u64> = [0u64, 500000000u64, 1000000000u64]
+    let card = evaluate_visual_gate(p, ts, 320u64, 180u64)
+    assert(card.passed)
+    assert(card.total_score == 100u64)
+    assert(card.status == "PASS_100")
+    assert(card.defects.is_empty())
+
+    // Inject an invalid f_stop (<= 0.0) to confirm gate drops below 100 and fails
+    let bad = LookdevParams.defaults()
+    bad.camera.f_stop = 0.0
+    let bad_card = evaluate_visual_gate(bad, ts, 320u64, 180u64)
+    assert(!bad_card.passed)
+    assert(bad_card.total_score < 100u64)
+    assert(bad_card.status == "FAIL_BELOW_100")
+}

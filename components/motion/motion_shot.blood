@@ -1,0 +1,182 @@
+/// Reference hybrid 3D + 2D continuous-motion verification shot and WCAG 2.3.1
+/// flash-safety evaluator (`<= 2` flashes in any sliding 1-second window, never `> 3`).
+namespace bs.motion
+
+/// Complete deterministic motion frame produced by `eval_motion_shot`.
+@derive(std.Json)
+pub struct MotionFrame {
+    pub t_ns: u64
+    pub active_cue: str
+    pub camera_2d: CameraRig
+    pub camera_3d: Camera3D
+    pub hero_spring: SpringSample
+    pub blur_2d: DirectionalBlur
+    pub shutter_3d: Scene3DShutterPass
+    pub cloth: ClothSample
+    pub dust_count: u64
+    pub declarations: SceneDeclarations
+    pub defects: Vec<str>
+    pub status: str
+}
+
+/// Evaluates the reference hybrid 3D+2D verification shot purely from `(t_ns, controls, cam_look)`.
+pub fn eval_motion_shot(
+    t_ns: u64,
+    controls: bs.params.ShotControls,
+    cam_look: CameraLookControls,
+) -> MotionFrame {
+    let grid = bs.timing.BeatGrid.from_controls(controls)
+    let seq = bs.timing.Seq.on(grid)
+    seq.add_beat_cue("Approach", 0u64, 2u64)
+    seq.add_beat_cue("Impact", 2u64, 2u64)
+    seq.add_beat_cue("Settle", 4u64, 4u64)
+    let active_cue = seq.active_label(t_ns)
+
+    let hero_spring = eval_beat_spring(grid, 0u64, SpringSpec.hero_settle(), t_ns)
+    let dolly = eval_beat_spring(grid, 0u64, SpringSpec.camera_dolly(), t_ns)
+
+    let cam_2d = CameraRig.framed(
+        480.0 + (1.0 - dolly.position) * 18.0,
+        270.0,
+        cam_look.rig_zoom + dolly.position * 0.04,
+        cam_look.rig_roll_deg,
+    )
+    let eye = bs.scene.Vec3.new(0.18 + (1.0 - dolly.position) * 0.25, 0.22, 1.45 - dolly.position * 0.15)
+    let focus = bs.scene.Vec3.new(0.18, 0.05, 0.0)
+    let cam_3d = Camera3D.photograph(eye, focus, focus, 0.024, cam_look.focal_mm / 1000.0, cam_look.f_stop)
+
+    // 2D shutter & directional blur bridge for fast kinetic moves (> 1.5 px/tap)
+    let shutter_cfg = Shutter2DConfig.cinema_180()
+    let vx_px_s = hero_spring.velocity * 480.0
+    let blur_2d = plan_2d_shutter_blur(shutter_cfg, vx_px_s, 0.0, 60u64)
+
+    // 3D in-path shutter pass (1 outer tap)
+    let shutter_3d = begin_scene3d_shutter(t_ns, 60u64, 180.0)
+    let s0 = eval_beat_spring(grid, 0u64, SpringSpec.hero_settle(), shutter_3d.t_open_ns)
+    let s1 = eval_beat_spring(grid, 0u64, SpringSpec.hero_settle(), shutter_3d.t_close_ns)
+    shutter_3d.moving_instance_trs(
+        "hero_dossier",
+        Trs3D.at(bs.scene.Vec3.new(0.18, -0.12 + s0.position * 0.12, 0.0), bs.scene.Vec3.new(0.0, -18.0 + s0.position * 18.0, 0.0)),
+        Trs3D.at(bs.scene.Vec3.new(0.18, -0.12 + s1.position * 0.12, 0.0), bs.scene.Vec3.new(0.0, -18.0 + s1.position * 18.0, 0.0)),
+    )
+
+    // Deterministic Take<XpbdWorld> + DustSim
+    let world = XpbdWorld.new(XpbdConfig.hero_drape())
+    world.add_woven_mesh(WovenMeshSpec {
+        id: "backdrop_silk",
+        cols: 64u64,
+        rows: 64u64,
+        width_m: 1.8,
+        height_m: 1.2,
+        hem_weight_kg: 0.30,
+    })
+    let cloth_take = Take<XpbdWorld> {
+        label: "hero_drape_take",
+        solver: Solver<XpbdWorld> {
+            name: "xpbd_60hz",
+            seed: controls.seed,
+            dt_hz: 60u64,
+            initial_state: world,
+        },
+        time_map: TimeMap.realtime(),
+    }
+    let cloth = eval_cloth_take(cloth_take, t_ns)
+    let dust = eval_dust_sim(DustSim { seed: controls.seed, particle_count: 64u64 }, t_ns, 16u64)
+
+    // Explicit Scene.cuts, Scene.whips, Scene.holds declarations
+    let decls = SceneDeclarations.empty()
+    decls.add_cut(0u64)
+    decls.add_whip(120u64, 132u64)
+    decls.add_hold(210u64, 240u64)
+
+    let channels: Vec<MotionChannelSpec> = [
+        MotionChannelSpec { channel_id: "hero_pos", property: "position", easing_kind: "spring_hero_settle" },
+        MotionChannelSpec { channel_id: "hero_scale", property: "scale", easing_kind: "spring_editorial_crisp" },
+        MotionChannelSpec { channel_id: "cam_dolly", property: "camera_glide", easing_kind: "spring_camera_dolly" },
+    ]
+
+    let defects: Vec<str> = []
+    for e in validate_cameras(cam_2d, cam_3d) { defects.push(e.clone()) }
+    for e in validate_shutter_passes(shutter_cfg, shutter_3d) { defects.push(e.clone()) }
+    for e in validate_motion_channels(channels) { defects.push(e.clone()) }
+    if !cloth_take.solver.initial_state.config.self_collision {
+        defects.push("XpbdConfig.self_collision must remain true")
+    }
+
+    let status = if defects.is_empty() { "CLEAN" } else { "DEFECTS" }
+    MotionFrame {
+        t_ns,
+        active_cue,
+        camera_2d: cam_2d,
+        camera_3d: cam_3d,
+        hero_spring,
+        blur_2d,
+        shutter_3d,
+        cloth,
+        dust_count: dust.len(),
+        declarations: decls,
+        defects,
+        status,
+    }
+}
+
+/// WCAG 2.3.1 flash-safety audit report over a sequence of frame relative luminances (`[0.0..1.0]`).
+@derive(Copy, std.Json)
+pub struct FlashAuditReport {
+    pub total_frames: u64
+    pub max_flashes_in_any_second: u64
+    pub pass_recommended: bool
+    pub pass_wcag_231: bool
+}
+
+/// Evaluates WCAG 2.3.1 general flash threshold (`|delta_Y| >= 0.10` with darker frame `< 0.80`)
+/// across every sliding 1-second window (`fps` frames).
+/// Recommended limit: `<= 2` flashes/sec; hard WCAG 2.3.1 ceiling: `<= 3` flashes/sec.
+pub fn audit_wcag_flash_safety(frame_luminances: Vec<f64>, fps: u64) -> FlashAuditReport {
+    let n = frame_luminances.len()
+    if n < 2u64 || fps == 0u64 {
+        return FlashAuditReport {
+            total_frames: n,
+            max_flashes_in_any_second: 0u64,
+            pass_recommended: true,
+            pass_wcag_231: true,
+        }
+    }
+    // Count opposing luminance transitions (each flash = one pair of opposing >=0.10 changes)
+    let transition_frames: Vec<u64> = []
+    let prev_dir = 0i64
+    for i in 1..n {
+        let a = frame_luminances[i - 1]
+        let b = frame_luminances[i]
+        let diff = b - a
+        let abs_diff = if diff < 0.0 { -diff } else { diff }
+        let darker = if a < b { a } else { b }
+        if abs_diff >= 0.10 && darker < 0.80 {
+            let dir = if diff > 0.0 { 1i64 } else { -1i64 }
+            if prev_dir != 0i64 && dir != prev_dir {
+                transition_frames.push(i)
+            }
+            prev_dir = dir
+        }
+    }
+    let max_in_win = 0u64
+    let m = transition_frames.len()
+    for i in 0..m {
+        let start_f = transition_frames[i]
+        let count = 0u64
+        for j in i..m {
+            if transition_frames[j] < start_f + fps {
+                count += 1u64
+            }
+        }
+        if count > max_in_win {
+            max_in_win = count
+        }
+    }
+    FlashAuditReport {
+        total_frames: n,
+        max_flashes_in_any_second: max_in_win,
+        pass_recommended: max_in_win <= 2u64,
+        pass_wcag_231: max_in_win <= 3u64,
+    }
+}

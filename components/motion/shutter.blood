@@ -1,0 +1,141 @@
+/// Shutter and motion-blur contracts:
+/// - 2D passes: `ShutterMode.Auto` with 180-degree `ShutterKernel.Hann` (1..=16 taps)
+///   and `DirectionalBlur.bridge_taps` for moves faster than `1.5 px/tap`.
+/// - 3D `Scene3D` passes: 1 outer tap + in-path motion blur via `Scene3D.begin_shutter`
+///   and `moving_instance_trs`.
+namespace bs.motion
+
+/// 2D shutter configuration mirroring `ShutterMode.Auto` and `ShutterKernel.Hann`.
+@derive(std.Json)
+pub struct Shutter2DConfig {
+    pub mode: str = "Auto"
+    pub kernel: str = "Hann"
+    pub shutter_deg: f64 = 180.0
+    pub min_taps: u64 = 1u64
+    pub max_taps: u64 = 16u64
+    pub bridge_threshold_px_per_tap: f64 = 1.5
+}
+
+pub fn Shutter2DConfig.cinema_180() -> Shutter2DConfig {
+    Shutter2DConfig {}
+}
+
+/// Directional blur descriptor mirroring `bloodshot.DirectionalBlur.bridge_taps`.
+@derive(Copy, std.Json)
+pub struct DirectionalBlur {
+    pub enabled: bool = false
+    pub dx_px: f64 = 0.0
+    pub dy_px: f64 = 0.0
+    pub taps: u64 = 1u64
+    pub px_per_tap: f64 = 0.0
+}
+
+/// Evaluates `ShutterMode.Auto` tap count (1..=16) and `DirectionalBlur.bridge_taps`
+/// for a 2D move `(vx_px_s, vy_px_s)` at `fps`.
+pub fn plan_2d_shutter_blur(
+    cfg: Shutter2DConfig,
+    vx_px_s: f64,
+    vy_px_s: f64,
+    fps: u64,
+) -> DirectionalBlur {
+    let fps_f = if fps > 0u64 { fps.to_f64() } else { 60.0 }
+    let shutter_frac = std.num.clamp(cfg.shutter_deg, 1.0, 360.0) / 360.0
+    let exposure_s = shutter_frac / fps_f
+    let dx = vx_px_s * exposure_s
+    let dy = vy_px_s * exposure_s
+    let disp = std.f64.hypot(dx, dy)
+
+    if disp < 0.25 {
+        return DirectionalBlur { enabled: false, dx_px: 0.0, dy_px: 0.0, taps: 1u64, px_per_tap: 0.0 }
+    }
+    let raw_taps = std.f64.ceil(disp / cfg.bridge_threshold_px_per_tap).to_u64()
+    let taps = std.num.clamp(raw_taps, cfg.min_taps, cfg.max_taps)
+    let px_per_tap = disp / taps.to_f64()
+    let need_bridge = px_per_tap > cfg.bridge_threshold_px_per_tap
+    DirectionalBlur {
+        enabled: need_bridge,
+        dx_px: dx,
+        dy_px: dy,
+        taps,
+        px_per_tap,
+    }
+}
+
+/// 3D transform (translation, rotation_deg, scale) at one shutter endpoint.
+@derive(std.Json)
+pub struct Trs3D {
+    pub translation: bs.scene.Vec3
+    pub rotation_deg: bs.scene.Vec3
+    pub scale: bs.scene.Vec3
+}
+
+pub fn Trs3D.at(pos: bs.scene.Vec3, rot_deg: bs.scene.Vec3) -> Trs3D {
+    Trs3D {
+        translation: pos,
+        rotation_deg: rot_deg,
+        scale: bs.scene.Vec3.new(1.0, 1.0, 1.0),
+    }
+}
+
+/// In-path 3D moving instance descriptor mirroring `Scene3D.moving_instance_trs`.
+@derive(std.Json)
+pub struct MovingInstanceTrs {
+    pub instance_id: str
+    pub t0: Trs3D
+    pub t1: Trs3D
+}
+
+/// 3D shutter pass mirroring `Scene3D.begin_shutter` (always 1 outer tap).
+@derive(std.Json)
+pub struct Scene3DShutterPass {
+    pub outer_taps: u64 = 1u64
+    pub t_open_ns: u64
+    pub t_close_ns: u64
+    pub instances: Vec<MovingInstanceTrs> = []
+}
+
+/// Begins an in-path 3D shutter interval centered around `t_ns` for `shutter_deg` at `fps`.
+pub fn begin_scene3d_shutter(t_ns: u64, fps: u64, shutter_deg: f64) -> Scene3DShutterPass {
+    let fps_f = if fps > 0u64 { fps.to_f64() } else { 60.0 }
+    let half_s = (std.num.clamp(shutter_deg, 1.0, 360.0) / 360.0) / (2.0 * fps_f)
+    let half_ns = std.f64.round(half_s * 1000000000.0).to_u64()
+    let open_ns = if t_ns > half_ns { t_ns - half_ns } else { 0u64 }
+    Scene3DShutterPass {
+        outer_taps: 1u64,
+        t_open_ns: open_ns,
+        t_close_ns: t_ns + half_ns,
+        instances: [],
+    }
+}
+
+/// Registers a moving 3D instance (`moving_instance_trs`) on an open `Scene3DShutterPass`.
+pub fn Scene3DShutterPass.moving_instance_trs(
+    mut pass: Scene3DShutterPass,
+    instance_id: str,
+    t0: Trs3D,
+    t1: Trs3D,
+) {
+    pass.instances.push(MovingInstanceTrs {
+        instance_id: instance_id.clone(),
+        t0: t0.clone(),
+        t1: t1.clone(),
+    })
+}
+
+/// Validates 2D shutter (`Auto`, `Hann`, 180 deg, 1..=16 taps) and 3D shutter (`outer_taps == 1`).
+pub fn validate_shutter_passes(cfg2d: Shutter2DConfig, pass3d: Scene3DShutterPass) -> Vec<str> {
+    let errors: Vec<str> = []
+    if cfg2d.mode != "Auto" || cfg2d.kernel != "Hann" {
+        errors.push("2D shutter must use ShutterMode.Auto with ShutterKernel.Hann")
+    }
+    if cfg2d.min_taps < 1u64 || cfg2d.max_taps > 16u64 {
+        errors.push("2D shutter tap range must be within 1..=16")
+    }
+    if pass3d.outer_taps != 1u64 {
+        errors.push("3D Scene3D pass must stay at 1 outer tap and blur in-path via begin_shutter")
+    }
+    if pass3d.t_close_ns < pass3d.t_open_ns {
+        errors.push("Scene3D shutter close time must be >= open time")
+    }
+    errors
+}
