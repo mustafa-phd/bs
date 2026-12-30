@@ -20,18 +20,19 @@ FROZEN_FLAG := $(if $(wildcard package.lock),--frozen,)
 DB_FLAGS := --db $(BLOOD_DB) $(FROZEN_FLAG)
 TARGETED_EXTRA_FLAGS := $(if $(PREVIEW_CROP),--crop $(PREVIEW_CROP),) $(if $(PREVIEW_PICK),--pick $(PREVIEW_PICK),) $(if $(PREVIEW_PARAMS_JSON),--params-json $(PREVIEW_PARAMS_JSON),) $(if $(PREVIEW_SET),--set $(PREVIEW_SET),)
 
-.PHONY: help setup standards test preflight smoke preview tune qc cache-prune bench profile
+.PHONY: help setup standards check test preflight smoke preview tune qc cache-prune bench profile
 
 help:
 	@echo "Local quality gate targets for mustafa-phd/bs:"
 	@echo "  make setup        Verify Clang 16+, Blood $(BLOOD_VER) (SHA-256), Bloodshot, glslc, ffmpeg/ffprobe"
-	@echo "  make standards    Validate standards/contract.v1.json schema & run standards-check"
-	@echo "  make test         Run blood check, blood lint, and blood test using BLOOD_DB"
-	@echo "  make preflight    Run standards, test, guardrails, and optional FILM preflight ($(PREVIEW_FROM)..$(PREVIEW_TO))"
+	@echo "  make standards    Validate standards/contract.v1.json schema, standards-check, and standards_qc contract"
+	@echo "  make check        Run blood check and blood lint across the unified workspace using BLOOD_DB"
+	@echo "  make test         Run make check and blood test across the unified workspace using BLOOD_DB"
+	@echo "  make preflight    Run standards, test, workspace guardrails, lookdev CPU preflight, and optional FILM preflight ($(PREVIEW_FROM)..$(PREVIEW_TO))"
 	@echo "  make smoke        Fast smoke check (standards + test + check-env + optional $(PREVIEW_SIZE) stills via FILM_BIN)"
 	@echo "  make preview      Targeted $(PREVIEW_SIZE) HD clip preview (--from $(PREVIEW_FROM) --to $(PREVIEW_TO) via FILM_BIN)"
 	@echo "  make tune         Targeted $(PREVIEW_SIZE) HD stills tuning (--at $(PREVIEW_STILLS), optional PREVIEW_CROP/PREVIEW_PICK/PREVIEW_SET)"
-	@echo "  make qc           Full local gate (standards + test + preflight + optional MEDIA qa)"
+	@echo "  make qc           Full local gate (preflight + brand_qc + retention_qa + seo_qc + optional MEDIA qa)"
 	@echo "  make cache-prune  Prune Blood store cache (MAX_GB=$(MAX_GB), DRY_RUN=1 optional)"
 	@echo "  make bench        Run blood bench with --self-profile"
 	@echo "  make profile      Run blood profile and BLOODSHOT_GPU_INFO=1 diagnostics"
@@ -69,6 +70,7 @@ setup:
 	done
 
 standards:
+	@mkdir -p "$(BLOOD_DB)"
 	@if command -v check-jsonschema >/dev/null 2>&1; then \
 	  check-jsonschema --schemafile standards/contract.schema.json standards/contract.v1.json; \
 	elif [ -x /opt/pipx/bin/check-jsonschema ]; then \
@@ -77,15 +79,19 @@ standards:
 	  echo "ERROR: check-jsonschema not found"; exit 1; \
 	fi
 	@$(BLOOD) $(DB_FLAGS) run bs.preflight.main -- standards-check .
+	@$(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-contract .
 
-test:
+check:
 	@mkdir -p "$(BLOOD_DB)"
 	@$(BLOOD) $(DB_FLAGS) check
 	@$(BLOOD) $(DB_FLAGS) lint
+
+test: check
 	@$(BLOOD) $(DB_FLAGS) test
 
 preflight: standards test
 	@$(BLOOD) $(DB_FLAGS) run bs.preflight.main -- check-env
+	@$(BLOOD) $(DB_FLAGS) run bs.lookdev.main -- preflight --at "$(PREVIEW_STILLS)"
 	@if [ -n "$${FILM:-}" ]; then \
 	  $(BLOOD) $(DB_FLAGS) run bs.preflight.main -- preflight "$$FILM" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)"; \
 	fi
@@ -115,6 +121,9 @@ tune: standards test
 	fi
 
 qc: preflight
+	@$(BLOOD) $(DB_FLAGS) run bs.brand_qc.main -- audit assets/brand
+	@$(BLOOD) $(DB_FLAGS) run bs.retention_qa.main -- selftest
+	@$(BLOOD) $(DB_FLAGS) run bs.seo_qc.main -- validate --all --repo-root .
 	@if [ -n "$${MEDIA:-}" ]; then \
 	  $(BLOOD) $(DB_FLAGS) run bs.preflight.main -- qa "$$MEDIA" --audio --strict-peak; \
 	fi
