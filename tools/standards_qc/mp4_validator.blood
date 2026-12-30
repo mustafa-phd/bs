@@ -1,0 +1,306 @@
+/// Streaming ISO BMFF MP4 box inspector and H.265/H.264 SDR ITU-R BT.709 validator (Q1, Q2, Q3, Q4-MP4).
+/// Skips `mdat` payloads by box size so multi-gigabyte 8K60 files never load video frames into RAM.
+namespace bs.standards_qc
+
+/// Result of one deterministic QC gate (all-or-nothing, 10 points).
+@derive(Eq, std.Json)
+pub struct GateResult {
+    pub gate_id: str
+    pub name: str
+    pub passed: bool
+    pub points: u64
+    pub max_points: u64
+    pub measured: str
+    pub threshold: str
+    pub remediation: str
+}
+
+/// Summary of ISO BMFF boxes discovered in an MP4 stream.
+@derive(Eq, std.Json)
+pub struct Mp4BoxReport {
+    pub has_ftyp: bool = false
+    pub has_moov: bool = false
+    pub has_mdat: bool = false
+    pub moov_before_mdat: bool = false
+    pub elst_count: u64 = 0u64
+    pub udta_count: u64 = 0u64
+    pub meta_count: u64 = 0u64
+    pub ilst_count: u64 = 0u64
+    pub has_colr_nclx: bool = false
+    pub colr_primaries: u64 = 0u64
+    pub colr_transfer: u64 = 0u64
+    pub colr_matrix: u64 = 0u64
+    pub colr_full_range: u64 = 0u64
+    pub mdhd_language: str = ""
+    pub has_c2pa_jumbf: bool = false
+}
+
+/// Video stream properties (from `ffprobe`) verified by Q1 and Q2.
+@derive(Eq, std.Json)
+pub struct VideoStreamSpec {
+    pub target_platform: str
+    pub codec_name: str
+    pub codec_tag: str
+    pub profile: str
+    pub level: u64
+    pub width: u64
+    pub height: u64
+    pub fps: u64
+    pub pix_fmt: str
+    pub color_range: str
+    pub color_primaries: str
+    pub color_transfer: str
+    pub color_space: str
+    pub bit_rate_bps: u64
+    pub hdr_tags_present: bool = false
+    pub imf_package: bool = false
+}
+
+priv fn be_u16(data: [u8], off: u64) -> u64 {
+    data[off].to_u64() * 256u64 + data[off + 1].to_u64()
+}
+
+priv fn be_u32(data: [u8], off: u64) -> u64 {
+    data[off].to_u64() * 16777216u64
+        + data[off + 1].to_u64() * 65536u64
+        + data[off + 2].to_u64() * 256u64
+        + data[off + 3].to_u64()
+}
+
+priv fn fourcc_str(data: [u8], off: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(data[off])
+    b.push_byte(data[off + 1])
+    b.push_byte(data[off + 2])
+    b.push_byte(data[off + 3])
+    b.to_str() catch { std.Malformed { .. } => "????" }
+}
+
+/// Decodes 15-bit packed ISO 639-2/T language code from `mdhd` (5 bits per char + 0x60).
+priv fn decode_iso639_lang(packed: u64) -> str {
+    let c1 = ((packed / 1024u64) % 32u64) + 96u64
+    let c2 = ((packed / 32u64) % 32u64) + 96u64
+    let c3 = (packed % 32u64) + 96u64
+    if c1 < 97u64 || c1 > 122u64 || c2 < 97u64 || c2 > 122u64 || c3 < 97u64 || c3 > 122u64 {
+        return "und"
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_byte(c1.to_u8())
+    b.push_byte(c2.to_u8())
+    b.push_byte(c3.to_u8())
+    b.to_str() catch { std.Malformed { .. } => "und" }
+}
+
+priv fn bytes_contain_ascii(data: [u8], start: u64, end: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    if end < start + 4u64 {
+        return false
+    }
+    let limit = end - 3u64
+    for i in start..limit {
+        if data[i] == a && data[i + 1] == b && data[i + 2] == c && data[i + 3] == d {
+            return true
+        }
+    }
+    false
+}
+
+priv fn scan_mp4_range(data: [u8], start: u64, end: u64, depth: u64, mut rep: Mp4BoxReport) {
+    if depth > 10u64 {
+        return
+    }
+    let off = start
+    while off + 8u64 <= end {
+        let size32 = be_u32(data, off)
+        let kind = fourcc_str(data, off + 4u64)
+        let hdr_len: u64 = 8u64
+        let box_size: u64 = if size32 == 0u64 {
+            end - off
+        } else if size32 == 1u64 && off + 16u64 <= end {
+            hdr_len = 16u64
+            let hi = be_u32(data, off + 8u64)
+            let lo = be_u32(data, off + 12u64)
+            hi * 4294967296u64 + lo
+        } else {
+            size32
+        }
+        if box_size < hdr_len || off + box_size > end {
+            break
+        }
+        let body_start = off + hdr_len
+        let body_end = off + box_size
+
+        if kind == "ftyp" {
+            rep.has_ftyp = true
+        } else if kind == "moov" {
+            rep.has_moov = true
+            if !rep.has_mdat {
+                rep.moov_before_mdat = true
+            }
+            scan_mp4_range(data, body_start, body_end, depth + 1u64, mut rep)
+        } else if kind == "mdat" {
+            // Streaming rule: never scan mdat video payload bytes into memory
+            rep.has_mdat = true
+        } else if kind == "elst" {
+            rep.elst_count += 1u64
+        } else if kind == "udta" {
+            rep.udta_count += 1u64
+            scan_mp4_range(data, body_start, body_end, depth + 1u64, mut rep)
+        } else if kind == "meta" {
+            rep.meta_count += 1u64
+            if body_start + 4u64 <= body_end {
+                scan_mp4_range(data, body_start + 4u64, body_end, depth + 1u64, mut rep)
+            }
+        } else if kind == "ilst" {
+            rep.ilst_count += 1u64
+        } else if kind == "jumb" || kind == "c2pa" {
+            rep.has_c2pa_jumbf = true
+        } else if kind == "uuid" {
+            // Detect C2PA JUMBF UUID (d8fec3d6...) or embedded "c2pa"/"jumb" marker
+            if body_start + 4u64 <= body_end
+                && ((data[body_start] == 216u8 && data[body_start + 1] == 254u8 && data[body_start + 2] == 195u8 && data[body_start + 3] == 214u8)
+                    || bytes_contain_ascii(data, body_start, body_end, 99u8, 50u8, 112u8, 97u8)
+                    || bytes_contain_ascii(data, body_start, body_end, 106u8, 117u8, 109u8, 98u8))
+            {
+                rep.has_c2pa_jumbf = true
+            }
+        } else if kind == "mdhd" {
+            // FullBox: version(1) + flags(3). Version 0: lang at +20; Version 1: lang at +32
+            if body_start + 22u64 <= body_end {
+                let ver = data[body_start]
+                let lang_off = if ver == 1u8 { body_start + 32u64 } else { body_start + 20u64 }
+                if lang_off + 2u64 <= body_end {
+                    rep.mdhd_language = decode_iso639_lang(be_u16(data, lang_off))
+                }
+            }
+        } else if kind == "colr" {
+            // colr nclx: "nclx"(4) + primaries(2) + transfer(2) + matrix(2) + full_range_flag(1)
+            if body_start + 11u64 <= body_end && fourcc_str(data, body_start) == "nclx" {
+                rep.has_colr_nclx = true
+                rep.colr_primaries = be_u16(data, body_start + 4u64)
+                rep.colr_transfer = be_u16(data, body_start + 6u64)
+                rep.colr_matrix = be_u16(data, body_start + 8u64)
+                rep.colr_full_range = if data[body_start + 10u64] >= 128u8 { 1u64 } else { 0u64 }
+            }
+        } else if kind == "trak" || kind == "mdia" || kind == "minf" || kind == "stbl" || kind == "edts" {
+            scan_mp4_range(data, body_start, body_end, depth + 1u64, mut rep)
+        } else if kind == "stsd" {
+            // FullBox (4 bytes) + entry_count (4 bytes) -> sample entries
+            if body_start + 8u64 <= body_end {
+                scan_mp4_range(data, body_start + 8u64, body_end, depth + 1u64, mut rep)
+            }
+        } else if kind == "hvc1" || kind == "hev1" || kind == "avc1" {
+            // VisualSampleEntry fixed header is 78 bytes before child boxes (colr, hvcC, avcC)
+            if body_start + 78u64 <= body_end {
+                scan_mp4_range(data, body_start + 78u64, body_end, depth + 1u64, mut rep)
+            }
+        }
+
+        off += box_size
+    }
+}
+
+/// Inspects an MP4 byte buffer (skipping `mdat` payloads) for container hygiene, `colr nclx`,
+/// `mdhd` language, and C2PA JUMBF boxes.
+pub fn inspect_mp4_bytes(data: [u8]) -> Mp4BoxReport {
+    let rep = Mp4BoxReport {}
+    scan_mp4_range(data, 0u64, data.len(), 0u64, mut rep)
+    rep
+}
+
+/// Q1 (10 pts): MP4 codec, profile, level, pixel format, resolution, frame rate, and bitrate.
+pub fn eval_gate_q1(s: VideoStreamSpec) -> GateResult {
+    let ok = if s.target_platform == "youtube" {
+        s.codec_name == "hevc"
+            && s.codec_tag == "hvc1"
+            && s.profile == "Main"
+            && s.level == 186u64
+            && s.width == 7680u64
+            && s.height == 4320u64
+            && s.fps == 60u64
+            && s.pix_fmt == "yuv420p"
+    } else if s.target_platform == "facebook" {
+        s.codec_name == "h264"
+            && s.codec_tag == "avc1"
+            && s.profile == "High"
+            && s.level == 42u64
+            && s.width == 1920u64
+            && s.height == 1080u64
+            && s.fps == 60u64
+            && s.pix_fmt == "yuv420p"
+            && s.bit_rate_bps >= 10000000u64
+            && s.bit_rate_bps <= 12000000u64
+    } else {
+        s.codec_name == "h264"
+            && s.width == 1280u64
+            && s.height == 720u64
+            && s.fps == 60u64
+            && s.pix_fmt == "yuv420p"
+    }
+
+    GateResult {
+        gate_id: "Q1",
+        name: "Video Codec, Profile, Level & Geometry",
+        passed: ok,
+        points: if ok { 10u64 } else { 0u64 },
+        max_points: 10u64,
+        measured: "${s.codec_name}/${s.codec_tag} ${s.profile}@${s.level} ${s.width}x${s.height}@${s.fps}fps ${s.pix_fmt} ${s.bit_rate_bps}bps",
+        threshold: if s.target_platform == "youtube" {
+            "hevc/hvc1 Main@186 7680x4320@60fps yuv420p"
+        } else if s.target_platform == "facebook" {
+            "h264/avc1 High@42 1920x1080@60fps yuv420p 10-12Mbps"
+        } else {
+            "h264 1280x720@60fps yuv420p"
+        },
+        remediation: if ok { "" } else { "Re-encode cleanly using bs.export declarative profile (${s.target_platform})" },
+    }
+}
+
+/// Q2 (10 pts): SDR ITU-R BT.709 `colr` `nclx` (`1/1/1/0`) + VUI signaling, zero HDR/IMF.
+pub fn eval_gate_q2(s: VideoStreamSpec, boxes: Mp4BoxReport) -> GateResult {
+    let vui_ok = s.color_primaries == "bt709"
+        && s.color_transfer == "bt709"
+        && s.color_space == "bt709"
+        && s.color_range == "tv"
+        && !s.hdr_tags_present
+        && !s.imf_package
+    let colr_ok = boxes.has_colr_nclx
+        && boxes.colr_primaries == 1u64
+        && boxes.colr_transfer == 1u64
+        && boxes.colr_matrix == 1u64
+        && boxes.colr_full_range == 0u64
+    let ok = vui_ok && colr_ok
+
+    GateResult {
+        gate_id: "Q2",
+        name: "SDR ITU-R BT.709 Color & No HDR/IMF",
+        passed: ok,
+        points: if ok { 10u64 } else { 0u64 },
+        max_points: 10u64,
+        measured: "vui=${s.color_primaries}/${s.color_transfer}/${s.color_space}/${s.color_range} hdr=${s.hdr_tags_present} nclx=${boxes.colr_primaries}/${boxes.colr_transfer}/${boxes.colr_matrix}/${boxes.colr_full_range}",
+        threshold: "bt709/bt709/bt709/tv hdr=false imf=false nclx=1/1/1/0",
+        remediation: if ok { "" } else { "Enforce SDR BT.709 tv range and colr nclx 1/1/1/0; strip all HDR/IMF flags" },
+    }
+}
+
+/// Q3 (10 pts): Container hygiene (`moov` before `mdat`, zero `elst`, stripped `udta`/`meta`/`ilst`, `mdhd` `ara`).
+pub fn eval_gate_q3(boxes: Mp4BoxReport) -> GateResult {
+    let ok = boxes.has_moov
+        && boxes.has_mdat
+        && boxes.moov_before_mdat
+        && boxes.elst_count == 0u64
+        && boxes.udta_count == 0u64
+        && boxes.meta_count == 0u64
+        && boxes.ilst_count == 0u64
+        && boxes.mdhd_language == "ara"
+
+    GateResult {
+        gate_id: "Q3",
+        name: "MP4 Container Hygiene (+faststart, 0 elst, ara)",
+        passed: ok,
+        points: if ok { 10u64 } else { 0u64 },
+        max_points: 10u64,
+        measured: "faststart=${boxes.moov_before_mdat} elst=${boxes.elst_count} udta=${boxes.udta_count} meta=${boxes.meta_count} ilst=${boxes.ilst_count} lang=${boxes.mdhd_language}",
+        threshold: "faststart=true elst=0 udta=0 meta=0 ilst=0 lang=ara",
+        remediation: if ok { "" } else { "Remux cleanly with -movflags +faststart+negative_cts_offsets -use_editlist 0 -map_metadata -1 -metadata:s:v:0 language=ara" },
+    }
+}
