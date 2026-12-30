@@ -1,0 +1,239 @@
+/// Canonical W3C PNG Third Edition chunk metadata & C2PA inspector (`bs.png`).
+/// Single source of truth for `IHDR`, `cICP`, zlib-validated `iCCP`, `sRGB`, pre-`IDAT`
+/// ordering, truncation detection, and case-insensitive C2PA/JUMBF scanning.
+namespace bs.png
+
+/// Comprehensive parsed PNG metadata returned by `inspect_png_metadata`.
+@derive(Eq, std.Json)
+pub struct PngMetadataInfo {
+    pub valid_signature: bool = false
+    pub has_ihdr: bool = false
+    pub width: u64 = 0u64
+    pub height: u64 = 0u64
+    pub bit_depth: u8 = 0u8
+    pub color_type: u8 = 0u8
+    pub byte_size: u64 = 0u64
+    pub has_cicp: bool = false
+    pub cicp_srgb_bt709: bool = false
+    pub cicp_primaries: u8 = 0u8
+    pub cicp_transfer: u8 = 0u8
+    pub cicp_matrix: u8 = 0u8
+    pub cicp_full_range: u8 = 0u8
+    pub has_iccp: bool = false
+    pub iccp_name: str = ""
+    pub iccp_valid: bool = false
+    pub iccp_is_rgb: bool = false
+    pub iccp_major_version: u8 = 0u8
+    pub iccp_profile_size: u64 = 0u64
+    pub has_srgb: bool = false
+    pub has_idat: bool = false
+    pub color_before_idat: bool = true
+    pub has_c2pa: bool = false
+    pub truncated: bool = false
+    pub truncated_offset: u64 = 0u64
+    pub error: str = ""
+}
+
+/// Case-insensitive scan for ASCII `"c2pa"` or `"jumb"` in `data[start..end]`.
+pub fn range_has_c2pa_ascii(data: [u8], start: u64, end: u64) -> bool {
+    if end < start + 4u64 {
+        return false
+    }
+    let lim = end - 3u64
+    for i in start..lim {
+        let b0 = data[i]
+        let b1 = data[i + 1u64]
+        let b2 = data[i + 2u64]
+        let b3 = data[i + 3u64]
+        let is_c2pa = (b0 == 99u8 || b0 == 67u8)
+            && b1 == 50u8
+            && (b2 == 112u8 || b2 == 80u8)
+            && (b3 == 97u8 || b3 == 65u8)
+        let is_jumb = (b0 == 106u8 || b0 == 74u8)
+            && (b1 == 117u8 || b1 == 85u8)
+            && (b2 == 109u8 || b2 == 77u8)
+            && (b3 == 98u8 || b3 == 66u8)
+        if is_c2pa || is_jumb {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses and validates a PNG `iCCP` payload: extracts profile name, zlib-inflates ICC
+/// profile, and verifies ICC header (`len >= 128`, `acsp` at 36..40, `RGB ` at 16..20).
+priv fn parse_iccp_payload(payload: [u8]) -> (str, bool, bool, u8, u64) {
+    let nul_opt: Option<u64> = for i in 0u64..payload.len() {
+        if payload[i] == 0u8 {
+            break .Some(i)
+        }
+    } else { .None }
+    let nul_pos = match nul_opt {
+        .Some(pos) => pos
+        .None => return ("", false, false, 0u8, 0u64)
+    }
+    let name_bytes: Vec<u8> = []
+    for i in 0u64..nul_pos {
+        name_bytes.push(payload[i])
+    }
+    let name = std.text.from_utf8(name_bytes) catch { std.Malformed { .. } => "<invalid-utf8>" }
+    if nul_pos == 0u64 || nul_pos + 2u64 >= payload.len() || payload[nul_pos + 1u64] != 0u8 {
+        return (name, false, false, 0u8, 0u64)
+    }
+    let zdata = payload[(nul_pos + 2u64)..payload.len()]
+    let inflated = std.compress.deflate.inflate_zlib(
+        zdata,
+        std.compress.deflate.Options { max_out: 1048576u64, max_blocks: 65536u64 },
+    ) catch {
+        err => {
+            let _ = err
+            return (name, false, false, 0u8, 0u64)
+        }
+    }
+    if inflated.len() < 128u64 {
+        return (name, false, false, 0u8, 0u64)
+    }
+    let acsp_ok = inflated[36u64] == 97u8
+        && inflated[37u64] == 99u8
+        && inflated[38u64] == 115u8
+        && inflated[39u64] == 112u8
+    let rgb_ok = inflated[16u64] == 82u8
+        && inflated[17u64] == 71u8
+        && inflated[18u64] == 66u8
+        && inflated[19u64] == 32u8
+    (name, acsp_ok, rgb_ok, inflated[8u64], inflated.len())
+}
+
+/// Checks a PNG `zTXt` chunk payload both raw (keyword) and zlib-decompressed for C2PA/JUMBF.
+priv fn ztxt_payload_has_c2pa(payload: [u8]) -> bool {
+    if range_has_c2pa_ascii(payload, 0u64, payload.len()) {
+        return true
+    }
+    let nul_opt: Option<u64> = for i in 0u64..payload.len() {
+        if payload[i] == 0u8 {
+            break .Some(i)
+        }
+    } else { .None }
+    let nul_pos = match nul_opt {
+        .Some(pos) => pos
+        .None => return false
+    }
+    if nul_pos + 2u64 >= payload.len() || payload[nul_pos + 1u64] != 0u8 {
+        return false
+    }
+    let zdata = payload[(nul_pos + 2u64)..payload.len()]
+    let inflated = std.compress.deflate.inflate_zlib(
+        zdata,
+        std.compress.deflate.Options { max_out: 1048576u64, max_blocks: 65536u64 },
+    ) catch {
+        err => {
+            let _ = err
+            return false
+        }
+    }
+    range_has_c2pa_ascii(inflated.view_of(), 0u64, inflated.len())
+}
+
+/// Walks all chunks of a PNG byte stream and returns structured `IHDR`, `cICP`, zlib-verified
+/// `iCCP`, `sRGB`, `IDAT` ordering, truncation state, and C2PA/JUMBF detection results.
+pub fn inspect_png_metadata(data: [u8]) -> PngMetadataInfo {
+    let info = PngMetadataInfo { byte_size: data.len() }
+    if data.len() < 33u64 || !is_png_signature(data) {
+        info.error = "invalid PNG signature or truncated header"
+        return info
+    }
+    info.valid_signature = true
+
+    let pos: u64 = 8u64
+    let saw_idat = false
+    let saw_iend = false
+    while pos + 12u64 <= data.len() {
+        let clen = read_u32_be(data, pos)
+        let tag_off = pos + 4u64
+        let body_off = pos + 8u64
+        let chunk_end = body_off + clen + 4u64
+        if chunk_end > data.len() {
+            info.truncated = true
+            info.truncated_offset = pos
+            info.error = "truncated PNG chunk at offset $pos"
+            break
+        }
+        if tag_eq(data, tag_off, 73u8, 72u8, 68u8, 82u8) && clen >= 13u64 {
+            // IHDR
+            info.has_ihdr = true
+            info.width = read_u32_be(data, body_off)
+            info.height = read_u32_be(data, body_off + 4u64)
+            info.bit_depth = data[body_off + 8u64]
+            info.color_type = data[body_off + 9u64]
+        } else if tag_eq(data, tag_off, 99u8, 73u8, 67u8, 80u8) {
+            // cICP
+            info.has_cicp = true
+            if clen == 4u64 {
+                info.cicp_primaries = data[body_off]
+                info.cicp_transfer = data[body_off + 1u64]
+                info.cicp_matrix = data[body_off + 2u64]
+                info.cicp_full_range = data[body_off + 3u64]
+                info.cicp_srgb_bt709 = info.cicp_primaries == 1u8
+                    && info.cicp_transfer == 13u8
+                    && info.cicp_matrix == 0u8
+                    && info.cicp_full_range == 1u8
+            }
+            if saw_idat {
+                info.color_before_idat = false
+            }
+        } else if tag_eq(data, tag_off, 105u8, 67u8, 67u8, 80u8) && clen > 0u64 {
+            // iCCP
+            info.has_iccp = true
+            let (name, valid_icc, is_rgb, major_v, prof_sz) = parse_iccp_payload(data[body_off..(body_off + clen)])
+            info.iccp_name = name
+            info.iccp_valid = valid_icc
+            info.iccp_is_rgb = is_rgb
+            info.iccp_major_version = major_v
+            info.iccp_profile_size = prof_sz
+            if saw_idat {
+                info.color_before_idat = false
+            }
+        } else if tag_eq(data, tag_off, 115u8, 82u8, 71u8, 66u8) {
+            // sRGB
+            info.has_srgb = true
+            if saw_idat {
+                info.color_before_idat = false
+            }
+        } else if tag_eq(data, tag_off, 73u8, 68u8, 65u8, 84u8) && clen > 0u64 {
+            // IDAT
+            info.has_idat = true
+            saw_idat = true
+        } else if tag_eq(data, tag_off, 99u8, 97u8, 66u8, 88u8)
+            || tag_eq(data, tag_off, 106u8, 117u8, 109u8, 98u8)
+        {
+            // caBX / jumb
+            info.has_c2pa = true
+        } else if tag_eq(data, tag_off, 116u8, 69u8, 88u8, 116u8)
+            || tag_eq(data, tag_off, 105u8, 84u8, 88u8, 116u8)
+        {
+            // tEXt / iTXt
+            if range_has_c2pa_ascii(data, body_off, body_off + clen) {
+                info.has_c2pa = true
+            }
+        } else if tag_eq(data, tag_off, 122u8, 84u8, 88u8, 116u8) {
+            // zTXt
+            if ztxt_payload_has_c2pa(data[body_off..(body_off + clen)]) {
+                info.has_c2pa = true
+            }
+        } else if tag_eq(data, tag_off, 73u8, 69u8, 78u8, 68u8) {
+            // IEND
+            saw_iend = true
+            break
+        }
+        pos = chunk_end
+    }
+    if !saw_iend && pos < data.len() && !info.truncated {
+        info.truncated = true
+        info.truncated_offset = pos
+        info.error = "truncated PNG chunk header at offset $pos"
+    }
+    if !info.has_ihdr && info.error.is_empty() {
+        info.error = "missing IHDR"
+    }
+    info
+}

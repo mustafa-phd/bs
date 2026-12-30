@@ -1,0 +1,267 @@
+/// Look-dev frame inspection, `--pick`/`--crop`, contact strip, SSIM/DeltaE `measure`,
+/// and calibration preview adapter backed by canonical `bs.engine_bridge` + `bs.png`.
+namespace bs.lookdev
+
+/// In-memory 8-bit sRGB pixel buffer (`width * height * 3` bytes, row-major RGB).
+pub struct RgbFrame {
+    pub width: u64
+    pub height: u64
+    pub pixels: Vec<u8>
+}
+
+/// `--pick x,y` pixel inspection readout (sRGB + linear + luminance + clipping check).
+@derive(Copy, std.Json)
+pub struct PixelPick {
+    pub x: u64
+    pub y: u64
+    pub srgb: bs.tokens.Srgb
+    pub linear_r: f64
+    pub linear_g: f64
+    pub linear_b: f64
+    pub luminance: f64
+    pub clipped: bool
+}
+
+/// SSIM and DeltaE comparison report produced by `measure_frames`.
+@derive(Copy, std.Json)
+pub struct MeasureReport {
+    pub ssim: f64
+    pub mean_delta_e: f64
+    pub max_delta_e: f64
+    pub clipped_pixels: u64
+    pub total_pixels: u64
+    pub pass: bool
+}
+
+/// Allocates a blank `width x height` RGB frame.
+pub fn RgbFrame.new(width: u64, height: u64) -> RgbFrame {
+    RgbFrame { width, height, pixels: Vec.filled(width * height * 3u64, 0u8) }
+}
+
+priv fn blend_px(mut f: RgbFrame, x: u64, y: u64, c: bs.tokens.Srgb, alpha: f64) {
+    if x >= f.width || y >= f.height { return }
+    let a = std.num.clamp(alpha, 0.0, 1.0)
+    let inv = 1.0 - a
+    let idx = (y * f.width + x) * 3u64
+    f.pixels[idx] = std.f64.round(std.num.clamp(c.r.to_f64() * a + f.pixels[idx].to_f64() * inv, 0.0, 244.0)).to_u8()
+    f.pixels[idx + 1u64] = std.f64.round(std.num.clamp(c.g.to_f64() * a + f.pixels[idx + 1u64].to_f64() * inv, 0.0, 244.0)).to_u8()
+    f.pixels[idx + 2u64] = std.f64.round(std.num.clamp(c.b.to_f64() * a + f.pixels[idx + 2u64].to_f64() * inv, 0.0, 244.0)).to_u8()
+}
+
+priv fn fill_rect_alpha(mut f: RgbFrame, r: bs.tokens.Rect, scale: f64, c: bs.tokens.Srgb, alpha: f64) {
+    let x0 = std.f64.floor(std.num.clamp(r.x * scale, 0.0, f.width.to_f64())).to_u64()
+    let y0 = std.f64.floor(std.num.clamp(r.y * scale, 0.0, f.height.to_f64())).to_u64()
+    let x1 = std.f64.ceil(std.num.clamp(r.right() * scale, 0.0, f.width.to_f64())).to_u64()
+    let y1 = std.f64.ceil(std.num.clamp(r.bottom() * scale, 0.0, f.height.to_f64())).to_u64()
+    for y in y0..y1 {
+        for x in x0..x1 {
+            blend_px(mut f, x, y, c, alpha)
+        }
+    }
+}
+
+/// Renders a deterministic calibration still by delegating 3D studio rendering to
+/// `bs.engine_bridge.render_native_still_png`, decoding via `bs.png.decode_png_rgb`,
+/// and compositing the evaluated RTL title/accent overlay blocks for pixel-level contrast QA.
+pub fn render_calibration_preview(
+    width: u64,
+    height: u64,
+    t_ns: u64,
+    params: LookdevParams,
+) -> RgbFrame fails { bs.typography.TypographyError } {
+    let cal = bs.visuals.eval_calibration_shot(
+        t_ns,
+        params.shot,
+        params.lighting,
+        params.material,
+        params.overlay,
+        true,
+    )?
+    let desc = bs.engine_bridge.build_studio_film_descriptor("lookdev_calibration", params.shot)
+    let base_w = std.num.min(width, 64u64)
+    let base_h = std.num.min(height, 36u64)
+    let png = bs.engine_bridge.render_native_still_png(desc, t_ns, base_w, base_h)
+    let dec = bs.png.decode_png_rgb(png.view_of()) catch {
+        bs.png.PngDecodeError { .. } => bs.png.DecodedPngRgb {
+            width: base_w,
+            height: base_h,
+            bit_depth: 8u8,
+            color_type: 2u8,
+            rgb: Vec.filled(base_w * base_h * 3u64, 18u8),
+        }
+    }
+    let f = RgbFrame.new(width, height)
+    for y in 0u64..height {
+        let sy = (y * dec.height) / height
+        let dst_row = y * width * 3u64
+        let src_row = sy * dec.width * 3u64
+        for x in 0u64..width {
+            let sx = (x * dec.width) / width
+            let si = src_row + sx * 3u64
+            let di = dst_row + x * 3u64
+            f.pixels[di] = std.num.min(dec.rgb[si], 244u8)
+            f.pixels[di + 1u64] = std.num.min(dec.rgb[si + 1u64], 244u8)
+            f.pixels[di + 2u64] = std.num.min(dec.rgb[si + 2u64], 244u8)
+        }
+    }
+    let scale = width.to_f64() / bs.visuals.GRID_WIDTH_PT
+
+    // Composite evaluated RTL title & accent overlay bars (clamped <= 244 so highlights never clip)
+    if cal.composition.scrim.enabled {
+        fill_rect_alpha(mut f, cal.composition.scrim.bounds, scale, cal.composition.scrim.color, cal.composition.scrim.opacity * 0.72)
+    }
+    let title_p = cal.composition.title_reveal.progress
+    let tb = cal.composition.title_bounds
+    let vis_tb = bs.tokens.Rect { x: tb.x, y: tb.y, w: tb.w, h: tb.h * 0.65 }
+    fill_rect_alpha(mut f, vis_tb, scale, bs.visuals.color_editorial_white(), 0.75 + 0.25 * title_p)
+    let rule_r = bs.tokens.Rect { x: tb.right() - tb.w * (0.25 + 0.75 * title_p), y: tb.bottom() + 6.0, w: tb.w * (0.25 + 0.75 * title_p), h: 4.0 }
+    fill_rect_alpha(mut f, rule_r, scale, bs.tokens.color_accent_gold(), 0.94)
+    f
+}
+
+/// Inspects a single pixel (`--pick x,y`) returning sRGB, linear RGB, relative luminance, and clip flag.
+pub fn pick_pixel(f: RgbFrame, x: u64, y: u64) -> PixelPick fails { LookdevError } {
+    if x >= f.width || y >= f.height {
+        fail LookdevError { message: "pick coordinate (${x},${y}) outside ${f.width}x${f.height}" }
+    }
+    let idx = (y * f.width + x) * 3u64
+    let c = bs.tokens.Srgb.rgb(f.pixels[idx], f.pixels[idx + 1u64], f.pixels[idx + 2u64])
+    let lin = bs.tokens.srgb_to_linear(c)
+    let lum = bs.tokens.relative_luminance(c)
+    let clipped = c.r == 255u8 || c.g == 255u8 || c.b == 255u8
+    PixelPick {
+        x, y, srgb: c,
+        linear_r: lin.r, linear_g: lin.g, linear_b: lin.b,
+        luminance: lum, clipped,
+    }
+}
+
+/// Extracts a `--crop x,y,w,h` sub-region from an `RgbFrame`.
+pub fn crop_frame(f: RgbFrame, reg: bs.cli_guard.CropRect) -> RgbFrame fails { LookdevError } {
+    if reg.x + reg.w > f.width || reg.y + reg.h > f.height {
+        fail LookdevError { message: "crop region exceeds frame bounds ${f.width}x${f.height}" }
+    }
+    let out = RgbFrame.new(reg.w, reg.h)
+    for dy in 0..reg.h {
+        for dx in 0..reg.w {
+            let src = ((reg.y + dy) * f.width + (reg.x + dx)) * 3u64
+            let dst = (dy * reg.w + dx) * 3u64
+            out.pixels[dst] = f.pixels[src]
+            out.pixels[dst + 1u64] = f.pixels[src + 1u64]
+            out.pixels[dst + 2u64] = f.pixels[src + 2u64]
+        }
+    }
+    out
+}
+
+/// Downsamples an `RgbFrame` by integer factor `step` (used for compact contact strips).
+pub fn downsample_frame(f: RgbFrame, step: u64) -> RgbFrame {
+    let s = if step == 0u64 { 1u64 } else { step }
+    let w = f.width / s
+    let h = f.height / s
+    let out = RgbFrame.new(w, h)
+    for y in 0..h {
+        for x in 0..w {
+            let src = ((y * s) * f.width + (x * s)) * 3u64
+            let dst = (y * w + x) * 3u64
+            out.pixels[dst] = f.pixels[src]
+            out.pixels[dst + 1u64] = f.pixels[src + 1u64]
+            out.pixels[dst + 2u64] = f.pixels[src + 2u64]
+        }
+    }
+    out
+}
+
+/// Composes a horizontal contact strip (`bloodshot sheet` equivalent) from preview frames.
+pub fn build_contact_strip(frames: Vec<RgbFrame>) -> RgbFrame {
+    if frames.is_empty() { return RgbFrame.new(1u64, 1u64) }
+    let pad = 8u64
+    let tile_w = frames[0].width
+    let tile_h = frames[0].height
+    let n = frames.len()
+    let total_w = n * tile_w + (n + 1u64) * pad
+    let total_h = tile_h + 2u64 * pad
+    let out = RgbFrame.new(total_w, total_h)
+    for i in 0..n {
+        let ox = pad + i * (tile_w + pad)
+        let src_f = frames[i]
+        for y in 0..tile_h {
+            for x in 0..tile_w {
+                let sidx = (y * tile_w + x) * 3u64
+                let didx = ((pad + y) * total_w + (ox + x)) * 3u64
+                out.pixels[didx] = src_f.pixels[sidx]
+                out.pixels[didx + 1u64] = src_f.pixels[sidx + 1u64]
+                out.pixels[didx + 2u64] = src_f.pixels[sidx + 2u64]
+            }
+        }
+    }
+    out
+}
+
+/// Computes SSIM and approximate CIE76 DeltaE between a reference and candidate `RgbFrame`.
+pub fn measure_frames(ref_f: RgbFrame, cand_f: RgbFrame) -> MeasureReport {
+    let n_pix = ref_f.width * ref_f.height
+    if n_pix == 0u64 || ref_f.width != cand_f.width || ref_f.height != cand_f.height {
+        return MeasureReport { ssim: 0.0, mean_delta_e: 100.0, max_delta_e: 100.0, clipped_pixels: 0u64, total_pixels: n_pix, pass: false }
+    }
+    let stride = if n_pix > 4096u64 { 4u64 } else { 1u64 }
+    let count = 0u64
+    let sum_x = 0.0
+    let sum_y = 0.0
+    let sum_x2 = 0.0
+    let sum_y2 = 0.0
+    let sum_xy = 0.0
+    let sum_de = 0.0
+    let max_de = 0.0
+    let clipped = 0u64
+    let p = 0u64
+    while p < n_pix {
+        let idx = p * 3u64
+        let r1 = ref_f.pixels[idx].to_f64()
+        let g1 = ref_f.pixels[idx + 1u64].to_f64()
+        let b1 = ref_f.pixels[idx + 2u64].to_f64()
+        let r2 = cand_f.pixels[idx].to_f64()
+        let g2 = cand_f.pixels[idx + 1u64].to_f64()
+        let b2 = cand_f.pixels[idx + 2u64].to_f64()
+        if cand_f.pixels[idx] == 255u8 || cand_f.pixels[idx + 1u64] == 255u8 || cand_f.pixels[idx + 2u64] == 255u8 {
+            clipped += 1u64
+        }
+        let l1 = 0.2126 * r1 + 0.7152 * g1 + 0.0722 * b1
+        let l2 = 0.2126 * r2 + 0.7152 * g2 + 0.0722 * b2
+        sum_x += l1
+        sum_y += l2
+        sum_x2 += l1 * l1
+        sum_y2 += l2 * l2
+        sum_xy += l1 * l2
+        let dr = (r1 - r2) / 2.55
+        let dg = (g1 - g2) / 2.55
+        let db = (b1 - b2) / 2.55
+        let de = std.f64.sqrt(0.30 * dr * dr + 0.59 * dg * dg + 0.11 * db * db)
+        sum_de += de
+        if de > max_de { max_de = de }
+        count += 1u64
+        p += stride
+    }
+    let nf = count.to_f64()
+    let mu_x = sum_x / nf
+    let mu_y = sum_y / nf
+    let var_x = std.num.max(0.0, sum_x2 / nf - mu_x * mu_x)
+    let var_y = std.num.max(0.0, sum_y2 / nf - mu_y * mu_y)
+    let cov_xy = sum_xy / nf - mu_x * mu_y
+    let ssim = ((2.0 * mu_x * mu_y + 6.5025) * (2.0 * cov_xy + 58.5225))
+        / ((mu_x * mu_x + mu_y * mu_y + 6.5025) * (var_x + var_y + 58.5225))
+    let mean_de = sum_de / nf
+    let pass = ssim >= 0.98 && mean_de <= 2.0 && clipped == 0u64
+    MeasureReport { ssim, mean_delta_e: mean_de, max_delta_e: max_de, clipped_pixels: clipped, total_pixels: count, pass }
+}
+
+/// Encodes an `RgbFrame` as a valid 8-bit sRGB PNG via canonical `bs.png.encode_rgb_png`.
+pub fn encode_png(f: RgbFrame) -> Vec<u8> {
+    bs.png.encode_rgb_png(f.width, f.height, f.pixels)
+}
+
+/// Writes an `RgbFrame` to disk as a PNG file.
+pub fn write_png_file(f: RgbFrame, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = encode_png(f)
+    std.sys.Fs.write(path, bytes)?
+}

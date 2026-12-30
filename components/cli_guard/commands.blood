@@ -1,0 +1,197 @@
+/// Shared Bloodshot CLI command builders and `--crop` / `--pick` / `--from`..`--to` parsers (`bs.cli_guard`).
+/// Single source of truth consumed by `bs.preflight`, `bs.shot_qc`, `bs.lookdev`, and episode CLIs.
+namespace bs.cli_guard
+
+pub const PREVIEW_WIDTH: u64 = 1280u64
+pub const PREVIEW_HEIGHT: u64 = 720u64
+
+/// Parsed `--crop x,y,w,h` rectangle.
+@derive(Copy, Eq, std.Json)
+pub struct CropRect {
+    pub x: u64
+    pub y: u64
+    pub w: u64
+    pub h: u64
+}
+
+/// Parsed `--pick x,y` pixel coordinate.
+@derive(Copy, Eq, std.Json)
+pub struct PickCoord {
+    pub x: u64
+    pub y: u64
+}
+
+/// Parsed bounded `--from`..`--to` frame index range.
+@derive(Copy, Eq, std.Json)
+pub struct FrameRange {
+    pub from_frame: u64
+    pub to_frame: u64
+}
+
+/// Options for Bloodshot `qa`.
+@derive(Copy, Eq, std.Json)
+pub struct QaOptions {
+    pub audio: bool = false
+    pub strict_peak: bool = false
+}
+
+/// Parses a single frame token (`f0`, `F30`, or `60`), rejecting empty or unbounded (`all`/`full`) tokens.
+pub fn parse_frame_index(raw: str) -> u64 fails { PreviewPolicyError } {
+    let tok = raw.trim()
+    let lower = std.text.ascii_lower_str(tok)
+    if tok.is_empty() || lower == "all" || lower == "full" {
+        fail PreviewPolicyError { message: "unbounded or empty frame token: '$raw'" }
+    }
+    let digits = if tok.starts_with("f") || tok.starts_with("F") {
+        tok[1u64..tok.len()].clone()
+    } else {
+        tok.clone()
+    }
+    std.num.parse_u64(digits) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail PreviewPolicyError {
+            message: "invalid frame index '$raw'",
+        }
+    }
+}
+
+/// Parses and validates a bounded `--from` / `--to` frame range (`from_frame <= to_frame`).
+pub fn parse_frame_range(from_raw: str, to_raw: str) -> FrameRange fails { PreviewPolicyError } {
+    let from_f = parse_frame_index(from_raw)?
+    let to_f = parse_frame_index(to_raw)?
+    if from_f > to_f {
+        fail PreviewPolicyError {
+            message: "invalid frame range: --from ($from_raw) > --to ($to_raw)",
+        }
+    }
+    FrameRange { from_frame: from_f, to_frame: to_f }
+}
+
+/// Parses `--crop x,y,w,h` and validates `w > 0 && h > 0`.
+pub fn parse_crop_arg(spec: str) -> CropRect fails { PreviewPolicyError } {
+    let parts = spec.split(",")
+    if parts.len() != 4u64 {
+        fail PreviewPolicyError { message: "expected --crop x,y,w,h, got: '$spec'" }
+    }
+    let x = std.num.parse_u64(parts[0].trim()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail PreviewPolicyError { message: "invalid crop x in '$spec'" }
+    }
+    let y = std.num.parse_u64(parts[1].trim()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail PreviewPolicyError { message: "invalid crop y in '$spec'" }
+    }
+    let w = std.num.parse_u64(parts[2].trim()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail PreviewPolicyError { message: "invalid crop w in '$spec'" }
+    }
+    let h = std.num.parse_u64(parts[3].trim()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail PreviewPolicyError { message: "invalid crop h in '$spec'" }
+    }
+    if w == 0u64 || h == 0u64 {
+        fail PreviewPolicyError { message: "crop width and height must be > 0 in '$spec'" }
+    }
+    CropRect { x, y, w, h }
+}
+
+/// Parses `--crop x,y,w,h` and validates that it lies within `frame_w x frame_h`.
+pub fn parse_crop_arg_bounded(spec: str, frame_w: u64, frame_h: u64) -> CropRect fails { PreviewPolicyError } {
+    let reg = parse_crop_arg(spec)?
+    if reg.x + reg.w > frame_w || reg.y + reg.h > frame_h {
+        fail PreviewPolicyError {
+            message: "crop region ${reg.x},${reg.y},${reg.w},${reg.h} exceeds ${frame_w}x${frame_h}",
+        }
+    }
+    reg
+}
+
+/// Parses `--pick x,y` pixel coordinates.
+pub fn parse_pick_arg(spec: str) -> PickCoord fails { PreviewPolicyError } {
+    let parts = spec.split(",")
+    if parts.len() != 2u64 {
+        fail PreviewPolicyError { message: "expected --pick x,y, got: '$spec'" }
+    }
+    let x = std.num.parse_u64(parts[0].trim()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail PreviewPolicyError { message: "invalid pick x in '$spec'" }
+    }
+    let y = std.num.parse_u64(parts[1].trim()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail PreviewPolicyError { message: "invalid pick y in '$spec'" }
+    }
+    PickCoord { x, y }
+}
+
+pub fn build_catalog_cmd(bloodshot_bin: str, query: str) -> CommandSpec {
+    CommandSpec {
+        program: bloodshot_bin.clone(),
+        args: ["catalog", query.clone(), "--limit", "10", "--json"],
+    }
+}
+
+pub fn build_probe_cmd(bloodshot_bin: str) -> CommandSpec {
+    CommandSpec {
+        program: bloodshot_bin.clone(),
+        args: ["probe", "--json"],
+    }
+}
+
+pub fn build_verify_cmd(bloodshot_bin: str, film: str) -> CommandSpec {
+    CommandSpec {
+        program: bloodshot_bin.clone(),
+        args: ["verify", film.clone()],
+    }
+}
+
+pub fn build_lint_cmd(
+    film_bin: str,
+    from_frame: str,
+    to_frame: str,
+    loop_mode: bool,
+) -> CommandSpec {
+    let args: Vec<str> = ["--lint", "--json"]
+    if !from_frame.is_empty() {
+        args.push("--from")
+        args.push(from_frame.clone())
+    }
+    if !to_frame.is_empty() {
+        args.push("--to")
+        args.push(to_frame.clone())
+    }
+    if loop_mode {
+        args.push("--loop")
+    }
+    CommandSpec { program: film_bin.clone(), args }
+}
+
+pub fn build_dump_layout_cmd(film_bin: str, at_frame: str) -> CommandSpec {
+    CommandSpec {
+        program: film_bin.clone(),
+        args: ["--dump-layout", at_frame.clone(), "--json"],
+    }
+}
+
+pub fn build_pick_cmd(film_bin: str, pick_xy: str, at_frame: str) -> CommandSpec {
+    let args: Vec<str> = ["--pick", pick_xy.clone()]
+    if !at_frame.is_empty() {
+        args.push("--at")
+        args.push(at_frame.clone())
+    }
+    CommandSpec { program: film_bin.clone(), args }
+}
+
+pub fn build_sheet_cmd(bloodshot_bin: str, stills_dir: str, out_png: str) -> CommandSpec {
+    CommandSpec {
+        program: bloodshot_bin.clone(),
+        args: ["sheet", stills_dir.clone(), "-o", out_png.clone()],
+    }
+}
+
+pub fn build_measure_cmd(bloodshot_bin: str, ref_png: str, cand_png: str) -> CommandSpec {
+    CommandSpec {
+        program: bloodshot_bin.clone(),
+        args: ["measure", ref_png.clone(), cand_png.clone(), "--json"],
+    }
+}
+
+pub fn build_qa_cmd(bloodshot_bin: str, media_path: str, opts: QaOptions) -> CommandSpec {
+    let args: Vec<str> = ["qa"]
+    if opts.audio { args.push("--audio") }
+    if opts.strict_peak { args.push("--strict-peak") }
+    args.push(media_path.clone())
+    CommandSpec { program: bloodshot_bin.clone(), args }
+}

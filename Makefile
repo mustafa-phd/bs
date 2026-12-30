@@ -114,6 +114,7 @@ standards:
 	@$(BLOOD) $(DB_FLAGS) run bs.export.main -- validate-profile facebook_1080p60
 	@$(BLOOD) $(DB_FLAGS) run bs.export.main -- validate-profile mobile_preview_720p
 	@$(BLOOD) $(DB_FLAGS) run bs.audio_master.main -- validate-spec
+	@$(BLOOD) $(DB_FLAGS) run bs.preflight.main -- check-env
 
 check:
 	@mkdir -p "$(BLOOD_DB)"

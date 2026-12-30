@@ -8,23 +8,38 @@ pub const BLOODSHOT_TRACE_DEFAULT: str = "auto"
 pub const DEFAULT_PREVIEW_WIDTH: u64 = 1280u64
 pub const DEFAULT_PREVIEW_HEIGHT: u64 = 720u64
 
-/// 12-capability Bloodshot engine adoption audit report.
-@derive(Copy, std.Json)
+/// Fail-closed error returned when a required engine CLI probe or on-disk studio asset is missing.
+@derive(Eq, std.Json)
+pub struct EngineProbeError {
+    pub code: str
+    pub message: str
+}
+
+/// Honest Bloodshot engine adoption audit separating pinned Blood `0.0.28` runtime
+/// capabilities (`runtime_covered_count / runtime_total_count`) from live `bloodshot`
+/// CLI binary probes (`cli_covered_count / cli_total_count`).
+@derive(std.Json)
 pub struct BloodshotCapabilityAudit {
     pub trace_backend_auto: bool
     pub film_params_set: bool
-    pub catalog: bool
-    pub verify_lint: bool
-    pub measure_pick: bool
-    pub qa: bool
     pub scene3d_mesh3d: bool
     pub sdf_grid: bool
-    pub gltf_glb: bool
     pub material3d_openpbr: bool
     pub cinema_grade_agx: bool
     pub text_reveal_stage: bool
     pub beatgrid_seq: bool
     pub native_material_recipes: u64
+    pub runtime_covered_count: u64
+    pub runtime_total_count: u64
+    pub cli_probed: bool
+    pub cli_binary_available: bool
+    pub cli_resolved_path: str
+    pub catalog: bool
+    pub verify_lint: bool
+    pub measure_pick: bool
+    pub qa: bool
+    pub cli_covered_count: u64
+    pub cli_total_count: u64
     pub covered_count: u64
     pub total_count: u64
 }
@@ -101,7 +116,6 @@ pub fn build_studio_film_descriptor(id: str, controls: bs.params.ShotControls) -
         .creased_normals(35.0)
         .decimated(bs.scene.DecimateSpec { target_triangles: 64u64, lock_part_seams: true }, [0u64, 1u64])
     scene.meshes.push(hero)
-    scene.gltf_assets.push(bs.scene.GltfAsset.load("assets/props/studio_plinth.glb", 1.0))
     scene.sdf_grids.push(bs.scene.SdfGrid.new(32u64, 32u64, 32u64, 0.05))
     bs.scene.apply_three_point_rig(mut scene, bs.scene.Vec3.new(0.0, 1.2, 0.0), controls)
 
@@ -217,22 +231,24 @@ pub fn eval_native_frame_telemetry(desc: NativeFilmDescriptor, t_ns: u64) -> Nat
     }
 }
 
-/// Audits that all 12 Bloodshot capabilities are wired onto real native engine APIs.
+/// Pure audit of pinned Blood `0.0.28` runtime engine capabilities (`8/8`).
+/// Live `bloodshot` CLI binary flags remain `false` (`cli_probed: false`, `0/4`)
+/// until verified by `probe_bloodshot_capabilities`.
 pub fn audit_bloodshot_capabilities(desc: NativeFilmDescriptor) -> BloodshotCapabilityAudit {
     let recipes = materials.catalog().len()
+    let trace_auto = desc.trace_mode == BLOODSHOT_TRACE_DEFAULT
+    let has_params = !bs.params.FilmParams { controls: desc.controls, raw_sets: [], overrides_applied: false }.specs().is_empty()
     let has_scene = !desc.scene.meshes.is_empty() && !desc.scene.lights.is_empty()
     let has_sdf = !desc.scene.sdf_grids.is_empty()
-    let has_gltf = !desc.scene.gltf_assets.is_empty()
     let has_mat = !desc.materials.is_empty() && recipes >= 20u64
     let has_grade = desc.canvas.deep && desc.grade.agx_ocio
     let has_text = !desc.headline.spec.text.is_empty() && desc.stage.frame_w > 0.0
     let has_beat = desc.grid.bpm > 0.0 && !desc.seq.cues.is_empty()
-    let trace_auto = desc.trace_mode == BLOODSHOT_TRACE_DEFAULT
 
-    let covered = 5u64
+    let runtime_covered = (if trace_auto { 1u64 } else { 0u64 })
+        + (if has_params { 1u64 } else { 0u64 })
         + (if has_scene { 1u64 } else { 0u64 })
         + (if has_sdf { 1u64 } else { 0u64 })
-        + (if has_gltf { 1u64 } else { 0u64 })
         + (if has_mat { 1u64 } else { 0u64 })
         + (if has_grade { 1u64 } else { 0u64 })
         + (if has_text { 1u64 } else { 0u64 })
@@ -240,21 +256,96 @@ pub fn audit_bloodshot_capabilities(desc: NativeFilmDescriptor) -> BloodshotCapa
 
     BloodshotCapabilityAudit {
         trace_backend_auto: trace_auto,
-        film_params_set: true,
-        catalog: true,
-        verify_lint: true,
-        measure_pick: true,
-        qa: true,
+        film_params_set: has_params,
         scene3d_mesh3d: has_scene,
         sdf_grid: has_sdf,
-        gltf_glb: has_gltf,
         material3d_openpbr: has_mat,
         cinema_grade_agx: has_grade,
         text_reveal_stage: has_text,
         beatgrid_seq: has_beat,
         native_material_recipes: recipes,
-        covered_count: covered,
+        runtime_covered_count: runtime_covered,
+        runtime_total_count: 8u64,
+        cli_probed: false,
+        cli_binary_available: false,
+        cli_resolved_path: "",
+        catalog: false,
+        verify_lint: false,
+        measure_pick: false,
+        qa: false,
+        cli_covered_count: 0u64,
+        cli_total_count: 4u64,
+        covered_count: runtime_covered,
         total_count: 12u64,
+    }
+}
+
+priv fn resolve_binary_path(bin_name: str) -> str needs { std.sys.Process } {
+    if bin_name.trim().is_empty() { return "" }
+    let cmd = std.sys.command("which")
+    cmd.args.push(bin_name.clone())
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => return ""
+    }
+    out.stdout.trim()
+}
+
+priv fn probe_bloodshot_help(bin_path: str) -> str needs { std.sys.Process } {
+    if bin_path.is_empty() { return "" }
+    let cmd = std.sys.command(bin_path)
+    cmd.args.push("--help")
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => return ""
+    }
+    let combined = "${out.stdout}\n${out.stderr}"
+    std.text.ascii_lower_str(combined)
+}
+
+/// Live capability audit combining pinned Blood `0.0.28` runtime checks (`8/8`) with
+/// real subprocess probes against `bloodshot_bin` (`catalog`, `verify`, `measure`, `qa`).
+pub fn probe_bloodshot_capabilities(
+    desc: NativeFilmDescriptor,
+    bloodshot_bin: str,
+) -> BloodshotCapabilityAudit needs { std.sys.Process } {
+    let rep = audit_bloodshot_capabilities(desc)
+    rep.cli_probed = true
+    let resolved = resolve_binary_path(bloodshot_bin)
+    if resolved.is_empty() {
+        return rep
+    }
+    rep.cli_binary_available = true
+    rep.cli_resolved_path = resolved.clone()
+    let help = probe_bloodshot_help(resolved)
+    rep.catalog = help.contains("catalog")
+    rep.verify_lint = help.contains("verify")
+    rep.measure_pick = help.contains("measure")
+    rep.qa = help.contains("qa")
+    let cli_cov = (if rep.catalog { 1u64 } else { 0u64 })
+        + (if rep.verify_lint { 1u64 } else { 0u64 })
+        + (if rep.measure_pick { 1u64 } else { 0u64 })
+        + (if rep.qa { 1u64 } else { 0u64 })
+    rep.cli_covered_count = cli_cov
+    rep.covered_count = rep.runtime_covered_count + cli_cov
+    rep
+}
+
+/// Fail-closed check ensuring all 4 live `bloodshot` CLI capabilities were verified.
+pub fn verify_required_cli_probe(audit: BloodshotCapabilityAudit) fails { EngineProbeError } {
+    if !audit.cli_probed || !audit.cli_binary_available || audit.cli_covered_count < audit.cli_total_count {
+        fail EngineProbeError {
+            code: "ENGINE_CLI_UNAVAILABLE",
+            message: "bloodshot CLI probe incomplete (${audit.cli_covered_count}/${audit.cli_total_count}, available=${audit.cli_binary_available})",
+        }
+    }
+}
+
+/// Verifies that a referenced on-disk studio asset (e.g. `assets/fonts/Kufam[wght].ttf`) exists.
+pub fn verify_studio_asset_on_disk(path: str) needs { std.sys.Fs } fails { EngineProbeError } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        fail EngineProbeError {
+            code: "ENGINE_ASSET_MISSING",
+            message: "required studio asset not found on disk: $path",
+        }
     }
 }
 
