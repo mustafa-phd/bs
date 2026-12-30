@@ -1,0 +1,165 @@
+/// Structural Blood source & `package.blood` tokenizer for repository guardrails.
+/// Replaces naive line-based substring scans with comment/string-aware token boundary checks.
+namespace bs.pipeline
+
+pub struct BloodToken {
+    pub kind: str
+    pub text: str
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+/// Tokenizes a `.blood` source or `package.blood` manifest into identifiers, strings, dots, and punctuation,
+/// ignoring `//` line comments and respecting string/char literal escapes.
+pub fn tokenize_blood_source(src: str) -> Vec<BloodToken> {
+    let toks: Vec<BloodToken> = []
+    let n = src.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = src.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            i += 1u64
+            continue
+        }
+        // Skip line comments `// ...`
+        if b == 47u8 && i + 1u64 < n && src.byte(i + 1u64) == 47u8 {
+            i += 2u64
+            while i < n && src.byte(i) != 10u8 { i += 1u64 }
+            continue
+        }
+        // String literal `"..."`
+        if b == 34u8 {
+            i += 1u64
+            let start = i
+            while i < n {
+                let c = src.byte(i)
+                if c == 92u8 && i + 1u64 < n {
+                    i += 2u64
+                    continue
+                }
+                if c == 34u8 { break }
+                i += 1u64
+            }
+            let val = src[start..i].clone()
+            if i < n && src.byte(i) == 34u8 { i += 1u64 }
+            toks.push(BloodToken { kind: "str", text: val })
+            continue
+        }
+        // Char literal `'...'`
+        if b == 39u8 {
+            i += 1u64
+            while i < n {
+                let c = src.byte(i)
+                if c == 92u8 && i + 1u64 < n {
+                    i += 2u64
+                    continue
+                }
+                if c == 39u8 {
+                    i += 1u64
+                    break
+                }
+                i += 1u64
+            }
+            continue
+        }
+        // Identifier
+        if is_ident_start(b) {
+            let start = i
+            i += 1u64
+            while i < n && is_ident_cont(src.byte(i)) { i += 1u64 }
+            toks.push(BloodToken { kind: "ident", text: src[start..i].clone() })
+            continue
+        }
+        // Dot
+        if b == 46u8 {
+            toks.push(BloodToken { kind: "dot", text: "." })
+            i += 1u64
+            continue
+        }
+        // Structural punctuation
+        if b == 123u8 || b == 125u8 || b == 91u8 || b == 93u8 || b == 58u8 || b == 44u8 {
+            toks.push(BloodToken { kind: "punct", text: src[i..i + 1u64].clone() })
+        }
+        i += 1u64
+    }
+    toks
+}
+
+/// Checks structurally whether `src` references `<pkg_a>.<pkg_b>` across token boundaries
+/// (catches split-line `pkg_a\n.\npkg_b` while ignoring comments and string literals).
+pub fn has_namespace_ref(src: str, pkg_a: str, pkg_b: str) -> bool {
+    let toks = tokenize_blood_source(src)
+    if toks.len() < 3u64 { return false }
+    let limit = toks.len() - 2u64
+    for i in 0..limit {
+        if toks[i].kind == "ident" && toks[i].text == pkg_a
+            && toks[i + 1u64].kind == "dot"
+            && toks[i + 2u64].kind == "ident" && toks[i + 2u64].text == pkg_b
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Structurally detects banned unaudited `std.crypto`, `http.tls`, or `tls.io` references
+/// in `.blood` source code (including split-line tokens, ignoring comments and strings).
+pub fn has_banned_crypto_or_tls_ref(src: str) -> bool {
+    let toks = tokenize_blood_source(src)
+    if toks.len() < 3u64 { return false }
+    let limit = toks.len() - 2u64
+    for i in 0..limit {
+        if toks[i].kind == "ident" && toks[i + 1u64].kind == "dot" && toks[i + 2u64].kind == "ident" {
+            let a = toks[i].text
+            let b = toks[i + 2u64].text
+            if (a == "std" && b == "crypto")
+                || (a == "http" && b == "tls")
+                || (a == "tls" && b == "io")
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Structurally parses `deps: [ Dep { name: "..." }, ... ]` from a `package.blood` manifest.
+pub fn parse_package_deps(pkg_src: str) -> Vec<str> {
+    let toks = tokenize_blood_source(pkg_src)
+    let deps: Vec<str> = []
+    let n = toks.len()
+    let i: u64 = 0u64
+    while i + 2u64 < n {
+        if toks[i].kind == "ident" && toks[i].text == "deps"
+            && toks[i + 1u64].kind == "punct" && toks[i + 1u64].text == ":"
+            && toks[i + 2u64].kind == "punct" && toks[i + 2u64].text == "["
+        {
+            i += 3u64
+            let depth: u64 = 1u64
+            while i < n && depth > 0u64 {
+                if toks[i].kind == "punct" && toks[i].text == "[" {
+                    depth += 1u64
+                } else if toks[i].kind == "punct" && toks[i].text == "]" {
+                    depth -= 1u64
+                } else if toks[i].kind == "ident" && toks[i].text == "name"
+                    && i + 2u64 < n
+                    && toks[i + 1u64].kind == "punct" && toks[i + 1u64].text == ":"
+                    && toks[i + 2u64].kind == "str"
+                {
+                    deps.push(toks[i + 2u64].text.clone())
+                    i += 2u64
+                }
+                i += 1u64
+            }
+            break
+        }
+        i += 1u64
+    }
+    deps
+}

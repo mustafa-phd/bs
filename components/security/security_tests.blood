@@ -92,3 +92,145 @@ test "path containment and symlink guard block traversal and escapes" {
     check_symlink_target("/app/bs", "/app/bs/assets/icons/star.svg")?
     assert (try check_symlink_target("/app/bs", "/etc/shadow")).is_err()
 }
+
+test "url guard enforces denied_cidrs, redirect policy, IDN/punycode, and alternate IPv4/IPv6 forms" {
+    // Alternate IPv4 forms
+    assert is_private_or_loopback_host("0177.0.0.1")
+    assert is_private_or_loopback_host("127.1")
+    assert is_private_or_loopback_host("2130706433")
+    assert is_private_or_loopback_host("0x7f000001")
+    assert is_private_or_loopback_host("0x7f.0.0.1")
+    assert is_private_or_loopback_host("10.1")
+    assert is_private_or_loopback_host("192.168.1")
+    assert is_private_or_loopback_host("0")
+    assert !is_private_or_loopback_host("8.8.8.8")
+    assert !is_private_or_loopback_host("upload.wikimedia.org")
+
+    // Full 128-bit IPv6 forms: :: and ::ffff:0:0/96 (dotted and hex)
+    assert is_private_or_loopback_host("::")
+    assert is_private_or_loopback_host("0:0:0:0:0:0:0:0")
+    assert is_private_or_loopback_host("::1")
+    assert is_private_or_loopback_host("::ffff:172.16.0.1")
+    assert is_private_or_loopback_host("::ffff:127.0.0.1")
+    assert is_private_or_loopback_host("::ffff:7f00:1")
+    assert is_private_or_loopback_host("::ffff:ac10:0001")
+    assert is_private_or_loopback_host("0:0:0:0:0:ffff:c0a8:0101")
+    assert is_private_or_loopback_host("fc00::1")
+    assert is_private_or_loopback_host("fd12:3456::1")
+    assert is_private_or_loopback_host("fe80::1")
+    assert !is_private_or_loopback_host("2606:2800:220:1:248:1893:25c8:1946")
+
+    // IDN / punycode validation in extract_https_host
+    assert (try extract_https_host("https://bücher.example/img.png")).is_err()
+    assert (try extract_https_host("https://xn--.example.com/a.png")).is_err()
+    assert (try extract_https_host("https://xn---bad.example.com/a.png")).is_err()
+    assert (try extract_https_host("https://bad..example.com/a.png")).is_err()
+    let valid_puny = extract_https_host("https://XN--BCHER-KVA.Example.COM/a.png")?
+    assert valid_puny == "xn--bcher-kva.example.com"
+
+    provide { std.sys.Host } {
+        // Malformed CIDR must fail HostAllowlist.from_config
+        let bad_cidr_cfg = DomainAllowlistConfig {
+            schema_version: "1.0.0",
+            require_https: true,
+            allow_redirects_to_unlisted_hosts: false,
+            max_redirects: 2u64,
+            max_megapixels: 64u64,
+            max_bytes: 52428800u64,
+            allowed_hosts: ["upload.wikimedia.org"],
+            denied_hosts: [],
+            denied_cidrs: ["not-a-cidr/99"],
+        }
+        assert (try HostAllowlist.from_config(bad_cidr_cfg)).is_err()
+
+        // Custom public CIDR in denied_cidrs blocks matching public IP even if listed
+        let cidr_cfg = DomainAllowlistConfig {
+            schema_version: "1.0.0",
+            require_https: true,
+            allow_redirects_to_unlisted_hosts: false,
+            max_redirects: 2u64,
+            max_megapixels: 64u64,
+            max_bytes: 52428800u64,
+            allowed_hosts: ["upload.wikimedia.org", "203.0.113.5"],
+            denied_hosts: [],
+            denied_cidrs: ["203.0.113.0/24", "2001:db8::/32"],
+        }
+        let strict_list = HostAllowlist.from_config(cidr_cfg)?
+        assert (try strict_list.validate_url("https://203.0.113.5/img.png")).is_err()
+        assert (try strict_list.validate_redirect_chain([
+            "https://upload.wikimedia.org/a.png",
+            "https://cdn.other-public.example/b.png",
+        ])).is_err()
+
+        // allow_redirects_to_unlisted_hosts = true allows public unlisted redirect hop,
+        // but still blocks private IPs and denied_cidrs on every hop
+        let relax_cfg = DomainAllowlistConfig {
+            schema_version: "1.0.0",
+            require_https: true,
+            allow_redirects_to_unlisted_hosts: true,
+            max_redirects: 2u64,
+            max_megapixels: 64u64,
+            max_bytes: 52428800u64,
+            allowed_hosts: ["upload.wikimedia.org"],
+            denied_hosts: [],
+            denied_cidrs: ["203.0.113.0/24"],
+        }
+        let relax_list = HostAllowlist.from_config(relax_cfg)?
+        relax_list.validate_redirect_chain([
+            "https://upload.wikimedia.org/a.png",
+            "https://cdn.other-public.example/b.png",
+        ])?
+        assert (try relax_list.validate_redirect_chain([
+            "https://upload.wikimedia.org/a.png",
+            "https://203.0.113.5/blocked.png",
+        ])).is_err()
+        assert (try relax_list.validate_redirect_chain([
+            "https://upload.wikimedia.org/a.png",
+            "https://0177.0.0.1/ssrf",
+        ])).is_err()
+        assert (try relax_list.validate_redirect_chain([
+            "https://upload.wikimedia.org/a.png",
+            "https://[::ffff:172.16.0.1]/ssrf",
+        ])).is_err()
+    }
+}
+
+test "xml guard blocks spaced event handlers, unlisted on*, entities, SMIL tags, and protocol-relative links" {
+    // Spaced event handler before '='
+    assert (try validate_svg("<svg onload = \"alert(1)\"><rect/></svg>")).is_err()
+    // Unlisted DOM event handler
+    assert (try validate_svg("<svg onanimationstart=\"alert(1)\"><rect/></svg>")).is_err()
+    assert (try validate_svg("<svg onpointerenter=\"alert(1)\"><rect/></svg>")).is_err()
+    // Numeric hex/decimal entity-obfuscated javascript: URI
+    assert (try validate_svg("<svg><a href=\"&#x6a;avascript:alert(1)\"><rect/></a></svg>")).is_err()
+    assert (try validate_svg("<svg><a href=\"&#106;avascript:alert(1)\"><rect/></a></svg>")).is_err()
+    // SMIL animation tags
+    assert (try validate_svg("<svg><animate attributeName=\"href\" to=\"javascript:alert(1)\"/></svg>")).is_err()
+    assert (try validate_svg("<svg><animateTransform attributeName=\"transform\"/></svg>")).is_err()
+    assert (try validate_svg("<svg><animateMotion path=\"M0,0 L10,10\"/></svg>")).is_err()
+    assert (try validate_svg("<svg><set attributeName=\"x\" to=\"10\"/></svg>")).is_err()
+    // Protocol-relative href="//..." and xlink:href="//..."
+    assert (try validate_svg("<svg><a href=\"//evil.example/x.svg\"><rect/></a></svg>")).is_err()
+    assert (try validate_svg("<svg xmlns:xlink=\"http://www.w3.org/1999/xlink\"><image xlink:href=\"//evil.example/a.png\"/></svg>")).is_err()
+    // Clean SVG with xmlns and internal fragment href still passes
+    let clean_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\"><defs><rect id=\"r\" width=\"10\" height=\"10\"/></defs><use href=\"#r\"/></svg>"
+    validate_svg(clean_svg)?
+}
+
+test "pure-Blood FIPS 180-4 SHA-256 matches NIST test vectors and verifies files" {
+    assert sha256_str("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_str("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert sha256_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+
+    // C2PA JUMBF marker hook
+    assert has_c2pa_jumbf_marker(std.bytes.of_str("....jumb....c2pa....").view_of())
+    assert !has_c2pa_jumbf_marker(std.bytes.of_str("plain png bytes").view_of())
+
+    provide { std.sys.MemFs } {
+        std.sys.write_text("sample.txt", "abc")?
+        let h = sha256_file("sample.txt")?
+        assert h == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        verify_file_sha256("sample.txt", "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD")?
+        assert (try verify_file_sha256("sample.txt", "0000000000000000000000000000000000000000000000000000000000000000")).is_err()
+    }
+}

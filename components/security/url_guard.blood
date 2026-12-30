@@ -19,9 +19,13 @@ pub struct DomainAllowlistConfig {
 /// Compiled allowlist backed by `std.SecureMap` for untrusted external hostnames.
 pub struct HostAllowlist {
     pub require_https: bool
+    pub allow_redirects_to_unlisted_hosts: bool
     pub max_redirects: u64
+    pub max_megapixels: u64
+    pub max_bytes: u64
     pub allowed: std.SecureMap<str, bool>
     pub denied: std.SecureMap<str, bool>
+    pub denied_cidrs: Vec<CidrRule>
 }
 
 /// Builds a `HostAllowlist` from parsed config using `std.SecureMap`.
@@ -38,11 +42,19 @@ pub fn HostAllowlist.from_config(cfg: DomainAllowlistConfig) -> HostAllowlist ne
     for h in cfg.denied_hosts {
         denied.insert(std.text.ascii_lower_str(h.trim()), true)
     }
+    let compiled_cidrs: Vec<CidrRule> = []
+    for raw_cidr in cfg.denied_cidrs {
+        compiled_cidrs.push(parse_cidr_rule(raw_cidr)?)
+    }
     HostAllowlist {
         require_https: cfg.require_https,
+        allow_redirects_to_unlisted_hosts: cfg.allow_redirects_to_unlisted_hosts,
         max_redirects: cfg.max_redirects,
+        max_megapixels: cfg.max_megapixels,
+        max_bytes: cfg.max_bytes,
         allowed,
         denied,
+        denied_cidrs: compiled_cidrs,
     }
 }
 
@@ -57,7 +69,63 @@ pub fn HostAllowlist.load_file(path: str) -> HostAllowlist needs { std.sys.Fs, s
     HostAllowlist.from_config(cfg)?
 }
 
-/// Extracts and normalizes the hostname from an HTTPS URL, rejecting credentials and non-HTTPS schemes.
+priv fn is_valid_dns_label_char(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8
+}
+
+/// Validates and normalizes DNS host labels, rejecting raw non-ASCII bytes and malformed
+/// labels or malformed `xn--` punycode labels.
+priv fn validate_and_normalize_host(host: str, is_ipv6_literal: bool) -> str fails { SecurityError } {
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if b >= 128u8 || b <= 32u8 {
+            fail SecurityError {
+                code: "URL_IDN_NON_ASCII",
+                message: "non-ASCII or control characters forbidden in URL host: $host",
+            }
+        }
+    }
+    let norm = std.text.ascii_lower_str(host)
+    if is_ipv6_literal {
+        if parse_ipv6_literal(norm) is .None {
+            fail SecurityError { code: "URL_BAD_IPV6", message: "malformed IPv6 literal: $norm" }
+        }
+        return norm
+    }
+    // Strip optional single trailing FQDN dot before validating labels
+    let trimmed = if norm.ends_with(".") && norm.len() > 1u64 {
+        norm[0..norm.len() - 1u64].clone()
+    } else {
+        norm
+    }
+    if trimmed.is_empty() || trimmed.len() > 253u64 {
+        fail SecurityError { code: "URL_BAD_HOST", message: "invalid hostname length: $trimmed" }
+    }
+    let labels = trimmed.split(".")
+    for label in labels {
+        if label.is_empty() || label.len() > 63u64 {
+            fail SecurityError { code: "URL_BAD_LABEL", message: "empty or oversized DNS label in host: $trimmed" }
+        }
+        if label.starts_with("-") || label.ends_with("-") {
+            fail SecurityError { code: "URL_BAD_LABEL", message: "DNS label cannot start or end with '-': $label" }
+        }
+        for i in 0..label.len() {
+            if !is_valid_dns_label_char(label.byte(i)) {
+                fail SecurityError { code: "URL_BAD_LABEL", message: "invalid character in DNS label: $label" }
+            }
+        }
+        if label.starts_with("xn--") {
+            let body = label[4..label.len()]
+            if body.is_empty() || body.starts_with("-") || body.ends_with("-") {
+                fail SecurityError { code: "URL_BAD_PUNYCODE", message: "malformed punycode label: $label" }
+            }
+        }
+    }
+    trimmed
+}
+
+/// Extracts and normalizes the hostname from an HTTPS URL, rejecting credentials,
+/// non-HTTPS schemes, raw non-ASCII IDN bytes, and malformed labels.
 pub fn extract_https_host(raw_url: str) -> str fails { SecurityError } {
     let trimmed = raw_url.trim()
     let lower = std.text.ascii_lower_str(trimmed)
@@ -82,7 +150,8 @@ pub fn extract_https_host(raw_url: str) -> str fails { SecurityError } {
         fail SecurityError { code: "URL_CREDENTIALS", message: "embedded credentials forbidden in URL" }
     }
     // Strip optional :port (handle bracketed IPv6)
-    let host = if authority.starts_with("[") {
+    let is_ipv6 = authority.starts_with("[")
+    let host = if is_ipv6 {
         let close = authority.find("]") catch {
             NotFound => fail SecurityError { code: "URL_BAD_IPV6", message: "unclosed IPv6 literal" }
         }
@@ -94,72 +163,85 @@ pub fn extract_https_host(raw_url: str) -> str fails { SecurityError } {
     if host.is_empty() {
         fail SecurityError { code: "URL_NO_HOST", message: "empty host in URL" }
     }
-    std.text.ascii_lower_str(host).clone()
+    validate_and_normalize_host(host, is_ipv6)?
 }
 
-/// Checks whether a hostname is a loopback, link-local, or private IP / metadata host.
+/// Checks whether a hostname is a loopback, link-local, private IP (including octal/hex/decimal/
+/// short-form IPv4 and full 128-bit IPv6 `::` / `::ffff:0:0/96`), or metadata host.
 pub fn is_private_or_loopback_host(host: str) -> bool {
     let h = std.text.ascii_lower_str(host.trim())
-    if h == "localhost" || h == "::1" || h == "0:0:0:0:0:0:0:1"
-        || h.ends_with(".localhost") || h.ends_with(".local") || h.ends_with(".internal")
-        || h == "metadata.google.internal" || h == "metadata.goog"
+    if h.is_empty()
+        || h == "localhost"
+        || h == "::1"
+        || h == "::"
+        || h == "0:0:0:0:0:0:0:1"
+        || h.ends_with(".localhost")
+        || h.ends_with(".local")
+        || h.ends_with(".internal")
+        || h == "metadata.google.internal"
+        || h == "metadata.goog"
     {
         return true
     }
-    // IPv6 loopback / ULA (fc00::/7) / link-local (fe80::/10)
+    // Full 128-bit IPv6 check (fail closed on malformed colon-containing host)
     if h.contains(":") {
-        if h.starts_with("fe8") || h.starts_with("fe9") || h.starts_with("fea") || h.starts_with("feb")
-            || h.starts_with("fc") || h.starts_with("fd") || h.starts_with("::ffff:127.")
-            || h.starts_with("::ffff:10.") || h.starts_with("::ffff:192.168.")
-            || h.starts_with("::ffff:169.254.")
-        {
-            return true
+        if parse_ipv6_literal(h) is .Some(v6) {
+            return is_private_ipv6(v6)
         }
+        return true
     }
-    // IPv4 literal check
-    let parts = h.split(".")
-    if parts.len() == 4 {
-        let a = std.num.parse_u64(parts[0]) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
-        let b = std.num.parse_u64(parts[1]) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
-        let c = std.num.parse_u64(parts[2]) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
-        let d = std.num.parse_u64(parts[3]) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
-        if a > 255 || b > 255 || c > 255 || d > 255 { return false }
-        // 0.0.0.0/8, 127.0.0.0/8, 10.0.0.0/8, 169.254.0.0/16, 192.168.0.0/16
-        if a == 0 || a == 127 || a == 10 { return true }
-        if a == 169 && b == 254 { return true }
-        if a == 192 && b == 168 { return true }
-        // 172.16.0.0/12
-        if a == 172 && b >= 16 && b <= 31 { return true }
-        // 100.64.0.0/10 (CGNAT)
-        if a == 100 && b >= 64 && b <= 127 { return true }
+    // Alternate and standard IPv4 literal check (decimal, octal, hex, short-form)
+    if parse_ipv4_literal(h) is .Some(v4) {
+        return is_private_ipv4(v4)
     }
     false
 }
 
-/// Validates a single media URL against HTTPS requirement, private-IP blocking, and allowlist.
-pub fn HostAllowlist.validate_url(list: HostAllowlist, raw_url: str) -> str fails { SecurityError } {
-    let host = extract_https_host(raw_url)?
-    if is_private_or_loopback_host(host) || list.denied.contains_str(host) {
+/// Checks whether `host` matches any compiled CIDR rule in `list.denied_cidrs`.
+pub fn HostAllowlist.matches_denied_cidr(list: HostAllowlist, host: str) -> bool {
+    for rule in list.denied_cidrs {
+        if cidr_matches_host(rule, host) {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates a host against private/loopback, denied host list, and `denied_cidrs`.
+priv fn HostAllowlist.check_not_denied(list: HostAllowlist, host: str) fails { SecurityError } {
+    if is_private_or_loopback_host(host) || list.denied.contains_str(host) || list.matches_denied_cidr(host) {
         fail SecurityError { code: "SSRF_BLOCKED", message: "blocked private/loopback/denied host: $host" }
     }
+}
+
+/// Validates a single media URL against HTTPS requirement, private-IP/CIDR blocking, and allowlist.
+pub fn HostAllowlist.validate_url(list: HostAllowlist, raw_url: str) -> str fails { SecurityError } {
+    let host = extract_https_host(raw_url)?
+    list.check_not_denied(host)?
     if !list.allowed.contains_str(host) {
         fail SecurityError { code: "HOST_NOT_ALLOWED", message: "host not in image-source allowlist: $host" }
     }
     host
 }
 
-/// Validates an entire HTTP redirect chain, enforcing `max_redirects` and allowlist on every hop.
+/// Validates an entire HTTP redirect chain, enforcing `max_redirects`, always blocking private IPs
+/// and `denied_cidrs` on every hop, and enforcing `allow_redirects_to_unlisted_hosts`.
 pub fn HostAllowlist.validate_redirect_chain(list: HostAllowlist, hops: Vec<str>) fails { SecurityError } {
     if hops.is_empty() {
         fail SecurityError { code: "REDIRECT_EMPTY", message: "redirect chain is empty" }
     }
-    if hops.len() > list.max_redirects + 1 {
+    if hops.len() > list.max_redirects + 1u64 {
         fail SecurityError {
             code: "REDIRECT_LIMIT",
             message: "redirect chain length ${hops.len()} exceeds limit ${list.max_redirects}",
         }
     }
-    for hop in hops {
-        let _ = list.validate_url(hop)?
+    for i in 0..hops.len() {
+        let host = extract_https_host(hops[i])?
+        list.check_not_denied(host)?
+        let must_be_listed = i == 0u64 || !list.allow_redirects_to_unlisted_hosts
+        if must_be_listed && !list.allowed.contains_str(host) {
+            fail SecurityError { code: "HOST_NOT_ALLOWED", message: "host not in image-source allowlist: $host" }
+        }
     }
 }

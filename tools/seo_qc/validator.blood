@@ -72,6 +72,78 @@ priv struct QcDetail {
     pub hint: str
 }
 
+/// Validates that `episode_dir` is contained inside `repo_root` (blocking `..` escapes).
+pub fn check_episode_path_security(
+    repo_root: str,
+    episode_dir: str,
+    mut issues: Vec<QcIssue>,
+) {
+    let norm_root = std.path.normalize(repo_root)
+    let norm_ep = std.path.normalize(episode_dir)
+    if episode_dir.contains("..") {
+        add_issue(mut issues, "PATH_TRAVERSAL", episode_dir, QcDetail {
+            message: "episode path contains forbidden '..' traversal",
+            hint: "pass a canonical episode path inside the repository root",
+        })
+        return
+    }
+    let rel_opt: Option<str> = if norm_root == "." {
+        if norm_ep.starts_with("/") { .None } else { .Some(norm_ep.clone()) }
+    } else if norm_ep.starts_with("$norm_root/") {
+        .Some(norm_ep[norm_root.len() + 1u64..norm_ep.len()].clone())
+    } else if !norm_ep.starts_with("/") {
+        .Some(norm_ep.clone())
+    } else {
+        .None
+    }
+    if rel_opt is .Some(rel) {
+        if (try bs.security.check_contained_path(norm_root, rel)) is .Err(e) {
+            add_issue(mut issues, "PATH_ESCAPE", episode_dir, QcDetail {
+                message: "[${e.code}] ${e.message}",
+                hint: "keep episode directories contained inside repo_root",
+            })
+        }
+    }
+    if (try bs.security.check_symlink_target(norm_root, norm_ep)) is .Err(e) {
+        add_issue(mut issues, "SYMLINK_ESCAPE", episode_dir, QcDetail {
+            message: "[${e.code}] ${e.message}",
+            hint: "ensure episode directory stays inside repo_root",
+        })
+    }
+}
+
+/// Returns `true` when `ep_dir` is an isolated standalone non-episode showcase directory
+/// (excluded from `workspace.blood` or carrying a `.showcase` / `showcase.json` marker)
+/// so `validate --all` can skip it without modifying the showcase directory.
+pub fn is_standalone_showcase_dir(
+    repo_root: str,
+    ep_dir: str,
+    dir_name: str,
+) -> bool needs { std.sys.Fs } {
+    if (std.sys.Fs.exists(std.path.join(ep_dir, ".showcase")) ?? false)
+        || (std.sys.Fs.exists(std.path.join(ep_dir, "showcase.json")) ?? false)
+    {
+        return true
+    }
+    let has_ep_json = std.sys.Fs.exists(std.path.join(ep_dir, "episode.json")) ?? false
+    let has_seo_md = std.sys.Fs.exists(std.path.join(ep_dir, "metadata_seo.md")) ?? false
+    if has_ep_json || has_seo_md {
+        return false
+    }
+    let has_pkg = std.sys.Fs.exists(std.path.join(ep_dir, "package.blood")) ?? false
+    if !has_pkg {
+        return false
+    }
+    let ws_path = std.path.join(repo_root, "workspace.blood")
+    if read_optional_text(ws_path) is .Some(ws_text) {
+        let member_ref = "\"videos/$dir_name\""
+        if !ws_text.contains(member_ref) {
+            return true
+        }
+    }
+    false
+}
+
 /// Validates repository root hygiene (forbids root `dist/` and `IMAGE-SOURCES.md`).
 pub fn check_repo_hygiene(repo_root: str, mut issues: Vec<QcIssue>) needs { std.sys.Fs } {
     if (std.sys.Fs.exists(std.path.join(repo_root, "dist")) ?? false) {
@@ -116,6 +188,14 @@ pub fn check_episode_layout(episode_dir: str, mut issues: Vec<QcIssue>) needs { 
                         hint: "store only youtube_4k.png, facebook_1080p.png, and manifest.json inside thumbnails/",
                     },
                 )
+            } else if lower.ends_with(".svg") {
+                let svg_raw = read_optional_text(std.path.join(thumbs_dir, e.name)) ?? ""
+                if (try bs.security.validate_svg(svg_raw)) is .Err(err) {
+                    add_issue(mut issues, "SVG_SECURITY_FAIL", "thumbnails/${e.name}", QcDetail {
+                        message: "[${err.code}] ${err.message}",
+                        hint: "sanitize SVG thumbnail asset",
+                    })
+                }
             }
         }
     }
@@ -301,8 +381,9 @@ pub fn validate_episode(
     let checks_total: u64 = 7u64
     let checks_passed: u64 = 0u64
 
-    // 1. Repo hygiene & episode layout
+    // 1. Repo hygiene, path containment & episode layout
     let before_1 = issues.len()
+    check_episode_path_security(repo_root, episode_dir, mut issues)
     check_repo_hygiene(repo_root, mut issues)
     check_episode_layout(episode_dir, mut issues)
     if issues.len() == before_1 { checks_passed += 1u64 }
@@ -408,6 +489,22 @@ pub fn validate_episode(
             let en_vtt = read_optional_text(std.path.join(episode_dir, "captions/en.vtt")) ?? ""
             let ar_ttml = read_optional_text(std.path.join(episode_dir, "captions/ar.ttml")) ?? ""
             let en_ttml = read_optional_text(std.path.join(episode_dir, "captions/en.ttml")) ?? ""
+            if !ar_ttml.is_empty() {
+                if (try bs.security.validate_ttml(ar_ttml)) is .Err(e) {
+                    add_issue(mut issues, "TTML_SECURITY_FAIL", "captions/ar.ttml", QcDetail {
+                        message: "[${e.code}] ${e.message}",
+                        hint: "remove DTD, script, SMIL, event handlers, or external refs from captions/ar.ttml",
+                    })
+                }
+            }
+            if !en_ttml.is_empty() {
+                if (try bs.security.validate_ttml(en_ttml)) is .Err(e) {
+                    add_issue(mut issues, "TTML_SECURITY_FAIL", "captions/en.ttml", QcDetail {
+                        message: "[${e.code}] ${e.message}",
+                        hint: "remove DTD, script, SMIL, event handlers, or external refs from captions/en.ttml",
+                    })
+                }
+            }
             let srep = bs.seo.validate_timeline_sync(
                 spec_opt,
                 bs.seo.SyncArtifacts {
