@@ -132,14 +132,18 @@ pub fn build_chapter_layout(spec: ChapterShotSpec, frame_idx: u64) -> bs.rtl_qc.
 }
 
 /// Builds a shot-specific `HeroProp3D` with SI-metre beveled geometry, OpenPBR material,
-/// optional `SdfGrid` volume, and registered `GltfAsset` reference.
+/// optional `SdfGrid` volume, and optional registered `GltfAsset` reference (only when present).
 priv fn build_chapter_hero_prop(spec: ChapterShotSpec, controls: bs.params.ShotControls) -> bs.visuals.HeroProp3D {
     let base = match spec.accent_kind {
         "teal" => bs.visuals.build_server_tower_prop(controls)
         "coral" => bs.visuals.build_ledger_card_prop(controls)
         _ => bs.visuals.build_dossier_prop(controls)
     }
-    let gltf = bs.scene.GltfAsset.load(spec.gltf_path, 1.0)
+    let gltf_opt: Option<bs.scene.GltfAsset> = if !spec.gltf_path.is_empty() {
+        .Some(bs.scene.GltfAsset.load(spec.gltf_path, 1.0))
+    } else {
+        .None
+    }
     bs.visuals.HeroProp3D {
         id: "${spec.shot_id}_hero_3d",
         mesh: base.mesh,
@@ -149,16 +153,18 @@ priv fn build_chapter_hero_prop(spec: ChapterShotSpec, controls: bs.params.ShotC
         height_m: base.height_m,
         depth_m: base.depth_m,
         sdf_volume: .Some(bs.scene.SdfGrid.new(24u64, 32u64, 24u64, 0.04)),
-        gltf_override: .Some(gltf),
+        gltf_override: gltf_opt,
     }
 }
 
-/// Evaluates any shot from `ch-01`..`ch-14` deterministically on either `preview` or `bloodshot`.
-pub fn eval_chapter_shot(
+/// Evaluates any shot from `ch-01`..`ch-14` using a pre-loaded `MediaResolver` and fail-closed
+/// disk verification (`compile_visual_shot_verified`).
+pub fn eval_chapter_shot_with_resolver(
     spec: ChapterShotSpec,
     t_ns: u64,
     controls: bs.params.ShotControls,
     backend: bs.scene.RenderBackend,
+    resolver: bs.visuals.MediaResolver,
 ) -> ChapterFrame {
     let frame_idx = (t_ns * RENDER_FPS) / bs.timing.NS_PER_SEC
     let prop = build_chapter_hero_prop(spec, controls)
@@ -168,19 +174,37 @@ pub fn eval_chapter_shot(
         bs.visuals.LightingLookControls {},
         true,
     )
-    let plate = bs.visuals.Plate8KSpec {
-        id: "plate_8k_${spec.plate_id}",
-        source_path: "assets/plates/8k/${spec.plate_id}.png",
-        width_px: bs.visuals.PLATE_8K_WIDTH_PX,
-        height_px: bs.visuals.PLATE_8K_HEIGHT_PX,
-        sampled_bg: bs.tokens.Srgb.rgb(10u8, 6u8, 22u8),
-        is_environment_plate: true,
+    let defects: Vec<str> = []
+    if (try resolver.resolve_hdri_path()) is .Ok(hdri_path) {
+        rig.trace.hdri.env_hdr_path = hdri_path
+    } else {
+        defects.push("[HDRI_MISSING_ON_DISK] studio HDRI missing on disk")
+    }
+    let plate = match (try resolver.resolve_plate_for_shot(spec.shot_id, spec.plate_id)) {
+        .Ok(p) => p
+        .Err(err) => {
+            defects.push("[${err.code}] ${err.message}")
+            bs.visuals.Plate8KSpec {
+                id: spec.plate_id.clone(),
+                source_path: "",
+                width_px: 0u64,
+                height_px: 0u64,
+                sampled_bg: bs.tokens.Srgb.rgb(10u8, 6u8, 22u8),
+                is_environment_plate: true,
+            }
+        }
     }
     let motion = bs.motion.eval_motion_shot(t_ns, controls, bs.motion.CameraLookControls.defaults())
     let layout = build_chapter_layout(spec, frame_idx)
 
-    let defects: Vec<str> = []
-    let compiled_res = try bs.visuals.compile_visual_shot(spec.shot_id, prop, rig, plate, backend)
+    let compiled_res = try bs.visuals.compile_visual_shot_verified(
+        spec.shot_id,
+        prop,
+        rig,
+        plate,
+        backend,
+        resolver.existing_paths,
+    )
     let visual_shot = match compiled_res {
         .Ok(vs) => {
             for e in bs.scene.validate_compiled_scene_packet(vs.scene_packet) {
@@ -271,11 +295,30 @@ pub fn eval_chapter_shot(
     }
 }
 
-/// Lints a single chapter (`ch-01`..`ch-14`) at f0, f30, f60 across all shots.
-pub fn lint_chapter(
+/// Evaluates any shot from `ch-01`..`ch-14` deterministically against on-disk `media_manifest.json`.
+pub fn eval_chapter_shot(
+    spec: ChapterShotSpec,
+    t_ns: u64,
+    controls: bs.params.ShotControls,
+    backend: bs.scene.RenderBackend,
+) -> ChapterFrame needs { std.sys.Fs } {
+    let resolver = load_episode_media_resolver() catch {
+        bs.visuals.AssetLayoutError { .. } => bs.visuals.MediaResolver {
+            video_slug: "iraq-digital-govt",
+            mappings: [],
+            existing_paths: [],
+            default_hdri_path: bs.visuals.DEFAULT_STUDIO_HDRI_PATH,
+        }
+    }
+    eval_chapter_shot_with_resolver(spec, t_ns, controls, backend, resolver)
+}
+
+/// Lints a single chapter (`ch-01`..`ch-14`) at f0, f30, f60 across all shots using a pre-loaded resolver.
+priv fn lint_chapter_with_resolver(
     ch: ChapterModuleSpec,
     controls: bs.params.ShotControls,
     backend: bs.scene.RenderBackend,
+    resolver: bs.visuals.MediaResolver,
 ) -> EpisodeLintReport {
     let defects: Vec<str> = []
     let frames_checked = 0u64
@@ -300,7 +343,7 @@ pub fn lint_chapter(
 
     for s in ch.shots {
         for t_ns in sample_times {
-            let fr = eval_chapter_shot(s, t_ns, controls, backend)
+            let fr = eval_chapter_shot_with_resolver(s, t_ns, controls, backend, resolver)
             frames_checked += 1u64
             if fr.title_contrast.wcag_ratio < min_wcag { min_wcag = fr.title_contrast.wcag_ratio }
             if fr.body_contrast.wcag_ratio < min_wcag { min_wcag = fr.body_contrast.wcag_ratio }
@@ -326,11 +369,36 @@ pub fn lint_chapter(
     }
 }
 
+/// Lints a single chapter (`ch-01`..`ch-14`) at f0, f30, f60 across all shots.
+pub fn lint_chapter(
+    ch: ChapterModuleSpec,
+    controls: bs.params.ShotControls,
+    backend: bs.scene.RenderBackend,
+) -> EpisodeLintReport needs { std.sys.Fs } {
+    let resolver = load_episode_media_resolver() catch {
+        bs.visuals.AssetLayoutError { .. } => bs.visuals.MediaResolver {
+            video_slug: "iraq-digital-govt",
+            mappings: [],
+            existing_paths: [],
+            default_hdri_path: bs.visuals.DEFAULT_STUDIO_HDRI_PATH,
+        }
+    }
+    lint_chapter_with_resolver(ch, controls, backend, resolver)
+}
+
 /// Lints all 14 chapters (`ch-01`..`ch-14`) in one pass.
 pub fn lint_all_chapters(
     controls: bs.params.ShotControls,
     backend: bs.scene.RenderBackend,
-) -> EpisodeLintReport {
+) -> EpisodeLintReport needs { std.sys.Fs } {
+    let resolver = load_episode_media_resolver() catch {
+        bs.visuals.AssetLayoutError { .. } => bs.visuals.MediaResolver {
+            video_slug: "iraq-digital-govt",
+            mappings: [],
+            existing_paths: [],
+            default_hdri_path: bs.visuals.DEFAULT_STUDIO_HDRI_PATH,
+        }
+    }
     let chapters = all_episode_chapters()
     let defects: Vec<str> = []
     let shots_checked = 0u64
@@ -341,7 +409,7 @@ pub fn lint_all_chapters(
 
     for ch in chapters {
         total_s += ch.duration_s
-        let rep = lint_chapter(ch, controls, backend)
+        let rep = lint_chapter_with_resolver(ch, controls, backend, resolver)
         shots_checked += rep.shots_checked
         frames_checked += rep.frames_checked
         if rep.min_wcag_ratio < min_wcag { min_wcag = rep.min_wcag_ratio }

@@ -1,0 +1,158 @@
+/// Manifest-driven `MediaResolver` (`bs.visuals`).
+/// Pure (no `Fs` capability required): callers supply `media_manifest.json` text and
+/// an on-disk existence index `existing_paths: Vec<str>` populated via `std.sys.Fs`.
+/// Resolves shot `plate_id` / `shot_id` to verified on-disk `assets/plates/*.png` and
+/// `assets/hdri/*.hdr` paths while failing closed on missing files or flag/map paths.
+namespace bs.visuals
+
+/// Canonical committed Poly Haven CC0 studio HDRI path.
+pub const DEFAULT_STUDIO_HDRI_PATH: str = "assets/hdri/poly_haven_f01830a4271b.hdr"
+
+/// Lightweight shot mapping decoded from `videos/<slug>/media_manifest.json`.
+@derive(std.Json)
+pub struct ResolvedShotMapping {
+    pub shot_id: str
+    pub asset_path: str
+    pub bloodshot_interface: str = "Tex2D"
+    pub provider: str = ""
+    pub license: str = ""
+    pub sha256: str = ""
+    pub width: u64 = 0u64
+    pub height: u64 = 0u64
+    pub color_space: str = ""
+    pub is_8k: bool = false
+}
+
+/// Lightweight manifest container decoded from `videos/<slug>/media_manifest.json`.
+@derive(std.Json)
+pub struct MediaManifestIndex {
+    pub schema_version: str = "1.0.0"
+    pub video_slug: str = ""
+    pub mappings: Vec<ResolvedShotMapping> = []
+}
+
+/// Manifest-backed media resolver binding logical shot/plate IDs to verified on-disk paths.
+pub struct MediaResolver {
+    pub video_slug: str
+    pub mappings: Vec<ResolvedShotMapping>
+    pub existing_paths: Vec<str>
+    pub default_hdri_path: str
+}
+
+/// Returns `true` when `path` is present in the caller-supplied on-disk `existing_paths` index.
+pub fn path_exists_in_index(path: str, existing_paths: Vec<str>) -> bool {
+    if path.is_empty() {
+        return false
+    }
+    for p in existing_paths {
+        if p == path {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses `media_manifest.json` text and binds it with an on-disk `existing_paths` index.
+pub fn MediaResolver.from_manifest_json(
+    raw_json: str,
+    existing_paths: Vec<str>,
+) -> MediaResolver fails { AssetLayoutError } {
+    let idx = std.json.decode<MediaManifestIndex>(raw_json) catch {
+        std.json.Bad { .. } => fail AssetLayoutError {
+            code: "MEDIA_MANIFEST_INVALID",
+            message: "failed to parse media_manifest.json in MediaResolver",
+        }
+    }
+    MediaResolver {
+        video_slug: idx.video_slug.clone(),
+        mappings: idx.mappings,
+        existing_paths: existing_paths.clone(),
+        default_hdri_path: DEFAULT_STUDIO_HDRI_PATH,
+    }
+}
+
+priv fn strip_plate_prefix(plate_id: str) -> str {
+    if plate_id.starts_with("plate_8k_") {
+        return plate_id[9..plate_id.len()].clone()
+    }
+    if plate_id.starts_with("plate_4k_") {
+        return plate_id[9..plate_id.len()].clone()
+    }
+    plate_id.clone()
+}
+
+/// Resolves a shot's photographic `Tex2D` plate from `media_manifest.json`, rejecting
+/// Iraqi flag / Iraq map paths and failing closed if the resolved file is missing on disk.
+pub fn MediaResolver.resolve_plate_for_shot(
+    r: MediaResolver,
+    shot_id: str,
+    plate_id: str,
+) -> Plate8KSpec fails { AssetLayoutError } {
+    let clean_pid = strip_plate_prefix(plate_id)
+    let matched: Option<ResolvedShotMapping> = .None
+    for m in r.mappings {
+        if m.bloodshot_interface != "Tex2D" {
+            continue
+        }
+        if m.shot_id == clean_pid || m.shot_id == plate_id || m.shot_id == shot_id {
+            matched = .Some(m.clone())
+            break
+        }
+    }
+    let .Some(found) = matched else {
+        fail AssetLayoutError {
+            code: "PLATE_UNRESOLVED_IN_MANIFEST",
+            message: "no Tex2D plate mapping found in media_manifest.json for shot '$shot_id' (plate_id='$plate_id')",
+        }
+    }
+    if is_forbidden_video_flag_path(found.asset_path) || is_forbidden_video_flag_path(plate_id) {
+        fail AssetLayoutError {
+            code: "FLAG_FORBIDDEN_IN_SHOT",
+            message: "Iraqi flag path '${found.asset_path}' is forbidden in video shots",
+        }
+    }
+    if is_forbidden_video_iraq_map_path(found.asset_path) || is_forbidden_video_iraq_map_path(plate_id) {
+        fail AssetLayoutError {
+            code: "IRAQ_MAP_FORBIDDEN_IN_SHOT",
+            message: "Iraq map path '${found.asset_path}' is forbidden in video shots",
+        }
+    }
+    if !path_exists_in_index(found.asset_path, r.existing_paths) {
+        fail AssetLayoutError {
+            code: "ASSET_MISSING_ON_DISK",
+            message: "resolved plate '${found.asset_path}' for shot '$shot_id' does not exist on disk",
+        }
+    }
+    if found.width < 3840u64 || found.height < 2160u64 {
+        fail AssetLayoutError {
+            code: "PLATE_BELOW_4K",
+            message: "resolved plate '${found.asset_path}' is ${found.width}x${found.height}, minimum 3840x2160 required",
+        }
+    }
+    Plate8KSpec {
+        id: clean_pid,
+        source_path: found.asset_path.clone(),
+        width_px: found.width,
+        height_px: found.height,
+        sampled_bg: color_indigo_deep(),
+        is_environment_plate: true,
+    }
+}
+
+/// Resolves the verified on-disk HDRI environment path (`Color2D.upload_env_hdr` or default Poly Haven CC0 HDRI).
+pub fn MediaResolver.resolve_hdri_path(r: MediaResolver) -> str fails { AssetLayoutError } {
+    let chosen = r.default_hdri_path.clone()
+    for m in r.mappings {
+        if m.bloodshot_interface == "Color2D.upload_env_hdr" && !m.asset_path.is_empty() {
+            chosen = m.asset_path.clone()
+            break
+        }
+    }
+    if !path_exists_in_index(chosen, r.existing_paths) {
+        fail AssetLayoutError {
+            code: "HDRI_MISSING_ON_DISK",
+            message: "resolved HDRI '$chosen' does not exist on disk",
+        }
+    }
+    chosen
+}
