@@ -110,6 +110,10 @@ standards:
 	  $(BLOOD) $(DB_FLAGS) run bs.preflight.main -- standards-check . "$$ep_dir"; \
 	done
 	@$(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-contract .
+	@$(BLOOD) $(DB_FLAGS) run bs.export.main -- validate-profile youtube_8k60
+	@$(BLOOD) $(DB_FLAGS) run bs.export.main -- validate-profile facebook_1080p60
+	@$(BLOOD) $(DB_FLAGS) run bs.export.main -- validate-profile mobile_preview_720p
+	@$(BLOOD) $(DB_FLAGS) run bs.audio_master.main -- validate-spec
 
 check:
 	@mkdir -p "$(BLOOD_DB)"
@@ -180,14 +184,15 @@ qc: preflight
 	  [ -f "$$ep" ] || continue; \
 	  ep_dir=$$(dirname "$$ep"); \
 	  $(BLOOD) $(DB_FLAGS) run bs.lookdev.main -- gate --at "$(PREVIEW_STILLS)" --episode "$$ep_dir"; \
-	  $(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- episode-live "$$ep_dir" --strict-cicp; \
 	  $(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- editorial "$$ep_dir/metadata_seo.md"; \
 	  if [ -f "$$ep_dir/asset_manifest.json" ]; then \
 	    $(BLOOD) $(DB_FLAGS) run bs.media.main -- preflight-manifest "$$ep_dir/asset_manifest.json" --repo-root .; \
 	  fi; \
-	  $(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-episode-pngs "$$ep_dir"; \
+	  $(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-episode-mp4s "$$ep_dir"; \
 	  $(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-captions "$$ep_dir/captions"; \
 	done
+	@$(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-svg assets/brand
+	@$(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-svg assets/icons
 	@$(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- contrast "#0B1220" "#F5F7FA" aa
 	@$(BLOOD) $(DB_FLAGS) run bs.brand_qc.main -- audit assets/brand
 	@$(BLOOD) $(DB_FLAGS) run bs.retention_qa.main -- selftest

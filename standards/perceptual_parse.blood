@@ -1,0 +1,133 @@
+/// Fail-closed parsers for real external perceptual metric subprocess outputs:
+/// - `libvmaf` JSON (`pooled_metrics.vmaf.mean`)
+/// - FFmpeg `libvmaf` stderr (`VMAF score: <float>`)
+/// - FFmpeg `xpsnr` stderr (`XPSNR  y: <f>  u: <f>  v: <f>` -> min plane dB)
+/// - `ssimulacra2` stdout float score
+namespace bs.standards
+
+pub struct PerceptualParseError {
+    pub code: str
+    pub message: str
+}
+
+priv fn is_float_char(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || b == 46u8 || b == 45u8 || b == 43u8
+}
+
+/// Scans forward from `start` skipping spaces/colons/quotes and parses the first floating-point token.
+priv fn parse_first_float_after(text: str, start: u64) -> f64 fails { PerceptualParseError } {
+    let i = start
+    while i < text.len() && !is_float_char(text.byte(i)) {
+        i += 1u64
+    }
+    if i >= text.len() {
+        fail PerceptualParseError { code: "PERCEPTUAL_PARSE", message: "missing numeric value in perceptual output" }
+    }
+    let j = i
+    while j < text.len() && is_float_char(text.byte(j)) {
+        j += 1u64
+    }
+    let tok = text[i..j]
+    std.num.parse_f64(tok) catch {
+        std.Malformed { .. } => fail PerceptualParseError {
+            code: "PERCEPTUAL_PARSE",
+            message: "malformed float token '$tok' in perceptual output",
+        }
+    }
+}
+
+/// Parses `pooled_metrics.vmaf.mean` from a `libvmaf` JSON log file.
+/// Fails closed if the JSON does not contain `"pooled_metrics"`, `"vmaf"`, and `"mean"`.
+pub fn parse_vmaf_json(json_text: str) -> f64 fails { PerceptualParseError } {
+    let pm_pos = json_text.find("\"pooled_metrics\"") catch {
+        NotFound { .. } => fail PerceptualParseError {
+            code: "VMAF_JSON_MISSING",
+            message: "libvmaf JSON missing \"pooled_metrics\" block",
+        }
+    }
+    let tail1 = json_text[pm_pos..json_text.len()]
+    let vmaf_rel = tail1.find("\"vmaf\"") catch {
+        NotFound { .. } => fail PerceptualParseError {
+            code: "VMAF_JSON_MISSING",
+            message: "libvmaf JSON missing \"vmaf\" inside pooled_metrics",
+        }
+    }
+    let tail2 = tail1[vmaf_rel..tail1.len()]
+    let mean_rel = tail2.find("\"mean\"") catch {
+        NotFound { .. } => fail PerceptualParseError {
+            code: "VMAF_JSON_MISSING",
+            message: "libvmaf JSON missing \"mean\" inside pooled_metrics.vmaf",
+        }
+    }
+    let val = parse_first_float_after(tail2, mean_rel + 6u64)?
+    if val < 0.0 || val > 100.0 {
+        fail PerceptualParseError { code: "VMAF_RANGE", message: "parsed VMAF mean $val outside [0, 100]" }
+    }
+    val
+}
+
+/// Parses FFmpeg `libvmaf` stderr (`VMAF score: 96.412345`).
+pub fn parse_vmaf_stderr(stderr_text: str) -> f64 fails { PerceptualParseError } {
+    let pos = stderr_text.find("VMAF score:") catch {
+        NotFound { .. } => fail PerceptualParseError {
+            code: "VMAF_STDERR_MISSING",
+            message: "FFmpeg stderr missing 'VMAF score:' line",
+        }
+    }
+    let val = parse_first_float_after(stderr_text, pos + 11u64)?
+    if val < 0.0 || val > 100.0 {
+        fail PerceptualParseError { code: "VMAF_RANGE", message: "parsed VMAF score $val outside [0, 100]" }
+    }
+    val
+}
+
+/// Parses FFmpeg `xpsnr` stderr (`XPSNR  y: 44.1234  u: 46.5000  v: 47.1000` or `XPSNR  r: ... g: ... b: ...`).
+/// Returns the conservative minimum plane dB score (or `inf` mapped to `100.0`).
+pub fn parse_xpsnr_stderr(stderr_text: str) -> f64 fails { PerceptualParseError } {
+    let pos = stderr_text.find("XPSNR") catch {
+        NotFound { .. } => fail PerceptualParseError {
+            code: "XPSNR_MISSING",
+            message: "FFmpeg stderr missing 'XPSNR' summary line",
+        }
+    }
+    let tail = stderr_text[pos..stderr_text.len()]
+    let line_end = tail.find("\n") catch { NotFound { .. } => tail.len() }
+    let line = tail[0u64..line_end]
+
+    let min_db = 999.0
+    let found_planes: u64 = 0u64
+    let labels: Vec<str> = ["y:", "u:", "v:", "r:", "g:", "b:"]
+    for lbl in labels {
+        let p = line.find(lbl) catch { NotFound { .. } => continue }
+        let after = line[(p + lbl.len())..line.len()].trim()
+        let v = if after.starts_with("inf") || after.starts_with("INF") {
+            100.0
+        } else {
+            parse_first_float_after(line, p + lbl.len())?
+        }
+        if v < min_db {
+            min_db = v
+        }
+        found_planes += 1u64
+    }
+    if found_planes == 0u64 {
+        fail PerceptualParseError {
+            code: "XPSNR_MALFORMED",
+            message: "XPSNR line '$line' contained no plane dB measurements",
+        }
+    }
+    min_db
+}
+
+/// Parses `ssimulacra2` CLI stdout (a single floating-point score, optionally with whitespace/newlines).
+pub fn parse_ssimulacra2_stdout(stdout_text: str) -> f64 fails { PerceptualParseError } {
+    let trimmed = stdout_text.trim()
+    if trimmed.is_empty() {
+        fail PerceptualParseError { code: "SSIMULACRA2_EMPTY", message: "ssimulacra2 produced empty stdout" }
+    }
+    let val = parse_first_float_after(trimmed, 0u64)?
+    if val < -100.0 || val > 100.0 {
+        fail PerceptualParseError { code: "SSIMULACRA2_RANGE", message: "parsed SSIMULACRA2 score $val outside [-100, 100]" }
+    }
+    val
+}
