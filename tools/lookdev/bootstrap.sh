@@ -61,6 +61,9 @@ for tool in bloodshot ffmpeg ffprobe glslc; do
   fi
 done
 
+if [ "${missing_media}" -ne 0 ]; then
+  echo "  Hint: install ffmpeg/ffprobe via apt/brew, glslc via shaderc/Vulkan SDK, and bloodshot via Bloodshot release."
+fi
 if [ "${STRICT_MEDIA}" = "1" ] && [ "${missing_media}" -ne 0 ]; then
   echo "ERROR: STRICT_MEDIA=1 and one or more media/shader binaries are missing." >&2
   exit 1

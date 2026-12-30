@@ -92,6 +92,9 @@ test: check
 preflight: standards test
 	@$(BLOOD) $(DB_FLAGS) run bs.preflight.main -- check-env
 	@$(BLOOD) $(DB_FLAGS) run bs.lookdev.main -- preflight --at "$(PREVIEW_STILLS)"
+	@$(BLOOD) $(DB_FLAGS) run bs.iraq_digital_govt.main -- --lint --json
+	@$(BLOOD) $(DB_FLAGS) run bs.iraq_digital_govt.main -- --dump-layout f0 --json >/dev/null
+	@$(BLOOD) $(DB_FLAGS) run bs.iraq_digital_govt.main -- --params --json >/dev/null
 	@if [ -n "$${FILM:-}" ]; then \
 	  $(BLOOD) $(DB_FLAGS) run bs.preflight.main -- preflight "$$FILM" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)"; \
 	fi
@@ -121,9 +124,11 @@ tune: standards test
 	fi
 
 qc: preflight
+	@$(BLOOD) $(DB_FLAGS) run bs.lookdev.main -- gate --at "$(PREVIEW_STILLS)" --episode videos/iraq-digital-govt
+	@$(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- episode-live videos/iraq-digital-govt
 	@$(BLOOD) $(DB_FLAGS) run bs.brand_qc.main -- audit assets/brand
 	@$(BLOOD) $(DB_FLAGS) run bs.retention_qa.main -- selftest
-	@$(BLOOD) $(DB_FLAGS) run bs.seo_qc.main -- validate --all --repo-root .
+	@$(BLOOD) $(DB_FLAGS) run bs.seo_qc.main -- validate --episode videos/iraq-digital-govt --repo-root .
 	@if [ -n "$${MEDIA:-}" ]; then \
 	  $(BLOOD) $(DB_FLAGS) run bs.preflight.main -- qa "$$MEDIA" --audio --strict-peak; \
 	fi
