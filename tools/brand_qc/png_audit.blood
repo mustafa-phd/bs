@@ -14,9 +14,21 @@ pub struct PngMetadata {
     pub cicp_srgb_bt709: bool
     pub has_iccp: bool
     pub iccp_name: str
+    pub iccp_valid: bool
+    pub iccp_major_version: u8
+    pub iccp_profile_size: u64
     pub has_srgb: bool
     pub valid: bool
     pub error: str
+}
+
+/// Summary of 8-connected `#FFD166` gold pixel components in `logo_nobg.png`.
+@derive(Copy, std.Json)
+pub struct GoldComponentAudit {
+    pub total_components: u64
+    pub detached_fragments: u64
+    pub smallest_component_px: u64
+    pub largest_component_px: u64
 }
 
 /// Decoded RGBA image buffer.
@@ -59,6 +71,9 @@ pub fn parse_png_metadata(data: [u8]) -> PngMetadata {
         cicp_srgb_bt709: false,
         has_iccp: false,
         iccp_name: "",
+        iccp_valid: false,
+        iccp_major_version: 0u8,
+        iccp_profile_size: 0u64,
         has_srgb: false,
         valid: false,
         error: "invalid PNG signature or truncated header",
@@ -79,6 +94,9 @@ pub fn parse_png_metadata(data: [u8]) -> PngMetadata {
     let cicp_srgb_bt709 = false
     let has_iccp = false
     let iccp_name = ""
+    let iccp_valid = false
+    let iccp_major_version = 0u8
+    let iccp_profile_size = 0u64
     let has_srgb = false
 
     let pos: u64 = 8
@@ -111,6 +129,34 @@ pub fn parse_png_metadata(data: [u8]) -> PngMetadata {
                 k += 1u64
             }
             iccp_name = std.text.from_utf8(name_bytes) catch { std.Malformed { .. } => "<invalid-utf8>" }
+            if k + 2u64 < clen && data[body_off + k] == 0u8 && data[body_off + k + 1u64] == 0u8 {
+                let comp_off = body_off + k + 2u64
+                let comp_len = clen - (k + 2u64)
+                let comp_buf = std.bytes.Bytes.with_capacity(comp_len)
+                for j in 0u64..comp_len {
+                    comp_buf.push_byte(data[comp_off + j])
+                }
+                let icc_opts = std.compress.deflate.Options {
+                    max_out: 1048576u64,
+                    max_blocks: 65536u64,
+                }
+                let inflated = std.compress.deflate.inflate_zlib(comp_buf.view_of(), icc_opts) catch {
+                    err => {
+                        let _ = err
+                        []
+                    }
+                }
+                if inflated.len() >= 128u64
+                    && inflated[36] == 97u8
+                    && inflated[37] == 99u8
+                    && inflated[38] == 115u8
+                    && inflated[39] == 112u8
+                {
+                    iccp_valid = true
+                    iccp_major_version = inflated[8]
+                    iccp_profile_size = inflated.len()
+                }
+            }
         } else if tag_eq(data, tag_off, 115u8, 82u8, 71u8, 66u8) && clen >= 1u64 {
             // sRGB
             has_srgb = true
@@ -131,6 +177,9 @@ pub fn parse_png_metadata(data: [u8]) -> PngMetadata {
         cicp_srgb_bt709,
         has_iccp,
         iccp_name,
+        iccp_valid,
+        iccp_major_version,
+        iccp_profile_size,
         has_srgb,
         valid: has_ihdr && width > 0u64 && height > 0u64,
         error: if has_ihdr { "" } else { "missing IHDR" },
@@ -366,4 +415,79 @@ pub fn audit_avatar_downscales(src: DecodedPng, forbid_perimeter_ring: bool) -> 
         })
     }
     checks
+}
+
+/// Counts 8-connected `#FFD166` gold pixel components in a decoded RGBA logo image
+/// and flags any detached small fragments (`< 2000` pixels).
+pub fn audit_logo_gold_components(img: DecodedPng) -> GoldComponentAudit {
+    let w = img.width
+    let h = img.height
+    let total_px = w * h
+    let is_gold = Vec.filled(total_px, 0u8)
+    for idx in 0u64..total_px {
+        let off = idx * 4u64
+        let r = img.pixels[off].to_u64()
+        let g = img.pixels[off + 1u64].to_u64()
+        let b = img.pixels[off + 2u64].to_u64()
+        let a = img.pixels[off + 3u64].to_u64()
+        if a >= 128u64 && r >= 200u64 && g >= 160u64 && b <= 150u64 && r >= b + 80u64 {
+            is_gold[idx] = 1u8
+        }
+    }
+    let visited = Vec.filled(total_px, 0u8)
+    let stack_x: Vec<u64> = []
+    let stack_y: Vec<u64> = []
+    let total_components: u64 = 0u64
+    let detached_fragments: u64 = 0u64
+    let smallest: u64 = 0u64
+    let largest: u64 = 0u64
+
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let start_idx = y * w + x
+            if is_gold[start_idx] == 0u8 || visited[start_idx] != 0u8 {
+                continue
+            }
+            visited[start_idx] = 1u8
+            stack_x.push(x)
+            stack_y.push(y)
+            let comp_size: u64 = 0u64
+            while !stack_x.is_empty() {
+                let cx = stack_x.pop() catch { NotFound => 0u64 }
+                let cy = stack_y.pop() catch { NotFound => 0u64 }
+                comp_size += 1u64
+                let y_lo = if cy > 0u64 { cy - 1u64 } else { 0u64 }
+                let y_hi = if cy + 1u64 < h { cy + 1u64 } else { h - 1u64 }
+                let x_lo = if cx > 0u64 { cx - 1u64 } else { 0u64 }
+                let x_hi = if cx + 1u64 < w { cx + 1u64 } else { w - 1u64 }
+                for ny in y_lo..=y_hi {
+                    for nx in x_lo..=x_hi {
+                        let nidx = ny * w + nx
+                        if is_gold[nidx] != 0u8 && visited[nidx] == 0u8 {
+                            visited[nidx] = 1u8
+                            stack_x.push(nx)
+                            stack_y.push(ny)
+                        }
+                    }
+                }
+            }
+            total_components += 1u64
+            if comp_size < 2000u64 {
+                detached_fragments += 1u64
+            }
+            if smallest == 0u64 || comp_size < smallest {
+                smallest = comp_size
+            }
+            if comp_size > largest {
+                largest = comp_size
+            }
+        }
+    }
+
+    GoldComponentAudit {
+        total_components,
+        detached_fragments,
+        smallest_component_px: smallest,
+        largest_component_px: largest,
+    }
 }
