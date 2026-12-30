@@ -7,213 +7,6 @@
 ///   selftest
 namespace bs.retention_qa
 
-@derive(std.Json)
-priv struct RetentionCadenceFile {
-    pub schema_version: str = "1.0.0"
-    pub video_slug: str = ""
-    pub duration_ns: u64 = 0u64
-    pub fps: u64 = 60u64
-    pub beat_grid_bpm: f64 = 120.0
-    pub timeline: Option<DumpLayoutTimeline> = .None
-    pub lint: Option<BloodshotLintReport> = .None
-    pub audio: Option<AudioQaMetrics> = .None
-    pub contrast: Option<ContrastQaMetrics> = .None
-    pub ending_guard_s: u64 = 8u64
-}
-
-@derive(std.Json)
-priv struct EpisodeManifestChapter {
-    pub id: str
-    pub start_ns: u64
-    pub duration_ns: u64
-}
-
-@derive(std.Json)
-priv struct EpisodeManifestFile {
-    pub slug: str
-    pub bpm: f64 = 120.0
-    pub fps: u64 = 60u64
-    pub chapters: Vec<EpisodeManifestChapter> = []
-}
-
-@derive(std.Json)
-priv struct ScriptSegmentItem {
-    pub segment_id: str
-    pub kind: str = "narration"
-    pub chapter: u64 = 1u64
-    pub ar: str = ""
-}
-
-@derive(std.Json)
-priv struct ScriptSegmentsFile {
-    pub segments: Vec<ScriptSegmentItem> = []
-}
-
-/// Error returned when loading an episode directory for retention QA auditing.
-pub struct EpisodeLoadError {
-    pub message: str
-}
-
-/// Loads a real episode directory (`retention_cadence.json` + `episode.json` + `script_segments.json`)
-/// into a `RetentionQaBundle` with chapter spans and script narration cues populated and cross-checked.
-pub fn load_episode_bundle(episode_dir: str) -> RetentionQaBundle needs { std.sys.Fs } fails { EpisodeLoadError } {
-    let cadence_path = std.path.join(episode_dir, "retention_cadence.json")
-    let cadence_raw = std.sys.Fs.read_text(cadence_path) catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => {
-            fail EpisodeLoadError { message: "cannot read $cadence_path" }
-        }
-    }
-
-    let cad = std.json.decode<RetentionCadenceFile>(cadence_raw) catch {
-        std.json.Bad { .. } => {
-            fail EpisodeLoadError { message: "invalid JSON in $cadence_path" }
-        }
-    }
-
-    let tl = if cad.timeline is .Some(t) {
-        t
-    } else {
-        std.json.decode<DumpLayoutTimeline>(cadence_raw) catch {
-            std.json.Bad { .. } => {
-                fail EpisodeLoadError { message: "$cadence_path missing timeline object" }
-            }
-        }
-    }
-
-    let lint = if cad.lint is .Some(l) {
-        l
-    } else {
-        BloodshotLintReport {
-            status: "CLEAN",
-            frames_checked: (tl.duration_ns / NS_PER_SEC) * tl.fps,
-            defects: [],
-        }
-    }
-
-    let audio = if cad.audio is .Some(a) {
-        a
-    } else {
-        AudioQaMetrics {
-            integrated_lufs: -14.0,
-            true_peak_dbtp: -1.5,
-            sample_rate_hz: 48000u64,
-            codec: "AAC-LC",
-        }
-    }
-
-    let contrast = if cad.contrast is .Some(c) {
-        c
-    } else {
-        ContrastQaMetrics {
-            min_wcag22_ratio: 12.5,
-            min_apca_abs_lc: 96.0,
-            require_aaa: true,
-        }
-    }
-
-    // Cross-check episode.json for chapter spans, duration, fps, and bpm
-    let ep_path = std.path.join(episode_dir, "episode.json")
-    let chapters: Vec<ChapterSpan> = []
-    if (std.sys.Fs.exists(ep_path) ?? false) {
-        let ep_raw = std.sys.Fs.read_text(ep_path) catch {
-            std.sys.IoError { .. } | std.Malformed { .. } => {
-                fail EpisodeLoadError { message: "cannot read $ep_path" }
-            }
-        }
-        let ep = std.json.decode<EpisodeManifestFile>(ep_raw) catch {
-            std.json.Bad { .. } => {
-                fail EpisodeLoadError { message: "invalid JSON in $ep_path" }
-            }
-        }
-        let ep_total_ns: u64 = 0u64
-        for ch in ep.chapters {
-            chapters.push(ChapterSpan {
-                id: ch.id.clone(),
-                start_ns: ch.start_ns,
-                duration_ns: ch.duration_ns,
-            })
-            let ch_end = ch.start_ns + ch.duration_ns
-            if ch_end > ep_total_ns {
-                ep_total_ns = ch_end
-            }
-        }
-        if ep_total_ns > 0u64 && tl.duration_ns != ep_total_ns {
-            lint.status = "DIRTY"
-            lint.defects.push(BloodshotLintDefect {
-                code: "DURATION_MISMATCH",
-                frame: 0u64,
-                message: "retention_cadence duration (${tl.duration_ns / NS_PER_SEC}s) != episode.json total (${ep_total_ns / NS_PER_SEC}s)",
-            })
-        }
-        if ep.fps > 0u64 && tl.fps != ep.fps {
-            lint.status = "DIRTY"
-            lint.defects.push(BloodshotLintDefect {
-                code: "FPS_MISMATCH",
-                frame: 0u64,
-                message: "retention_cadence fps (${tl.fps}) != episode.json fps (${ep.fps})",
-            })
-        }
-    }
-    tl.chapters = chapters.clone()
-
-    // Load script_segments.json if present and map narration cues onto chapter timestamps
-    let script_path = std.path.join(episode_dir, "script_segments.json")
-    let script_cues: Vec<ScriptNarrationCue> = []
-    if (std.sys.Fs.exists(script_path) ?? false) {
-        let s_raw = std.sys.Fs.read_text(script_path) catch {
-            std.sys.IoError { .. } | std.Malformed { .. } => {
-                fail EpisodeLoadError { message: "cannot read $script_path" }
-            }
-        }
-        let sf = std.json.decode<ScriptSegmentsFile>(s_raw) catch {
-            std.json.Bad { .. } => {
-                fail EpisodeLoadError { message: "invalid JSON in $script_path" }
-            }
-        }
-        // Count narration segments per chapter (1-indexed)
-        let ch_count = chapters.len()
-        let per_ch_total: Vec<u64> = Vec.filled(ch_count + 1u64, 0u64)
-        for seg in sf.segments {
-            if seg.kind == "narration" && seg.chapter >= 1u64 && seg.chapter <= ch_count {
-                per_ch_total[seg.chapter] += 1u64
-            }
-        }
-        let per_ch_idx: Vec<u64> = Vec.filled(ch_count + 1u64, 0u64)
-        for seg in sf.segments {
-            if seg.kind == "narration" {
-                let cue_ns: u64 = 0u64
-                if seg.chapter >= 1u64 && seg.chapter <= ch_count {
-                    let ch = chapters[seg.chapter - 1u64]
-                    let tot = per_ch_total[seg.chapter]
-                    let k = per_ch_idx[seg.chapter]
-                    cue_ns = if tot > 0u64 {
-                        ch.start_ns + (ch.duration_ns * k) / tot
-                    } else {
-                        ch.start_ns
-                    }
-                    per_ch_idx[seg.chapter] += 1u64
-                }
-                script_cues.push(ScriptNarrationCue {
-                    segment_id: seg.segment_id.clone(),
-                    t_ns: cue_ns,
-                    text_ar: seg.ar.clone(),
-                })
-            }
-        }
-    }
-    tl.script_cues = script_cues
-
-    let slug = if !tl.video_slug.is_empty() { tl.video_slug.clone() } else { cad.video_slug.clone() }
-    RetentionQaBundle {
-        video_slug: slug,
-        lint,
-        timeline: tl,
-        audio,
-        contrast,
-        ending_guard_s: cad.ending_guard_s,
-    }
-}
-
 priv fn flag_value(args: Vec<str>, flag: str) -> str {
     let n = args.len()
     for i in 0..n {
@@ -229,6 +22,23 @@ priv fn write_line(msg: str) needs { std.sys.Stdio } {
     std.sys.Stdio.write_out(std.bytes.of_str(line)) catch {
         std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout write failed")
     }
+}
+
+/// Formats a human-readable pass/block verdict table with exact failing timestamps.
+pub fn format_retention_qa_text(rep: RetentionQaReport) -> str {
+    let verdict = if rep.passed { "PASS" } else { "BLOCKED" }
+    let out = "Retention QA [$verdict] ${rep.video_slug}: ${rep.cadence_score}/${rep.max_score} | max_uninterrupted=${rep.max_uninterrupted_segment_s}s lint_clean=${rep.lint_clean} flashes=${rep.flash_safety.max_flashes_per_sec}/s audio=${rep.audio_compliant} contrast=${rep.contrast_compliant}\n"
+    for g in rep.gates {
+        let mark = if g.passed { "PASS" } else { "FAIL" }
+        out.push("  [${g.gate_id}] $mark (${g.points}/${g.max_points}) ${g.name} — ${g.detail}\n")
+        if !g.passed {
+            out.push("       fix: ${g.remediation}\n")
+        }
+    }
+    for err in rep.safety_errors {
+        out.push("  [SAFETY_FAIL] $err\n")
+    }
+    out
 }
 
 priv fn make_selftest_bundle() -> RetentionQaBundle {

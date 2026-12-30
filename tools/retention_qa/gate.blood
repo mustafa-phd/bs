@@ -39,6 +39,12 @@ pub struct RetentionQaBundle {
     pub audio: AudioQaMetrics
     pub contrast: ContrastQaMetrics
     pub ending_guard_s: u64 = 8u64
+    pub lint_present: bool = true
+    pub audio_present: bool = true
+    pub contrast_present: bool = true
+    pub open_loops: Vec<OpenLoopCue> = []
+    pub motion_cues: Vec<MotionCueContract> = []
+    pub camera_lighting_shifts: Vec<CameraLightingShiftCue> = []
 }
 
 /// Single 20-point retention gate verdict.
@@ -201,167 +207,6 @@ pub fn eval_gate_r3_focus_bursts(tl: DumpLayoutTimeline) -> RetentionGateResult 
     }
 }
 
-/// R4 (20 pts): 2.5-3.5m (150-210s) & major-chapter re-engagements (auto-pass for short episodes < 150s).
-/// Checks:
-/// - Inter-reset intervals within 150..=210s
-/// - Trailing gap from last `chapter_reset_150_210s` to `duration_ns` <= 210s (`CHAPTER_RESET_TAIL_GAP`)
-/// - Any chapter in `tl.chapters` with `duration_ns > 210s` contains internal reset(s) keeping all sub-spans <= 210s
-pub fn eval_gate_r4_chapter_reengage(tl: DumpLayoutTimeline) -> RetentionGateResult {
-    if tl.duration_ns < 150u64 * NS_PER_SEC {
-        return RetentionGateResult {
-            gate_id: "R4",
-            name: "2.5-3.5m Chapter Re-engagement",
-            points: 20u64,
-            max_points: 20u64,
-            passed: true,
-            failing_timestamps_ms: [],
-            detail: "episode under 150s; chapter reset not required",
-            remediation: "",
-        }
-    }
-
-    let fails: Vec<u64> = []
-    let prev_ns: u64 = 0u64
-    let count: u64 = 0u64
-    let reset_times: Vec<u64> = []
-    let tail_gap_failed = false
-    let chapter_span_failed = false
-
-    for ev in tl.events {
-        if ev.kind == "chapter_reset_150_210s" {
-            if ev.t_ns >= prev_ns {
-                let gap = ev.t_ns - prev_ns
-                if gap < 150u64 * NS_PER_SEC || gap > 210u64 * NS_PER_SEC {
-                    fails.push(ev.t_ns / 1000000u64)
-                }
-                prev_ns = ev.t_ns
-                reset_times.push(ev.t_ns)
-                count += 1u64
-            }
-        }
-    }
-    if count == 0u64 {
-        fails.push(150000u64)
-    } else if tl.duration_ns > prev_ns && (tl.duration_ns - prev_ns) > 210u64 * NS_PER_SEC {
-        tail_gap_failed = true
-        fails.push(prev_ns / 1000000u64)
-    }
-
-    // Check any chapter > 210s for internal chapter_reset_150_210s markers keeping all sub-spans <= 210s
-    for ch in tl.chapters {
-        if ch.duration_ns > 210u64 * NS_PER_SEC {
-            let ch_end = ch.start_ns + ch.duration_ns
-            let sub_prev = ch.start_ns
-            let internal_count: u64 = 0u64
-            let span_bad = false
-            for rt in reset_times {
-                if rt > ch.start_ns && rt < ch_end {
-                    if rt - sub_prev > 210u64 * NS_PER_SEC {
-                        span_bad = true
-                    }
-                    sub_prev = rt
-                    internal_count += 1u64
-                }
-            }
-            if internal_count == 0u64 || (ch_end > sub_prev && ch_end - sub_prev > 210u64 * NS_PER_SEC) {
-                span_bad = true
-            }
-            if span_bad {
-                chapter_span_failed = true
-                fails.push(ch.start_ns / 1000000u64)
-            }
-        }
-    }
-
-    let ok = count > 0u64 && fails.is_empty()
-    let detail = if ok {
-        "checked ${count} chapter re-engagement resets across ${tl.duration_ns / NS_PER_SEC}s"
-    } else if tail_gap_failed && chapter_span_failed {
-        "CHAPTER_RESET_TAIL_GAP and chapter > 210s missing internal reset"
-    } else if tail_gap_failed {
-        "CHAPTER_RESET_TAIL_GAP: trailing gap ${(tl.duration_ns - prev_ns) / NS_PER_SEC}s exceeds 210s"
-    } else if chapter_span_failed {
-        "chapter span > 210s lacks internal chapter_reset_150_210s keeping sub-spans <= 210s"
-    } else {
-        "checked ${count} chapter re-engagement resets with window violations"
-    }
-    RetentionGateResult {
-        gate_id: "R4",
-        name: "2.5-3.5m Chapter Re-engagement",
-        points: if ok { 20u64 } else { 0u64 },
-        max_points: 20u64,
-        passed: ok,
-        failing_timestamps_ms: fails,
-        detail,
-        remediation: if ok { "" } else { "Insert chapter_reset_150_210s visual shifts every 150-210s including trailing spans and chapters > 210s" },
-    }
-}
-
-/// R5 (20 pts): Absence of early ending signals before the final `ending_guard_s` seconds,
-/// checking both timeline events and Arabic narration cues from `script_segments.json`.
-pub fn eval_gate_r5_no_early_ending(tl: DumpLayoutTimeline, ending_guard_s: u64) -> RetentionGateResult {
-    let guard_ns = ending_guard_s * NS_PER_SEC
-    let earliest_close = if tl.duration_ns > guard_ns { tl.duration_ns - guard_ns } else { 0u64 }
-    let fails: Vec<u64> = []
-    let matched_phrase = ""
-
-    for ev in tl.events {
-        if ev.kind == "ending_window" || ev.kind == "early_ending_signal" {
-            if ev.t_ns < earliest_close {
-                fails.push(ev.t_ns / 1000000u64)
-            }
-        }
-    }
-
-    let closing_phrases: Vec<str> = [
-        "في الختام",
-        "ختاما",
-        "ختاماً",
-        "شكراً للمتابعة",
-        "شكرا للمتابعة",
-        "شكراً لمشاهدتكم",
-        "شكرا لمشاهدتكم",
-        "لا تنسوا الاشتراك",
-        "إلى اللقاء",
-        "الى اللقاء",
-        "وصلنا إلى النهاية",
-        "وصلنا الى النهاية",
-    ]
-    for cue in tl.script_cues {
-        if cue.t_ns < earliest_close {
-            let cue_flagged = false
-            for phrase in closing_phrases {
-                if !cue_flagged && cue.text_ar.contains(phrase) {
-                    cue_flagged = true
-                    fails.push(cue.t_ns / 1000000u64)
-                    if matched_phrase.is_empty() {
-                        matched_phrase = "${phrase} (${cue.segment_id})"
-                    }
-                }
-            }
-        }
-    }
-
-    let ok = fails.is_empty()
-    let detail = if ok {
-        "no premature closing cues before final ${ending_guard_s}s"
-    } else if !matched_phrase.is_empty() {
-        "premature Arabic closing phrase detected before final ${ending_guard_s}s: $matched_phrase"
-    } else {
-        "premature closing signal detected before final ${ending_guard_s}s"
-    }
-    RetentionGateResult {
-        gate_id: "R5",
-        name: "No Early Ending Signals",
-        points: if ok { 20u64 } else { 0u64 },
-        max_points: 20u64,
-        passed: ok,
-        failing_timestamps_ms: fails,
-        detail,
-        remediation: if ok { "" } else { "Delay closing cues, fade-outs, wrap-up cards, and Arabic closing phrases until the final ${ending_guard_s}s" },
-    }
-}
-
 /// Evaluates audio loudness targets (`-14.0 LUFS` +/- 0.5, `<= -1.0 dBTP`, `48 kHz`, `AAC-LC`).
 pub fn is_audio_qa_compliant(a: AudioQaMetrics) -> bool {
     let lufs_diff = if a.integrated_lufs > -14.0 { a.integrated_lufs - (-14.0) } else { (-14.0) - a.integrated_lufs }
@@ -394,26 +239,37 @@ pub fn run_retention_qa_gate(bundle: RetentionQaBundle) -> RetentionQaReport {
         score += g.points
     }
 
-    let lint_ok = is_lint_clean(bundle.lint)
+    let lint_ok = bundle.lint_present && is_lint_clean(bundle.lint)
     let flash_rep = analyze_flash_safety(bundle.timeline.events)
-    let audio_ok = is_audio_qa_compliant(bundle.audio)
-    let contrast_ok = is_contrast_qa_compliant(bundle.contrast)
+    let audio_ok = bundle.audio_present && is_audio_qa_compliant(bundle.audio)
+    let contrast_ok = bundle.contrast_present && is_contrast_qa_compliant(bundle.contrast)
+    let cue_errors = validate_bundle_cues(bundle)
+    let cues_ok = cue_errors.is_empty()
 
     let safety_errors: Vec<str> = []
-    if !lint_ok {
+    if !bundle.lint_present {
+        safety_errors.push("MISSING_LINT_REPORT: lint metrics absent from retention_cadence.json and lint_report.json")
+    } else if !lint_ok {
         safety_errors.push("Bloodshot --lint --json did not reach CLEAN (status='${bundle.lint.status}', defects=${bundle.lint.defects.len()})")
     }
     if !flash_rep.passed {
         safety_errors.push("WCAG 2.3.1 flash safety failed (${flash_rep.max_flashes_per_sec} flashes/s > 2): ${flash_rep.remediation}")
     }
-    if !audio_ok {
+    if !bundle.audio_present {
+        safety_errors.push("MISSING_AUDIO_QA: audio metrics absent from retention_cadence.json and audio_qa.json")
+    } else if !audio_ok {
         safety_errors.push("Audio QA failed: expected -14.0 LUFS (+/-0.5), <= -1.0 dBTP, 48000 Hz AAC-LC")
     }
-    if !contrast_ok {
+    if !bundle.contrast_present {
+        safety_errors.push("MISSING_CONTRAST_QA: contrast metrics absent from retention_cadence.json, contrast_qa.json, and shot_gate_report.json")
+    } else if !contrast_ok {
         safety_errors.push("Contrast QA failed: must satisfy WCAG 2.2 AA/AAA and WCAG 3.0 APCA |Lc| >= 75.0")
     }
+    for cerr in cue_errors {
+        safety_errors.push(cerr.clone())
+    }
 
-    let passed = score == 100u64 && lint_ok && flash_rep.passed && audio_ok && contrast_ok
+    let passed = score == 100u64 && lint_ok && flash_rep.passed && audio_ok && contrast_ok && cues_ok
     let max_uninterrupted_s = compute_max_uninterrupted_segment_s(bundle.timeline)
 
     RetentionQaReport {
@@ -433,21 +289,4 @@ pub fn run_retention_qa_gate(bundle: RetentionQaBundle) -> RetentionQaReport {
         gates,
         safety_errors,
     }
-}
-
-/// Formats a human-readable pass/block verdict table with exact failing timestamps.
-pub fn format_retention_qa_text(rep: RetentionQaReport) -> str {
-    let verdict = if rep.passed { "PASS" } else { "BLOCKED" }
-    let out = "Retention QA [$verdict] ${rep.video_slug}: ${rep.cadence_score}/${rep.max_score} | max_uninterrupted=${rep.max_uninterrupted_segment_s}s lint_clean=${rep.lint_clean} flashes=${rep.flash_safety.max_flashes_per_sec}/s audio=${rep.audio_compliant} contrast=${rep.contrast_compliant}\n"
-    for g in rep.gates {
-        let mark = if g.passed { "PASS" } else { "FAIL" }
-        out.push("  [${g.gate_id}] $mark (${g.points}/${g.max_points}) ${g.name} — ${g.detail}\n")
-        if !g.passed {
-            out.push("       fix: ${g.remediation}\n")
-        }
-    }
-    for err in rep.safety_errors {
-        out.push("  [SAFETY_FAIL] $err\n")
-    }
-    out
 }

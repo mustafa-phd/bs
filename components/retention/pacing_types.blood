@@ -1,0 +1,227 @@
+/// Solution 4: Declarative Beat-Locked Pacing Graph Module in Blood
+/// (`b5bbcf90-d70e-4d3e-a598-444339ddc39b`).
+/// Compiles `PacingSpec` once against a single `BeatGrid` into an immutable `PacingPlan`,
+/// derives `Seq` cues, `Scene.cuts`/`whips`/`holds`, and `Score`/`MixGraph` audio cues with
+/// zero nanosecond drift at 60fps, provides O(log N) deterministic `t_ns` lookup,
+/// enforces `-14.0 LUFS` / `-1.0 dBTP` / `-1.5 dBTP` AAC headroom with dialogue auto-ducking,
+/// and blocks execution below 100/100 cadence or on WCAG 2.3.1 flash violations (`> 2` flashes/s).
+namespace bs.retention
+
+pub const NS_PER_SEC: u64 = 1000000000u64
+
+
+/// Runtime-tunable `FilmParams` overrides applied via `--set key=value` without recompiling.
+@derive(Copy, std.Json)
+pub struct PacingParams {
+    pub bpm: f64 = 120.0
+    pub hook_window_s: u64 = 20u64
+    pub interrupt_interval_s: u64 = 6u64
+    pub focus_burst_s: u64 = 30u64
+    pub chapter_reset_s: u64 = 180u64
+    pub ending_guard_s: u64 = 8u64
+}
+
+/// Parses `--set key=value` overrides onto `PacingParams`.
+pub fn apply_pacing_param_overrides(base: PacingParams, overrides: Vec<str>) -> PacingParams {
+    let p = base
+    for ov in overrides {
+        let parts = ov.split("=")
+        if parts.len() != 2u64 {
+            continue
+        }
+        let k = parts[0].trim()
+        let v = parts[1].trim()
+        match k {
+            "bpm" => {
+                if (try std.num.parse_f64(v)) is .Ok(val) {
+                    if val > 0.0 { p.bpm = val }
+                }
+            }
+            "hook_window_s" => {
+                let parsed: Option<u64> = try std.num.parse_u64(v)
+                if parsed is .Some(val) { p.hook_window_s = val }
+            }
+            "interrupt_interval_s" => {
+                let parsed: Option<u64> = try std.num.parse_u64(v)
+                if parsed is .Some(val) { p.interrupt_interval_s = val }
+            }
+            "focus_burst_s" => {
+                let parsed: Option<u64> = try std.num.parse_u64(v)
+                if parsed is .Some(val) { p.focus_burst_s = val }
+            }
+            "chapter_reset_s" => {
+                let parsed: Option<u64> = try std.num.parse_u64(v)
+                if parsed is .Some(val) { p.chapter_reset_s = val }
+            }
+            "ending_guard_s" => {
+                let parsed: Option<u64> = try std.num.parse_u64(v)
+                if parsed is .Some(val) { p.ending_guard_s = val }
+            }
+            _ => ()
+        }
+    }
+    p
+}
+
+/// Dialogue span used for deterministic auto-ducking (`>= 20 dB` speech separation).
+@derive(Copy, std.Json)
+pub struct DialogueSpan {
+    pub start_ns: u64
+    pub end_ns: u64
+}
+
+/// Episode chapter span (derived from `episode.json`) used to verify internal re-engagement resets.
+@derive(std.Json)
+pub struct ChapterSpan {
+    pub id: str
+    pub start_ns: u64
+    pub duration_ns: u64
+}
+
+/// Beat-locked open-loop narrative tension schedule across episode chapters.
+@derive(std.Json)
+pub struct OpenLoopCue {
+    pub loop_id: str
+    pub chapter_id: str
+    pub open_t_ns: u64
+    pub payoff_t_ns: u64
+    pub question_ar: str
+    pub payoff_summary_ar: str
+}
+
+/// Reusable beat-locked dynamic motion cue contract for episode scenes.
+/// Valid `pattern`: "floating_pulse", "packet_flow", "gauge_sweep", "state_switch".
+@derive(std.Json)
+pub struct MotionCueContract {
+    pub cue_id: str
+    pub chapter_id: str
+    pub pattern: str
+    pub start_ns: u64
+    pub duration_ns: u64
+    pub beat_period_s: f64
+    pub amplitude: f64
+    pub causes_flash: bool = false
+}
+
+/// Beat-locked camera & lighting shift cue descriptor enforcing WCAG 2.3.1 (`<= 2` flashes/s).
+/// Valid `camera_move`: "push_in", "pan_rtl", "focal_shift", "hold_settle".
+/// Valid `lighting_shift`: "accent_rim", "key_warmth", "contrast_focus", "neutral_base".
+@derive(std.Json)
+pub struct CameraLightingShiftCue {
+    pub shift_id: str
+    pub chapter_id: str
+    pub t_ns: u64
+    pub duration_ns: u64
+    pub camera_move: str
+    pub lighting_shift: str
+    pub flash_rate_hz: f64
+    pub causes_flash: bool = false
+}
+
+/// Declarative episode pacing specification authored per episode.
+@derive(std.Json)
+pub struct PacingSpec {
+    pub video_slug: str
+    pub duration_ns: u64
+    pub fps: u64 = 60u64
+    pub dialogue_spans: Vec<DialogueSpan>
+    pub early_ending_cue_ns: Option<u64> = .None
+    pub chapters: Vec<ChapterSpan> = []
+}
+
+/// Sorted beat-locked timeline event inside `PacingPlan`.
+/// `kind`: "hook_0_20s", "interrupt_4_8s", "focus_burst_25_35s", "chapter_reset_150_210s", "ending_window"
+@derive(std.Json)
+pub struct PacingEvent {
+    pub id: str
+    pub kind: str
+    pub t_ns: u64
+    pub duration_ns: u64
+    pub causes_flash: bool
+}
+
+/// Derived Bloodshot `Seq` cue.
+@derive(std.Json)
+pub struct SeqCue {
+    pub label: str
+    pub start_ns: u64
+    pub duration_ns: u64
+}
+
+/// Derived Bloodshot `Scene.cuts`, `Scene.whips`, or `Scene.holds` transition declaration.
+@derive(std.Json)
+pub struct SceneTransition {
+    pub transition_type: str
+    pub t_ns: u64
+    pub label: str
+}
+
+/// Derived Bloodshot `Score` / `audio.sfx.Track` cue locked to exact `PacingPlan` `t_ns`.
+@derive(std.Json)
+pub struct ScoreCue {
+    pub sfx_name: str
+    pub bus: str
+    pub t_ns: u64
+    pub gain_db: f64
+}
+
+/// Unified `MixGraph` mastering configuration (`ITU-R BS.1770-4`, `AAC-LC 48 kHz`).
+@derive(std.Json)
+pub struct MixGraphPlan {
+    pub sample_rate_hz: u64 = 48000u64
+    pub codec: str = "aac_lc"
+    pub target_lufs: f64 = -14.0
+    pub true_peak_ceiling_dbtp: f64 = -1.0
+    pub aac_headroom_dbtp: f64 = -1.5
+    pub bed_nominal_db: f64 = -12.0
+    pub bed_ducked_db: f64 = -22.0
+    pub silence_stays_silent: bool = true
+}
+
+/// Compiled immutable pacing plan generated once at film startup.
+@derive(std.Json)
+pub struct PacingPlan {
+    pub video_slug: str
+    pub duration_ns: u64
+    pub fps: u64
+    pub grid: bs.timing.BeatGrid
+    pub events: Vec<PacingEvent>
+    pub seq_cues: Vec<SeqCue>
+    pub transitions: Vec<SceneTransition>
+    pub score_cues: Vec<ScoreCue>
+    pub dialogue_spans: Vec<DialogueSpan>
+    pub mix: MixGraphPlan
+    pub early_ending_cue_ns: Option<u64>
+    pub ending_guard_s: u64
+    pub chapters: Vec<ChapterSpan> = []
+    pub motion_cues: Vec<MotionCueContract> = []
+    pub camera_lighting_shifts: Vec<CameraLightingShiftCue> = []
+}
+
+/// Deterministic `t_ns -> Frame` lookup snapshot returned in `O(log N)` time.
+@derive(std.Json)
+pub struct PacingFrameState {
+    pub t_ns: u64
+    pub active_event_id: str
+    pub active_phase: str
+    pub is_dialogue_active: bool
+    pub bed_gain_db: f64
+}
+
+/// Cadence verification finding.
+@derive(std.Json)
+pub struct CadenceDefect {
+    pub code: str
+    pub t_ns: u64
+    pub message: str
+}
+
+/// Pure Blood 0..=100 pacing preflight verdict.
+@derive(std.Json)
+pub struct PacingVerifyReport {
+    pub video_slug: str
+    pub score: u64
+    pub passed: bool
+    pub max_flashes_per_sec: u64
+    pub defects: Vec<CadenceDefect>
+}
