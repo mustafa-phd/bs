@@ -7,8 +7,10 @@ set -euo pipefail
 export PATH="${HOME}/.blood/bin:${HOME}/.local/bin:${PATH}"
 BLOOD_VER="${BLOOD_VER:-0.0.28}"
 STRICT_MEDIA="${STRICT_MEDIA:-0}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
-echo "=== [1/3] Checking Clang >= 16 ==="
+echo "=== [1/4] Checking Clang >= 16 ==="
 if ! command -v clang >/dev/null 2>&1; then
   echo "ERROR: clang 16+ is required but not found in PATH" >&2
   exit 1
@@ -20,7 +22,7 @@ if [ "${clang_major}" -lt 16 ]; then
   exit 1
 fi
 
-echo "=== [2/3] Checking Blood ${BLOOD_VER} ==="
+echo "=== [2/4] Checking Blood ${BLOOD_VER} ==="
 if ! command -v blood >/dev/null 2>&1; then
   platform="$(uname -sm)"
   case "${platform}" in
@@ -50,7 +52,14 @@ if ! command -v blood >/dev/null 2>&1; then
 fi
 blood --version
 
-echo "=== [3/3] Checking Bloodshot / FFmpeg / glslc ==="
+echo "=== [3/4] Fetching locked Blood packages from package.lock ==="
+if [ -f "${REPO_ROOT}/package.lock" ]; then
+  (cd "${REPO_ROOT}" && blood pkg fetch)
+else
+  echo "  [SKIP] no package.lock found at ${REPO_ROOT}"
+fi
+
+echo "=== [4/4] Checking Bloodshot / FFmpeg / glslc ==="
 missing_media=0
 for tool in bloodshot ffmpeg ffprobe glslc; do
   if command -v "${tool}" >/dev/null 2>&1; then

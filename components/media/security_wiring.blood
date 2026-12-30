@@ -204,12 +204,12 @@ pub fn validate_asset_entry_secure(
                         }
                     }
                 } else if a.width > 0u64 && a.height > 0u64 {
-                    if (try asset_has_c2pa_jumbf(repo_root, a.path)) is .Err(e) {
+                    if bs.security.has_c2pa_jumbf_marker(raw.view_of()) {
                         diags.push(PreflightDiagnostic {
-                            code: "PATH_SECURITY_FAIL",
+                            code: "C2PA_JUMBF_DETECTED",
                             asset_id: a.id.clone(),
-                            message: "[${e.code}] ${e.message}",
-                            remediation: "Keep all asset paths relative and contained within the repository root",
+                            message: "raster asset '${a.path}' contains an embedded C2PA JUMBF provenance superbox",
+                            remediation: "Strip embedded C2PA/JUMBF provenance boxes or replace '${a.path}' with a clean studio-normalized asset before rendering",
                         })
                     }
                     let policy = admission_policy_from_allowlist(list)
@@ -273,4 +273,162 @@ pub fn validate_asset_manifest_secure(
         checked_assets: m.assets.len(),
         diagnostics: diags,
     }
+}
+
+priv fn capture_spawn_opts() -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+}
+
+/// Resolves a hostname to IPv4/IPv6 addresses via `getent ahosts` (with Python `socket.getaddrinfo` fallback).
+pub fn resolve_host_dns_ips(host: str) -> Vec<str> needs { std.sys.Process } fails { bs.security.SecurityError } {
+    let ips: Vec<str> = []
+    let seen = Set.new<str>()
+    let cmd = std.sys.command("getent")
+    cmd.args.push("ahosts")
+    cmd.args.push(host.clone())
+    let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if out_opt is .Some(out) {
+        for raw_line in out.stdout.lines() {
+            let line = raw_line.trim()
+            if line.is_empty() { continue }
+            let ip = line.split(" ")[0].trim()
+            if !ip.is_empty() && !seen.contains(ip) { seen.insert(ip.clone()); ips.push(ip) }
+        }
+    }
+    if ips.is_empty() {
+        let py = std.sys.command("python3")
+        py.args.push("-c")
+        py.args.push("import socket, sys; print('\\n'.join(dict.fromkeys(r[4][0] for r in socket.getaddrinfo(sys.argv[1], 443, type=socket.SOCK_STREAM))))")
+        py.args.push(host.clone())
+        let py_out = std.sys.Process.run(py) catch {
+            _ => fail bs.security.SecurityError { code: "DNS_RESOLVE_FAIL", message: "unable to resolve DNS for host: $host" }
+        }
+        for raw_line in py_out.stdout.lines() {
+            let ip = raw_line.trim()
+            if !ip.is_empty() && !seen.contains(ip) { seen.insert(ip.clone()); ips.push(ip) }
+        }
+    }
+    if ips.is_empty() {
+        fail bs.security.SecurityError { code: "DNS_NO_PUBLIC_IP", message: "DNS resolution returned no addresses for host: $host" }
+    }
+    ips
+}
+
+/// Resolves `host` via system DNS and validates every returned IPv4/IPv6 address against
+/// `list`, failing closed if any private/denied IP is present and returning a validated IP.
+pub fn resolve_and_pin_hop_ip(host: str, list: bs.security.HostAllowlist) -> str needs { std.sys.Process } fails { bs.security.SecurityError } {
+    list.resolve_and_validate_host(host) { h => try resolve_host_dns_ips(h) }?
+}
+
+/// Streams a child process's stdout into memory with a strict hard byte cap (`max_bytes`).
+/// Aborts the child immediately if stdout exceeds `max_bytes` (mitigating chunked/unsized streams).
+pub fn stream_command_stdout_capped(cmd: std.sys.Command, max_bytes: u64) -> std.bytes.Bytes needs { std.sys.Process } fails { bs.security.SecurityError } {
+    let child = std.sys.spawn_io(cmd, capture_spawn_opts()) catch {
+        _ => fail bs.security.SecurityError { code: "HTTP_FETCH_FAIL", message: "failed to spawn curl process" }
+    }
+    let out = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(8192u64)
+    while true {
+        chunk.clear()
+        let n = child.read_stdout_some(mut chunk) catch {
+            _ => {
+                std.sys.IoChild.abort(move child)
+                fail bs.security.SecurityError { code: "HTTP_FETCH_FAIL", message: "failed reading curl stdout stream" }
+            }
+        }
+        if n == 0u64 { break }
+        if max_bytes > 0u64 && out.len() + n > max_bytes {
+            std.sys.IoChild.abort(move child)
+            fail bs.security.SecurityError { code: "HTTP_SIZE_CAP", message: "streamed HTTP response exceeded max_bytes cap ($max_bytes)" }
+        }
+        out.push_bytes(chunk.view_of())
+    }
+    let exit = std.sys.IoChild.wait(move child) catch {
+        _ => fail bs.security.SecurityError { code: "HTTP_FETCH_FAIL", message: "failed waiting for curl process" }
+    }
+    if !(exit is .Code(0u8)) {
+        fail bs.security.SecurityError { code: "HTTP_FETCH_FAIL", message: "curl exited with non-zero status" }
+    }
+    out
+}
+
+/// Streams a child process's stdout directly to `dest_path` with a strict hard byte cap (`max_bytes`).
+/// Aborts the child and deletes any partial output file immediately if bytes exceed `max_bytes`.
+pub fn stream_command_to_file_capped(cmd: std.sys.Command, dest_path: str, max_bytes: u64) -> u64 needs { std.sys.Fs, std.sys.Process } fails { bs.security.SecurityError } {
+    let child = std.sys.spawn_io(cmd, capture_spawn_opts()) catch {
+        _ => fail bs.security.SecurityError { code: "HTTP_DOWNLOAD_FAIL", message: "failed to spawn download process" }
+    }
+    let fd = std.sys.Fs.open(dest_path, .Truncate) catch {
+        _ => {
+            std.sys.IoChild.abort(move child)
+            fail bs.security.SecurityError { code: "HTTP_DOWNLOAD_FAIL", message: "cannot open download target $dest_path" }
+        }
+    }
+    let total: u64 = 0u64
+    let chunk = std.bytes.Bytes.with_capacity(16384u64)
+    while true {
+        chunk.clear()
+        let n = child.read_stdout_some(mut chunk) catch {
+            _ => {
+                let _ = try std.sys.Fs.close(move fd)
+                std.sys.IoChild.abort(move child)
+                let _ = try std.sys.Fs.remove(dest_path)
+                fail bs.security.SecurityError { code: "HTTP_DOWNLOAD_FAIL", message: "failed reading download stream" }
+            }
+        }
+        if n == 0u64 { break }
+        if max_bytes > 0u64 && total + n > max_bytes {
+            let _ = try std.sys.Fs.close(move fd)
+            std.sys.IoChild.abort(move child)
+            let _ = try std.sys.Fs.remove(dest_path)
+            fail bs.security.SecurityError { code: "HTTP_SIZE_CAP", message: "streamed download exceeded max_bytes cap ($max_bytes)" }
+        }
+        std.sys.Fs.write_all(fd, chunk.view_of()) catch {
+            _ => {
+                let _ = try std.sys.Fs.close(move fd)
+                std.sys.IoChild.abort(move child)
+                let _ = try std.sys.Fs.remove(dest_path)
+                fail bs.security.SecurityError { code: "HTTP_DOWNLOAD_FAIL", message: "failed writing download target $dest_path" }
+            }
+        }
+        total += n
+    }
+    let _ = try std.sys.Fs.close(move fd)
+    let exit = std.sys.IoChild.wait(move child) catch {
+        _ => {
+            let _ = try std.sys.Fs.remove(dest_path)
+            fail bs.security.SecurityError { code: "HTTP_DOWNLOAD_FAIL", message: "failed waiting for download process" }
+        }
+    }
+    if !(exit is .Code(0u8)) {
+        let _ = try std.sys.Fs.remove(dest_path)
+        fail bs.security.SecurityError { code: "HTTP_DOWNLOAD_FAIL", message: "download command exited with non-zero status" }
+    }
+    total
+}
+
+/// Creates a unique private temporary directory via `mktemp -d`.
+pub fn create_fetch_temp_dir() -> str needs { std.sys.Process } fails { bs.security.SecurityError } {
+    let cmd = std.sys.command("mktemp")
+    cmd.args.push("-d")
+    cmd.args.push("/tmp/bs_media_fetch_XXXXXX")
+    let out = std.sys.Process.run(cmd) catch {
+        _ => fail bs.security.SecurityError { code: "TMPDIR_FAIL", message: "mktemp -d failed" }
+    }
+    let dir = out.stdout.trim()
+    if dir.is_empty() { fail bs.security.SecurityError { code: "TMPDIR_FAIL", message: "mktemp -d returned empty path" } }
+    dir
+}
+
+/// Validates a manifest `--out` path against `repo_root` via `check_contained_path` and
+/// `check_symlink_target` (validating the parent directory when the target file does not yet exist).
+pub fn validate_manifest_out_path(repo_root: str, out_flag: str) -> str needs { std.sys.Fs } fails { bs.security.SecurityError } {
+    let dest = bs.security.check_contained_path(repo_root, out_flag)?
+    if (std.sys.Fs.exists(dest) ?? false) || (try std.sys.Fs.lstat(dest)).is_ok() {
+        bs.security.check_symlink_target(repo_root, dest)?
+    } else {
+        let parent = std.path.parent(dest) catch { NotFound => repo_root.clone() }
+        if !parent.is_empty() { bs.security.check_symlink_target(repo_root, parent)? }
+    }
+    dest
 }

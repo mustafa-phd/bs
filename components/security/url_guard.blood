@@ -165,10 +165,26 @@ priv fn validate_https_port(port_str: str) fails { SecurityError } {
     }
 }
 
-/// Extracts and normalizes the hostname from an HTTPS URL, rejecting credentials,
-/// non-HTTPS schemes, non-443 or malformed ports, raw non-ASCII IDN bytes, and malformed labels.
+/// Extracts and normalizes the hostname from an HTTPS URL, rejecting ASCII control characters
+/// (`0x00..0x20`, `0x7F`) and raw non-ASCII bytes across the entire URL (including path, query,
+/// and fragment), credentials, non-HTTPS schemes, non-443 or malformed ports, and malformed labels.
 pub fn extract_https_host(raw_url: str) -> str fails { SecurityError } {
-    let trimmed = raw_url.trim()
+    for i in 0..raw_url.len() {
+        let b = raw_url.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            fail SecurityError {
+                code: "URL_CONTROL_CHAR",
+                message: "ASCII control or whitespace character forbidden in URL",
+            }
+        }
+        if b >= 128u8 {
+            fail SecurityError {
+                code: "URL_NON_ASCII",
+                message: "raw non-ASCII byte forbidden in URL",
+            }
+        }
+    }
+    let trimmed = raw_url
     let lower = std.text.ascii_lower_str(trimmed)
     if !lower.starts_with("https://") {
         fail SecurityError { code: "URL_NOT_HTTPS", message: "only https:// URLs are permitted: $trimmed" }
@@ -315,4 +331,92 @@ pub fn HostAllowlist.validate_redirect_chain(list: HostAllowlist, hops: Vec<str>
             fail SecurityError { code: "HOST_NOT_ALLOWED", message: "host not in image-source allowlist: $host" }
         }
     }
+}
+
+/// Formats a `curl --resolve` entry (`<host>:443:<ip>`), bracketing IPv6 addresses.
+pub fn format_curl_resolve_arg(host: str, ip: str) -> str {
+    let clean_host = std.text.ascii_lower_str(host.trim())
+    let clean_ip = ip.trim()
+    if clean_ip.starts_with("[") && clean_ip.ends_with("]") && clean_ip.len() >= 2u64 {
+        clean_ip = clean_ip[1..clean_ip.len() - 1u64].clone()
+    }
+    if clean_ip.contains(":") {
+        "$clean_host:443:[$clean_ip]"
+    } else {
+        "$clean_host:443:$clean_ip"
+    }
+}
+
+/// Validates every resolved IPv4/IPv6 address for `host` against `is_private_or_loopback_host`,
+/// `denied`, and `denied_cidrs`. Fails closed if no IPs are returned or ANY returned IP is
+/// malformed, private, loopback, link-local, metadata, or CIDR-denied. Returns a validated IP
+/// (preferring IPv4 when both IPv4 and IPv6 are present) for `curl --resolve` pinning.
+pub fn HostAllowlist.validate_resolved_ips(
+    list: HostAllowlist,
+    host: str,
+    resolved_ips: Vec<str>,
+) -> str fails { SecurityError } {
+    if resolved_ips.is_empty() {
+        fail SecurityError {
+            code: "DNS_NO_PUBLIC_IP",
+            message: "DNS resolution returned no IP addresses for host: $host",
+        }
+    }
+    let first_v4: Option<str> = .None
+    let first_v6: Option<str> = .None
+    for raw_ip in resolved_ips {
+        let ip = raw_ip.trim()
+        if ip.starts_with("[") && ip.ends_with("]") && ip.len() >= 2u64 {
+            ip = ip[1..ip.len() - 1u64].clone()
+        }
+        let is_v6 = ip.contains(":")
+        let valid_ip = if is_v6 {
+            parse_ipv6_literal(ip).is_some()
+        } else {
+            parse_ipv4_literal(ip).is_some()
+        }
+        if !valid_ip {
+            fail SecurityError {
+                code: "DNS_INVALID_IP",
+                message: "DNS resolution returned malformed IP '$raw_ip' for host: $host",
+            }
+        }
+        if is_private_or_loopback_host(ip) || list.denied.contains_str(ip) || list.matches_denied_cidr(ip) {
+            fail SecurityError {
+                code: "SSRF_DNS_BLOCKED",
+                message: "DNS resolved host '$host' to private/denied IP: $ip",
+            }
+        }
+        if is_v6 {
+            if first_v6.is_none() { first_v6 = .Some(ip.clone()) }
+        } else {
+            if first_v4.is_none() { first_v4 = .Some(ip.clone()) }
+        }
+    }
+    if first_v4 is .Some(v4) {
+        return v4
+    }
+    if first_v6 is .Some(v6) {
+        return v6
+    }
+    fail SecurityError {
+        code: "DNS_NO_PUBLIC_IP",
+        message: "DNS resolution returned no valid public IP for host: $host",
+    }
+}
+
+/// Resolves `host` via `resolve_fn` (or validates IP literals directly) and validates every
+/// returned IPv4/IPv6 address against private/loopback ranges and `denied_cidrs`.
+pub fn HostAllowlist.resolve_and_validate_host(
+    list: HostAllowlist,
+    host: str,
+    resolve_fn: (str) -> Result<Vec<str>, SecurityError>,
+) -> str fails { SecurityError } {
+    let norm = std.text.ascii_lower_str(host.trim())
+    list.check_not_denied(norm)?
+    if parse_ipv4_literal(norm).is_some() || parse_ipv6_literal(norm).is_some() {
+        return list.validate_resolved_ips(norm, [norm.clone()])?
+    }
+    let ips = resolve_fn(norm)?
+    list.validate_resolved_ips(norm, ips)?
 }

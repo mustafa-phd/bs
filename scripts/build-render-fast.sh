@@ -55,6 +55,9 @@ EOF
     entry="${1:?usage: build-render-fast.sh build <entry> <out_bin>}"
     out_bin="${2:?usage: build-render-fast.sh build <entry> <out_bin>}"
     mkdir -p "${BLOOD_DB}" "$(dirname "${out_bin}")" "${BLOODSHOT_CACHE_DIR}"
+    if [ -f "package.lock" ]; then
+      "${BLOOD}" pkg fetch
+    fi
     if "${BLOOD}" --db "${BLOOD_DB}" ${FROZEN_FLAG} build --release "--opt=${BLOOD_BUILD_OPT}" "--lto=${BLOOD_BUILD_LTO}" "${entry}" -o "${out_bin}"; then
       exit 0
     fi

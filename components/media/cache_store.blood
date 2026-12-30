@@ -218,20 +218,64 @@ pub fn validate_tagged_plate_png_bytes(
     .None
 }
 
-/// Normalizes `temp_raw_path` to a color-managed 16:9 4K (`3840x2160`) or 8K (`7680x4320`) SDR sRGB PNG,
-/// injects W3C `cICP (1/13/0/1)` + sRGB ICC v2.1.0 `iCCP` chunks via `bs.png`, asserts zero C2PA,
-/// computes its real SHA-256 digest from final tagged bytes, and stores it under `assets/plates/`.
-pub fn store_normalized_plate(
+/// Verifies that `dir_path` (and its `assets` parent if present) and `dest_abs` (if present)
+/// do not traverse symlinks escaping `repo_root` before creating directories or writing files.
+priv fn guard_cache_dir_and_target(
+    repo_root: str,
+    dir_path: str,
+    dest_abs: str,
+) needs { std.sys.Fs } fails { bs.security.SecurityError } {
+    let assets_dir = bs.security.check_contained_path(repo_root, "assets")?
+    if (std.sys.Fs.exists(assets_dir) ?? false) || (try std.sys.Fs.lstat(assets_dir)).is_ok() {
+        bs.security.check_symlink_target(repo_root, assets_dir)?
+    }
+    if (std.sys.Fs.exists(dir_path) ?? false) || (try std.sys.Fs.lstat(dir_path)).is_ok() {
+        bs.security.check_symlink_target(repo_root, dir_path)?
+    } else {
+        std.sys.Fs.make_dir_all(dir_path) catch {
+            std.sys.IoError { .. } => fail bs.security.SecurityError {
+                code: "CACHE_MKDIR_FAIL",
+                message: "cannot create cache directory $dir_path",
+            }
+        }
+        bs.security.check_symlink_target(repo_root, dir_path)?
+    }
+    if (std.sys.Fs.exists(dest_abs) ?? false) || (try std.sys.Fs.lstat(dest_abs)).is_ok() {
+        bs.security.check_symlink_target(repo_root, dest_abs)?
+    }
+}
+
+/// Normalizes `temp_raw_path` to a color-managed 16:9 4K (`3840x2160`) or 8K (`7680x4320`) SDR sRGB PNG
+/// using explicit `ImageAdmissionPolicy`. Enforces on-disk raw byte cap BEFORE `ffprobe` and
+/// `bs.security.check_image_admission` BEFORE `ffmpeg`, plus symlink checks before writing.
+pub fn store_normalized_plate_with_policy(
     repo_root: str,
     temp_raw_path: str,
     temp_png_path: str,
     meta: MediaCandidate,
-    max_bytes: u64,
+    policy: bs.security.ImageAdmissionPolicy,
 ) -> MediaCandidate needs { std.sys.Fs, std.sys.Process } fails { bs.security.SecurityError } {
     if check_candidate_policy(meta) is .Some(err) {
         fail bs.security.SecurityError { code: "POLICY_REJECTED", message: err }
     }
+    let raw_stat = std.sys.Fs.stat(temp_raw_path) catch {
+        std.sys.IoError { .. } => fail bs.security.SecurityError {
+            code: "CACHE_READ_FAIL",
+            message: "cannot stat downloaded plate at $temp_raw_path",
+        }
+    }
+    let raw_size = raw_stat.len
+    if raw_size == 0u64 {
+        fail bs.security.SecurityError { code: "IMG_EMPTY", message: "downloaded plate at $temp_raw_path is empty" }
+    }
+    if policy.max_bytes > 0u64 && raw_size > policy.max_bytes {
+        fail bs.security.SecurityError {
+            code: "IMG_TOO_LARGE_BYTES",
+            message: "downloaded plate size $raw_size exceeds cap ${policy.max_bytes}",
+        }
+    }
     let probed = probe_media_dimensions(temp_raw_path)?
+    let _ = bs.security.check_image_admission(probed.width, probed.height, raw_size, policy)?
     let use_8k = probed.width >= 7680u64 && probed.height >= 4320u64
     let out_w = if use_8k { 7680u64 } else { 3840u64 }
     let out_h = if use_8k { 4320u64 } else { 2160u64 }
@@ -243,6 +287,7 @@ pub fn store_normalized_plate(
             message: "cannot read normalized plate at $temp_png_path",
         }
     }
+    let max_bytes = policy.max_bytes
     if use_8k && max_bytes > 0u64 && raw_png.len() > max_bytes {
         out_w = 3840u64
         out_h = 2160u64
@@ -283,12 +328,7 @@ pub fn store_normalized_plate(
     let rel_path = cache_path_for_candidate(updated)
     let dest_abs = bs.security.check_contained_path(repo_root, rel_path)?
     let plates_dir = bs.security.check_contained_path(repo_root, "assets/plates")?
-    std.sys.Fs.make_dir_all(plates_dir) catch {
-        std.sys.IoError { .. } => fail bs.security.SecurityError {
-            code: "CACHE_MKDIR_FAIL",
-            message: "cannot create assets/plates directory",
-        }
-    }
+    guard_cache_dir_and_target(repo_root, plates_dir, dest_abs)?
     std.sys.Fs.write(dest_abs, png_bytes) catch {
         std.sys.IoError { .. } => fail bs.security.SecurityError {
             code: "CACHE_WRITE_FAIL",
@@ -296,6 +336,22 @@ pub fn store_normalized_plate(
         }
     }
     updated
+}
+
+/// Normalizes `temp_raw_path` using default untrusted external `ImageAdmissionPolicy` with `max_bytes`.
+pub fn store_normalized_plate(
+    repo_root: str,
+    temp_raw_path: str,
+    temp_png_path: str,
+    meta: MediaCandidate,
+    max_bytes: u64,
+) -> MediaCandidate needs { std.sys.Fs, std.sys.Process } fails { bs.security.SecurityError } {
+    let policy = bs.security.ImageAdmissionPolicy {
+        max_pixels: bs.security.MAX_UNTRUSTED_PIXELS,
+        max_bytes: if max_bytes > 0u64 { max_bytes } else { bs.security.DEFAULT_MAX_IMAGE_BYTES },
+        max_dimension: 16384u64,
+    }
+    store_normalized_plate_with_policy(repo_root, temp_raw_path, temp_png_path, meta, policy)?
 }
 
 /// Validates and stores a downloaded CC0 HDRI file at `cache_path_for_candidate()` under `assets/hdri/`.
@@ -307,6 +363,18 @@ pub fn store_cached_hdri(
 ) -> MediaCandidate needs { std.sys.Fs } fails { bs.security.SecurityError } {
     if check_candidate_policy(meta) is .Some(err) {
         fail bs.security.SecurityError { code: "POLICY_REJECTED", message: err }
+    }
+    let raw_stat = std.sys.Fs.stat(temp_raw_path) catch {
+        std.sys.IoError { .. } => fail bs.security.SecurityError {
+            code: "CACHE_READ_FAIL",
+            message: "cannot stat downloaded HDRI at $temp_raw_path",
+        }
+    }
+    if raw_stat.len == 0u64 || (max_bytes > 0u64 && raw_stat.len > max_bytes) {
+        fail bs.security.SecurityError {
+            code: "CACHE_SIZE_FAIL",
+            message: "downloaded HDRI size ${raw_stat.len} out of bounds (max $max_bytes)",
+        }
     }
     let raw_bytes = std.sys.Fs.read(temp_raw_path) catch {
         std.sys.IoError { .. } => fail bs.security.SecurityError {
@@ -330,12 +398,7 @@ pub fn store_cached_hdri(
     let rel_path = cache_path_for_candidate(updated)
     let dest_abs = bs.security.check_contained_path(repo_root, rel_path)?
     let hdri_dir = bs.security.check_contained_path(repo_root, "assets/hdri")?
-    std.sys.Fs.make_dir_all(hdri_dir) catch {
-        std.sys.IoError { .. } => fail bs.security.SecurityError {
-            code: "CACHE_MKDIR_FAIL",
-            message: "cannot create assets/hdri directory",
-        }
-    }
+    guard_cache_dir_and_target(repo_root, hdri_dir, dest_abs)?
     std.sys.Fs.write(dest_abs, raw_bytes) catch {
         std.sys.IoError { .. } => fail bs.security.SecurityError {
             code: "CACHE_WRITE_FAIL",

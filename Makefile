@@ -34,12 +34,14 @@ FROZEN_FLAG := $(if $(wildcard package.lock),--frozen,)
 DB_FLAGS := --db $(BLOOD_DB) $(FROZEN_FLAG)
 TARGETED_EXTRA_FLAGS := $(if $(PREVIEW_CROP),--crop $(PREVIEW_CROP),) $(if $(PREVIEW_PICK),--pick $(PREVIEW_PICK),) $(if $(PREVIEW_PARAMS_JSON),--params-json $(PREVIEW_PARAMS_JSON),) $(if $(PREVIEW_SET),--set $(PREVIEW_SET),)
 
-.PHONY: help setup build-release standards check test preflight smoke preview project-preview tune qc cache-prune bench profile
+.PHONY: help setup pkg-fetch shot-gate-report build-release standards check test preflight smoke preview project-preview tune qc cache-prune bench profile
 
 help:
 	@echo "Local quality gate targets for mustafa-phd/bs:"
-	@echo "  make setup          Verify Clang 16+, Blood $(BLOOD_VER) (SHA-256), Bloodshot, glslc, ffmpeg/ffprobe"
-	@echo "  make build-release  Build native renderer binary with $(BLOOD_BUILD_FLAGS) (BLOOD_CPU=$(BLOOD_CPU), BLOOD_JOBS=$(BLOOD_JOBS))"
+	@echo "  make setup             Verify Clang 16+, Blood $(BLOOD_VER) (SHA-256), fetch locked packages from package.lock, check Bloodshot/glslc/ffmpeg"
+	@echo "  make pkg-fetch         Fetch locked Blood dependencies from package.lock (without --db)"
+	@echo "  make shot-gate-report  Regenerate videos/*/shot_gate_report.json from on-disk clips"
+	@echo "  make build-release     Build native renderer binary with $(BLOOD_BUILD_FLAGS) (BLOOD_CPU=$(BLOOD_CPU), BLOOD_JOBS=$(BLOOD_JOBS))"
 	@echo "  make standards      Validate standards/contract.v1.json schema, standards-check, and standards_qc contract"
 	@echo "  make check          Run blood check and blood lint across the unified workspace using BLOOD_DB"
 	@echo "  make test           Run make check and blood test across the unified workspace using BLOOD_DB"
@@ -76,6 +78,10 @@ setup:
 	  tar -xzf "$$tmp/$$archive" -C "$(HOME)/.blood/bin"; \
 	fi
 	@$(BLOOD) --version
+	@if [ -f package.lock ]; then \
+	  echo "=== Fetching locked Blood packages from package.lock ==="; \
+	  $(BLOOD) pkg fetch; \
+	fi
 	@echo "=== Checking optional media/shader tools ==="
 	@for tool in $(BLOODSHOT) glslc ffmpeg ffprobe check-jsonschema; do \
 	  if command -v $$tool >/dev/null 2>&1; then \
@@ -83,6 +89,20 @@ setup:
 	  else \
 	    echo "  [MISSING] $$tool"; \
 	  fi; \
+	done
+
+pkg-fetch:
+	@if [ -f package.lock ]; then \
+	  echo "=== Fetching locked Blood packages from package.lock ==="; \
+	  $(BLOOD) pkg fetch; \
+	fi
+
+shot-gate-report:
+	@mkdir -p "$(BLOOD_DB)"
+	@for ep in videos/*/episode.json; do \
+	  [ -f "$$ep" ] || continue; \
+	  ep_dir=$$(dirname "$$ep"); \
+	  $(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- generate-report "$$ep_dir" --write; \
 	done
 
 build-release:
@@ -140,6 +160,7 @@ preflight: standards test
 	  $(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-episode-pngs "$$ep_dir"; \
 	  $(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- episode-live "$$ep_dir" --strict-cicp; \
 	done
+	@$(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- audit-workspace .
 	@if [ -n "$${FILM:-}" ]; then \
 	  $(BLOOD) $(DB_FLAGS) run bs.preflight.main -- preflight "$$FILM" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)"; \
 	fi
@@ -184,7 +205,7 @@ tune: standards test
 	    --size "$(PREVIEW_SIZE)" --scale "$(PREVIEW_SCALE)" --at "$(PREVIEW_STILLS)" $(TARGETED_EXTRA_FLAGS); \
 	fi
 
-qc: standards test
+qc: preflight
 	@$(BLOOD) $(DB_FLAGS) run bs.media.main -- check-plates assets/plates
 	@for ep in videos/*/episode.json; do \
 	  [ -f "$$ep" ] || continue; \
@@ -214,7 +235,6 @@ qc: standards test
 	@$(BLOOD) $(DB_FLAGS) run bs.retention_qa.main -- selftest
 	@$(BLOOD) $(DB_FLAGS) run bs.retention_qa.main -- audit-all --repo-root .
 	@$(BLOOD) $(DB_FLAGS) run bs.seo_qc.main -- validate --all --repo-root .
-	@$(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- audit-workspace .
 	@if [ -n "$${MEDIA:-}" ]; then \
 	  $(BLOOD) $(DB_FLAGS) run bs.preflight.main -- qa "$$MEDIA" --audio --strict-peak; \
 	fi
