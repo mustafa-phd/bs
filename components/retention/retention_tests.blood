@@ -191,3 +191,123 @@ test "retention drop-off correlator maps steep drop-offs to nearest Bloodshot du
     assert(corr.dropoffs[0].nearest_beat_id == "beat_interrupt_02")
     assert(corr.dropoffs[0].beat_offset_ms == 0i64)
 }
+
+test "verify_pacing_plan rejects trailing chapter reset gap on 1771s episode with single reset at 180s" {
+    let spec = PacingSpec {
+        video_slug: "ep_tail_gap_1771s",
+        duration_ns: 1771u64 * NS_PER_SEC,
+        fps: 60u64,
+        dialogue_spans: [],
+        early_ending_cue_ns: .None,
+    }
+    let plan = compile_pacing_plan(spec, PacingParams {})
+    // Strip all chapter_reset_150_210s events after 180s to leave a 1591s trailing gap
+    let filtered: Vec<PacingEvent> = []
+    for ev in plan.events {
+        if ev.kind == "chapter_reset_150_210s" && ev.t_ns > 180u64 * NS_PER_SEC {
+            continue
+        }
+        filtered.push(ev.clone())
+    }
+    plan.events = filtered
+
+    let rep = verify_pacing_plan(plan)
+    assert(!rep.passed)
+    assert(rep.score == 80u64)
+    let found_tail = false
+    for d in rep.defects {
+        if d.code == "CHAPTER_RESET_TAIL_GAP" {
+            found_tail = true
+        }
+    }
+    assert(found_tail)
+}
+
+test "verify_pacing_plan enforces internal chapter reset for 225s chapter without vs with reset" {
+    let chapters: Vec<ChapterSpan> = [
+        ChapterSpan { id: "ch-01", start_ns: 0u64, duration_ns: 175u64 * NS_PER_SEC },
+        ChapterSpan { id: "ch-07", start_ns: 175u64 * NS_PER_SEC, duration_ns: 225u64 * NS_PER_SEC },
+    ]
+    let spec = PacingSpec {
+        video_slug: "ep_ch07_225s",
+        duration_ns: 400u64 * NS_PER_SEC,
+        fps: 60u64,
+        dialogue_spans: [],
+        early_ending_cue_ns: .None,
+        chapters,
+    }
+    // Compiled plan places resets at 180s (inside ch-07: 175..400s) and 360s (inside ch-07) -> sub-spans 5s, 180s, 40s <= 210s
+    let plan_ok = compile_pacing_plan(spec, PacingParams {})
+    let rep_ok = verify_pacing_plan(plan_ok)
+    assert(rep_ok.passed)
+    assert(rep_ok.score == 100u64)
+
+    // Move resets to 170s (before ch-07) and 399s (first sub-span 399-175 = 224s > 210s)
+    let plan_bad = compile_pacing_plan(spec, PacingParams {})
+    let evs_no_internal: Vec<PacingEvent> = []
+    for ev in plan_bad.events {
+        if ev.kind == "chapter_reset_150_210s" {
+            continue
+        }
+        evs_no_internal.push(ev.clone())
+    }
+    evs_no_internal.push(PacingEvent { id: "ch_r1", kind: "chapter_reset_150_210s", t_ns: 170u64 * NS_PER_SEC, duration_ns: 3u64 * NS_PER_SEC, causes_flash: false })
+    evs_no_internal.push(PacingEvent { id: "ch_r2", kind: "chapter_reset_150_210s", t_ns: 399u64 * NS_PER_SEC, duration_ns: 3u64 * NS_PER_SEC, causes_flash: false })
+    plan_bad.events = evs_no_internal
+    let rep_bad = verify_pacing_plan(plan_bad)
+    assert(!rep_bad.passed)
+    let found_span = false
+    for d in rep_bad.defects {
+        if d.code == "CHAPTER_SPAN_OVER_210S" {
+            found_span = true
+        }
+    }
+    assert(found_span)
+}
+
+test "beat-locked motion cues, open loops, and WCAG 2.3.1 camera/lighting shifts validate cleanly" {
+    let grid = BeatGrid { bpm: 120.0, phase_s: 0.0 }
+    let chapters: Vec<ChapterSpan> = [
+        ChapterSpan { id: "ch-01", start_ns: 0u64, duration_ns: 120u64 * NS_PER_SEC },
+        ChapterSpan { id: "ch-02", start_ns: 120u64 * NS_PER_SEC, duration_ns: 95u64 * NS_PER_SEC },
+        ChapterSpan { id: "ch-03", start_ns: 215u64 * NS_PER_SEC, duration_ns: 55u64 * NS_PER_SEC },
+        ChapterSpan { id: "ch-04", start_ns: 270u64 * NS_PER_SEC, duration_ns: 157u64 * NS_PER_SEC },
+    ]
+    let motion = build_episode_motion_cues(chapters, grid)
+    let cam_shifts = build_camera_lighting_shifts(chapters, grid)
+    let loops: Vec<OpenLoopCue> = [
+        OpenLoopCue {
+            loop_id: "ol_01",
+            chapter_id: "ch-01",
+            open_t_ns: 12u64 * NS_PER_SEC,
+            payoff_t_ns: 360u64 * NS_PER_SEC,
+            question_ar: "هل تصل عوائد التحول الرقمي ومباحثات كوكل كلاود إلى الثانية بعد النفط؟",
+            payoff_summary_ar: "حساب ضريبة أرباح التجارة الإلكترونية يكشف الفجوة العملية بالأرقام.",
+        },
+    ]
+    assert(motion.len() == 4u64)
+    assert(cam_shifts.len() == 4u64)
+    assert(validate_motion_and_camera_cues(427u64 * NS_PER_SEC, loops, motion, cam_shifts).is_empty())
+
+    // Exceeding WCAG 2.3.1 flash_rate_hz > 2.0 must fail validation
+    let bad_shifts = cam_shifts.clone()
+    bad_shifts[0].flash_rate_hz = 3.5
+    let defs = validate_motion_and_camera_cues(427u64 * NS_PER_SEC, loops, motion, bad_shifts)
+    assert(!defs.is_empty())
+    assert(defs[0].code == "WCAG_231_FLASH_LIMIT")
+}
+
+test "videos/iraq-digital-govt/retention_cadence.json decodes and passes telemetry validation" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("videos/iraq-digital-govt/retention_cadence.json")?
+        let cad = std.json.decode<AnalyticsCadence>(raw)?
+        let rep = validate_analytics_cadence(cad)
+        assert(rep.passed)
+        assert(rep.errors.is_empty())
+        assert(rep.warnings.is_empty())
+        assert(cad.duration_ns == 1771u64 * NS_PER_SEC)
+        assert(cad.motion_cues.len() == 14u64)
+        assert(cad.open_loops.len() >= 4u64)
+        assert(cad.camera_lighting_shifts.len() >= 14u64)
+    }
+}

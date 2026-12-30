@@ -100,6 +100,54 @@ pub struct DialogueSpan {
     pub end_ns: u64
 }
 
+/// Episode chapter span (derived from `episode.json`) used to verify internal re-engagement resets.
+@derive(std.Json)
+pub struct ChapterSpan {
+    pub id: str
+    pub start_ns: u64
+    pub duration_ns: u64
+}
+
+/// Beat-locked open-loop narrative tension schedule across episode chapters.
+@derive(std.Json)
+pub struct OpenLoopCue {
+    pub loop_id: str
+    pub chapter_id: str
+    pub open_t_ns: u64
+    pub payoff_t_ns: u64
+    pub question_ar: str
+    pub payoff_summary_ar: str
+}
+
+/// Reusable beat-locked dynamic motion cue contract for episode scenes.
+/// Valid `pattern`: "floating_pulse", "packet_flow", "gauge_sweep", "state_switch".
+@derive(std.Json)
+pub struct MotionCueContract {
+    pub cue_id: str
+    pub chapter_id: str
+    pub pattern: str
+    pub start_ns: u64
+    pub duration_ns: u64
+    pub beat_period_s: f64
+    pub amplitude: f64
+    pub causes_flash: bool = false
+}
+
+/// Beat-locked camera & lighting shift cue descriptor enforcing WCAG 2.3.1 (`<= 2` flashes/s).
+/// Valid `camera_move`: "push_in", "pan_rtl", "focal_shift", "hold_settle".
+/// Valid `lighting_shift`: "accent_rim", "key_warmth", "contrast_focus", "neutral_base".
+@derive(std.Json)
+pub struct CameraLightingShiftCue {
+    pub shift_id: str
+    pub chapter_id: str
+    pub t_ns: u64
+    pub duration_ns: u64
+    pub camera_move: str
+    pub lighting_shift: str
+    pub flash_rate_hz: f64
+    pub causes_flash: bool = false
+}
+
 /// Declarative episode pacing specification authored per episode.
 @derive(std.Json)
 pub struct PacingSpec {
@@ -108,6 +156,7 @@ pub struct PacingSpec {
     pub fps: u64 = 60u64
     pub dialogue_spans: Vec<DialogueSpan>
     pub early_ending_cue_ns: Option<u64> = .None
+    pub chapters: Vec<ChapterSpan> = []
 }
 
 /// Sorted beat-locked timeline event inside `PacingPlan`.
@@ -174,6 +223,9 @@ pub struct PacingPlan {
     pub mix: MixGraphPlan
     pub early_ending_cue_ns: Option<u64>
     pub ending_guard_s: u64
+    pub chapters: Vec<ChapterSpan> = []
+    pub motion_cues: Vec<MotionCueContract> = []
+    pub camera_lighting_shifts: Vec<CameraLightingShiftCue> = []
 }
 
 /// Deterministic `t_ns -> Frame` lookup snapshot returned in `O(log N)` time.
@@ -316,6 +368,9 @@ pub fn compile_pacing_plan(spec: PacingSpec, params: PacingParams) -> PacingPlan
         }
     }
 
+    let motion_cues = build_episode_motion_cues(spec.chapters, grid)
+    let camera_lighting_shifts = build_camera_lighting_shifts(spec.chapters, grid)
+
     PacingPlan {
         video_slug: spec.video_slug.clone(),
         duration_ns: spec.duration_ns,
@@ -329,6 +384,9 @@ pub fn compile_pacing_plan(spec: PacingSpec, params: PacingParams) -> PacingPlan
         mix: MixGraphPlan {},
         early_ending_cue_ns: spec.early_ending_cue_ns,
         ending_guard_s: params.ending_guard_s,
+        chapters: spec.chapters.clone(),
+        motion_cues,
+        camera_lighting_shifts,
     }
 }
 
@@ -509,6 +567,7 @@ pub fn verify_pacing_plan(plan: PacingPlan) -> PacingVerifyReport {
         let prev_ch_ns: u64 = 0u64
         let ch_count: u64 = 0u64
         let ch_bad = false
+        let reset_times: Vec<u64> = []
         for ev in plan.events {
             if ev.kind == "chapter_reset_150_210s" {
                 if ev.t_ns >= prev_ch_ns {
@@ -522,7 +581,47 @@ pub fn verify_pacing_plan(plan: PacingPlan) -> PacingVerifyReport {
                         })
                     }
                     prev_ch_ns = ev.t_ns
+                    reset_times.push(ev.t_ns)
                     ch_count += 1u64
+                }
+            }
+        }
+        // Check trailing gap from last chapter_reset_150_210s marker to duration_ns
+        if ch_count > 0u64 && plan.duration_ns > prev_ch_ns && (plan.duration_ns - prev_ch_ns) > 210u64 * NS_PER_SEC {
+            ch_bad = true
+            let tail_s = (plan.duration_ns - prev_ch_ns) / NS_PER_SEC
+            defects.push(CadenceDefect {
+                code: "CHAPTER_RESET_TAIL_GAP",
+                t_ns: prev_ch_ns,
+                message: "trailing gap ${tail_s}s after last chapter_reset_150_210s exceeds 210s limit",
+            })
+        }
+        // Check chapter spans > 210s for internal chapter_reset_150_210s markers keeping all sub-spans <= 210s
+        for ch in plan.chapters {
+            if ch.duration_ns > 210u64 * NS_PER_SEC {
+                let ch_end = ch.start_ns + ch.duration_ns
+                let sub_prev = ch.start_ns
+                let internal_count: u64 = 0u64
+                let span_bad = false
+                for rt in reset_times {
+                    if rt > ch.start_ns && rt < ch_end {
+                        if rt - sub_prev > 210u64 * NS_PER_SEC {
+                            span_bad = true
+                        }
+                        sub_prev = rt
+                        internal_count += 1u64
+                    }
+                }
+                if internal_count == 0u64 || (ch_end > sub_prev && ch_end - sub_prev > 210u64 * NS_PER_SEC) {
+                    span_bad = true
+                }
+                if span_bad {
+                    ch_bad = true
+                    defects.push(CadenceDefect {
+                        code: "CHAPTER_SPAN_OVER_210S",
+                        t_ns: ch.start_ns,
+                        message: "chapter '${ch.id}' (${ch.duration_ns / NS_PER_SEC}s) exceeds 210s without internal chapter_reset_150_210s keeping sub-spans <= 210s",
+                    })
                 }
             }
         }
@@ -578,6 +677,20 @@ pub fn verify_pacing_plan(plan: PacingPlan) -> PacingVerifyReport {
         })
     }
 
+    // 8. Validate motion & camera/lighting cue contracts when present
+    let cue_defects = validate_motion_and_camera_cues(
+        plan.duration_ns,
+        [],
+        plan.motion_cues,
+        plan.camera_lighting_shifts,
+    )
+    if !cue_defects.is_empty() {
+        score = if score >= 10u64 { score - 10u64 } else { 0u64 }
+        for cd in cue_defects {
+            defects.push(cd.clone())
+        }
+    }
+
     PacingVerifyReport {
         video_slug: plan.video_slug.clone(),
         score,
@@ -585,4 +698,172 @@ pub fn verify_pacing_plan(plan: PacingPlan) -> PacingVerifyReport {
         max_flashes_per_sec: max_flashes,
         defects,
     }
+}
+
+/// Builds reusable beat-locked dynamic motion cues across episode chapters:
+/// cycles through `floating_pulse`, `packet_flow`, `gauge_sweep`, and `state_switch`.
+pub fn build_episode_motion_cues(chapters: Vec<ChapterSpan>, grid: BeatGrid) -> Vec<MotionCueContract> {
+    let cues: Vec<MotionCueContract> = []
+    let patterns: Vec<str> = ["floating_pulse", "packet_flow", "gauge_sweep", "state_switch"]
+    let beat_period = grid.period_s()
+    let idx: u64 = 0u64
+    for ch in chapters {
+        let pat = patterns[idx % patterns.len()].clone()
+        let start = grid.snap_ns(ch.start_ns)
+        let dur = if ch.duration_ns > 0u64 { ch.duration_ns } else { 4u64 * NS_PER_SEC }
+        let amp = match pat {
+            "floating_pulse" => 0.04
+            "packet_flow" => 0.12
+            "gauge_sweep" => 0.85
+            _ => 1.0
+        }
+        cues.push(MotionCueContract {
+            cue_id: "motion_${ch.id}_${pat}",
+            chapter_id: ch.id.clone(),
+            pattern: pat,
+            start_ns: start,
+            duration_ns: dur,
+            beat_period_s: beat_period * 4.0,
+            amplitude: amp,
+            causes_flash: false,
+        })
+        idx += 1u64
+    }
+    cues
+}
+
+/// Builds beat-locked camera & lighting shift cues across chapters enforcing WCAG 2.3.1 (`<= 2` flashes/s).
+pub fn build_camera_lighting_shifts(chapters: Vec<ChapterSpan>, grid: BeatGrid) -> Vec<CameraLightingShiftCue> {
+    let shifts: Vec<CameraLightingShiftCue> = []
+    let cam_moves: Vec<str> = ["push_in", "pan_rtl", "focal_shift", "hold_settle"]
+    let light_shifts: Vec<str> = ["accent_rim", "key_warmth", "contrast_focus", "neutral_base"]
+    let idx: u64 = 0u64
+    for ch in chapters {
+        let start = grid.snap_ns(ch.start_ns)
+        shifts.push(CameraLightingShiftCue {
+            shift_id: "cam_light_${ch.id}",
+            chapter_id: ch.id.clone(),
+            t_ns: start,
+            duration_ns: 2u64 * NS_PER_SEC,
+            camera_move: cam_moves[idx % cam_moves.len()].clone(),
+            lighting_shift: light_shifts[idx % light_shifts.len()].clone(),
+            flash_rate_hz: 0.0,
+            causes_flash: false,
+        })
+        idx += 1u64
+    }
+    shifts
+}
+
+/// Validates open-loop schedules, motion cue contracts, and camera/lighting shift cues
+/// (enforcing WCAG 2.3.1 `<= 2` flashes/s and standard Arabic editorial copy).
+pub fn validate_motion_and_camera_cues(
+    duration_ns: u64,
+    open_loops: Vec<OpenLoopCue>,
+    motion_cues: Vec<MotionCueContract>,
+    camera_shifts: Vec<CameraLightingShiftCue>,
+) -> Vec<CadenceDefect> {
+    let defects: Vec<CadenceDefect> = []
+    let flash_events: Vec<PacingEvent> = []
+
+    for ol in open_loops {
+        if ol.open_t_ns >= ol.payoff_t_ns || ol.payoff_t_ns > duration_ns {
+            defects.push(CadenceDefect {
+                code: "OPEN_LOOP_WINDOW_INVALID",
+                t_ns: ol.open_t_ns,
+                message: "open loop '${ol.loop_id}' must satisfy open_t_ns < payoff_t_ns <= duration_ns",
+            })
+        }
+        let q_defs = validate_arabic_editorial_copy(ol.question_ar)
+        for d in q_defs {
+            defects.push(CadenceDefect {
+                code: d.code.clone(),
+                t_ns: ol.open_t_ns,
+                message: "open loop '${ol.loop_id}' question_ar: ${d.message}",
+            })
+        }
+        let p_defs = validate_arabic_editorial_copy(ol.payoff_summary_ar)
+        for d in p_defs {
+            defects.push(CadenceDefect {
+                code: d.code.clone(),
+                t_ns: ol.payoff_t_ns,
+                message: "open loop '${ol.loop_id}' payoff_summary_ar: ${d.message}",
+            })
+        }
+    }
+
+    for mc in motion_cues {
+        let pat_ok = mc.pattern == "floating_pulse"
+            || mc.pattern == "packet_flow"
+            || mc.pattern == "gauge_sweep"
+            || mc.pattern == "state_switch"
+        if !pat_ok {
+            defects.push(CadenceDefect {
+                code: "UNKNOWN_MOTION_PATTERN",
+                t_ns: mc.start_ns,
+                message: "motion cue '${mc.cue_id}' has unsupported pattern '${mc.pattern}'",
+            })
+        }
+        if mc.duration_ns == 0u64 || mc.beat_period_s <= 0.0 || !std.f64.is_finite(mc.beat_period_s) {
+            defects.push(CadenceDefect {
+                code: "INVALID_MOTION_TIMING",
+                t_ns: mc.start_ns,
+                message: "motion cue '${mc.cue_id}' requires positive duration_ns and beat_period_s",
+            })
+        }
+        if mc.causes_flash {
+            flash_events.push(PacingEvent {
+                id: mc.cue_id.clone(),
+                kind: "motion_cue",
+                t_ns: mc.start_ns,
+                duration_ns: mc.duration_ns,
+                causes_flash: true,
+            })
+        }
+    }
+
+    for cs in camera_shifts {
+        let cam_ok = cs.camera_move == "push_in"
+            || cs.camera_move == "pan_rtl"
+            || cs.camera_move == "focal_shift"
+            || cs.camera_move == "hold_settle"
+        let light_ok = cs.lighting_shift == "accent_rim"
+            || cs.lighting_shift == "key_warmth"
+            || cs.lighting_shift == "contrast_focus"
+            || cs.lighting_shift == "neutral_base"
+        if !cam_ok || !light_ok {
+            defects.push(CadenceDefect {
+                code: "UNKNOWN_CAMERA_LIGHTING_SHIFT",
+                t_ns: cs.t_ns,
+                message: "camera/lighting shift '${cs.shift_id}' uses unsupported camera_move or lighting_shift",
+            })
+        }
+        if cs.flash_rate_hz > 2.0 || cs.flash_rate_hz < 0.0 || !std.f64.is_finite(cs.flash_rate_hz) {
+            defects.push(CadenceDefect {
+                code: "WCAG_231_FLASH_LIMIT",
+                t_ns: cs.t_ns,
+                message: "camera/lighting shift '${cs.shift_id}' flash_rate_hz ${cs.flash_rate_hz} exceeds WCAG 2.3.1 limit (<= 2.0 Hz)",
+            })
+        }
+        if cs.causes_flash {
+            flash_events.push(PacingEvent {
+                id: cs.shift_id.clone(),
+                kind: "camera_lighting_shift",
+                t_ns: cs.t_ns,
+                duration_ns: cs.duration_ns,
+                causes_flash: true,
+            })
+        }
+    }
+
+    let max_flashes = max_flashes_in_sliding_second(flash_events)
+    if max_flashes > 2u64 {
+        defects.push(CadenceDefect {
+            code: "WCAG_231_FLASH_LIMIT",
+            t_ns: 0u64,
+            message: "motion/camera cues produce ${max_flashes} flashes/s (exceeds WCAG 2.3.1 limit <= 2 flashes/s)",
+        })
+    }
+
+    defects
 }

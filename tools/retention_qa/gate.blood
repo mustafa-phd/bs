@@ -54,7 +54,7 @@ pub struct RetentionGateResult {
     pub remediation: str
 }
 
-/// Aggregated deterministic JSON report (suitable for `videos/<video-name>/analytics_cadence.json`).
+/// Aggregated deterministic JSON report (suitable for `videos/<video-name>/retention_cadence.json`).
 @derive(std.Json)
 pub struct RetentionQaReport {
     pub schema_version: str
@@ -64,6 +64,7 @@ pub struct RetentionQaReport {
     pub beat_grid_bpm: f64
     pub cadence_score: u64
     pub max_score: u64
+    pub max_uninterrupted_segment_s: f64
     pub lint_clean: bool
     pub flash_safety: FlashSafetyReport
     pub audio_compliant: bool
@@ -71,6 +72,46 @@ pub struct RetentionQaReport {
     pub passed: bool
     pub gates: Vec<RetentionGateResult>
     pub safety_errors: Vec<str>
+}
+
+/// Computes the maximum uninterrupted segment duration (in seconds) across all `interrupt_4_8s` events,
+/// including the leading gap from `0` and the trailing gap to `duration_ns`.
+pub fn compute_max_uninterrupted_segment_s(tl: DumpLayoutTimeline) -> f64 {
+    let ts: Vec<u64> = []
+    for ev in tl.events {
+        if ev.kind == "interrupt_4_8s" {
+            ts.push(ev.t_ns)
+        }
+    }
+    // Sort timestamps ascending (insertion sort)
+    let n = ts.len()
+    for i in 1..n {
+        let j = i
+        while j > 0u64 && ts[j - 1u64] > ts[j] {
+            let tmp = ts[j - 1u64]
+            ts[j - 1u64] = ts[j]
+            ts[j] = tmp
+            j -= 1u64
+        }
+    }
+    let prev_ns: u64 = 0u64
+    let max_gap_ns: u64 = 0u64
+    for t in ts {
+        if t >= prev_ns {
+            let gap = t - prev_ns
+            if gap > max_gap_ns {
+                max_gap_ns = gap
+            }
+            prev_ns = t
+        }
+    }
+    if tl.duration_ns > prev_ns {
+        let tail = tl.duration_ns - prev_ns
+        if tail > max_gap_ns {
+            max_gap_ns = tail
+        }
+    }
+    max_gap_ns.to_f64() / 1000000000.0
 }
 
 /// R1 (20 pts): 0-20s Hook window present and bounded within 20s.
@@ -161,6 +202,10 @@ pub fn eval_gate_r3_focus_bursts(tl: DumpLayoutTimeline) -> RetentionGateResult 
 }
 
 /// R4 (20 pts): 2.5-3.5m (150-210s) & major-chapter re-engagements (auto-pass for short episodes < 150s).
+/// Checks:
+/// - Inter-reset intervals within 150..=210s
+/// - Trailing gap from last `chapter_reset_150_210s` to `duration_ns` <= 210s (`CHAPTER_RESET_TAIL_GAP`)
+/// - Any chapter in `tl.chapters` with `duration_ns > 210s` contains internal reset(s) keeping all sub-spans <= 210s
 pub fn eval_gate_r4_chapter_reengage(tl: DumpLayoutTimeline) -> RetentionGateResult {
     if tl.duration_ns < 150u64 * NS_PER_SEC {
         return RetentionGateResult {
@@ -178,6 +223,10 @@ pub fn eval_gate_r4_chapter_reengage(tl: DumpLayoutTimeline) -> RetentionGateRes
     let fails: Vec<u64> = []
     let prev_ns: u64 = 0u64
     let count: u64 = 0u64
+    let reset_times: Vec<u64> = []
+    let tail_gap_failed = false
+    let chapter_span_failed = false
+
     for ev in tl.events {
         if ev.kind == "chapter_reset_150_210s" {
             if ev.t_ns >= prev_ns {
@@ -186,14 +235,56 @@ pub fn eval_gate_r4_chapter_reengage(tl: DumpLayoutTimeline) -> RetentionGateRes
                     fails.push(ev.t_ns / 1000000u64)
                 }
                 prev_ns = ev.t_ns
+                reset_times.push(ev.t_ns)
                 count += 1u64
             }
         }
     }
     if count == 0u64 {
         fails.push(150000u64)
+    } else if tl.duration_ns > prev_ns && (tl.duration_ns - prev_ns) > 210u64 * NS_PER_SEC {
+        tail_gap_failed = true
+        fails.push(prev_ns / 1000000u64)
     }
+
+    // Check any chapter > 210s for internal chapter_reset_150_210s markers keeping all sub-spans <= 210s
+    for ch in tl.chapters {
+        if ch.duration_ns > 210u64 * NS_PER_SEC {
+            let ch_end = ch.start_ns + ch.duration_ns
+            let sub_prev = ch.start_ns
+            let internal_count: u64 = 0u64
+            let span_bad = false
+            for rt in reset_times {
+                if rt > ch.start_ns && rt < ch_end {
+                    if rt - sub_prev > 210u64 * NS_PER_SEC {
+                        span_bad = true
+                    }
+                    sub_prev = rt
+                    internal_count += 1u64
+                }
+            }
+            if internal_count == 0u64 || (ch_end > sub_prev && ch_end - sub_prev > 210u64 * NS_PER_SEC) {
+                span_bad = true
+            }
+            if span_bad {
+                chapter_span_failed = true
+                fails.push(ch.start_ns / 1000000u64)
+            }
+        }
+    }
+
     let ok = count > 0u64 && fails.is_empty()
+    let detail = if ok {
+        "checked ${count} chapter re-engagement resets across ${tl.duration_ns / NS_PER_SEC}s"
+    } else if tail_gap_failed && chapter_span_failed {
+        "CHAPTER_RESET_TAIL_GAP and chapter > 210s missing internal reset"
+    } else if tail_gap_failed {
+        "CHAPTER_RESET_TAIL_GAP: trailing gap ${(tl.duration_ns - prev_ns) / NS_PER_SEC}s exceeds 210s"
+    } else if chapter_span_failed {
+        "chapter span > 210s lacks internal chapter_reset_150_210s keeping sub-spans <= 210s"
+    } else {
+        "checked ${count} chapter re-engagement resets with window violations"
+    }
     RetentionGateResult {
         gate_id: "R4",
         name: "2.5-3.5m Chapter Re-engagement",
@@ -201,16 +292,18 @@ pub fn eval_gate_r4_chapter_reengage(tl: DumpLayoutTimeline) -> RetentionGateRes
         max_points: 20u64,
         passed: ok,
         failing_timestamps_ms: fails,
-        detail: "checked ${count} chapter re-engagement resets",
-        remediation: if ok { "" } else { "Insert chapter_reset_150_210s visual shifts every 150-210s" },
+        detail,
+        remediation: if ok { "" } else { "Insert chapter_reset_150_210s visual shifts every 150-210s including trailing spans and chapters > 210s" },
     }
 }
 
-/// R5 (20 pts): Absence of early ending signals before the final `ending_guard_s` seconds.
+/// R5 (20 pts): Absence of early ending signals before the final `ending_guard_s` seconds,
+/// checking both timeline events and Arabic narration cues from `script_segments.json`.
 pub fn eval_gate_r5_no_early_ending(tl: DumpLayoutTimeline, ending_guard_s: u64) -> RetentionGateResult {
     let guard_ns = ending_guard_s * NS_PER_SEC
     let earliest_close = if tl.duration_ns > guard_ns { tl.duration_ns - guard_ns } else { 0u64 }
     let fails: Vec<u64> = []
+    let matched_phrase = ""
 
     for ev in tl.events {
         if ev.kind == "ending_window" || ev.kind == "early_ending_signal" {
@@ -219,7 +312,44 @@ pub fn eval_gate_r5_no_early_ending(tl: DumpLayoutTimeline, ending_guard_s: u64)
             }
         }
     }
+
+    let closing_phrases: Vec<str> = [
+        "في الختام",
+        "ختاما",
+        "ختاماً",
+        "شكراً للمتابعة",
+        "شكرا للمتابعة",
+        "شكراً لمشاهدتكم",
+        "شكرا لمشاهدتكم",
+        "لا تنسوا الاشتراك",
+        "إلى اللقاء",
+        "الى اللقاء",
+        "وصلنا إلى النهاية",
+        "وصلنا الى النهاية",
+    ]
+    for cue in tl.script_cues {
+        if cue.t_ns < earliest_close {
+            let cue_flagged = false
+            for phrase in closing_phrases {
+                if !cue_flagged && cue.text_ar.contains(phrase) {
+                    cue_flagged = true
+                    fails.push(cue.t_ns / 1000000u64)
+                    if matched_phrase.is_empty() {
+                        matched_phrase = "${phrase} (${cue.segment_id})"
+                    }
+                }
+            }
+        }
+    }
+
     let ok = fails.is_empty()
+    let detail = if ok {
+        "no premature closing cues before final ${ending_guard_s}s"
+    } else if !matched_phrase.is_empty() {
+        "premature Arabic closing phrase detected before final ${ending_guard_s}s: $matched_phrase"
+    } else {
+        "premature closing signal detected before final ${ending_guard_s}s"
+    }
     RetentionGateResult {
         gate_id: "R5",
         name: "No Early Ending Signals",
@@ -227,8 +357,8 @@ pub fn eval_gate_r5_no_early_ending(tl: DumpLayoutTimeline, ending_guard_s: u64)
         max_points: 20u64,
         passed: ok,
         failing_timestamps_ms: fails,
-        detail: if ok { "no premature closing cues before final ${ending_guard_s}s" } else { "premature closing signal detected" },
-        remediation: if ok { "" } else { "Delay closing cues, fade-outs, and wrap-up cards until the final ${ending_guard_s}s" },
+        detail,
+        remediation: if ok { "" } else { "Delay closing cues, fade-outs, wrap-up cards, and Arabic closing phrases until the final ${ending_guard_s}s" },
     }
 }
 
@@ -284,6 +414,7 @@ pub fn run_retention_qa_gate(bundle: RetentionQaBundle) -> RetentionQaReport {
     }
 
     let passed = score == 100u64 && lint_ok && flash_rep.passed && audio_ok && contrast_ok
+    let max_uninterrupted_s = compute_max_uninterrupted_segment_s(bundle.timeline)
 
     RetentionQaReport {
         schema_version: "1.0.0",
@@ -293,6 +424,7 @@ pub fn run_retention_qa_gate(bundle: RetentionQaBundle) -> RetentionQaReport {
         beat_grid_bpm: bundle.timeline.beat_grid_bpm,
         cadence_score: score,
         max_score: 100u64,
+        max_uninterrupted_segment_s: max_uninterrupted_s,
         lint_clean: lint_ok,
         flash_safety: flash_rep,
         audio_compliant: audio_ok,
@@ -306,7 +438,7 @@ pub fn run_retention_qa_gate(bundle: RetentionQaBundle) -> RetentionQaReport {
 /// Formats a human-readable pass/block verdict table with exact failing timestamps.
 pub fn format_retention_qa_text(rep: RetentionQaReport) -> str {
     let verdict = if rep.passed { "PASS" } else { "BLOCKED" }
-    let out = "Retention QA [$verdict] ${rep.video_slug}: ${rep.cadence_score}/${rep.max_score} | lint_clean=${rep.lint_clean} flashes=${rep.flash_safety.max_flashes_per_sec}/s audio=${rep.audio_compliant} contrast=${rep.contrast_compliant}\n"
+    let out = "Retention QA [$verdict] ${rep.video_slug}: ${rep.cadence_score}/${rep.max_score} | max_uninterrupted=${rep.max_uninterrupted_segment_s}s lint_clean=${rep.lint_clean} flashes=${rep.flash_safety.max_flashes_per_sec}/s audio=${rep.audio_compliant} contrast=${rep.contrast_compliant}\n"
     for g in rep.gates {
         let mark = if g.passed { "PASS" } else { "FAIL" }
         out.push("  [${g.gate_id}] $mark (${g.points}/${g.max_points}) ${g.name} — ${g.detail}\n")
