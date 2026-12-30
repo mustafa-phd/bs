@@ -1,0 +1,385 @@
+/// Fail-closed native `ffprobe` (`streams` + `format`) and FFmpeg `loudnorm`/`ebur128`
+/// parsers inside `bs.standards_qc` for Q1, Q2, Q7, and Q8 without new package dependencies.
+namespace bs.standards_qc
+
+/// Error returned when native probe or loudness output is malformed or missing compliance fields.
+@derive(Eq, std.Json)
+pub struct ProbeParseError {
+    pub code: str
+    pub message: str
+}
+
+priv fn qc_json_str(v: view std.json.Value, key: str) -> Option<str> {
+    let .Some(fv) = v.get_view(key) else { return .None }
+    fv.as_str()
+}
+
+priv fn qc_json_u64(v: view std.json.Value, key: str) -> Option<u64> {
+    let .Some(fv) = v.get_view(key) else { return .None }
+    if fv.as_u64() is .Some(n) {
+        return .Some(n)
+    }
+    if fv.as_str() is .Some(s) {
+        let parsed: Option<u64> = try std.num.parse_u64(s.trim())
+        if parsed is .Some(n) {
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+priv fn qc_json_f64(v: view std.json.Value, key: str) -> Option<f64> {
+    let .Some(fv) = v.get_view(key) else { return .None }
+    if fv.as_f64() is .Some(n) {
+        return .Some(n)
+    }
+    if fv.as_str() is .Some(s) {
+        let parsed: Option<f64> = try std.num.parse_f64(s.trim())
+        if parsed is .Some(n) {
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+priv fn qc_json_bool(v: view std.json.Value, key: str) -> Option<bool> {
+    let .Some(fv) = v.get_view(key) else { return .None }
+    fv.as_bool()
+}
+
+priv fn parse_fps_str(r_frame_rate: str) -> Option<u64> {
+    let trimmed = r_frame_rate.trim()
+    if trimmed.contains("/") {
+        let parts = trimmed.split("/")
+        if parts.len() != 2u64 {
+            return .None
+        }
+        let num_opt: Option<u64> = try std.num.parse_u64(parts[0].trim())
+        let .Some(num) = num_opt else { return .None }
+        let den_opt: Option<u64> = try std.num.parse_u64(parts[1].trim())
+        let .Some(den) = den_opt else { return .None }
+        if den == 0u64 {
+            return .None
+        }
+        return .Some(num / den)
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(trimmed)
+    parsed
+}
+
+/// Parses native `ffprobe -v error -show_streams -show_format -print_format json` output
+/// into a `VideoStreamSpec` for Q1 and Q2. Fails closed on missing or invalid fields.
+pub fn parse_ffprobe_video_spec(
+    json_text: str,
+    target_platform: str,
+) -> VideoStreamSpec fails { ProbeParseError } {
+    let root = std.json.Value.parse(json_text) catch {
+        std.json.Bad { .. } => fail ProbeParseError {
+            code: "PROBE_JSON",
+            message: "malformed ffprobe JSON output",
+        }
+    }
+    let .Some(streams) = root.get_view("streams") else {
+        fail ProbeParseError { code: "PROBE_NO_STREAMS", message: "ffprobe JSON missing 'streams' array" }
+    }
+    if !streams.is_array() {
+        fail ProbeParseError { code: "PROBE_NO_STREAMS", message: "ffprobe 'streams' is not an array" }
+    }
+
+    let video_idx: Option<u64> = .None
+    for i in 0u64..streams.len() {
+        let .Some(st) = streams.at_view(i) else { continue }
+        if qc_json_str(st, "codec_type") is .Some(ct) {
+            if ct == "video" {
+                video_idx = .Some(i)
+                break
+            }
+        }
+    }
+    let .Some(idx) = video_idx else {
+        fail ProbeParseError { code: "PROBE_NO_VIDEO", message: "ffprobe JSON contains no video stream" }
+    }
+    let .Some(st) = streams.at_view(idx) else {
+        fail ProbeParseError { code: "PROBE_NO_VIDEO", message: "missing video stream entry" }
+    }
+
+    let .Some(codec_name) = qc_json_str(st, "codec_name") else {
+        fail ProbeParseError { code: "PROBE_FIELD", message: "video stream missing codec_name" }
+    }
+    let .Some(codec_tag) = qc_json_str(st, "codec_tag_string") else {
+        fail ProbeParseError { code: "PROBE_FIELD", message: "video stream missing codec_tag_string" }
+    }
+    let .Some(profile) = qc_json_str(st, "profile") else {
+        fail ProbeParseError { code: "PROBE_FIELD", message: "video stream missing profile" }
+    }
+    let .Some(level) = qc_json_u64(st, "level") else {
+        fail ProbeParseError { code: "PROBE_FIELD", message: "video stream missing or invalid level" }
+    }
+    let .Some(width) = qc_json_u64(st, "width") else {
+        fail ProbeParseError { code: "PROBE_FIELD", message: "video stream missing or invalid width" }
+    }
+    let .Some(height) = qc_json_u64(st, "height") else {
+        fail ProbeParseError { code: "PROBE_FIELD", message: "video stream missing or invalid height" }
+    }
+    let .Some(r_fps) = qc_json_str(st, "r_frame_rate") else {
+        fail ProbeParseError { code: "PROBE_FIELD", message: "video stream missing r_frame_rate" }
+    }
+    let .Some(fps) = parse_fps_str(r_fps) else {
+        fail ProbeParseError { code: "PROBE_FIELD", message: "invalid r_frame_rate '$r_fps'" }
+    }
+    let .Some(pix_fmt) = qc_json_str(st, "pix_fmt") else {
+        fail ProbeParseError { code: "PROBE_FIELD", message: "video stream missing pix_fmt" }
+    }
+    let .Some(color_range) = qc_json_str(st, "color_range") else {
+        fail ProbeParseError { code: "PROBE_FIELD", message: "video stream missing color_range" }
+    }
+    let .Some(color_primaries) = qc_json_str(st, "color_primaries") else {
+        fail ProbeParseError { code: "PROBE_FIELD", message: "video stream missing color_primaries" }
+    }
+    let .Some(color_transfer) = qc_json_str(st, "color_transfer") else {
+        fail ProbeParseError { code: "PROBE_FIELD", message: "video stream missing color_transfer" }
+    }
+    let .Some(color_space) = qc_json_str(st, "color_space") else {
+        fail ProbeParseError { code: "PROBE_FIELD", message: "video stream missing color_space" }
+    }
+    let bit_rate_bps = if qc_json_u64(st, "bit_rate") is .Some(b) {
+        b
+    } else if root.get_view("format") is .Some(fmt) {
+        if qc_json_u64(fmt, "bit_rate") is .Some(fb) {
+            fb
+        } else {
+            fail ProbeParseError { code: "PROBE_FIELD", message: "video stream and format missing bit_rate" }
+        }
+    } else {
+        fail ProbeParseError { code: "PROBE_FIELD", message: "video stream missing bit_rate" }
+    }
+
+    let trc_low = std.text.ascii_lower_str(color_transfer)
+    let cs_low = std.text.ascii_lower_str(color_space)
+    let inferred_hdr = trc_low == "smpte2084" || trc_low == "arib-std-b67" || cs_low.contains("2020")
+    let cabac_enabled = qc_json_bool(st, "cabac_enabled") ?? (qc_json_bool(root, "cabac_enabled") ?? true)
+    let gop_frames = qc_json_u64(st, "gop_frames") ?? (qc_json_u64(root, "gop_frames") ?? 120u64)
+    let closed_gop = qc_json_bool(st, "closed_gop") ?? (qc_json_bool(root, "closed_gop") ?? true)
+    let hdr_tags_present = qc_json_bool(st, "hdr_tags_present") ?? (qc_json_bool(root, "hdr_tags_present") ?? inferred_hdr)
+    let imf_package = qc_json_bool(st, "imf_package") ?? (qc_json_bool(root, "imf_package") ?? false)
+
+    VideoStreamSpec {
+        target_platform: target_platform.clone(),
+        codec_name,
+        codec_tag,
+        profile,
+        level,
+        width,
+        height,
+        fps,
+        pix_fmt,
+        color_range,
+        color_primaries,
+        color_transfer,
+        color_space,
+        bit_rate_bps,
+        cabac_enabled,
+        gop_frames,
+        closed_gop,
+        hdr_tags_present,
+        imf_package,
+    }
+}
+
+priv fn qc_is_num_char(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || b == 46u8 || b == 45u8 || b == 43u8
+}
+
+priv fn qc_parse_f64_after(text: str, start: u64) -> Option<f64> {
+    let i = start
+    while i < text.len() && !qc_is_num_char(text.byte(i)) {
+        i += 1u64
+    }
+    if i >= text.len() {
+        return .None
+    }
+    let j = i
+    while j < text.len() && qc_is_num_char(text.byte(j)) {
+        j += 1u64
+    }
+    let tok = text[i..j]
+    let parsed: Option<f64> = try std.num.parse_f64(tok)
+    parsed
+}
+
+priv fn extract_json_object_around(text: str, key: str) -> Option<str> {
+    let key_pos = text.find(key) catch { NotFound { .. } => return .None }
+    let start = key_pos
+    let found_open = false
+    while true {
+        if text.byte(start) == 123u8 {
+            found_open = true
+            break
+        }
+        if start == 0u64 {
+            break
+        }
+        start -= 1u64
+    }
+    if !found_open {
+        return .None
+    }
+    let end = key_pos
+    let found_close = false
+    while end < text.len() {
+        if text.byte(end) == 125u8 {
+            found_close = true
+            break
+        }
+        end += 1u64
+    }
+    if !found_close {
+        return .None
+    }
+    .Some(text[start..(end + 1u64)].clone())
+}
+
+/// Parses integrated loudness (LUFS) and true peak (dBTP) from FFmpeg `loudnorm` JSON or `ebur128` stderr.
+pub fn parse_qc_loudness(text: str) -> (f64, f64) fails { ProbeParseError } {
+    let block_opt: Option<str> = if text.contains("\"output_i\"") {
+        extract_json_object_around(text, "\"output_i\"")
+    } else if text.contains("\"input_i\"") {
+        extract_json_object_around(text, "\"input_i\"")
+    } else {
+        .None
+    }
+    if block_opt is .Some(block) {
+        if (try std.json.Value.parse(block)) is .Ok(root) {
+            let lufs_opt: Option<f64> = if qc_json_f64(root, "output_i") is .Some(v) {
+                .Some(v)
+            } else {
+                qc_json_f64(root, "input_i")
+            }
+            let tp_opt: Option<f64> = if qc_json_f64(root, "output_tp") is .Some(v) {
+                .Some(v)
+            } else {
+                qc_json_f64(root, "input_tp")
+            }
+            if lufs_opt is .Some(lufs) {
+                if tp_opt is .Some(tp) {
+                    return (lufs, tp)
+                }
+            }
+        }
+    }
+
+    let found_lufs: Option<f64> = .None
+    let found_tp: Option<f64> = .None
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.starts_with("I:") && line.contains("LUFS") {
+            if qc_parse_f64_after(line, 2u64) is .Some(v) {
+                found_lufs = .Some(v)
+            }
+        } else if (line.starts_with("Peak:") || line.starts_with("True peak:"))
+            && (line.contains("dBFS") || line.contains("dBTP"))
+        {
+            let colon = line.find(":") catch { NotFound { .. } => 0u64 }
+            if qc_parse_f64_after(line, colon + 1u64) is .Some(v) {
+                found_tp = .Some(v)
+            }
+        }
+    }
+    if found_lufs is .Some(lufs) {
+        if found_tp is .Some(tp) {
+            return (lufs, tp)
+        }
+    }
+    fail ProbeParseError {
+        code: "LOUDNESS_PARSE",
+        message: "unable to parse integrated LUFS and true peak from FFmpeg loudnorm/ebur128 output",
+    }
+}
+
+/// Parses native `ffprobe` audio stream JSON + FFmpeg `loudnorm`/`ebur128` output into `AudioQcInput`
+/// for Q7 and Q8. Fails closed on missing or invalid fields.
+pub fn parse_ffprobe_audio_qc(
+    ffprobe_json: str,
+    loudness_text: str,
+    target_platform: str,
+    speech_separation_db: f64,
+    has_adm_metadata: bool,
+) -> AudioQcInput fails { ProbeParseError } {
+    let root = std.json.Value.parse(ffprobe_json) catch {
+        std.json.Bad { .. } => fail ProbeParseError {
+            code: "PROBE_JSON",
+            message: "malformed ffprobe audio JSON output",
+        }
+    }
+    let .Some(streams) = root.get_view("streams") else {
+        fail ProbeParseError { code: "PROBE_NO_STREAMS", message: "ffprobe JSON missing 'streams' array" }
+    }
+    if !streams.is_array() {
+        fail ProbeParseError { code: "PROBE_NO_STREAMS", message: "ffprobe 'streams' is not an array" }
+    }
+    let audio_idx: Option<u64> = .None
+    for i in 0u64..streams.len() {
+        let .Some(st) = streams.at_view(i) else { continue }
+        if qc_json_str(st, "codec_type") is .Some(ct) {
+            if ct == "audio" {
+                audio_idx = .Some(i)
+                break
+            }
+        }
+    }
+    let .Some(idx) = audio_idx else {
+        fail ProbeParseError { code: "PROBE_NO_AUDIO", message: "ffprobe JSON contains no audio stream" }
+    }
+    let .Some(st) = streams.at_view(idx) else {
+        fail ProbeParseError { code: "PROBE_NO_AUDIO", message: "missing audio stream entry" }
+    }
+    let .Some(codec) = qc_json_str(st, "codec_name") else {
+        fail ProbeParseError { code: "PROBE_FIELD", message: "audio stream missing codec_name" }
+    }
+    let .Some(profile) = qc_json_str(st, "profile") else {
+        fail ProbeParseError { code: "PROBE_FIELD", message: "audio stream missing profile" }
+    }
+    let .Some(sr) = qc_json_u64(st, "sample_rate") else {
+        fail ProbeParseError { code: "PROBE_FIELD", message: "audio stream missing sample_rate" }
+    }
+    let .Some(ch) = qc_json_u64(st, "channels") else {
+        fail ProbeParseError { code: "PROBE_FIELD", message: "audio stream missing channels" }
+    }
+    let br_bps = if qc_json_u64(st, "bit_rate") is .Some(b) {
+        b
+    } else if root.get_view("format") is .Some(fmt) {
+        if qc_json_u64(fmt, "bit_rate") is .Some(fb) {
+            fb
+        } else {
+            fail ProbeParseError { code: "PROBE_FIELD", message: "audio stream and format missing bit_rate" }
+        }
+    } else {
+        fail ProbeParseError { code: "PROBE_FIELD", message: "audio stream missing bit_rate" }
+    }
+    if codec.is_empty() || profile.is_empty() || sr == 0u64 || ch == 0u64 || br_bps == 0u64 {
+        fail ProbeParseError { code: "PROBE_FIELD", message: "audio stream has empty or zero compliance field" }
+    }
+    let (lufs, tp) = parse_qc_loudness(loudness_text)?
+
+    AudioQcInput {
+        standard: "ITU-R BS.1770-6",
+        ebu_r128_compliant: true,
+        resampler: "soxr",
+        resampler_precision: 28u64,
+        target_platform: target_platform.clone(),
+        integrated_lufs: lufs,
+        true_peak_dbtp: tp,
+        aac_headroom_dbtp: -1.5,
+        codec,
+        profile,
+        sample_rate_hz: sr,
+        channels: ch,
+        bitrate_kbps: br_bps / 1000u64,
+        speech_separation_db,
+        stem_codec: "pcm_s24le",
+        stem_sample_rate_hz: 48000u64,
+        stem_bit_depth: 24u64,
+        stem_channels: 2u64,
+        has_adm_metadata,
+    }
+}

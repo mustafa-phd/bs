@@ -16,48 +16,66 @@ pub struct PerceptualSubprocessResult {
     pub raw_output: str
 }
 
+pub fn build_vmaf_cmd_with_log(
+    ffmpeg_bin: str,
+    distorted: str,
+    reference: str,
+    log_json_path: str,
+) -> bs.cli_guard.CommandSpec {
+    let c = bs.standards.build_vmaf_cmd(ffmpeg_bin, distorted, reference, log_json_path)
+    bs.cli_guard.CommandSpec { program: c.program, args: c.args }
+}
+
 pub fn build_vmaf_cmd(ffmpeg_bin: str, distorted: str, reference: str) -> bs.cli_guard.CommandSpec {
-    bs.cli_guard.CommandSpec {
-        program: ffmpeg_bin.clone(),
-        args: [
-            "-i", distorted.clone(),
-            "-i", reference.clone(),
-            "-lavfi", "libvmaf=log_fmt=json",
-            "-f", "null", "-",
-        ],
-    }
+    build_vmaf_cmd_with_log(ffmpeg_bin, distorted, reference, "vmaf.json")
 }
 
 pub fn build_xpsnr_cmd(ffmpeg_bin: str, distorted: str, reference: str) -> bs.cli_guard.CommandSpec {
-    bs.cli_guard.CommandSpec {
-        program: ffmpeg_bin.clone(),
-        args: [
-            "-i", distorted.clone(),
-            "-i", reference.clone(),
-            "-lavfi", "xpsnr",
-            "-f", "null", "-",
-        ],
-    }
+    let c = bs.standards.build_xpsnr_cmd(ffmpeg_bin, reference, distorted)
+    bs.cli_guard.CommandSpec { program: c.program, args: c.args }
 }
 
 pub fn build_ssimulacra2_cmd(bin: str, ref_png: str, dist_png: str) -> bs.cli_guard.CommandSpec {
-    bs.cli_guard.CommandSpec {
-        program: bin.clone(),
-        args: [ref_png.clone(), dist_png.clone()],
-    }
+    let c = bs.standards.build_ssimulacra2_cmd(bin, ref_png, dist_png)
+    bs.cli_guard.CommandSpec { program: c.program, args: c.args }
 }
 
-/// Runs FFmpeg `libvmaf`, parses stderr `VMAF score:` (or JSON `pooled_metrics.vmaf.mean`),
+priv fn make_temp_vmaf_log_path() -> str needs { std.sys.Env, std.sys.Random } {
+    let tmp_dir = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    let suffix = match (try std.sys.Random.bytes(8u64)) {
+        .Ok(raw) => std.enc.hex_str(raw.view_of())
+        .Err(_) => "0000000000000000"
+    }
+    std.path.join(tmp_dir, "bs_vmaf_${suffix}.json")
+}
+
+/// Runs FFmpeg `libvmaf` with an explicit temporary `log_path`, parses `pooled_metrics.vmaf.mean`
+/// from the written JSON file (falling back to stderr `VMAF score:`), cleans up the temp file,
 /// and fails closed with `SubprocessError` if no valid VMAF score is present.
 pub fn run_vmaf_metric(
     ffmpeg_bin: str,
     distorted: str,
     reference: str,
-) -> PerceptualSubprocessResult needs { std.sys.Process } fails { SubprocessError } {
-    let out = exec_command_output(build_vmaf_cmd(ffmpeg_bin, distorted, reference))?
+) -> PerceptualSubprocessResult needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random } fails { SubprocessError } {
+    let log_path = make_temp_vmaf_log_path()
+    defer {
+        let _ = try std.sys.Fs.remove(log_path)
+    }
+    let out = exec_command_output(build_vmaf_cmd_with_log(ffmpeg_bin, distorted, reference, log_path))?
     let combined = if out.stderr.is_empty() { out.stdout.clone() } else { out.stderr.clone() }
-    let score = bs.standards.parse_vmaf_stderr(combined) catch {
-        _ => bs.standards.parse_vmaf_json(out.stdout) catch {
+    let log_opt: Option<str> = try std.sys.Fs.read_text(log_path)
+    let score = if log_opt is .Some(log_json) {
+        bs.standards.parse_vmaf_json(log_json) catch {
+            _ => bs.standards.parse_vmaf_stderr(combined) catch {
+                e => fail SubprocessError {
+                    program: ffmpeg_bin.clone(),
+                    message: "failed to parse VMAF output: ${e.message}",
+                    missing_binary: false,
+                }
+            }
+        }
+    } else {
+        bs.standards.parse_vmaf_stderr(combined) catch {
             e => fail SubprocessError {
                 program: ffmpeg_bin.clone(),
                 message: "failed to parse VMAF output: ${e.message}",
@@ -65,12 +83,17 @@ pub fn run_vmaf_metric(
             }
         }
     }
+    let raw_output = if log_opt is .Some(log_json) {
+        if !log_json.is_empty() { log_json } else { combined }
+    } else {
+        combined
+    }
     PerceptualSubprocessResult {
         metric: "VMAF",
         score,
         threshold: CONTRACT_VMAF_MIN,
         passed: score >= CONTRACT_VMAF_MIN,
-        raw_output: combined,
+        raw_output,
     }
 }
 

@@ -287,46 +287,31 @@ pub fn build_ffmpeg_encode_cmd(
 
 /// Builds a lossless FFmpeg `-c copy` bitexact remux command that strips `udta`/`meta`/`ilst`,
 /// eliminates `elst`, moves `moov` before `mdat`, and stamps `mdhd=ara`.
+/// Emits `-metadata:s:a:0 language=ara` only when `has_audio` is true (supports `-an` video-only MP4s).
+/// Validates both `input_mp4` and `output_mp4` against normalized protected/frozen path guards.
 pub fn build_strip_mp4_meta_cmd(
     ffmpeg_bin: str,
     input_mp4: str,
     output_mp4: str,
+    has_audio: bool,
 ) -> ExportCommand fails { ExportError } {
-    let lower = std.text.ascii_lower_str(input_mp4)
-    if lower.starts_with("assets/brand") || lower.starts_with("assets/icons") {
-        fail ExportError {
-            code: "PROTECTED_PATH",
-            message: "refusing to modify protected asset path '$input_mp4'",
-        }
+    let safe_in = validate_safe_media_path(input_mp4)?
+    let safe_out = validate_safe_media_path(output_mp4)?
+    let args: Vec<str> = [
+        "-y", "-i", safe_in, "-map", "0", "-c", "copy",
+        "-fflags", "+bitexact", "-map_metadata", "-1", "-map_chapters", "-1",
+        "-metadata:s:v:0", "language=ara",
+    ]
+    if has_audio {
+        args.push("-metadata:s:a:0")
+        args.push("language=ara")
     }
-    ExportCommand {
-        stage: "ffmpeg_strip_mp4_meta",
-        program: ffmpeg_bin.clone(),
-        args: [
-            "-y",
-            "-i",
-            input_mp4.clone(),
-            "-map",
-            "0",
-            "-c",
-            "copy",
-            "-fflags",
-            "+bitexact",
-            "-map_metadata",
-            "-1",
-            "-map_chapters",
-            "-1",
-            "-metadata:s:v:0",
-            "language=ara",
-            "-metadata:s:a:0",
-            "language=ara",
-            "-movflags",
-            "+faststart+negative_cts_offsets",
-            "-avoid_negative_ts",
-            "make_zero",
-            output_mp4.clone(),
-        ],
-    }
+    args.push("-movflags")
+    args.push("+faststart+negative_cts_offsets")
+    args.push("-avoid_negative_ts")
+    args.push("make_zero")
+    args.push(safe_out)
+    ExportCommand { stage: "ffmpeg_strip_mp4_meta", program: ffmpeg_bin.clone(), args }
 }
 
 /// Executes an `ExportCommand` via `std.sys.Process.run` when `execute == true`, or returns
@@ -369,13 +354,27 @@ pub fn execute_export_command(
 
 /// Executes every stage in an `ExportPlan` sequentially when `execute == true`,
 /// or returns dry-run results when `execute == false`.
+/// For every executed `ffprobe_verify` stage, parses stdout as native `ffprobe` JSON
+/// and enforces `verify_ffprobe_against_profile`, failing closed on mismatch or malformed JSON.
 pub fn execute_export_plan(
     plan: ExportPlan,
     execute: bool,
 ) -> Vec<CommandExecResult> needs { std.sys.Process } fails { ExportError } {
     let results: Vec<CommandExecResult> = []
+    let active_profile = ""
     for cmd in plan.commands {
-        results.push(execute_export_command(cmd, execute)?)
+        if cmd.stage.starts_with("ffmpeg_encode_") {
+            active_profile = cmd.stage[14u64..cmd.stage.len()]
+        }
+        let res = execute_export_command(cmd, execute)?
+        if execute && cmd.stage == "ffprobe_verify" {
+            let info = parse_ffprobe_video_json(res.stdout)?
+            if !active_profile.is_empty() {
+                let prof = profile_by_name(active_profile)?
+                verify_ffprobe_against_profile(prof, info)?
+            }
+        }
+        results.push(res)
     }
     results
 }
@@ -464,15 +463,8 @@ pub fn build_episode_export_plan_with_bins(
     bins: ToolchainBins,
     complexity: ComplexityTier,
 ) -> ExportPlan fails { ExportError } {
-    build_episode_export_plan_with_audio(
-        episode,
-        film,
-        target_profiles,
-        PlatformAudioPaths { default_audio: premastered_audio.clone() },
-        force_overwrite,
-        bins,
-        complexity,
-    )?
+    let audio = PlatformAudioPaths { default_audio: premastered_audio.clone() }
+    build_episode_export_plan_with_audio(episode, film, target_profiles, audio, force_overwrite, bins, complexity)?
 }
 
 /// Builds a full clean-rebuild `ExportPlan` for an episode under `videos/<episode>/`
@@ -485,12 +477,6 @@ pub fn build_episode_export_plan(
     force_overwrite: bool,
 ) -> ExportPlan fails { ExportError } {
     build_episode_export_plan_with_bins(
-        episode,
-        film,
-        target_profiles,
-        premastered_audio,
-        force_overwrite,
-        ToolchainBins {},
-        ComplexityTier.Medium,
+        episode, film, target_profiles, premastered_audio, force_overwrite, ToolchainBins {}, ComplexityTier.Medium,
     )?
 }

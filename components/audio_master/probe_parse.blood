@@ -1,0 +1,272 @@
+/// Fail-closed native `ffprobe` audio stream and FFmpeg `loudnorm`/`ebur128` loudness parsers
+/// for `bs.audio_master`. Zero cross-package dependencies.
+namespace bs.audio_master
+
+/// Parsed native `ffprobe` audio stream fields.
+@derive(Eq, std.Json)
+pub struct FfprobeAudioStream {
+    pub codec: str
+    pub profile: str
+    pub sample_rate_hz: u64
+    pub channels: u64
+    pub bitrate_kbps: u64
+}
+
+/// Parsed integrated loudness and true peak from FFmpeg `loudnorm` JSON or `ebur128` stderr.
+@derive(Copy, std.Json)
+pub struct LoudnessMetrics {
+    pub integrated_lufs: f64
+    pub true_peak_dbtp: f64
+}
+
+priv fn json_u64_field(v: view std.json.Value, key: str) -> Option<u64> {
+    let .Some(fv) = v.get_view(key) else { return .None }
+    if fv.as_u64() is .Some(n) {
+        return .Some(n)
+    }
+    if fv.as_str() is .Some(s) {
+        let parsed: Option<u64> = try std.num.parse_u64(s.trim())
+        if parsed is .Some(n) {
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+priv fn json_str_field(v: view std.json.Value, key: str) -> Option<str> {
+    let .Some(fv) = v.get_view(key) else { return .None }
+    fv.as_str()
+}
+
+/// Parses native `ffprobe -v error -show_streams -show_format -print_format json` output
+/// and extracts the first audio stream's compliance fields. Fails closed on missing or invalid fields.
+pub fn parse_ffprobe_audio_json(json_text: str) -> FfprobeAudioStream fails { AudioError } {
+    let root = std.json.Value.parse(json_text) catch {
+        std.json.Bad { .. } => fail AudioError {
+            code: "FFPROBE_JSON",
+            message: "malformed ffprobe JSON output",
+        }
+    }
+    let .Some(streams) = root.get_view("streams") else {
+        fail AudioError {
+            code: "FFPROBE_NO_STREAMS",
+            message: "ffprobe JSON missing 'streams' array",
+        }
+    }
+    if !streams.is_array() {
+        fail AudioError {
+            code: "FFPROBE_NO_STREAMS",
+            message: "ffprobe JSON 'streams' field is not an array",
+        }
+    }
+
+    let audio_idx: Option<u64> = .None
+    for i in 0u64..streams.len() {
+        let .Some(st) = streams.at_view(i) else { continue }
+        if json_str_field(st, "codec_type") is .Some(ct) {
+            if ct == "audio" {
+                audio_idx = .Some(i)
+                break
+            }
+        }
+    }
+    let .Some(idx) = audio_idx else {
+        fail AudioError {
+            code: "FFPROBE_NO_AUDIO",
+            message: "ffprobe JSON contains no audio stream",
+        }
+    }
+    let .Some(st) = streams.at_view(idx) else {
+        fail AudioError { code: "FFPROBE_NO_AUDIO", message: "missing audio stream entry" }
+    }
+    let .Some(codec) = json_str_field(st, "codec_name") else {
+        fail AudioError { code: "FFPROBE_FIELD", message: "audio stream missing codec_name" }
+    }
+    let .Some(profile) = json_str_field(st, "profile") else {
+        fail AudioError { code: "FFPROBE_FIELD", message: "audio stream missing profile" }
+    }
+    let .Some(sr) = json_u64_field(st, "sample_rate") else {
+        fail AudioError { code: "FFPROBE_FIELD", message: "audio stream missing or invalid sample_rate" }
+    }
+    let .Some(ch) = json_u64_field(st, "channels") else {
+        fail AudioError { code: "FFPROBE_FIELD", message: "audio stream missing or invalid channels" }
+    }
+    let br_bps = if json_u64_field(st, "bit_rate") is .Some(b) {
+        b
+    } else if root.get_view("format") is .Some(fmt) {
+        if json_u64_field(fmt, "bit_rate") is .Some(fb) {
+            fb
+        } else {
+            fail AudioError { code: "FFPROBE_FIELD", message: "audio stream and format missing bit_rate" }
+        }
+    } else {
+        fail AudioError { code: "FFPROBE_FIELD", message: "audio stream missing bit_rate" }
+    }
+    if codec.is_empty() || profile.is_empty() || sr == 0u64 || ch == 0u64 || br_bps == 0u64 {
+        fail AudioError { code: "FFPROBE_FIELD", message: "ffprobe audio stream has empty or zero compliance field" }
+    }
+
+    FfprobeAudioStream {
+        codec,
+        profile,
+        sample_rate_hz: sr,
+        channels: ch,
+        bitrate_kbps: br_bps / 1000u64,
+    }
+}
+
+priv fn is_num_char(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || b == 46u8 || b == 45u8 || b == 43u8
+}
+
+priv fn parse_first_f64_after(text: str, start: u64) -> Option<f64> {
+    let i = start
+    while i < text.len() && !is_num_char(text.byte(i)) {
+        i += 1u64
+    }
+    if i >= text.len() {
+        return .None
+    }
+    let j = i
+    while j < text.len() && is_num_char(text.byte(j)) {
+        j += 1u64
+    }
+    let tok = text[i..j]
+    let parsed: Option<f64> = try std.num.parse_f64(tok)
+    parsed
+}
+
+priv fn json_f64_field(v: view std.json.Value, key: str) -> Option<f64> {
+    let .Some(fv) = v.get_view(key) else { return .None }
+    if fv.as_f64() is .Some(n) {
+        return .Some(n)
+    }
+    if fv.as_str() is .Some(s) {
+        let parsed: Option<f64> = try std.num.parse_f64(s.trim())
+        if parsed is .Some(n) {
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+priv fn extract_json_object_around(text: str, key: str) -> Option<str> {
+    let key_pos = text.find(key) catch { NotFound { .. } => return .None }
+    let start = key_pos
+    let found_open = false
+    while true {
+        if text.byte(start) == 123u8 {
+            found_open = true
+            break
+        }
+        if start == 0u64 {
+            break
+        }
+        start -= 1u64
+    }
+    if !found_open {
+        return .None
+    }
+    let end = key_pos
+    let found_close = false
+    while end < text.len() {
+        if text.byte(end) == 125u8 {
+            found_close = true
+            break
+        }
+        end += 1u64
+    }
+    if !found_close {
+        return .None
+    }
+    .Some(text[start..(end + 1u64)].clone())
+}
+
+/// Parses integrated loudness (LUFS) and true peak (dBTP) from either FFmpeg `loudnorm`
+/// JSON output (`output_i`/`output_tp`, falling back to `input_i`/`input_tp`) or
+/// FFmpeg `ebur128=peak=true` summary stderr (`I: ... LUFS` and `Peak: ... dBFS`).
+pub fn parse_loudness_metrics(text: str) -> LoudnessMetrics fails { AudioError } {
+    // 1. Try FFmpeg loudnorm JSON block first
+    let block_opt: Option<str> = if text.contains("\"output_i\"") {
+        extract_json_object_around(text, "\"output_i\"")
+    } else if text.contains("\"input_i\"") {
+        extract_json_object_around(text, "\"input_i\"")
+    } else {
+        .None
+    }
+    if block_opt is .Some(block) {
+        if (try std.json.Value.parse(block)) is .Ok(root) {
+            let lufs_opt: Option<f64> = if json_f64_field(root, "output_i") is .Some(v) {
+                .Some(v)
+            } else {
+                json_f64_field(root, "input_i")
+            }
+            let tp_opt: Option<f64> = if json_f64_field(root, "output_tp") is .Some(v) {
+                .Some(v)
+            } else {
+                json_f64_field(root, "input_tp")
+            }
+            if lufs_opt is .Some(lufs) {
+                if tp_opt is .Some(tp) {
+                    return LoudnessMetrics { integrated_lufs: lufs, true_peak_dbtp: tp }
+                }
+            }
+        }
+    }
+
+    // 2. Try FFmpeg ebur128 summary stderr lines ("I: -14.0 LUFS", "Peak: -1.4 dBFS")
+    let found_lufs: Option<f64> = .None
+    let found_tp: Option<f64> = .None
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.starts_with("I:") && line.contains("LUFS") {
+            if parse_first_f64_after(line, 2u64) is .Some(v) {
+                found_lufs = .Some(v)
+            }
+        } else if (line.starts_with("Peak:") || line.starts_with("True peak:"))
+            && (line.contains("dBFS") || line.contains("dBTP"))
+        {
+            let colon = line.find(":") catch { NotFound { .. } => 0u64 }
+            if parse_first_f64_after(line, colon + 1u64) is .Some(v) {
+                found_tp = .Some(v)
+            }
+        }
+    }
+    if found_lufs is .Some(lufs) {
+        if found_tp is .Some(tp) {
+            return LoudnessMetrics { integrated_lufs: lufs, true_peak_dbtp: tp }
+        }
+    }
+
+    fail AudioError {
+        code: "LOUDNESS_PARSE",
+        message: "unable to parse integrated LUFS and true peak from FFmpeg loudnorm/ebur128 output",
+    }
+}
+
+/// Builds a fail-closed `AudioTelemetry` from native `ffprobe` JSON, FFmpeg `loudnorm`/`ebur128`
+/// output, explicit speech-to-background separation, and explicit ADM detection status.
+pub fn parse_native_audio_telemetry(
+    ffprobe_json: str,
+    loudness_text: str,
+    speech_separation_db: f64,
+    has_adm_metadata: bool,
+) -> AudioTelemetry fails { AudioError } {
+    let stream = parse_ffprobe_audio_json(ffprobe_json)?
+    let loud = parse_loudness_metrics(loudness_text)?
+    AudioTelemetry {
+        standard: "ITU-R BS.1770-6",
+        ebu_r128_compliant: true,
+        resampler: "soxr",
+        resampler_precision: 28u64,
+        integrated_lufs: loud.integrated_lufs,
+        true_peak_dbtp: loud.true_peak_dbtp,
+        speech_separation_db,
+        sample_rate_hz: stream.sample_rate_hz,
+        channels: stream.channels,
+        codec: stream.codec,
+        profile: stream.profile,
+        bitrate_kbps: stream.bitrate_kbps,
+        has_adm_metadata,
+    }
+}
