@@ -30,7 +30,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
         if args.is_empty() {
-            write_line("Usage: bs.media <scaffold|preflight-manifest|preflight-localization|hygiene|providers|build-manifest|score-shots|verify-render-guard|schema> [args...]")
+            write_line("Usage: bs.media <scaffold|preflight-manifest|preflight-localization|hygiene|providers|build-manifest|score-shots|verify-render-guard|schema|catalog|verify-catalog|verify-provenance|validate-themes|plan-themes|check-url|resolve-icon> [args...]")
             return 0u8
         }
         match args[0] {
@@ -89,7 +89,7 @@ pub fn main() -> u8 {
                         return 1u8
                     }
                 }
-                let loc = std.json.decode<LocalizationManifest>(raw) catch {
+                let loc = parse_localization_manifest(raw) catch {
                     std.json.Bad { .. } => {
                         std.sys.Stdio.eprintln("FAIL: invalid LocalizationManifest JSON")
                         return 2u8
@@ -213,6 +213,120 @@ pub fn main() -> u8 {
                 let missing = verify_catalog_on_disk(root)
                 write_line(std.json.encode(missing))
                 if missing.is_empty() { 0u8 } else { 1u8 }
+            }
+            "verify-provenance" => {
+                if args.len() < 3u64 {
+                    std.sys.Stdio.eprintln("Usage: bs.media verify-provenance <repo_root> <asset_manifest.json>")
+                    return 2u8
+                }
+                let root = args[1]
+                let raw = std.sys.Fs.read_text(args[2]) catch {
+                    std.sys.IoError { .. } | std.Malformed { .. } => {
+                        std.sys.Stdio.eprintln("FAIL: cannot read ${args[2]}")
+                        return 1u8
+                    }
+                }
+                let manifest = std.json.decode<AssetManifest>(raw) catch {
+                    std.json.Bad { .. } => {
+                        std.sys.Stdio.eprintln("FAIL: invalid AssetManifest JSON")
+                        return 2u8
+                    }
+                }
+                let diags: Vec<PreflightDiagnostic> = []
+                let rep = validate_asset_manifest(manifest)
+                for d in rep.diagnostics { diags.push(d.clone()) }
+                for d in validate_portraits_metadata(root) { diags.push(d.clone()) }
+                for d in cross_check_catalog_against_manifest(manifest) { diags.push(d.clone()) }
+                for missing_path in verify_catalog_on_disk(root) {
+                    diags.push(PreflightDiagnostic {
+                        code: "CATALOG_MISSING_ON_DISK",
+                        asset_id: missing_path.clone(),
+                        message: "catalog path '$missing_path' missing on disk",
+                        remediation: "Restore missing asset at '$missing_path'",
+                    })
+                }
+                write_line(std.json.encode(diags))
+                if diags.is_empty() { 0u8 } else { 1u8 }
+            }
+            "validate-themes" => {
+                if args.len() < 2u64 {
+                    std.sys.Stdio.eprintln("Usage: bs.media validate-themes <media_themes.json> [--json]")
+                    return 2u8
+                }
+                let raw = std.sys.Fs.read_text(args[1]) catch {
+                    std.sys.IoError { .. } | std.Malformed { .. } => {
+                        std.sys.Stdio.eprintln("FAIL: cannot read ${args[1]}")
+                        return 1u8
+                    }
+                }
+                let themes = parse_media_themes_json(raw) catch {
+                    std.json.Bad { .. } => {
+                        std.sys.Stdio.eprintln("FAIL: invalid media_themes.json")
+                        return 2u8
+                    }
+                }
+                let diags = validate_media_themes(themes)
+                let as_json = args.len() > 2u64 && args[2] == "--json"
+                if as_json {
+                    write_line(std.json.encode(diags))
+                } else {
+                    let st = if diags.is_empty() { "CLEAN" } else { "FAIL" }
+                    write_line("Media Themes [$st]: checked=${themes.len()} defects=${diags.len()}")
+                    for d in diags {
+                        write_line("  [${d.code}] ${d.asset_id}: ${d.message}")
+                    }
+                }
+                if diags.is_empty() { 0u8 } else { 1u8 }
+            }
+            "plan-themes" => {
+                if args.len() < 3u64 {
+                    std.sys.Stdio.eprintln("Usage: bs.media plan-themes <media_themes.json> <video_slug> [--out <shot_plan.json>]")
+                    return 2u8
+                }
+                let raw = std.sys.Fs.read_text(args[1]) catch {
+                    std.sys.IoError { .. } | std.Malformed { .. } => {
+                        std.sys.Stdio.eprintln("FAIL: cannot read ${args[1]}")
+                        return 1u8
+                    }
+                }
+                let themes = parse_media_themes_json(raw) catch {
+                    std.json.Bad { .. } => {
+                        std.sys.Stdio.eprintln("FAIL: invalid media_themes.json")
+                        return 2u8
+                    }
+                }
+                let diags = validate_media_themes(themes)
+                if !diags.is_empty() {
+                    write_line(std.json.encode(diags))
+                    return 1u8
+                }
+                let plan = themes_to_shot_plan(args[2], themes)
+                let encoded = std.json.encode(plan)
+                if args.len() >= 5u64 && args[3] == "--out" {
+                    std.sys.write_text(args[4], "$encoded\n") catch {
+                        std.sys.IoError { .. } => {
+                            std.sys.Stdio.eprintln("FAIL: cannot write ${args[4]}")
+                            return 1u8
+                        }
+                    }
+                    write_line("Wrote shot plan (${plan.shots.len()} shots) to ${args[4]}")
+                } else {
+                    write_line(encoded)
+                }
+                0u8
+            }
+            "check-url" => {
+                if args.len() < 2u64 {
+                    std.sys.Stdio.eprintln("Usage: bs.media check-url <url> [allowlist_json]")
+                    return 2u8
+                }
+                let hosts = if args.len() >= 3u64 { load_allowed_hosts(args[2]) } else { default_allowed_media_hosts() }
+                if validate_media_source_url(args[1], hosts) is .Some(err) {
+                    std.sys.Stdio.eprintln("BLOCKED: $err")
+                    return 1u8
+                }
+                write_line("ALLOWED: ${args[1]}")
+                0u8
             }
             "resolve-icon" => {
                 if args.len() < 4u64 {

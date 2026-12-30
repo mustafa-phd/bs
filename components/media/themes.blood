@@ -1,0 +1,346 @@
+/// Media Sourcing & Theme Selection Pipeline with SSRF/IDN Host Allowlist (`5469400c`).
+/// Self-contained Tier-0 module (zero workspace deps, no unaudited crypto/TLS imports).
+/// - Validates HTTPS-only URLs against SSRF (loopback, private, link-local, CGNAT, metadata IPs)
+///   and IDN homograph / punycode (`xn--`) spoofing, plus host allowlist enforcement.
+/// - Parses and validates `videos/<video-name>/media_themes.json`.
+/// - Deterministically maps media themes to `ShotPlan` requests for candidate selection.
+namespace bs.media
+
+/// JSON schema matching `assets/image-source-domains.json`.
+@derive(std.Json)
+pub struct MediaDomainAllowlistConfig {
+    pub schema_version: str = "1.0.0"
+    pub require_https: bool = true
+    pub allowed_hosts: Vec<str> = []
+    pub denied_hosts: Vec<str> = []
+}
+
+/// Single theme entry inside `videos/<video-name>/media_themes.json`.
+@derive(std.Json)
+pub struct MediaThemeEntry {
+    pub query: str
+    pub context_ar: str
+    pub motif: str
+    pub accent: str
+    pub transparent: bool = false
+}
+
+/// Deterministic sorted theme record with its stable key (`theme_id`).
+@derive(std.Json)
+pub struct ThemeRecord {
+    pub theme_id: str
+    pub query: str
+    pub context_ar: str
+    pub motif: str
+    pub accent: str
+    pub transparent: bool
+}
+
+/// Returns the default allowlisted hosts covering `assets/image-source-domains.json`
+/// and the 5 canonical open-license media providers.
+pub fn default_allowed_media_hosts() -> Vec<str> {
+    [
+        "upload.wikimedia.org",
+        "commons.wikimedia.org",
+        "images.unsplash.com",
+        "api.unsplash.com",
+        "unsplash.com",
+        "images.pexels.com",
+        "www.pexels.com",
+        "api.pexels.com",
+        "cdn.pixabay.com",
+        "pixabay.com",
+        "api.polyhaven.com",
+        "polyhaven.com",
+        "dl.polyhaven.org",
+        "images-assets.nasa.gov",
+        "assets.nasa.gov",
+        "www.loc.gov",
+        "tile.loc.gov",
+        "raw.githubusercontent.com",
+        "objects.githubusercontent.com",
+    ]
+}
+
+/// Loads `allowed_hosts` from a JSON config file (e.g. `assets/image-source-domains.json`),
+/// falling back to `default_allowed_media_hosts()` if unreadable.
+pub fn load_allowed_hosts(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return default_allowed_media_hosts()
+    }
+    let cfg = std.json.decode<MediaDomainAllowlistConfig>(raw) catch {
+        std.json.Bad { .. } => return default_allowed_media_hosts()
+    }
+    if cfg.allowed_hosts.is_empty() {
+        default_allowed_media_hosts()
+    } else {
+        cfg.allowed_hosts
+    }
+}
+
+/// Checks if a hostname contains non-ASCII bytes (IDN homograph risk) or punycode `xn--` labels.
+pub fn has_idn_or_punycode_label(host: str) -> bool {
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if b >= 128u8 || b <= 32u8 {
+            return true
+        }
+    }
+    let lower = std.text.ascii_lower_str(host)
+    for label in lower.split(".") {
+        if label.starts_with("xn--") {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks whether a hostname is a loopback, link-local, private IP, CGNAT, or cloud metadata host.
+pub fn is_ssrf_blocked_host(host: str) -> bool {
+    let h = std.text.ascii_lower_str(host.trim())
+    if h.is_empty()
+        || h == "localhost"
+        || h == "::1"
+        || h == "0:0:0:0:0:0:0:1"
+        || h.ends_with(".localhost")
+        || h.ends_with(".local")
+        || h.ends_with(".internal")
+        || h == "metadata.google.internal"
+        || h == "metadata.goog"
+    {
+        return true
+    }
+    if h.contains(":") {
+        if h.starts_with("fe8")
+            || h.starts_with("fe9")
+            || h.starts_with("fea")
+            || h.starts_with("feb")
+            || h.starts_with("fc")
+            || h.starts_with("fd")
+            || h.starts_with("::ffff:127.")
+            || h.starts_with("::ffff:10.")
+            || h.starts_with("::ffff:192.168.")
+            || h.starts_with("::ffff:169.254.")
+        {
+            return true
+        }
+    }
+    let parts = h.split(".")
+    if parts.len() == 4u64 {
+        let a = std.num.parse_u64(parts[0]) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+        let b = std.num.parse_u64(parts[1]) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+        let c = std.num.parse_u64(parts[2]) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+        let d = std.num.parse_u64(parts[3]) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+        if a > 255u64 || b > 255u64 || c > 255u64 || d > 255u64 {
+            return false
+        }
+        if a == 0u64 || a == 127u64 || a == 10u64 { return true }
+        if a == 169u64 && b == 254u64 { return true }
+        if a == 192u64 && b == 168u64 { return true }
+        if a == 172u64 && b >= 16u64 && b <= 31u64 { return true }
+        if a == 100u64 && b >= 64u64 && b <= 127u64 { return true }
+    }
+    false
+}
+
+/// Extracts a normalized lowercase hostname from an `https://` URL, returning `.None` on invalid URL.
+pub fn extract_https_host_safe(raw_url: str) -> Option<str> {
+    let trimmed = raw_url.trim()
+    let lower = std.text.ascii_lower_str(trimmed)
+    if !lower.starts_with("https://") {
+        return .None
+    }
+    let rest = trimmed[8..trimmed.len()]
+    if rest.is_empty() {
+        return .None
+    }
+    let auth_end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            auth_end = i
+            break
+        }
+    }
+    let authority = rest[0..auth_end]
+    if authority.contains("@") {
+        return .None
+    }
+    let host = if authority.starts_with("[") {
+        let close = authority.find("]") catch { NotFound => return .None }
+        authority[1..close].clone()
+    } else {
+        let colon = authority.find(":") catch { NotFound => authority.len() }
+        authority[0..colon].clone()
+    }
+    if host.is_empty() {
+        return .None
+    }
+    .Some(std.text.ascii_lower_str(host))
+}
+
+/// Validates that `raw_url` is a safe `https://` URL with no credentials, no IDN/punycode spoofing,
+/// and no SSRF private/loopback/link-local/metadata target. Returns `.Some(reason)` on failure.
+pub fn validate_https_url_ssrf_idn(raw_url: str) -> Option<str> {
+    let .Some(host) = extract_https_host_safe(raw_url) else {
+        return .Some("URL must use https:// with a valid host and no embedded credentials")
+    }
+    if has_idn_or_punycode_label(host) {
+        return .Some("IDN or punycode host '$host' is blocked by homograph guard")
+    }
+    if is_ssrf_blocked_host(host) {
+        return .Some("SSRF blocked private/loopback/metadata host '$host'")
+    }
+    .None
+}
+
+/// Validates `raw_url` against HTTPS + SSRF/IDN checks AND an explicit host allowlist.
+pub fn validate_media_source_url(raw_url: str, allowed_hosts: Vec<str>) -> Option<str> {
+    if validate_https_url_ssrf_idn(raw_url) is .Some(err) {
+        return .Some(err)
+    }
+    let .Some(host) = extract_https_host_safe(raw_url) else {
+        return .Some("missing host")
+    }
+    for allowed in allowed_hosts {
+        if std.text.eq_ignore_ascii_case(host, allowed.trim()) {
+            return .None
+        }
+    }
+    .Some("host '$host' is not on the media source allowlist")
+}
+
+/// Parses `media_themes.json` into a deterministically sorted `Vec<ThemeRecord>`.
+pub fn parse_media_themes_json(raw: str) -> Vec<ThemeRecord> fails { std.json.Bad } {
+    let raw_map = std.json.decode<Map<str, MediaThemeEntry>>(raw)?
+    let keys: Vec<str> = []
+    for k in raw_map.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+
+    let out: Vec<ThemeRecord> = []
+    for k in keys {
+        if raw_map.lookup(k) is .Some(entry) {
+            out.push(ThemeRecord {
+                theme_id: k.clone(),
+                query: entry.query.clone(),
+                context_ar: entry.context_ar.clone(),
+                motif: entry.motif.clone(),
+                accent: entry.accent.clone(),
+                transparent: entry.transparent,
+            })
+        }
+    }
+    out
+}
+
+/// Checks if a theme accent token is one of the canonical palette keys.
+pub fn is_valid_theme_accent(accent: str) -> bool {
+    accent == "GOLD"
+        || accent == "SKY"
+        || accent == "TEAL"
+        || accent == "CORAL"
+        || accent == "VIOLET"
+}
+
+/// Validates all parsed theme records for schema completeness, accent tokens, and Arabic orthography.
+pub fn validate_media_themes(themes: Vec<ThemeRecord>) -> Vec<PreflightDiagnostic> {
+    let diags: Vec<PreflightDiagnostic> = []
+    if themes.is_empty() {
+        diags.push(PreflightDiagnostic {
+            code: "THEMES_EMPTY",
+            asset_id: "media_themes.json",
+            message: "media_themes.json contains zero themes",
+            remediation: "Define at least one theme entry in media_themes.json",
+        })
+        return diags
+    }
+    for t in themes {
+        if t.query.trim().is_empty() {
+            diags.push(PreflightDiagnostic {
+                code: "THEME_EMPTY_QUERY",
+                asset_id: t.theme_id.clone(),
+                message: "theme '${t.theme_id}' has an empty sourcing query",
+                remediation: "Provide a descriptive English search query",
+            })
+        }
+        if t.context_ar.trim().is_empty() {
+            diags.push(PreflightDiagnostic {
+                code: "THEME_EMPTY_CONTEXT_AR",
+                asset_id: t.theme_id.clone(),
+                message: "theme '${t.theme_id}' has an empty Arabic context",
+                remediation: "Provide Arabic editorial context for the theme",
+            })
+        } else if check_arabic_orthography(t.context_ar) is .Some(err) {
+            diags.push(PreflightDiagnostic {
+                code: "THEME_ARABIC_ORTHOGRAPHY",
+                asset_id: t.theme_id.clone(),
+                message: err,
+                remediation: "Use standard Arabic letters only and write 'كوكل' instead of 'غوغل'",
+            })
+        }
+        if t.motif.trim().is_empty() {
+            diags.push(PreflightDiagnostic {
+                code: "THEME_EMPTY_MOTIF",
+                asset_id: t.theme_id.clone(),
+                message: "theme '${t.theme_id}' has an empty motif",
+                remediation: "Assign a canonical visual motif (e.g. skyline, servers, finance)",
+            })
+        }
+        if !is_valid_theme_accent(t.accent) {
+            diags.push(PreflightDiagnostic {
+                code: "THEME_INVALID_ACCENT",
+                asset_id: t.theme_id.clone(),
+                message: "theme '${t.theme_id}' has unsupported accent '${t.accent}'",
+                remediation: "Use one of: GOLD, SKY, TEAL, CORAL, VIOLET",
+            })
+        }
+    }
+    diags
+}
+
+priv fn is_stop_word(w: str) -> bool {
+    w == "the" || w == "and" || w == "for" || w == "with" || w == "from" || w == "into"
+}
+
+/// Deterministically extracts deduplicated lowercase search tags from a theme query and motif.
+pub fn extract_query_tags(query: str, motif: str) -> Vec<str> {
+    let tags: Vec<str> = []
+    let cleaned = std.text.ascii_lower_str(query)
+        .replace(",", " ")
+        .replace(".", " ")
+        .replace("-", " ")
+        .replace("/", " ")
+    for raw in cleaned.split(" ") {
+        let w = raw.trim()
+        if w.len() >= 3u64 && !is_stop_word(w) && !tags.contains(w) {
+            tags.push(w.clone())
+        }
+    }
+    let m = std.text.ascii_lower_str(motif.trim())
+    if !m.is_empty() && !tags.contains(m) {
+        tags.push(m)
+    }
+    tags
+}
+
+/// Deterministically maps sorted `ThemeRecord` entries into an episode `ShotPlan`.
+pub fn themes_to_shot_plan(video_slug: str, themes: Vec<ThemeRecord>) -> ShotPlan {
+    let shots: Vec<ShotRequest> = []
+    for t in themes {
+        shots.push(ShotRequest {
+            shot_id: t.theme_id.clone(),
+            prompt: t.query.clone(),
+            required_tags: extract_query_tags(t.query, t.motif),
+            negative_tags: ["watermark", "cartoon", "low_res", "text_overlay", "neon_pink"],
+            role: "background_8k",
+            prefer_8k: true,
+        })
+    }
+    ShotPlan {
+        schema_version: "1.0.0",
+        video_slug: video_slug.clone(),
+        shots,
+    }
+}
