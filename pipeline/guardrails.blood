@@ -18,14 +18,6 @@ priv fn count_lines(content: str) -> u64 {
     n
 }
 
-priv fn is_parallel_pr_legacy_file(path: str) -> bool {
-    path.ends_with("components/retention/pacing.blood")
-        || path.ends_with("components/audio_master/mastering.blood")
-        || path.ends_with("tools/brand_qc/rubric.blood")
-        || path.ends_with("videos/side-pc-build-showcase/chapters/renderer.blood")
-        || path.ends_with("components/export/profiles.blood")
-}
-
 @derive(std.Json)
 pub struct GuardrailReport {
     pub files_checked: u64
@@ -45,11 +37,7 @@ pub fn audit_blood_file(path: str, content: str, mut report: GuardrailReport) {
     }
     let line_count = count_lines(content)
     if line_count > FILE_LINE_MAX_LIMIT {
-        if is_parallel_pr_legacy_file(path) {
-            report.warnings.push("$path exceeds 500-line ceiling (${line_count} lines; tracked in parallel PR)")
-        } else {
-            report.errors.push("$path exceeds 500-line hard ceiling (${line_count} lines)")
-        }
+        report.errors.push("$path exceeds 500-line hard ceiling (${line_count} lines)")
     } else if line_count > FILE_LINE_WARN_LIMIT {
         report.warnings.push("$path exceeds 450-line warning threshold (${line_count} lines)")
     }
@@ -149,12 +137,152 @@ priv fn verify_security_package_wiring(
     }
 }
 
+priv fn dfs_detect_cycle(
+    node: str,
+    adj: Map<str, Vec<str>>,
+    mut color: Map<str, u64>,
+    mut report: GuardrailReport,
+) {
+    color.insert(node.clone(), 1u64)
+    if adj.lookup(node) is .Some(neighbors) {
+        for nxt in neighbors {
+            let st = color.lookup(nxt) ?? 0u64
+            if st == 1u64 {
+                report.errors.push("package dependency cycle detected: '$node' -> '$nxt'")
+            } else if st == 0u64 {
+                dfs_detect_cycle(nxt, adj, mut color, mut report)
+            }
+        }
+    }
+    color.insert(node.clone(), 2u64)
+}
+
+priv fn audit_videos_process_boundary(
+    repo_root: str,
+    member_dir: str,
+    manifest: PackageManifest,
+    mut report: GuardrailReport,
+) needs { std.sys.Fs } {
+    if !member_dir.starts_with("videos/") {
+        return
+    }
+    // Narrow legacy waiver for videos/iraq-digital-govt while chapters/ is owned by a parallel PR
+    let is_legacy_waiver = member_dir == "videos/iraq-digital-govt"
+    let has_cap = manifest.caps.contains(".Process") || manifest.test_caps.contains(".Process")
+    if has_cap {
+        let msg = "${manifest.name} ($member_dir/package.blood) declares forbidden .Process capability under videos/"
+        if is_legacy_waiver {
+            report.warnings.push("legacy waiver: $msg")
+        } else {
+            report.errors.push(msg)
+        }
+    }
+    let dir_path = std.path.join(repo_root, member_dir)
+    let ep_files: Vec<str> = []
+    collect_blood_files(dir_path, mut ep_files)
+    for f in ep_files {
+        if f.ends_with("package.blood") || f.ends_with("_tests.blood") || f.ends_with("_spec.blood") {
+            continue
+        }
+        let text = std.sys.Fs.read_text(f) catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
+        if has_process_ref(text) {
+            let msg = "$f references forbidden std.sys.Process inside videos/"
+            if is_legacy_waiver {
+                report.warnings.push("legacy waiver: $msg")
+            } else {
+                report.errors.push(msg)
+            }
+        }
+    }
+}
+
+priv fn audit_workspace_dag(repo_root: str, mut report: GuardrailReport) needs { std.sys.Fs } {
+    let ws_path = std.path.join(repo_root, "workspace.blood")
+    if !(std.sys.Fs.exists(ws_path) ?? false) {
+        return
+    }
+    let ws_src = std.sys.Fs.read_text(ws_path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            report.errors.push("unable to read $ws_path")
+            return
+        }
+    }
+    let members = parse_workspace_members(ws_src)
+    let tiers = parse_workspace_tiers(ws_src)
+    let name_to_dir = Map.new<str, str>()
+    let name_to_tier = Map.new<str, u64>()
+    let adj = Map.new<str, Vec<str>>()
+    let pkg_names: Vec<str> = []
+
+    for m in members {
+        if (try bs.security.check_contained_path(repo_root, m)) is .Err(e) {
+            report.errors.push("workspace member '$m' failed path containment: [${e.code}] ${e.message}")
+            continue
+        }
+        let pkg_path = std.path.join(std.path.join(repo_root, m), "package.blood")
+        let pkg_src = std.sys.Fs.read_text(pkg_path) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => {
+                report.errors.push("unable to read workspace member manifest: $pkg_path")
+                continue
+            }
+        }
+        let manifest = parse_package_manifest(pkg_src)
+        if manifest.name.is_empty() {
+            report.errors.push("$pkg_path is missing package name")
+            continue
+        }
+        let tier = lookup_member_tier(tiers, m) ?? 99u64
+        if !tiers.is_empty() && tier == 99u64 {
+            report.errors.push("workspace member '$m' (${manifest.name}) has no Tier declaration in workspace.blood")
+        }
+        name_to_dir.insert(manifest.name.clone(), m.clone())
+        name_to_tier.insert(manifest.name.clone(), tier)
+        adj.insert(manifest.name.clone(), manifest.deps.clone())
+        pkg_names.push(manifest.name.clone())
+
+        audit_videos_process_boundary(repo_root, m, manifest, mut report)
+        if manifest.deps.contains("bs.security") {
+            verify_security_package_wiring(repo_root, m, manifest.name, mut report)
+        }
+    }
+
+    // Validate tier ordering, components/ -> videos/ boundary, and cross-episode boundary
+    for pkg_name in pkg_names {
+        let pkg_dir = name_to_dir.lookup(pkg_name) ?? ""
+        let pkg_tier = name_to_tier.lookup(pkg_name) ?? 0u64
+        if adj.lookup(pkg_name) is .Some(deps) {
+            for dep in deps {
+                if name_to_dir.lookup(dep) is .Some(dep_dir) {
+                    let dep_tier = name_to_tier.lookup(dep) ?? 0u64
+                    if !tiers.is_empty() && dep_tier > pkg_tier {
+                        report.errors.push("upward tier dependency forbidden: $pkg_name (Tier $pkg_tier) -> $dep (Tier $dep_tier)")
+                    }
+                    if pkg_dir.starts_with("components/") && dep_dir.starts_with("videos/") {
+                        report.errors.push("layer violation: $pkg_name ($pkg_dir) must not depend on episode package $dep ($dep_dir)")
+                    }
+                    if pkg_dir.starts_with("videos/") && dep_dir.starts_with("videos/") && pkg_dir != dep_dir {
+                        report.errors.push("cross-episode dependency forbidden: $pkg_name ($pkg_dir) -> $dep ($dep_dir)")
+                    }
+                }
+            }
+        }
+    }
+
+    // Cycle detection across workspace package graph
+    let color = Map.new<str, u64>()
+    for pkg_name in pkg_names {
+        if (color.lookup(pkg_name) ?? 0u64) == 0u64 {
+            dfs_detect_cycle(pkg_name, adj, mut color, mut report)
+        }
+    }
+}
+
 /// Audits the repository root for:
-/// 1. All `.blood` files <= 40 KB (warn > 25 KB) and zero unaudited `std.crypto`/TLS in production code
+/// 1. All `.blood` files <= 40 KB (warn > 25 KB), <= 500 lines, and zero unaudited `std.crypto`/TLS
 /// 2. Zero forbidden root `dist/` or `IMAGE-SOURCES.md`
 /// 3. `.github/workflows/` contains ONLY `instant-merge.yml`
 /// 4. `components/security/url_guard.blood` uses `std.SecureMap` for untrusted host lookups
-/// 5. `bs.media`, `bs.seo_qc`, and `bs.editorial` structurally wire `bs.security`
+/// 5. Workspace package DAG tiers, acyclic graph, `videos/` `.Process` boundary, and `bs.security` wiring
 pub fn audit_workspace(repo_root: str) -> GuardrailReport needs { std.sys.Fs } {
     let report = GuardrailReport { files_checked: 0u64, warnings: [], errors: [] }
 
@@ -199,10 +327,43 @@ pub fn audit_workspace(repo_root: str) -> GuardrailReport needs { std.sys.Fs } {
         }
     }
 
-    // 5. Verify bs.security wiring structurally in bs.media, bs.seo_qc, and bs.editorial
+    // 5. Package DAG tiers, cycles, videos/ subprocess boundary, and universal bs.security wiring
+    audit_workspace_dag(repo_root, mut report)
+
+    // Ensure core security-critical packages always declare and wire bs.security
     verify_security_package_wiring(repo_root, "components/media", "bs.media", mut report)
     verify_security_package_wiring(repo_root, "tools/seo_qc", "bs.seo_qc", mut report)
     verify_security_package_wiring(repo_root, "components/editorial", "bs.editorial", mut report)
 
+    // 6. Verify Makefile enforces native Blood compiler & Bloodshot acceleration flags when present
+    verify_render_accel_makefile(repo_root, mut report)
+
     report
+}
+
+/// Verifies that `Makefile` (when present) keeps native compiler optimization/parallelism
+/// (`BLOOD_CPU`, `BLOOD_JOBS`, `--release`, `--opt=`, `--lto=`) and `BLOODSHOT_TRACE=auto` wired.
+pub fn verify_render_accel_makefile(repo_root: str, mut report: GuardrailReport) needs { std.sys.Fs } {
+    let mk_path = std.path.join(repo_root, "Makefile")
+    if !(std.sys.Fs.exists(mk_path) ?? false) {
+        return
+    }
+    let mk = std.sys.Fs.read_text(mk_path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            report.errors.push("unable to read $mk_path")
+            return
+        }
+    }
+    if !mk.contains("BLOOD_CPU") || !mk.contains("native") {
+        report.errors.push("Makefile must wire BLOOD_CPU=native for native AVX2/FMA codegen")
+    }
+    if !mk.contains("BLOOD_JOBS") {
+        report.errors.push("Makefile must wire BLOOD_JOBS parallelism")
+    }
+    if !mk.contains("--release") || !mk.contains("--opt=") || !mk.contains("--lto=") {
+        report.errors.push("Makefile must wire blood build --release --opt=3 --lto=thin")
+    }
+    if !mk.contains("BLOODSHOT_TRACE") || !mk.contains("auto") {
+        report.errors.push("Makefile must wire BLOODSHOT_TRACE=auto")
+    }
 }

@@ -114,5 +114,94 @@ test "media security wiring enforces HostAllowlist, redirect chain, image admiss
             "https://cdn.pixabay.com/4",
             "https://assets.nasa.gov/5",
         ], 1000000u64).is_some())
+
+        // Zero byte_size must be rejected instead of coerced to 1u64
+        let zero_err = filter_candidate_with_allowlist(good_cand, list, [], 0u64)
+        assert(zero_err is .Some(msg) && msg.contains("IMAGE_SIZE_ZERO"))
+
+        // Candidate with real byte_size and valid redirect_hops passes
+        let sized_cand = good_cand.clone()
+        sized_cand.byte_size = 2048000u64
+        sized_cand.redirect_hops = [
+            "https://images.pexels.com/photos/1/a.png",
+            "https://upload.wikimedia.org/wikipedia/commons/a.png",
+        ]
+        assert(filter_candidate_with_allowlist(sized_cand, list, [], 0u64).is_none())
+
+        // Candidate with private IP in redirect_hops is rejected
+        let ssrf_cand = sized_cand.clone()
+        ssrf_cand.redirect_hops = [
+            "https://images.pexels.com/photos/1/a.png",
+            "https://198.18.0.1/ssrf.png",
+        ]
+        assert(filter_candidate_with_allowlist(ssrf_cand, list, [], 0u64).is_some())
+
+        // HostAllowlist-backed URL check
+        assert(validate_media_source_url_with_allowlist("https://upload.wikimedia.org:443/a.png", list).is_none())
+        assert(validate_media_source_url_with_allowlist("https://upload.wikimedia.org:8443/a.png", list).is_some())
+    }
+}
+
+priv layer MediaSymlinkEscapeFs(link_path: str, outside_target: str): std.sys.Fs needs { std.sys.Fs } {
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        if path == link_path {
+            return outside_target.clone()
+        }
+        std.sys.Fs.resolve(path)?
+    }
+    ..
+}
+
+test "media security wiring blocks symlink escapes in verify_asset_file_sha256, asset_has_c2pa_jumbf, and validate_asset_entry_secure" {
+    provide { std.sys.Host } {
+        let list = load_media_allowlist("assets/image-source-domains.json")?
+        let tmp = std.r#test.TempDir.with_prefix("bs_media_sym_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all(std.path.join(root, "assets/icons"))?
+        let rel = "assets/icons/link_out.svg"
+        let full = std.path.join(root, rel)
+        let clean_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"1\" height=\"1\"/></svg>"
+        std.sys.write_text(full, clean_svg)?
+        let sha = bs.security.sha256_str(clean_svg)
+
+        let entry = AssetEntry {
+            id: "sym_escape",
+            role: "product_logo",
+            path: rel.clone(),
+            width: 512u64,
+            height: 512u64,
+            color_space: "sRGB",
+            pix_fmt: "rgba",
+            color_range: "pc",
+            hdr_enabled: false,
+            has_default_circle: false,
+            binding: BloodshotBinding { interface_name: "Tex2D", cache_key: "sym_escape", slot: "stage.logo" },
+            provenance: AssetProvenance {
+                provider: "wikimedia_commons",
+                source_url: "https://upload.wikimedia.org/wikipedia/commons/a.svg",
+                creator: "Official",
+                license: "CC0",
+                sha256: sha.clone(),
+            },
+        }
+
+        provide { MediaSymlinkEscapeFs(full, "/etc/passwd") } {
+            let sha_err = verify_asset_file_sha256(root, rel, sha)
+            assert(sha_err is .Some(m) && m.contains("SYMLINK_ESCAPE"))
+
+            let c2pa_res = try asset_has_c2pa_jumbf(root, rel)
+            assert(c2pa_res is .Err(e) && e.code == "SYMLINK_ESCAPE")
+
+            let diags = validate_asset_entry_secure(root, entry, list, true)
+            let saw_escape = false
+            for d in diags {
+                if d.code == "PATH_SECURITY_FAIL" && d.message.contains("SYMLINK_ESCAPE") {
+                    saw_escape = true
+                }
+            }
+            assert(saw_escape)
+        }
     }
 }

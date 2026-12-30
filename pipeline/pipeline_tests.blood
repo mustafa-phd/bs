@@ -59,9 +59,21 @@ test "guardrails reject oversized blood file, unaudited std.crypto, and unapprov
     // 501-line file under 25 KB must fail with hard line-cap error
     let lines_501 = std.bytes.Bytes.with_capacity(4096u64)
     for _ in 0..501u64 { lines_501.push_str("// ok\n") }
+    let lines_501_str = lines_501.to_str()?
     let rep_501 = GuardrailReport { files_checked: 0u64, warnings: [], errors: [] }
-    audit_blood_file("components/too_many_lines.blood", lines_501.to_str()?, mut rep_501)
+    audit_blood_file("components/too_many_lines.blood", lines_501_str, mut rep_501)
     assert rep_501.errors.len() == 1
+
+    // Formerly allowlisted legacy paths must now fail with hard errors above 500 lines
+    let rep_pacing = GuardrailReport { files_checked: 0u64, warnings: [], errors: [] }
+    audit_blood_file("components/retention/pacing.blood", lines_501_str, mut rep_pacing)
+    assert rep_pacing.errors.len() == 1
+    assert rep_pacing.warnings.is_empty()
+
+    let rep_rubric = GuardrailReport { files_checked: 0u64, warnings: [], errors: [] }
+    audit_blood_file("tools/brand_qc/rubric.blood", lines_501_str, mut rep_rubric)
+    assert rep_rubric.errors.len() == 1
+    assert rep_rubric.warnings.is_empty()
 
     // 475-line file emits warning but zero errors
     let lines_475 = std.bytes.Bytes.with_capacity(4096u64)
@@ -118,5 +130,85 @@ test "live repository passes all workspace guardrails" {
         let rep = audit_workspace(".")
         assert rep.files_checked > 0
         assert rep.errors.is_empty()
+    }
+}
+
+test "verify_render_accel_makefile rejects missing compiler or Bloodshot acceleration flags" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("mk_bad")?
+        std.sys.write_text("mk_bad/Makefile", "all:\n\tblood build\n")?
+        let rep = GuardrailReport { files_checked: 0u64, warnings: [], errors: [] }
+        verify_render_accel_makefile("mk_bad", mut rep)
+        assert rep.errors.len() == 4u64
+
+        std.sys.Fs.make_dir_all("mk_ok")?
+        std.sys.write_text(
+            "mk_ok/Makefile",
+            "BLOOD_CPU ?= native\nBLOOD_JOBS ?= 4\nBLOODSHOT_TRACE ?= auto\nFLAGS := --release --opt=3 --lto=thin\n",
+        )?
+        let ok = GuardrailReport { files_checked: 0u64, warnings: [], errors: [] }
+        verify_render_accel_makefile("mk_ok", mut ok)
+        assert ok.errors.is_empty()
+    }
+}
+
+test "structural audit skips block comments and parses package manifests and workspace tiers" {
+    assert !has_banned_crypto_or_tls_ref("/* std.crypto.SipKey {} */\nlet x = 1\n")
+    assert has_banned_crypto_or_tls_ref("/* ok */ let k = std.crypto.SipKey {}\n")
+    assert !has_process_ref("/* std.sys.Process.run */\nlet x = 1\n")
+    assert has_process_ref("let _ = std.sys.Process.run(cmd)\n")
+
+    let m = parse_package_manifest("Package {\n  name: \"bs.sample\"\n  caps: [.Fs, .Process]\n  test_caps: [.Random]\n  deps: [\n    Dep { name: \"bs.tokens\", caps: [.Fs] }\n  ]\n}\n")
+    assert m.name == "bs.sample"
+    assert m.caps.contains(".Fs") && m.caps.contains(".Process")
+    assert m.test_caps.contains(".Random")
+    assert m.deps.len() == 1u64 && m.deps[0] == "bs.tokens"
+}
+
+test "audit_workspace rejects upward tier edges, dependency cycles, layer violations, cross-episode edges, and videos/ Process" {
+    provide { std.sys.MemFs } {
+        // 1. Upward tier dependency (Tier 0 -> Tier 2)
+        std.sys.Fs.make_dir_all("ws_tier/components/a")?
+        std.sys.Fs.make_dir_all("ws_tier/components/b")?
+        std.sys.write_text("ws_tier/workspace.blood", "/// Tier 0: components/a\n/// Tier 2: components/b\nWorkspace {\n  members: [\"components/a\", \"components/b\"]\n}\n")?
+        std.sys.write_text("ws_tier/components/a/package.blood", "Package {\n  name: \"bs.a\"\n  deps: [ Dep { name: \"bs.b\" } ]\n}\n")?
+        std.sys.write_text("ws_tier/components/b/package.blood", "Package {\n  name: \"bs.b\"\n  deps: []\n}\n")?
+        let r_tier = audit_workspace("ws_tier")
+        assert !r_tier.errors.is_empty()
+
+        // 2. Dependency cycle (same tier A <-> B)
+        std.sys.Fs.make_dir_all("ws_cyc/components/a")?
+        std.sys.Fs.make_dir_all("ws_cyc/components/b")?
+        std.sys.write_text("ws_cyc/workspace.blood", "/// Tier 1: components/a, components/b\nWorkspace {\n  members: [\"components/a\", \"components/b\"]\n}\n")?
+        std.sys.write_text("ws_cyc/components/a/package.blood", "Package {\n  name: \"bs.a\"\n  deps: [ Dep { name: \"bs.b\" } ]\n}\n")?
+        std.sys.write_text("ws_cyc/components/b/package.blood", "Package {\n  name: \"bs.b\"\n  deps: [ Dep { name: \"bs.a\" } ]\n}\n")?
+        let r_cyc = audit_workspace("ws_cyc")
+        assert !r_cyc.errors.is_empty()
+
+        // 3. components/ -> videos/ edge
+        std.sys.Fs.make_dir_all("ws_cv/components/a")?
+        std.sys.Fs.make_dir_all("ws_cv/videos/ep1")?
+        std.sys.write_text("ws_cv/workspace.blood", "/// Tier 6: components/a, videos/<video-name>/\nWorkspace {\n  members: [\"components/a\", \"videos/ep1\"]\n}\n")?
+        std.sys.write_text("ws_cv/components/a/package.blood", "Package {\n  name: \"bs.a\"\n  deps: [ Dep { name: \"bs.ep1\" } ]\n}\n")?
+        std.sys.write_text("ws_cv/videos/ep1/package.blood", "Package {\n  name: \"bs.ep1\"\n  deps: []\n}\n")?
+        let r_cv = audit_workspace("ws_cv")
+        assert !r_cv.errors.is_empty()
+
+        // 4. Cross-episode videos/ep1 -> videos/ep2 edge
+        std.sys.Fs.make_dir_all("ws_ep/videos/ep1")?
+        std.sys.Fs.make_dir_all("ws_ep/videos/ep2")?
+        std.sys.write_text("ws_ep/workspace.blood", "/// Tier 6: videos/<video-name>/\nWorkspace {\n  members: [\"videos/ep1\", \"videos/ep2\"]\n}\n")?
+        std.sys.write_text("ws_ep/videos/ep1/package.blood", "Package {\n  name: \"bs.ep1\"\n  deps: [ Dep { name: \"bs.ep2\" } ]\n}\n")?
+        std.sys.write_text("ws_ep/videos/ep2/package.blood", "Package {\n  name: \"bs.ep2\"\n  deps: []\n}\n")?
+        let r_ep = audit_workspace("ws_ep")
+        assert !r_ep.errors.is_empty()
+
+        // 5. .Process capability and std.sys.Process token inside videos/
+        std.sys.Fs.make_dir_all("ws_proc/videos/ep_proc")?
+        std.sys.write_text("ws_proc/workspace.blood", "/// Tier 6: videos/<video-name>/\nWorkspace {\n  members: [\"videos/ep_proc\"]\n}\n")?
+        std.sys.write_text("ws_proc/videos/ep_proc/package.blood", "Package {\n  name: \"bs.ep_proc\"\n  caps: [.Fs, .Process]\n  deps: []\n}\n")?
+        std.sys.write_text("ws_proc/videos/ep_proc/main.blood", "namespace bs.ep_proc\npub fn run() { let _ = std.sys.Process.run }\n")?
+        let r_proc = audit_workspace("ws_proc")
+        assert r_proc.errors.len() >= 2u64
     }
 }

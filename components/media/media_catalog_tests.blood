@@ -25,6 +25,7 @@ test "imported asset catalog indexes portraits, products, emblems, iraq map, ico
     let iraq_map = iraq_map_asset()
     assert(iraq_map.path == IRAQ_MAP_SVG_PATH)
     assert(iraq_map.format == "svg")
+    assert(!iraq_map.allow_in_video_shot)
 
     let packs = icon_pack_catalog()
     assert(packs.len() == 16u64)
@@ -127,30 +128,50 @@ test "iraq-digital-govt provenance, media_themes, localization, and shot_gate_re
         let p_diags = validate_portraits_metadata(root)
         assert(p_diags.is_empty())
 
-        // 2. asset_manifest.json preflight + catalog cross-check (all 21 assets)
+        // 2. asset_manifest.json preflight + catalog cross-check (20 base + 149 8K plates + 14 glTF models)
         let am_raw = std.sys.Fs.read_text(std.path.join(root, "videos/iraq-digital-govt/asset_manifest.json")) catch {
             std.sys.IoError { .. } | std.Malformed { .. } => { assert(false); return }
         }
         let am = std.json.decode<AssetManifest>(am_raw) catch {
             std.json.Bad { .. } => { assert(false); return }
         }
-        assert(am.assets.len() == 21u64)
+        assert(am.assets.len() >= 183u64)
+        let plates_8k = 0u64
+        let gltf_cnt = 0u64
+        for a in am.assets {
+            if a.role == "background_8k" { plates_8k += 1u64 }
+            if a.role == "gltf_model" { gltf_cnt += 1u64 }
+            assert(a.role != "map_vector")
+        }
+        assert(plates_8k == 149u64)
+        assert(gltf_cnt >= 14u64)
         let am_rep = validate_asset_manifest(am)
         assert(am_rep.passed)
         assert(cross_check_catalog_against_manifest(am).is_empty())
 
-        // 3. media_themes.json validation + deterministic shot planning
+        // 3. media_themes.json validation + deterministic 149-shot parity with shot_plan.json
         let themes_raw = std.sys.Fs.read_text(std.path.join(root, "videos/iraq-digital-govt/media_themes.json")) catch {
             std.sys.IoError { .. } | std.Malformed { .. } => { assert(false); return }
         }
         let themes = parse_media_themes_json(themes_raw) catch {
             std.json.Bad { .. } => { assert(false); return }
         }
-        assert(themes.len() == 146u64)
+        assert(themes.len() == 149u64)
         assert(validate_media_themes(themes).is_empty())
         let plan = themes_to_shot_plan("iraq-digital-govt", themes)
-        assert(plan.shots.len() == 146u64)
+        assert(plan.shots.len() == 149u64)
         assert(!plan.shots[0].required_tags.is_empty())
+
+        let disk_plan_raw = std.sys.Fs.read_text(std.path.join(root, "videos/iraq-digital-govt/shot_plan.json")) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => { assert(false); return }
+        }
+        let disk_plan = std.json.decode<ShotPlan>(disk_plan_raw) catch {
+            std.json.Bad { .. } => { assert(false); return }
+        }
+        assert(disk_plan.shots.len() == 149u64)
+        for i in 0..149u64 {
+            assert(plan.shots[i].shot_id == disk_plan.shots[i].shot_id)
+        }
 
         // 4. localization_manifest.json dual-schema preflight
         let loc_raw = std.sys.Fs.read_text(std.path.join(root, "videos/iraq-digital-govt/localization_manifest.json")) catch {
@@ -178,4 +199,105 @@ test "iraq-digital-govt provenance, media_themes, localization, and shot_gate_re
         }
         assert(can_proceed_to_bloodshot_render(.Some(sg.clone()), sg.manifest_sha256))
     }
+}
+
+test "media security wiring rejects real filesystem symlink escapes across sha256, c2pa, and entry validation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_media_sym_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let base = tmp.path()
+        let repo = std.path.join(base, "repo")
+        let outside = std.path.join(base, "outside")
+        std.sys.Fs.make_dir_all(std.path.join(repo, "assets/icons"))?
+        std.sys.Fs.make_dir_all(outside)?
+
+        let payload = "....jumb....c2pa...."
+        let outside_file = std.path.join(outside, "escaped.svg")
+        std.sys.write_text(outside_file, payload)?
+        let esc_rel = "assets/icons/escaped_link.svg"
+        std.sys.Fs.symlink(outside_file, std.path.join(repo, esc_rel))?
+
+        let sha = bs.security.sha256_str(payload)
+        let sha_err = verify_asset_file_sha256(repo, esc_rel, sha)
+        assert(sha_err is .Some(msg) && msg.contains("SYMLINK_ESCAPE"))
+
+        let c2pa_res = try asset_has_c2pa_jumbf(repo, esc_rel)
+        assert(c2pa_res is .Err(e) && e.code == "SYMLINK_ESCAPE")
+
+        let list = load_media_allowlist("assets/image-source-domains.json")?
+        let entry = AssetEntry {
+            id: "escaped_logo",
+            role: "product_logo",
+            path: esc_rel,
+            width: 512u64,
+            height: 512u64,
+            color_space: "sRGB",
+            pix_fmt: "rgba",
+            color_range: "pc",
+            hdr_enabled: false,
+            has_default_circle: false,
+            binding: BloodshotBinding { interface_name: "Tex2D", cache_key: "escaped_logo", slot: "stage.logo" },
+            provenance: AssetProvenance {
+                provider: "wikimedia_commons",
+                source_url: "https://upload.wikimedia.org/wikipedia/commons/a.svg",
+                creator: "Official",
+                license: "CC0",
+                sha256: sha,
+            },
+        }
+        let diags = validate_asset_entry_secure(repo, entry, list, true)
+        let saw_sym_escape = false
+        for d in diags {
+            if d.code == "PATH_SECURITY_FAIL" && d.message.contains("SYMLINK_ESCAPE") {
+                saw_sym_escape = true
+            }
+        }
+        assert(saw_sym_escape)
+    }
+}
+
+test "validate_media_themes rejects Iraqi flag and Iraq map entries while accepting العلمي" {
+    let valid_science = ThemeRecord {
+        theme_id: "s10_research_center",
+        query: "university research laboratory modern computing",
+        context_ar: "دعم البحث العلمي والابتكار الرقمي في الجامعات",
+        motif: "tech",
+        accent: "SKY",
+        transparent: false,
+    }
+    assert(validate_media_themes([valid_science]).is_empty())
+
+    let flag_query = ThemeRecord {
+        theme_id: "s48_civic",
+        query: "Baghdad civic landmark Iraqi flag building",
+        context_ar: "مبنى حكومي في بغداد",
+        motif: "parliament",
+        accent: "GOLD",
+        transparent: false,
+    }
+    let d1 = validate_media_themes([flag_query])
+    assert(!d1.is_empty() && d1[0].code == "THEME_FORBIDDEN_FLAG")
+
+    let flag_ar = ThemeRecord {
+        theme_id: "s49_flag_ar",
+        query: "Baghdad plaza daylight",
+        context_ar: "مشهد يتضمن علم العراق فوق المبنى",
+        motif: "skyline",
+        accent: "GOLD",
+        transparent: false,
+    }
+    let d2 = validate_media_themes([flag_ar])
+    assert(!d2.is_empty() && d2[0].code == "THEME_FORBIDDEN_FLAG")
+
+    let map_theme = ThemeRecord {
+        theme_id: "s18_iraq_map",
+        query: "map of Iraq vector graphic",
+        context_ar: "خريطة العراق الإدارية",
+        motif: "city",
+        accent: "TEAL",
+        transparent: false,
+    }
+    let d3 = validate_media_themes([map_theme])
+    assert(!d3.is_empty() && d3[0].code == "THEME_FORBIDDEN_IRAQ_MAP")
 }

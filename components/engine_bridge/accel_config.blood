@@ -1,0 +1,239 @@
+/// Compiler optimization, parallelism, and Bloodshot native acceleration/caching profile (`bs.engine_bridge`).
+/// Enforces:
+/// - `blood build --release --opt=3 --lto=thin` with `BLOOD_CPU=native` (AVX2/FMA) and `BLOOD_JOBS=$(nproc || 4)`
+/// - `BLOODSHOT_TRACE=auto` (wgpu GPU + native CPU tracer fallback on Linux)
+/// - Adaptive sampling error bounds, BLAS/TLAS/pipeline caching, and `AssetCache` reuse
+/// - Native `bloodshot project preview` / `--stills` / `--at` / `--crop` / `--set` (no headless Chrome)
+namespace bs.engine_bridge
+
+pub const BLOOD_BUILD_OPT_DEFAULT: str = "3"
+pub const BLOOD_BUILD_LTO_DEFAULT: str = "thin"
+pub const BLOOD_CPU_DEFAULT: str = "native"
+pub const BLOOD_JOBS_FALLBACK: u64 = 4u64
+pub const BLOODSHOT_ADAPTIVE_ERROR_PREVIEW: f64 = 0.025
+pub const BLOODSHOT_ADAPTIVE_ERROR_FINAL: f64 = 0.008
+pub const BLOODSHOT_PREVIEW_SPP: u64 = 32u64
+pub const BLOODSHOT_FINAL_SPP: u64 = 128u64
+pub const BLOODSHOT_CACHE_DIR_DEFAULT: str = ".blood-cache/bloodshot"
+
+/// Verified `blood 0.0.28` compiler optimization & parallelism settings.
+@derive(Eq, std.Json)
+pub struct CompilerAccelConfig {
+    pub release: bool = true
+    pub opt_level: str = BLOOD_BUILD_OPT_DEFAULT
+    pub lto: str = BLOOD_BUILD_LTO_DEFAULT
+    pub cpu: str = BLOOD_CPU_DEFAULT
+    pub jobs: u64 = BLOOD_JOBS_FALLBACK
+    pub threads: u64 = BLOOD_JOBS_FALLBACK
+    pub obj_cache_enabled: bool = true
+}
+
+/// Native Bloodshot GPU/CPU tracer acceleration, adaptive error, and BLAS/TLAS/pipeline caching settings.
+@derive(std.Json)
+pub struct BloodshotCacheConfig {
+    pub trace_mode: str = BLOODSHOT_TRACE_DEFAULT
+    pub blas_cache: bool = true
+    pub tlas_cache: bool = true
+    pub pipeline_cache: bool = true
+    pub asset_cache: bool = true
+    pub cache_dir: str = BLOODSHOT_CACHE_DIR_DEFAULT
+    pub adaptive_sampling: bool = true
+    pub adaptive_error_threshold: f64 = BLOODSHOT_ADAPTIVE_ERROR_PREVIEW
+    pub spp: u64 = BLOODSHOT_PREVIEW_SPP
+    pub max_bounces: u64 = 8u64
+    pub no_headless_chrome: bool = true
+}
+
+/// Unified build + render acceleration profile enforced across `Makefile`, `scripts/`, and `tools/preflight`.
+@derive(std.Json)
+pub struct RenderAccelProfile {
+    pub compiler: CompilerAccelConfig
+    pub bloodshot: BloodshotCacheConfig
+}
+
+/// Canonical fast-iteration `1280x720` preview acceleration profile.
+pub fn RenderAccelProfile.studio_preview(jobs: u64) -> RenderAccelProfile {
+    let w = if jobs > 0u64 { jobs } else { BLOOD_JOBS_FALLBACK }
+    RenderAccelProfile {
+        compiler: CompilerAccelConfig {
+            release: true,
+            opt_level: BLOOD_BUILD_OPT_DEFAULT,
+            lto: BLOOD_BUILD_LTO_DEFAULT,
+            cpu: BLOOD_CPU_DEFAULT,
+            jobs: w,
+            threads: w,
+            obj_cache_enabled: true,
+        },
+        bloodshot: BloodshotCacheConfig {
+            trace_mode: BLOODSHOT_TRACE_DEFAULT,
+            blas_cache: true,
+            tlas_cache: true,
+            pipeline_cache: true,
+            asset_cache: true,
+            cache_dir: BLOODSHOT_CACHE_DIR_DEFAULT,
+            adaptive_sampling: true,
+            adaptive_error_threshold: BLOODSHOT_ADAPTIVE_ERROR_PREVIEW,
+            spp: BLOODSHOT_PREVIEW_SPP,
+            max_bounces: 8u64,
+            no_headless_chrome: true,
+        },
+    }
+}
+
+/// Canonical high-quality delivery acceleration profile (tighter adaptive error + higher SPP).
+pub fn RenderAccelProfile.studio_delivery(jobs: u64) -> RenderAccelProfile {
+    let w = if jobs > 0u64 { jobs } else { BLOOD_JOBS_FALLBACK }
+    RenderAccelProfile {
+        compiler: CompilerAccelConfig {
+            release: true,
+            opt_level: BLOOD_BUILD_OPT_DEFAULT,
+            lto: BLOOD_BUILD_LTO_DEFAULT,
+            cpu: BLOOD_CPU_DEFAULT,
+            jobs: w,
+            threads: w,
+            obj_cache_enabled: true,
+        },
+        bloodshot: BloodshotCacheConfig {
+            trace_mode: BLOODSHOT_TRACE_DEFAULT,
+            blas_cache: true,
+            tlas_cache: true,
+            pipeline_cache: true,
+            asset_cache: true,
+            cache_dir: BLOODSHOT_CACHE_DIR_DEFAULT,
+            adaptive_sampling: true,
+            adaptive_error_threshold: BLOODSHOT_ADAPTIVE_ERROR_FINAL,
+            spp: BLOODSHOT_FINAL_SPP,
+            max_bounces: 8u64,
+            no_headless_chrome: true,
+        },
+    }
+}
+
+/// Builds a release-optimized `blood build` command (`--release --opt=3 --lto=thin`).
+pub fn build_blood_release_cmd(
+    blood_bin: str,
+    db_dir: str,
+    frozen: bool,
+    entry: str,
+    out_path: str,
+    cfg: CompilerAccelConfig,
+) -> bs.cli_guard.CommandSpec {
+    let args: Vec<str> = []
+    if !db_dir.is_empty() {
+        args.push("--db")
+        args.push(db_dir.clone())
+    }
+    if frozen {
+        args.push("--frozen")
+    }
+    args.push("build")
+    if cfg.release {
+        args.push("--release")
+    }
+    if !cfg.opt_level.is_empty() {
+        args.push("--opt=${cfg.opt_level}")
+    }
+    if !cfg.lto.is_empty() {
+        args.push("--lto=${cfg.lto}")
+    }
+    args.push(entry.clone())
+    if !out_path.is_empty() {
+        args.push("-o")
+        args.push(out_path.clone())
+    }
+    bs.cli_guard.CommandSpec { program: blood_bin.clone(), args }
+}
+
+/// Structured request for native `bloodshot project preview` (`1280x720`, `--stills`, `--at`, `--crop`, `--set`).
+@derive(Eq, std.Json)
+pub struct ProjectPreviewRequest {
+    pub bloodshot_bin: str = "bloodshot"
+    pub project_path: str
+    pub out_dir: str
+    pub at_frames: str = bs.cli_guard.PREVIEW_DEFAULT_STILLS
+    pub crop: str = ""
+    pub sets: Vec<str> = []
+}
+
+/// Builds a policy-validated native `bloodshot project preview` command with targeted
+/// `--size 1280x720`, `--scale 1`, `--stills`, `--at`, optional `--crop`, and `--set` overrides.
+pub fn build_project_preview_cmd(
+    req: ProjectPreviewRequest,
+) -> bs.cli_guard.CommandSpec fails { bs.cli_guard.PreviewPolicyError } {
+    let frames = if req.at_frames.is_empty() { bs.cli_guard.PREVIEW_DEFAULT_STILLS } else { req.at_frames }
+    let args: Vec<str> = [
+        "project",
+        "preview",
+        req.project_path.clone(),
+        "--size",
+        bs.cli_guard.PREVIEW_SIZE,
+        "--scale",
+        bs.cli_guard.PREVIEW_SCALE,
+        "--stills",
+        req.out_dir.clone(),
+        "--at",
+        frames.clone(),
+    ]
+    if !req.crop.is_empty() {
+        args.push("--crop")
+        args.push(req.crop.clone())
+    }
+    for s in req.sets {
+        args.push("--set")
+        args.push(s.clone())
+    }
+    let spec = bs.cli_guard.CommandSpec { program: req.bloodshot_bin.clone(), args }
+    bs.cli_guard.validate_preview_command(spec)?
+    spec
+}
+
+/// Returns canonical `KEY=VALUE` environment bindings for the given `RenderAccelProfile`.
+pub fn accel_env_pairs(profile: RenderAccelProfile) -> Vec<str> {
+    [
+        "BLOOD_CPU=${profile.compiler.cpu}",
+        "BLOOD_JOBS=${profile.compiler.jobs}",
+        "BLOOD_THREADS=${profile.compiler.threads}",
+        "BLOODSHOT_TRACE=${profile.bloodshot.trace_mode}",
+        "BLOODSHOT_SPP=${profile.bloodshot.spp}",
+        "BLOODSHOT_CACHE_DIR=${profile.bloodshot.cache_dir}",
+    ]
+}
+
+/// Audits that a `RenderAccelProfile` enables every required compiler and Bloodshot acceleration setting.
+pub fn audit_render_acceleration(profile: RenderAccelProfile) -> Vec<str> {
+    let errors: Vec<str> = []
+    if !profile.compiler.release {
+        errors.push("CompilerAccelConfig.release must be true (--release)")
+    }
+    if profile.compiler.opt_level != BLOOD_BUILD_OPT_DEFAULT {
+        errors.push("CompilerAccelConfig.opt_level must be '3' (--opt=3)")
+    }
+    if profile.compiler.lto != BLOOD_BUILD_LTO_DEFAULT {
+        errors.push("CompilerAccelConfig.lto must be 'thin' (--lto=thin)")
+    }
+    if profile.compiler.cpu != BLOOD_CPU_DEFAULT {
+        errors.push("CompilerAccelConfig.cpu must be 'native' (BLOOD_CPU=native)")
+    }
+    if profile.compiler.jobs == 0u64 || profile.compiler.threads == 0u64 {
+        errors.push("CompilerAccelConfig.jobs and threads must be >= 1")
+    }
+    if !profile.compiler.obj_cache_enabled {
+        errors.push("CompilerAccelConfig.obj_cache_enabled must remain true")
+    }
+    if profile.bloodshot.trace_mode != BLOODSHOT_TRACE_DEFAULT {
+        errors.push("BloodshotCacheConfig.trace_mode must be 'auto' (BLOODSHOT_TRACE=auto)")
+    }
+    if !profile.bloodshot.blas_cache || !profile.bloodshot.tlas_cache || !profile.bloodshot.pipeline_cache || !profile.bloodshot.asset_cache {
+        errors.push("BloodshotCacheConfig must enable blas_cache, tlas_cache, pipeline_cache, and asset_cache")
+    }
+    if !profile.bloodshot.adaptive_sampling
+        || profile.bloodshot.adaptive_error_threshold <= 0.0
+        || profile.bloodshot.adaptive_error_threshold > 0.05
+    {
+        errors.push("BloodshotCacheConfig must enable adaptive_sampling with error threshold in (0, 0.05]")
+    }
+    if !profile.bloodshot.no_headless_chrome {
+        errors.push("BloodshotCacheConfig.no_headless_chrome must be true")
+    }
+    errors
+}
