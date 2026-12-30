@@ -147,3 +147,154 @@ pub fn cross_check_catalog_against_manifest(m: AssetManifest) -> Vec<PreflightDi
     }
     diags
 }
+
+/// Verified brand asset provenance record inside `assets/brand_manifest.json`.
+@derive(std.Json)
+pub struct BrandAssetEntry {
+    pub id: str = ""
+    pub path: str = ""
+    pub format: str = ""
+    pub width: u64 = 0u64
+    pub height: u64 = 0u64
+    pub creator: str = ""
+    pub license: str = ""
+    pub sha256: str = ""
+}
+
+/// Top-level `assets/brand_manifest.json` schema.
+@derive(std.Json)
+pub struct BrandManifestFile {
+    pub schema_version: str = ""
+    pub assets: Vec<BrandAssetEntry> = []
+}
+
+/// Validates `assets/brand_manifest.json` for all 8 `assets/brand/` catalog files:
+/// verifies manifest schema, catalog coverage, path containment, file existence,
+/// exact on-disk SHA-256 parity, and SVG safety (`bs.security.validate_svg`).
+pub fn validate_brand_manifest(repo_root: str) -> Vec<PreflightDiagnostic> needs { std.sys.Fs } {
+    let diags: Vec<PreflightDiagnostic> = []
+    let manifest_path = std.path.join(repo_root, BRAND_MANIFEST_PATH)
+    let raw = std.sys.Fs.read_text(manifest_path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            diags.push(PreflightDiagnostic {
+                code: "BRAND_MANIFEST_READ",
+                asset_id: BRAND_MANIFEST_PATH,
+                message: "cannot read $manifest_path",
+                remediation: "Ensure assets/brand_manifest.json exists and is valid UTF-8",
+            })
+            return diags
+        }
+    }
+    let parsed = std.json.decode<BrandManifestFile>(raw) catch {
+        std.json.Bad { .. } => {
+            diags.push(PreflightDiagnostic {
+                code: "BRAND_MANIFEST_JSON",
+                asset_id: BRAND_MANIFEST_PATH,
+                message: "invalid JSON in assets/brand_manifest.json",
+                remediation: "Fix JSON structure of assets/brand_manifest.json",
+            })
+            return diags
+        }
+    }
+    if parsed.schema_version != "1.0.0" {
+        diags.push(PreflightDiagnostic {
+            code: "BRAND_SCHEMA_VERSION",
+            asset_id: BRAND_MANIFEST_PATH,
+            message: "unsupported brand_manifest schema_version '${parsed.schema_version}'",
+            remediation: "Set schema_version to '1.0.0'",
+        })
+    }
+
+    for cat in list_brand_assets() {
+        let found: Option<BrandAssetEntry> = .None
+        for a in parsed.assets {
+            if a.id == cat.id {
+                found = .Some(a.clone())
+                break
+            }
+        }
+        let .Some(entry) = found else {
+            diags.push(PreflightDiagnostic {
+                code: "BRAND_ASSET_MISSING",
+                asset_id: cat.id.clone(),
+                message: "brand asset '${cat.id}' (${cat.path}) missing from assets/brand_manifest.json",
+                remediation: "Add verified provenance record for '${cat.id}' to assets/brand_manifest.json",
+            })
+            continue
+        }
+        if entry.path != cat.path || entry.format != cat.format {
+            diags.push(PreflightDiagnostic {
+                code: "BRAND_META_MISMATCH",
+                asset_id: cat.id.clone(),
+                message: "brand manifest path/format mismatch for '${cat.id}'",
+                remediation: "Align path and format with assets/brand/ catalog",
+            })
+        }
+        if entry.width != cat.width || entry.height != cat.height {
+            diags.push(PreflightDiagnostic {
+                code: "BRAND_DIMENSIONS_MISMATCH",
+                asset_id: cat.id.clone(),
+                message: "brand manifest dimensions ${entry.width}x${entry.height} != ${cat.width}x${cat.height}",
+                remediation: "Align brand manifest dimensions with on-disk asset",
+            })
+        }
+        if entry.creator.is_empty() || entry.license.is_empty() || !is_valid_sha256_hex(entry.sha256) {
+            diags.push(PreflightDiagnostic {
+                code: "BRAND_PROVENANCE_INCOMPLETE",
+                asset_id: cat.id.clone(),
+                message: "brand asset '${cat.id}' missing creator, license, or valid sha256",
+                remediation: "Populate creator, license, and 64-hex sha256 in assets/brand_manifest.json",
+            })
+        }
+        let resolved = bs.security.check_contained_path(repo_root, entry.path) catch {
+            e => {
+                diags.push(PreflightDiagnostic {
+                    code: "PATH_SECURITY_FAIL",
+                    asset_id: cat.id.clone(),
+                    message: "[${e.code}] ${e.message}",
+                    remediation: "Keep all brand asset paths contained within repo root",
+                })
+                continue
+            }
+        }
+        if !(std.sys.Fs.exists(resolved) ?? false) {
+            diags.push(PreflightDiagnostic {
+                code: "BRAND_FILE_MISSING",
+                asset_id: cat.id.clone(),
+                message: "brand file '${entry.path}' missing on disk",
+                remediation: "Restore missing file at '${entry.path}'",
+            })
+            continue
+        }
+        if verify_asset_file_sha256(repo_root, entry.path, entry.sha256) is .Some(sha_err) {
+            diags.push(PreflightDiagnostic {
+                code: "BRAND_SHA256_MISMATCH",
+                asset_id: cat.id.clone(),
+                message: sha_err,
+                remediation: "Recompute SHA-256 for '${entry.path}' in assets/brand_manifest.json",
+            })
+        }
+        if std.text.ascii_lower_str(entry.path).ends_with(".svg") {
+            let svg_text = std.sys.Fs.read_text(resolved) catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => {
+                    diags.push(PreflightDiagnostic {
+                        code: "SVG_SECURITY_FAIL",
+                        asset_id: cat.id.clone(),
+                        message: "brand SVG '${entry.path}' cannot be read as UTF-8",
+                        remediation: "Ensure SVG is valid UTF-8",
+                    })
+                    continue
+                }
+            }
+            if (try bs.security.validate_svg(svg_text)) is .Err(e) {
+                diags.push(PreflightDiagnostic {
+                    code: "SVG_SECURITY_FAIL",
+                    asset_id: cat.id.clone(),
+                    message: "[${e.code}] ${e.message}",
+                    remediation: "Sanitize brand SVG to remove scripts, DTD, SMIL, or external refs",
+                })
+            }
+        }
+    }
+    diags
+}

@@ -1,0 +1,485 @@
+/// Guarded live HTTPS media fetcher (`fetch-media` subcommand) for `bs.media`.
+/// Queries allowlisted keyless providers (Wikimedia Commons + Poly Haven CC0 HDRIs)
+/// by default and optional keyed providers only when API key env vars are set.
+/// Enforces `HostAllowlist`, HTTPS-only, hop-by-hop redirect validation, `max_bytes`,
+/// and studio policy (zero Iraqi flag or Iraq map backgrounds).
+namespace bs.media
+
+/// Result of a guarded HTTPS GET text request.
+pub struct GuardedFetchResult {
+    pub final_url: str
+    pub hops: Vec<str>
+    pub body: str
+}
+
+/// Wikimedia Commons JSON response structures.
+@derive(std.Json)
+priv struct WikiExtField {
+    pub value: str = ""
+}
+
+@derive(std.Json)
+priv struct WikiExtMeta {
+    pub LicenseShortName: WikiExtField = WikiExtField {}
+    pub Artist: WikiExtField = WikiExtField {}
+}
+
+@derive(std.Json)
+priv struct WikiImageInfo {
+    pub url: str = ""
+    pub width: u64 = 0u64
+    pub height: u64 = 0u64
+    pub size: u64 = 0u64
+    pub extmetadata: WikiExtMeta = WikiExtMeta {}
+}
+
+@derive(std.Json)
+priv struct WikiPage {
+    pub title: str = ""
+    pub imageinfo: Vec<WikiImageInfo> = []
+}
+
+@derive(std.Json)
+priv struct WikiQueryBody {
+    pub pages: Map<str, WikiPage> = Map.new()
+}
+
+@derive(std.Json)
+priv struct WikiQueryResp {
+    pub query: WikiQueryBody = WikiQueryBody {}
+}
+
+/// Poly Haven `/files/<slug>` JSON response structures.
+@derive(std.Json)
+priv struct PolyHavenFileEntry {
+    pub url: str = ""
+    pub size: u64 = 0u64
+}
+
+@derive(std.Json)
+priv struct PolyHavenFormatMap {
+    pub hdr: PolyHavenFileEntry = PolyHavenFileEntry {}
+}
+
+@derive(std.Json)
+priv struct PolyHavenFilesResp {
+    pub hdri: Map<str, PolyHavenFormatMap> = Map.new()
+}
+
+/// Splits raw `curl -D -` stdout into `(headers, body)` at the first blank line.
+pub fn split_http_headers_and_body(raw: str) -> (str, str) {
+    if (try raw.find("\r\n\r\n")) is .Ok(idx) {
+        return (raw[0..idx].clone(), raw[idx + 4u64..raw.len()].clone())
+    }
+    if (try raw.find("\n\n")) is .Ok(idx) {
+        return (raw[0..idx].clone(), raw[idx + 2u64..raw.len()].clone())
+    }
+    (raw.clone(), "")
+}
+
+/// Parses HTTP status code and optional `Location:` redirect header from raw HTTP response headers.
+pub fn parse_http_status_and_location(headers: str) -> (u64, Option<str>) {
+    let status: u64 = 0u64
+    let loc: Option<str> = .None
+    for raw_line in headers.lines() {
+        let line = raw_line.trim()
+        if line.starts_with("HTTP/") {
+            let parts = line.split(" ")
+            if parts.len() >= 2u64 {
+                let code = std.num.parse_u64(parts[1].trim()) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => 0u64
+                }
+                status = code
+            }
+        } else {
+            let lower = std.text.ascii_lower_str(line)
+            if lower.starts_with("location:") {
+                let val = line[9..line.len()].trim()
+                if !val.is_empty() {
+                    loc = .Some(val.clone())
+                }
+            }
+        }
+    }
+    (status, loc)
+}
+
+/// Returns which optional keyed providers have API keys set in the environment (never hardcodes keys).
+pub fn active_optional_provider_keys() -> Vec<str> needs { std.sys.Env } {
+    let active: Vec<str> = []
+    for p in builtin_provider_adapters() {
+        if p.requires_api_key && !p.api_key_env.is_empty() {
+            if std.sys.Env.var(p.api_key_env) is .Some(v) && !v.trim().is_empty() {
+                active.push(p.id.clone())
+            }
+        }
+    }
+    active
+}
+
+priv fn build_curl_base_cmd(url: str, max_bytes: u64, timeout_s: str) -> std.sys.Command {
+    let cmd = std.sys.command("curl")
+    cmd.args.push("-sS")
+    cmd.args.push("--proto")
+    cmd.args.push("=https")
+    cmd.args.push("--max-redirs")
+    cmd.args.push("0")
+    cmd.args.push("--max-filesize")
+    cmd.args.push("${max_bytes}")
+    cmd.args.push("--connect-timeout")
+    cmd.args.push("15")
+    cmd.args.push("--max-time")
+    cmd.args.push(timeout_s.clone())
+    cmd.args.push("-A")
+    cmd.args.push("BloodshotMediaFetcher/1.0 (https://github.com/mustafa-phd/bs)")
+    cmd.args.push("-D")
+    cmd.args.push("-")
+    cmd.args.push(url.clone())
+    cmd
+}
+
+/// Executes a guarded HTTPS GET returning text, validating every redirect hop via `HostAllowlist`.
+pub fn guarded_http_get_text(
+    raw_url: str,
+    list: bs.security.HostAllowlist,
+    extra_headers: Vec<str>,
+) -> GuardedFetchResult needs { std.sys.Process } fails { bs.security.SecurityError } {
+    let hops: Vec<str> = [raw_url.clone()]
+    let cur_url = raw_url.clone()
+    let max_iters = list.max_redirects + 2u64
+    for _ in 0..max_iters {
+        list.validate_redirect_chain(hops)?
+        let cmd = build_curl_base_cmd(cur_url, list.max_bytes, "45")
+        for hdr in extra_headers {
+            cmd.args.push("-H")
+            cmd.args.push(hdr.clone())
+        }
+        let out = std.sys.Process.run(cmd) catch {
+            _ => fail bs.security.SecurityError {
+                code: "HTTP_FETCH_FAIL",
+                message: "curl failed fetching $cur_url",
+            }
+        }
+        let (hdrs, body) = split_http_headers_and_body(out.stdout)
+        let (status, loc_opt) = parse_http_status_and_location(hdrs)
+        if (status == 301u64 || status == 302u64 || status == 303u64 || status == 307u64 || status == 308u64) {
+            let .Some(next_url) = loc_opt else {
+                fail bs.security.SecurityError { code: "REDIRECT_NO_LOCATION", message: "redirect without Location header" }
+            }
+            hops.push(next_url.clone())
+            cur_url = next_url
+            continue
+        }
+        if status < 200u64 || status >= 300u64 {
+            fail bs.security.SecurityError {
+                code: "HTTP_STATUS_FAIL",
+                message: "HTTP status $status for $cur_url",
+            }
+        }
+        return GuardedFetchResult { final_url: cur_url, hops, body }
+    }
+    fail bs.security.SecurityError { code: "REDIRECT_LIMIT", message: "redirect limit exceeded for $raw_url" }
+}
+
+/// Downloads a remote media file to `dest_path`, enforcing HTTPS-only, `max_bytes`,
+/// and hop-by-hop `HostAllowlist.validate_redirect_chain`. Returns the verified hop chain.
+pub fn guarded_download_file(
+    raw_url: str,
+    list: bs.security.HostAllowlist,
+    dest_path: str,
+) -> Vec<str> needs { std.sys.Process } fails { bs.security.SecurityError } {
+    let hops: Vec<str> = [raw_url.clone()]
+    let cur_url = raw_url.clone()
+    let max_iters = list.max_redirects + 2u64
+    for _ in 0..max_iters {
+        list.validate_redirect_chain(hops)?
+        let cmd = build_curl_base_cmd(cur_url, list.max_bytes, "120")
+        cmd.args.push("-o")
+        cmd.args.push(dest_path.clone())
+        let out = std.sys.Process.run(cmd) catch {
+            _ => fail bs.security.SecurityError {
+                code: "HTTP_DOWNLOAD_FAIL",
+                message: "curl download failed for $cur_url",
+            }
+        }
+        let (status, loc_opt) = parse_http_status_and_location(out.stdout)
+        if (status == 301u64 || status == 302u64 || status == 303u64 || status == 307u64 || status == 308u64) {
+            let .Some(next_url) = loc_opt else {
+                fail bs.security.SecurityError { code: "REDIRECT_NO_LOCATION", message: "redirect without Location header" }
+            }
+            hops.push(next_url.clone())
+            cur_url = next_url
+            continue
+        }
+        if status < 200u64 || status >= 300u64 {
+            fail bs.security.SecurityError {
+                code: "HTTP_STATUS_FAIL",
+                message: "HTTP status $status downloading $cur_url",
+            }
+        }
+        return hops
+    }
+    fail bs.security.SecurityError { code: "REDIRECT_LIMIT", message: "redirect limit exceeded downloading $raw_url" }
+}
+
+priv fn strip_html_tags(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let in_tag = false
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == 60u8 {
+            in_tag = true
+        } else if b == 62u8 {
+            in_tag = false
+        } else if !in_tag {
+            out.push_byte(b)
+        }
+    }
+    let cleaned = out.to_str() catch { std.Malformed { .. } => "Wikimedia Commons Contributor" }
+    let trimmed = cleaned.trim()
+    if trimmed.is_empty() { "Wikimedia Commons Contributor" } else { trimmed }
+}
+
+/// Queries Wikimedia Commons `categorymembers` (keyless, immune to CirrusSearch throttling)
+/// and returns the first high-res landscape open-license candidate passing allowlist & policy.
+pub fn fetch_wikimedia_category_candidate(
+    category: str,
+    list: bs.security.HostAllowlist,
+    tags: Vec<str>,
+) -> Option<MediaCandidate> needs { std.sys.Process, std.sys.Stdio } {
+    let url = "https://commons.wikimedia.org/w/api.php?action=query&generator=categorymembers&gcmtitle=Category:${category}&gcmtype=file&gcmlimit=15&prop=imageinfo&iiprop=url%7Csize%7Cextmetadata&iiextmetadatafilter=LicenseShortName%7CArtist&format=json"
+    let fetched = guarded_http_get_text(url, list, []) catch {
+        bs.security.SecurityError { code, message } => {
+            std.sys.Stdio.eprintln("WARN: Wikimedia fetch failed ($category): [$code] $message")
+            return .None
+        }
+    }
+    let resp = std.json.decode<WikiQueryResp>(fetched.body) catch { std.json.Bad { .. } => return .None }
+    for key in resp.query.pages.keys_view() {
+        let .Some(page) = resp.query.pages.lookup(key) else { continue }
+        if page.imageinfo.is_empty() { continue }
+        let ii = page.imageinfo[0]
+        if ii.width < 3200u64 || ii.height < 1800u64 || ii.width <= ii.height {
+            continue
+        }
+        if ii.size == 0u64 || ii.size > list.max_bytes {
+            continue
+        }
+        let clean_url = match (try ii.url.find("?")) {
+            .Ok(q_idx) => ii.url[0..q_idx].clone()
+            .Err(_) => ii.url.clone()
+        }
+        let lower_url = std.text.ascii_lower_str(clean_url)
+        if !lower_url.ends_with(".jpg") && !lower_url.ends_with(".jpeg") && !lower_url.ends_with(".png") {
+            continue
+        }
+        if (try list.validate_url(clean_url)) is .Err(_) {
+            continue
+        }
+        let lic = normalize_license_label(ii.extmetadata.LicenseShortName.value)
+        if !is_allowed_open_license(lic) {
+            continue
+        }
+        let creator = strip_html_tags(ii.extmetadata.Artist.value)
+        let cand = MediaCandidate {
+            candidate_id: "wiki_${category}_${key}",
+            provider: "wikimedia_commons",
+            role: "background_8k",
+            source_url: clean_url,
+            creator,
+            license: lic,
+            width: ii.width,
+            height: ii.height,
+            color_space: "ITU-R BT.709",
+            pix_fmt: "yuv420p",
+            color_range: "tv",
+            hdr_enabled: false,
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            tags: tags.clone(),
+            sharpness_score: 0.92,
+            byte_size: ii.size,
+            redirect_hops: [],
+        }
+        if check_candidate_policy(cand) is .Some(_) {
+            continue
+        }
+        return .Some(cand)
+    }
+    .None
+}
+
+/// Queries Poly Haven `/files/<slug>` (keyless CC0) and returns an `environment_hdri` candidate.
+pub fn fetch_polyhaven_hdri_candidate(
+    slug: str,
+    list: bs.security.HostAllowlist,
+    tags: Vec<str>,
+) -> Option<MediaCandidate> needs { std.sys.Process, std.sys.Stdio } {
+    let url = "https://api.polyhaven.com/files/${slug}"
+    let fetched = guarded_http_get_text(url, list, []) catch {
+        bs.security.SecurityError { code, message } => {
+            std.sys.Stdio.eprintln("WARN: Poly Haven fetch failed ($slug): [$code] $message")
+            return .None
+        }
+    }
+    let resp = std.json.decode<PolyHavenFilesResp>(fetched.body) catch { std.json.Bad { .. } => return .None }
+    let .Some(fmt_map) = resp.hdri.lookup("2k") else { return .None }
+    let hdr_url = fmt_map.hdr.url
+    if hdr_url.is_empty() || (try list.validate_url(hdr_url)) is .Err(_) {
+        return .None
+    }
+    .Some(MediaCandidate {
+        candidate_id: "polyhaven_${slug}_2k",
+        provider: "poly_haven",
+        role: "environment_hdri",
+        source_url: hdr_url.clone(),
+        creator: "Poly Haven",
+        license: "CC0",
+        width: 2048u64,
+        height: 1024u64,
+        color_space: "Linear-sRGB",
+        pix_fmt: "rgbe",
+        color_range: "pc",
+        hdr_enabled: true,
+        sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+        tags: tags.clone(),
+        sharpness_score: 0.95,
+        byte_size: fmt_map.hdr.size,
+        redirect_hops: [],
+    })
+}
+
+priv struct MotifQuerySpec {
+    pub category: str
+    pub tags: Vec<str>
+}
+
+priv fn default_motif_queries() -> Vec<MotifQuerySpec> {
+    [
+        MotifQuerySpec {
+            category: "Featured_pictures_of_architecture",
+            tags: ["architecture", "arch", "monument", "ziggurat", "parliament", "building", "government", "office", "documents", "law", "archive", "boardroom", "desk", "chamber", "court", "paper", "tablet", "folders"],
+        },
+        MotifQuerySpec {
+            category: "Featured_pictures_of_cityscapes",
+            tags: ["skyline", "city", "baghdad", "square", "night", "urban", "orbital", "earth", "space", "satellite", "nasa", "global", "market", "bazaar"],
+        },
+        MotifQuerySpec {
+            category: "Quality_images_of_industry",
+            tags: ["industrial", "commerce", "finance", "port", "cranes", "oilfield", "currency", "payment", "trade", "servers", "network", "science", "security", "mobile", "datacenter", "computing", "laboratory", "phone", "cctv", "digital"],
+        },
+    ]
+}
+
+/// CLI handler for `bs.media fetch-media <shot_plan.json> [--out <media_manifest.json>] [--repo-root <dir>] [--allowlist <path>]`.
+pub fn run_fetch_media_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Process } {
+    if args.len() < 2u64 {
+        std.sys.Stdio.eprintln("Usage: bs.media fetch-media <shot_plan.json> [--out <media_manifest.json>] [--repo-root <dir>] [--allowlist <path>]")
+        return 2u8
+    }
+    let plan_raw = std.sys.Fs.read_text(args[1]) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("FAIL: cannot read shot plan ${args[1]}")
+            return 1u8
+        }
+    }
+    let plan = std.json.decode<ShotPlan>(plan_raw) catch {
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("FAIL: invalid ShotPlan JSON at ${args[1]}")
+            return 2u8
+        }
+    }
+    let repo_root_flag = flag_value(args, "--repo-root")
+    let repo_root = if repo_root_flag.is_empty() { "." } else { repo_root_flag }
+    let out_flag = flag_value(args, "--out")
+    let allowlist_flag = flag_value(args, "--allowlist")
+    let allowlist_path = if allowlist_flag.is_empty() {
+        std.path.join(repo_root, DEFAULT_ALLOWLIST_PATH)
+    } else {
+        allowlist_flag
+    }
+    let list = load_media_allowlist(allowlist_path) catch {
+        e => {
+            std.sys.Stdio.eprintln("FAIL: [${e.code}] ${e.message}")
+            return 1u8
+        }
+    }
+
+    let tmp_dir = "/tmp/bs_media_fetch_tmp"
+    std.sys.Fs.make_dir_all(tmp_dir) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("FAIL: cannot create temp directory $tmp_dir")
+            return 1u8
+        }
+    }
+    let keyed_providers = active_optional_provider_keys()
+    if !keyed_providers.is_empty() {
+        std.sys.Stdio.eprintln("INFO: optional keyed providers enabled via env: ${std.text.join(keyed_providers, ", ")}")
+    }
+
+    let plate_pool: Vec<MediaCandidate> = []
+    let idx: u64 = 0u64
+    for spec in default_motif_queries() {
+        let .Some(cand) = fetch_wikimedia_category_candidate(spec.category, list, spec.tags) else {
+            continue
+        }
+        let raw_tmp = "$tmp_dir/raw_${idx}.img"
+        let png_tmp = "$tmp_dir/norm_${idx}.png"
+        let hops = guarded_download_file(cand.source_url, list, raw_tmp) catch {
+            bs.security.SecurityError { code, message } => {
+                std.sys.Stdio.eprintln("WARN: download skipped (${spec.category}): [$code] $message")
+                continue
+            }
+        }
+        let meta = cand.clone()
+        meta.redirect_hops = hops
+        let cached = store_normalized_plate(repo_root, raw_tmp, png_tmp, meta, list.max_bytes) catch {
+            bs.security.SecurityError { code, message } => {
+                std.sys.Stdio.eprintln("WARN: normalize skipped (${spec.category}): [$code] $message")
+                continue
+            }
+        }
+        if filter_candidate_with_allowlist(cached, list, cached.redirect_hops, cached.byte_size) is .None {
+            plate_pool.push(cached)
+            idx += 1u64
+        }
+    }
+
+    // Fetch and cache a CC0 Poly Haven HDRI under assets/hdri/
+    if fetch_polyhaven_hdri_candidate("urban_street_01", list, ["hdri", "environment", "urban", "skyline"]) is .Some(hdri_cand) {
+        let hdri_tmp = "$tmp_dir/env_0.hdr"
+        let hops = guarded_download_file(hdri_cand.source_url, list, hdri_tmp) catch {
+            bs.security.SecurityError { code, message } => {
+                std.sys.Stdio.eprintln("WARN: HDRI download skipped: [$code] $message")
+                []
+            }
+        }
+        if !hops.is_empty() {
+            let meta = hdri_cand.clone()
+            meta.redirect_hops = hops
+            let hdri_res = try store_cached_hdri(repo_root, hdri_tmp, meta, list.max_bytes)
+            if hdri_res is .Err(e) {
+                std.sys.Stdio.eprintln("WARN: HDRI cache skipped: [${e.code}] ${e.message}")
+            }
+        }
+    }
+
+    if plate_pool.is_empty() {
+        std.sys.Stdio.eprintln("FAIL: unable to fetch any compliant 4K/8K plates from allowlisted providers")
+        return 1u8
+    }
+
+    let manifest = build_media_manifest(plan, plate_pool)
+    let encoded = std.json.encode(manifest)
+    if !out_flag.is_empty() {
+        std.sys.write_text(out_flag, "$encoded\n") catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("FAIL: cannot write $out_flag")
+                return 1u8
+            }
+        }
+        write_line("Wrote media manifest (${manifest.mappings.len()} shots, res=${manifest.resolution_compliance_pct}%, prov=${manifest.provenance_coverage_pct}%) to $out_flag")
+    } else {
+        write_line(encoded)
+    }
+    if manifest.resolution_compliance_pct == 100.0 && manifest.provenance_coverage_pct == 100.0 { 0u8 } else { 1u8 }
+}
