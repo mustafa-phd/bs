@@ -34,29 +34,32 @@ pub fn admission_policy_from_allowlist(list: bs.security.HostAllowlist) -> bs.se
 
 /// Filters a `MediaCandidate` using `HostAllowlist.validate_url`, `validate_redirect_chain`,
 /// `check_image_admission`, and standard media pipeline rules.
+/// Rejects `byte_size == 0u64` instead of coercing to `1u64`.
 pub fn filter_candidate_with_allowlist(
     c: MediaCandidate,
     list: bs.security.HostAllowlist,
     redirect_hops: Vec<str>,
     byte_size: u64,
 ) -> Option<str> {
-    if (try list.validate_url(c.source_url)) is .Err(e) {
-        return .Some("[${e.code}] ${e.message}")
-    }
-    if !redirect_hops.is_empty() {
-        if (try list.validate_redirect_chain(redirect_hops)) is .Err(e) {
+    let effective_hops = if !redirect_hops.is_empty() { redirect_hops } else { c.redirect_hops }
+    if !effective_hops.is_empty() {
+        if (try list.validate_redirect_chain(effective_hops)) is .Err(e) {
             return .Some("[${e.code}] ${e.message}")
         }
     }
+    let effective_bytes = if byte_size > 0u64 { byte_size } else { c.byte_size }
+    if effective_bytes == 0u64 {
+        return .Some("[IMAGE_SIZE_ZERO] candidate '${c.candidate_id}' has missing or zero byte_size")
+    }
     let policy = admission_policy_from_allowlist(list)
-    let check_bytes = if byte_size > 0u64 { byte_size } else { 1u64 }
-    if (try bs.security.check_image_admission(c.width, c.height, check_bytes, policy)) is .Err(e) {
+    if (try bs.security.check_image_admission(c.width, c.height, effective_bytes, policy)) is .Err(e) {
         return .Some("[${e.code}] ${e.message}")
     }
-    filter_candidate(c)
+    filter_candidate_host_allowlist(c, list)
 }
 
-/// Verifies that an on-disk asset file stays contained inside `repo_root` and matches `expected_sha256`.
+/// Verifies that an on-disk asset file stays contained inside `repo_root` (via real OS symlink resolution)
+/// and matches `expected_sha256`.
 pub fn verify_asset_file_sha256(
     repo_root: str,
     rel_path: str,
@@ -65,19 +68,21 @@ pub fn verify_asset_file_sha256(
     let resolved = bs.security.check_contained_path(repo_root, rel_path) catch {
         e => return .Some("[${e.code}] ${e.message}")
     }
-    if (try bs.security.check_symlink_target(repo_root, resolved)) is .Err(e) {
-        return .Some("[${e.code}] ${e.message}")
+    let canon = bs.security.check_symlink_target_fs(repo_root, resolved) catch {
+        e => return .Some("[${e.code}] ${e.message}")
     }
-    if (try bs.security.verify_file_sha256(resolved, expected_sha256)) is .Err(e) {
+    if (try bs.security.verify_file_sha256(canon, expected_sha256)) is .Err(e) {
         return .Some("[${e.code}] ${e.message}")
     }
     .None
 }
 
 /// Checks whether an on-disk media file carries a C2PA JUMBF provenance superbox marker.
+/// Enforces real OS symlink containment before reading file bytes.
 pub fn asset_has_c2pa_jumbf(repo_root: str, rel_path: str) -> bool needs { std.sys.Fs } fails { bs.security.SecurityError } {
     let resolved = bs.security.check_contained_path(repo_root, rel_path)?
-    let raw = std.sys.Fs.read(resolved) catch {
+    let canon = bs.security.check_symlink_target_fs(repo_root, resolved)?
+    let raw = std.sys.Fs.read(canon) catch {
         std.sys.IoError { .. } => fail bs.security.SecurityError {
             code: "IO_READ_FAIL",
             message: "unable to read asset for C2PA inspection: $rel_path",
@@ -86,7 +91,7 @@ pub fn asset_has_c2pa_jumbf(repo_root: str, rel_path: str) -> bool needs { std.s
     bs.security.has_c2pa_jumbf_marker(raw.view_of())
 }
 
-/// Validates an `AssetEntry` with full `bs.security` guards (path containment, symlink check,
+/// Validates an `AssetEntry` with full `bs.security` guards (path containment, OS symlink check,
 /// URL/CIDR/allowlist validation, SVG sanitization, image admission caps, and on-disk SHA-256).
 pub fn validate_asset_entry_secure(
     repo_root: str,
@@ -96,11 +101,12 @@ pub fn validate_asset_entry_secure(
 ) -> Vec<PreflightDiagnostic> needs { std.sys.Fs } {
     let diags = validate_asset_entry(a)
 
-    // 1. Path containment and symlink target check
+    // 1. Path containment and OS symlink resolution check
     let resolved_opt: Option<str> = try {
         let r = bs.security.check_contained_path(repo_root, a.path)?
         bs.security.check_symlink_target(repo_root, r)?
-        .Some(r)
+        let canon = bs.security.check_symlink_target_fs(repo_root, r)?
+        .Some(canon)
     } catch {
         e => {
             diags.push(PreflightDiagnostic {

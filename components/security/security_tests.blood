@@ -234,3 +234,97 @@ test "pure-Blood FIPS 180-4 SHA-256 matches NIST test vectors and verifies files
         assert (try verify_file_sha256("sample.txt", "0000000000000000000000000000000000000000000000000000000000000000")).is_err()
     }
 }
+
+priv layer SymlinkMockFs(escape_link: str, escape_target: str, cycle_link: str): std.sys.Fs needs { std.sys.Fs } {
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        if path == escape_link {
+            return escape_target.clone()
+        }
+        if path == cycle_link {
+            fail std.sys.IoError { kind: .NotFound, path: path.clone() }
+        }
+        std.sys.Fs.resolve(path)?
+    }
+    ..
+}
+
+test "check_symlink_target_fs resolves OS paths and blocks symlink escapes and cycles" {
+    provide { std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "bs_sec_sym_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let root = tmp.path()
+        let ok_file = std.path.join(root, "inside.txt")
+        std.sys.write_text(ok_file, "safe")?
+        let canon = check_symlink_target_fs(root, ok_file)?
+        assert canon.ends_with("/inside.txt")
+
+        // Real OS path outside workspace root is rejected with SYMLINK_ESCAPE
+        let outside_res = try check_symlink_target_fs(root, "/etc/hosts")
+        assert outside_res is .Err(e) && e.code == "SYMLINK_ESCAPE"
+
+        // Simulated symlink inside workspace resolving outside root + symlink cycle (ELOOP)
+        let esc_link = std.path.join(root, "escape_link.svg")
+        let cyc_link = std.path.join(root, "cycle_link.svg")
+        provide { SymlinkMockFs(esc_link, "/etc/passwd", cyc_link) } {
+            let r_esc = try check_symlink_target_fs(root, esc_link)
+            assert r_esc is .Err(e) && e.code == "SYMLINK_ESCAPE"
+
+            let r_cyc = try check_symlink_target_fs(root, cyc_link)
+            assert r_cyc is .Err(e) && e.code == "SYMLINK_UNRESOLVABLE"
+        }
+    }
+}
+
+test "xml guard blocks padded numeric entities, data/file/ftp URIs, and comment-wrapped root tags" {
+    // Leading-zero padded numeric entities exceeding 16 bytes
+    assert (try validate_svg("<svg><a href=\"&#0000000000000000106;avascript:alert(1)\"><rect/></a></svg>")).is_err()
+    assert (try validate_svg("<svg><a href=\"&#x00000000000000006a;avascript:alert(1)\"><rect/></a></svg>")).is_err()
+
+    // Unsafe data:, file:, and ftp: schemes in link attrs and url(...)
+    assert (try validate_svg("<svg><a href=\"data:image/svg+xml;base64,PHN2Zz4=\"><rect/></a></svg>")).is_err()
+    assert (try validate_svg("<svg><a href=\"data:application/xhtml+xml,foo\"><rect/></a></svg>")).is_err()
+    assert (try validate_svg("<svg><image href=\"file:///etc/passwd\"/></svg>")).is_err()
+    assert (try validate_svg("<svg xmlns:xlink=\"http://www.w3.org/1999/xlink\"><a xlink:href=\"ftp://example.com/a\"><rect/></a></svg>")).is_err()
+    assert (try validate_svg("<svg><rect style=\"fill:url(data:image/svg+xml,x)\"/></svg>")).is_err()
+    assert (try validate_svg("<svg><rect style=\"fill:url(file:///etc/passwd)\"/></svg>")).is_err()
+    assert (try validate_svg("<svg><rect style=\"fill:url(ftp://example.com/a)\"/></svg>")).is_err()
+
+    // Comment-wrapped root tags must be rejected
+    let spoof_svg = try validate_svg("<!--<svg></svg>--><html/>")
+    assert spoof_svg is .Err(e) && e.code == "SVG_ROOT"
+    let spoof_ttml = try validate_ttml("<!--<tt></tt>--><html/>")
+    assert spoof_ttml is .Err(e) && e.code == "TTML_ROOT"
+
+    // Valid Arabic TTML with <br/> and multi-byte UTF-8 text still passes
+    let ar_ttml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!-- caption --><tt xmlns=\"http://www.w3.org/ns/ttml\" xml:lang=\"ar\"><body><div><p begin=\"00:00:00.000\" end=\"00:00:02.000\">الدولة الرقمية<br/>في العراق</p></div></body></tt>"
+    validate_ttml(ar_ttml)?
+}
+
+test "url_guard enforces strict port 443 and ip_cidr blocks reserved IPv4 and IPv6 transition ranges" {
+    // Valid omitted port and :443
+    assert extract_https_host("https://upload.wikimedia.org/a.png")? == "upload.wikimedia.org"
+    assert extract_https_host("https://upload.wikimedia.org:443/a.png")? == "upload.wikimedia.org"
+    assert extract_https_host("https://[2606:2800:220:1:248:1893:25c8:1946]:443/a.png")? == "2606:2800:220:1:248:1893:25c8:1946"
+
+    // Reject non-443, non-numeric, out-of-range, and empty trailing ports
+    assert (try extract_https_host("https://upload.wikimedia.org:8443/a.png")).is_err()
+    assert (try extract_https_host("https://upload.wikimedia.org:80/a.png")).is_err()
+    assert (try extract_https_host("https://upload.wikimedia.org:abc/a.png")).is_err()
+    assert (try extract_https_host("https://upload.wikimedia.org:99999/a.png")).is_err()
+    assert (try extract_https_host("https://upload.wikimedia.org:/a.png")).is_err()
+    assert (try extract_https_host("https://[2606:2800:220:1:248:1893:25c8:1946]:8443/a.png")).is_err()
+    assert (try extract_https_host("https://[2606:2800:220:1:248:1893:25c8:1946]:/a.png")).is_err()
+
+    // Reserved IPv4 CIDRs: 198.18.0.0/15 and 192.0.0.0/24
+    assert is_private_or_loopback_host("198.18.0.1")
+    assert is_private_or_loopback_host("198.19.255.254")
+    assert is_private_or_loopback_host("192.0.0.1")
+
+    // Reserved IPv6 transition CIDRs: ::/96, 2002::/16, 2001:0000::/32, 64:ff9b:1::/48
+    assert is_private_or_loopback_host("::127.0.0.1")
+    assert is_private_or_loopback_host("::10.0.0.1")
+    assert is_private_or_loopback_host("2002:7f00:1::1")
+    assert is_private_or_loopback_host("2001:0000::1")
+    assert is_private_or_loopback_host("64:ff9b:1::10.0.0.1")
+}

@@ -38,21 +38,42 @@ pub fn decode_xml_entities(raw: str) -> str {
     while i < n {
         let b = raw.byte(i)
         if b == 38u8 {
-            // Find ';' within next 16 bytes
+            // Scan for ';': allow arbitrary length for numeric refs (&#...; / &#x...;),
+            // cap named entities at 16 bytes.
+            let is_numeric = i + 1u64 < n && raw.byte(i + 1u64) == 35u8
             let semi = n
-            let limit = if i + 16u64 < n { i + 16u64 } else { n }
-            for j in (i + 1u64)..limit {
-                if raw.byte(j) == 59u8 {
-                    semi = j
-                    break
+            if is_numeric {
+                let j = i + 2u64
+                while j < n {
+                    let ch = raw.byte(j)
+                    if ch == 59u8 {
+                        semi = j
+                        break
+                    }
+                    if ch == 38u8 || ch == 60u8 || ch == 62u8 || is_xml_ws(ch) {
+                        break
+                    }
+                    j += 1u64
+                }
+            } else {
+                let limit = if i + 16u64 < n { i + 16u64 } else { n }
+                for j in (i + 1u64)..limit {
+                    if raw.byte(j) == 59u8 {
+                        semi = j
+                        break
+                    }
                 }
             }
             if semi < n && semi > i + 1u64 {
                 let ent = std.text.ascii_lower_str(raw[i + 1u64..semi].clone())
                 if ent.starts_with("#x") && ent.len() > 2u64 {
+                    let start: u64 = 2u64
+                    while start + 1u64 < ent.len() && ent.byte(start) == 48u8 {
+                        start += 1u64
+                    }
                     let code: u64 = 0u64
                     let ok = true
-                    for k in 2..ent.len() {
+                    for k in start..ent.len() {
                         let ch = ent.byte(k)
                         let d: u64 = if ch >= 48u8 && ch <= 57u8 {
                             (ch - 48u8).to_u64()
@@ -71,7 +92,11 @@ pub fn decode_xml_entities(raw: str) -> str {
                         continue
                     }
                 } else if ent.starts_with("#") && ent.len() > 1u64 {
-                    let code = std.num.parse_u64(ent[1..ent.len()].clone()) catch {
+                    let start: u64 = 1u64
+                    while start + 1u64 < ent.len() && ent.byte(start) == 48u8 {
+                        start += 1u64
+                    }
+                    let code = std.num.parse_u64(ent[start..ent.len()].clone()) catch {
                         std.Malformed { .. } | std.Overflow { .. } => 0u64
                     }
                     if code > 0u64 && code < 128u64 {
@@ -159,6 +184,16 @@ priv fn is_link_attr(full_lower: str, local_name: str) -> bool {
         || local_name == "background"
 }
 
+priv fn has_forbidden_url_scheme(compact: str) -> bool {
+    compact.contains("url(http:") || compact.contains("url(https:")
+        || compact.contains("url(\"http:") || compact.contains("url(\"https:")
+        || compact.contains("url('http:") || compact.contains("url('https:")
+        || compact.contains("url(//") || compact.contains("url(\"//") || compact.contains("url('//")
+        || compact.contains("url(data:") || compact.contains("url(\"data:") || compact.contains("url('data:")
+        || compact.contains("url(file:") || compact.contains("url(\"file:") || compact.contains("url('file:")
+        || compact.contains("url(ftp:") || compact.contains("url(\"ftp:") || compact.contains("url('ftp:")
+}
+
 priv fn check_attr_value(kind: str, attr_name: str, raw_val: str) fails { SecurityError } {
     let decoded = decode_xml_entities(raw_val)
     let compact = compact_ascii_lower(decoded)
@@ -168,12 +203,8 @@ priv fn check_attr_value(kind: str, attr_name: str, raw_val: str) fails { Securi
     if compact.contains("@import") {
         fail SecurityError { code: "XML_EXTERNAL_CSS", message: "$kind forbids @import in $attr_name" }
     }
-    if compact.contains("url(http:") || compact.contains("url(https:")
-        || compact.contains("url(\"http:") || compact.contains("url(\"https:")
-        || compact.contains("url('http:") || compact.contains("url('https:")
-        || compact.contains("url(//") || compact.contains("url(\"//") || compact.contains("url('//")
-    {
-        fail SecurityError { code: "XML_EXTERNAL_REF", message: "$kind forbids external URL reference in $attr_name" }
+    if has_forbidden_url_scheme(compact) {
+        fail SecurityError { code: "XML_EXTERNAL_REF", message: "$kind forbids external or unsafe URL reference in $attr_name" }
     }
     let full_lower = std.text.ascii_lower_str(attr_name)
     let local_name = local_xml_name(attr_name)
@@ -181,13 +212,17 @@ priv fn check_attr_value(kind: str, attr_name: str, raw_val: str) fails { Securi
         if compact.starts_with("http:") || compact.starts_with("https:") || compact.starts_with("//") {
             fail SecurityError { code: "XML_EXTERNAL_REF", message: "$kind forbids external or protocol-relative link in $attr_name" }
         }
+        if compact.starts_with("data:") || compact.starts_with("file:") || compact.starts_with("ftp:") {
+            fail SecurityError { code: "XML_UNSAFE_URI", message: "$kind forbids data:/file:/ftp: URI in $attr_name" }
+        }
     }
 }
 
 /// Validates an SVG or TTML XML payload against XXE, DTD, script, SMIL animation tags,
 /// any `on*` event handler (even with whitespace before `=`), entity-encoded executable URIs,
 /// and external or protocol-relative links using token-aware scanning.
-pub fn validate_xml_payload(xml: str, kind: str) fails { SecurityError } {
+/// Returns the local name of the first parsed top-level root element.
+priv fn validate_xml_payload_root(xml: str, kind: str) -> str fails { SecurityError } {
     if xml.trim().is_empty() {
         fail SecurityError { code: "XML_EMPTY", message: "$kind payload is empty" }
     }
@@ -211,6 +246,7 @@ pub fn validate_xml_payload(xml: str, kind: str) fails { SecurityError } {
     let n = xml.len()
     let i: u64 = 0u64
     let tag_count: u64 = 0u64
+    let first_root: str = ""
     let in_style = false
     let text_start: u64 = 0u64
 
@@ -285,6 +321,12 @@ pub fn validate_xml_payload(xml: str, kind: str) fails { SecurityError } {
         }
         let tag_name = xml[name_start..p].clone()
         let local_tag = local_xml_name(tag_name)
+        if first_root.is_empty() {
+            if is_close {
+                fail SecurityError { code: "XML_MALFORMED", message: "$kind starts with closing tag </$tag_name>" }
+            }
+            first_root = local_tag.clone()
+        }
         if is_forbidden_xml_tag(local_tag) {
             if local_tag == "script" {
                 fail SecurityError { code: "XML_SCRIPT", message: "$kind forbids <script> tags" }
@@ -365,25 +407,31 @@ pub fn validate_xml_payload(xml: str, kind: str) fails { SecurityError } {
         i = p
         text_start = p
     }
-    if tag_count == 0u64 {
+    if tag_count == 0u64 || first_root.is_empty() {
         fail SecurityError { code: "XML_MALFORMED", message: "$kind contains no XML tags" }
     }
+    first_root
 }
 
-/// Validates an SVG document.
+/// Validates an SVG or TTML XML payload against XXE, DTD, script, SMIL animation tags,
+/// any `on*` event handler (even with whitespace before `=`), entity-encoded executable URIs,
+/// and external or protocol-relative links using token-aware scanning.
+pub fn validate_xml_payload(xml: str, kind: str) fails { SecurityError } {
+    let _ = validate_xml_payload_root(xml, kind)?
+}
+
+/// Validates an SVG document, requiring the first real parsed top-level element to be `<svg>`.
 pub fn validate_svg(svg: str) fails { SecurityError } {
-    validate_xml_payload(svg, "SVG")?
-    let lower = std.text.ascii_lower_str(svg)
-    if !lower.contains("<svg") || !lower.contains("</svg>") {
-        fail SecurityError { code: "SVG_ROOT", message: "SVG must contain <svg>...</svg> root element" }
+    let root = validate_xml_payload_root(svg, "SVG")?
+    if root != "svg" {
+        fail SecurityError { code: "SVG_ROOT", message: "SVG root element must be <svg>, found <$root>" }
     }
 }
 
-/// Validates a TTML caption document.
+/// Validates a TTML caption document, requiring the first real parsed top-level element to be `<tt>`.
 pub fn validate_ttml(ttml: str) fails { SecurityError } {
-    validate_xml_payload(ttml, "TTML")?
-    let lower = std.text.ascii_lower_str(ttml)
-    if !lower.contains("<tt") || !lower.contains("</tt>") {
-        fail SecurityError { code: "TTML_ROOT", message: "TTML must contain <tt>...</tt> root element" }
+    let root = validate_xml_payload_root(ttml, "TTML")?
+    if root != "tt" {
+        fail SecurityError { code: "TTML_ROOT", message: "TTML root element must be <tt>, found <$root>" }
     }
 }
