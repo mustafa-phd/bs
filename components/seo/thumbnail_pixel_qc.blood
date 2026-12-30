@@ -1,0 +1,221 @@
+/// Pixel-level thumbnail quality verifier (`bs.seo`):
+/// Decodes actual PNG pixels via `bs.png.decode_png_rgb`, verifies SHA-256 digests,
+/// rendered WCAG 2.2 / APCA contrast, 10% safe-margin containment, bottom-right
+/// timestamp zone exclusion, and YouTube vs Facebook visual differentiation.
+namespace bs.seo
+
+priv fn is_valid_hex64(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    for i in 0u64..64u64 {
+        let b = s.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 97u8 && b <= 102u8)
+            || (b >= 65u8 && b <= 70u8)
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn pixel_rgb(img: bs.png.DecodedPngRgb, x: u64, y: u64) -> bs.tokens.Srgb {
+    let idx = (y * img.width + x) * 3u64
+    bs.tokens.Srgb.rgb(img.rgb[idx], img.rgb[idx + 1u64], img.rgb[idx + 2u64])
+}
+
+priv fn rgb_dist(a: bs.tokens.Srgb, b: bs.tokens.Srgb) -> f64 {
+    let dr = a.r.to_f64() - b.r.to_f64()
+    let dg = a.g.to_f64() - b.g.to_f64()
+    let db = a.b.to_f64() - b.b.to_f64()
+    let adr = if dr < 0.0 { -dr } else { dr }
+    let adg = if dg < 0.0 { -dg } else { dg }
+    let adb = if db < 0.0 { -db } else { db }
+    (adr + adg + adb) / 3.0
+}
+
+priv fn clamp_u64(v: f64, lo: u64, hi: u64) -> u64 {
+    if v <= lo.to_f64() { return lo }
+    if v >= hi.to_f64() { return hi }
+    v.to_u64()
+}
+
+/// Samples actual decoded pixels for a `PlatformCoverManifest`:
+/// 1. SHA-256 digest verification (when `require_sha256` is true or `cover.sha256` is set)
+/// 2. Rendered contrast inside every `RenderedTextBox` (darkest bg vs brightest fg pixels)
+/// 3. 10% safe-margin cleanliness (outer border outside `safe_box` must not contain bright foreground)
+/// 4. Bottom-right timestamp exclusion zone (`x >= 78%`, `y >= 1760/2160` at 4K) must remain clear
+pub fn verify_cover_pixels(
+    data: [u8],
+    cover: PlatformCoverManifest,
+    require_sha256: bool,
+) -> Vec<str> {
+    let errors: Vec<str> = []
+    let actual_sha = bs.security.sha256_bytes(data)
+    if require_sha256 && !is_valid_hex64(cover.sha256) {
+        errors.push("THUMB_SHA256_MISSING: '${cover.filename}' missing valid 64-hex sha256 digest in manifest.json")
+    } else if !cover.sha256.is_empty() && std.text.ascii_lower_str(cover.sha256) != actual_sha {
+        errors.push("THUMB_SHA256_MISMATCH: '${cover.filename}' sha256 mismatch (manifest='${cover.sha256}', disk='$actual_sha')")
+    }
+
+    let img = bs.png.decode_png_rgb(data) catch {
+        bs.png.PngDecodeError { message } => {
+            errors.push("THUMB_PIXEL_DECODE: failed to decode '${cover.filename}': $message")
+            return errors
+        }
+    }
+    if img.width != cover.width || img.height != cover.height {
+        errors.push("THUMB_PIXEL_DIM: decoded '${cover.filename}' is ${img.width}x${img.height}, manifest claims ${cover.width}x${cover.height}")
+        return errors
+    }
+
+    // Reference canvas background sampled from the four outer corners
+    let c0 = pixel_rgb(img, 2u64, 2u64)
+    let c1 = pixel_rgb(img, img.width - 3u64, 2u64)
+    let c2 = pixel_rgb(img, 2u64, img.height - 3u64)
+    let c3 = pixel_rgb(img, img.width - 3u64, img.height - 3u64)
+    let bg_ref = bs.tokens.Srgb.rgb(
+        ((c0.r.to_u64() + c1.r.to_u64() + c2.r.to_u64() + c3.r.to_u64()) / 4u64).to_u8(),
+        ((c0.g.to_u64() + c1.g.to_u64() + c2.g.to_u64() + c3.g.to_u64()) / 4u64).to_u8(),
+        ((c0.b.to_u64() + c1.b.to_u64() + c2.b.to_u64() + c3.b.to_u64()) / 4u64).to_u8(),
+    )
+
+    // 1. Rendered pixel contrast inside each declared text box
+    for tb in cover.rendered_boxes {
+        let x0 = clamp_u64(tb.bounds.x, 0u64, img.width - 1u64)
+        let y0 = clamp_u64(tb.bounds.y, 0u64, img.height - 1u64)
+        let x1 = clamp_u64(tb.bounds.right(), x0 + 1u64, img.width)
+        let y1 = clamp_u64(tb.bounds.bottom(), y0 + 1u64, img.height)
+        let step_x = if (x1 - x0) > 64u64 { (x1 - x0) / 64u64 } else { 1u64 }
+        let step_y = if (y1 - y0) > 32u64 { (y1 - y0) / 32u64 } else { 1u64 }
+
+        let min_lum = 2.0
+        let max_lum = -1.0
+        let darkest = bg_ref
+        let brightest = bg_ref
+        let y = y0
+        while y < y1 {
+            let x = x0
+            while x < x1 {
+                let px = pixel_rgb(img, x, y)
+                let lum = bs.tokens.relative_luminance(px)
+                if lum < min_lum {
+                    min_lum = lum
+                    darkest = px
+                }
+                if lum > max_lum {
+                    max_lum = lum
+                    brightest = px
+                }
+                x += step_x
+            }
+            y += step_y
+        }
+        let ratio = bs.tokens.wcag_contrast_ratio(brightest, darkest)
+        let lc = bs.tokens.apca_abs_lc(brightest, darkest)
+        if ratio < bs.tokens.WCAG_AA_NORMAL {
+            errors.push("THUMB_PIXEL_CONTRAST: rendered pixels in '${tb.role}' of '${cover.filename}' failed WCAG AA (ratio=$ratio < 4.5)")
+        }
+        if lc < bs.tokens.APCA_LARGE_LC {
+            errors.push("THUMB_PIXEL_APCA: rendered pixels in '${tb.role}' of '${cover.filename}' failed APCA Lc (|Lc|=$lc < 60.0)")
+        }
+    }
+
+    // 2. Outer 10% safe-margin containment check (sample border strips outside safe_box)
+    let sx0 = clamp_u64(cover.safe_box.x, 0u64, img.width)
+    let sy0 = clamp_u64(cover.safe_box.y, 0u64, img.height)
+    let sx1 = clamp_u64(cover.safe_box.right(), sx0, img.width)
+    let sy1 = clamp_u64(cover.safe_box.bottom(), sy0, img.height)
+    let m_step_x = if img.width > 96u64 { img.width / 96u64 } else { 1u64 }
+    let m_step_y = if img.height > 54u64 { img.height / 54u64 } else { 1u64 }
+    let margin_total: u64 = 0u64
+    let margin_intrusions: u64 = 0u64
+    let my: u64 = 0u64
+    while my < img.height {
+        let mx: u64 = 0u64
+        while mx < img.width {
+            let outside = mx < sx0 || mx >= sx1 || my < sy0 || my >= sy1
+            if outside {
+                margin_total += 1u64
+                let px = pixel_rgb(img, mx, my)
+                if rgb_dist(px, bg_ref) > 48.0 {
+                    margin_intrusions += 1u64
+                }
+            }
+            mx += m_step_x
+        }
+        my += m_step_y
+    }
+    if margin_total > 0u64 && margin_intrusions * 100u64 > margin_total * 2u64 {
+        errors.push("THUMB_PIXEL_SAFE_MARGIN: '${cover.filename}' has visible foreground pixels outside the 10% safe margin ($margin_intrusions/$margin_total samples)")
+    }
+
+    // 3. Bottom-right timestamp exclusion zone check on actual pixels
+    let tx0 = clamp_u64(cover.timestamp_exclusion_box.x, 0u64, img.width - 1u64)
+    let ty0 = clamp_u64(cover.timestamp_exclusion_box.y, 0u64, img.height - 1u64)
+    let t_step_x = if (img.width - tx0) > 24u64 { (img.width - tx0) / 24u64 } else { 1u64 }
+    let t_step_y = if (img.height - ty0) > 16u64 { (img.height - ty0) / 16u64 } else { 1u64 }
+    let ts_total: u64 = 0u64
+    let ts_intrusions: u64 = 0u64
+    let ty = ty0
+    while ty < img.height {
+        let tx = tx0
+        while tx < img.width {
+            ts_total += 1u64
+            let px = pixel_rgb(img, tx, ty)
+            if rgb_dist(px, bg_ref) > 48.0 {
+                ts_intrusions += 1u64
+            }
+            tx += t_step_x
+        }
+        ty += t_step_y
+    }
+    if ts_total > 0u64 && ts_intrusions * 100u64 > ts_total * 2u64 {
+        errors.push("THUMB_PIXEL_TIMESTAMP_ZONE: '${cover.filename}' has visible foreground pixels inside the bottom-right timestamp zone ($ts_intrusions/$ts_total samples)")
+    }
+
+    errors
+}
+
+/// Verifies visual platform differentiation between YouTube 4K and Facebook 1080p PNGs
+/// by decoding both images and comparing a shared 64x36 downsampled grid.
+pub fn verify_platform_differentiation(yt_bytes: [u8], fb_bytes: [u8]) -> Vec<str> {
+    let errors: Vec<str> = []
+    let yt = bs.png.decode_png_rgb(yt_bytes) catch {
+        bs.png.PngDecodeError { message } => {
+            errors.push("THUMB_DIFF_YT_DECODE: failed to decode youtube_4k.png: $message")
+            return errors
+        }
+    }
+    let fb = bs.png.decode_png_rgb(fb_bytes) catch {
+        bs.png.PngDecodeError { message } => {
+            errors.push("THUMB_DIFF_FB_DECODE: failed to decode facebook_1080p.png: $message")
+            return errors
+        }
+    }
+    let gx: u64 = 64u64
+    let gy: u64 = 36u64
+    let diff_cells: u64 = 0u64
+    let total_cells = gx * gy
+    let sum_diff = 0.0
+    for j in 0u64..gy {
+        let yy = (j * yt.height + yt.height / 2u64) / gy
+        let fy = (j * fb.height + fb.height / 2u64) / gy
+        let cyy = if yy >= yt.height { yt.height - 1u64 } else { yy }
+        let cfy = if fy >= fb.height { fb.height - 1u64 } else { fy }
+        for i in 0u64..gx {
+            let yx = (i * yt.width + yt.width / 2u64) / gx
+            let fx = (i * fb.width + fb.width / 2u64) / gx
+            let cyx = if yx >= yt.width { yt.width - 1u64 } else { yx }
+            let cfx = if fx >= fb.width { fb.width - 1u64 } else { fx }
+            let d = rgb_dist(pixel_rgb(yt, cyx, cyy), pixel_rgb(fb, cfx, cfy))
+            sum_diff += d
+            if d > 18.0 {
+                diff_cells += 1u64
+            }
+        }
+    }
+    let mean_diff = sum_diff / total_cells.to_f64()
+    let diff_pct = (diff_cells.to_f64() * 100.0) / total_cells.to_f64()
+    if diff_pct < 6.0 && mean_diff < 5.0 {
+        errors.push("THUMB_PLATFORM_DUPLICATE: youtube_4k.png and facebook_1080p.png are visually too similar (diff_cells=$diff_pct%, mean_rgb_diff=$mean_diff)")
+    }
+    errors
+}
