@@ -59,33 +59,24 @@ priv fn jpeg_be_u16(data: [u8], off: u64) -> u64 {
     data[off].to_u64() * 256u64 + data[off + 1u64].to_u64()
 }
 
-priv fn jpeg_range_has_c2pa(data: [u8], start: u64, end: u64) -> bool {
-    if end < start + 4u64 {
-        return false
-    }
-    let lim = end - 3u64
-    for i in start..lim {
-        let b0 = data[i]
-        let b1 = data[i + 1u64]
-        let b2 = data[i + 2u64]
-        let b3 = data[i + 3u64]
-        let is_c2pa = (b0 == 99u8 || b0 == 67u8)
-            && b1 == 50u8
-            && (b2 == 112u8 || b2 == 80u8)
-            && (b3 == 97u8 || b3 == 65u8)
-        let is_jumb = (b0 == 106u8 || b0 == 74u8)
-            && (b1 == 117u8 || b1 == 85u8)
-            && (b2 == 109u8 || b2 == 77u8)
-            && (b3 == 98u8 || b3 == 66u8)
-        if is_c2pa || is_jumb {
-            return true
-        }
-    }
-    false
+priv fn is_jpeg_standalone_marker(marker: u8) -> bool {
+    marker == 0x01u8 // TEM
+        || (marker >= 0xD0u8 && marker <= 0xD7u8) // RST0..RST7
+        || marker == 0xD8u8 // SOI
+        || marker == 0xD9u8 // EOI
+}
+
+priv fn is_jpeg_sof_marker(marker: u8) -> bool {
+    marker >= 0xC0u8
+        && marker <= 0xCFu8
+        && marker != 0xC4u8 // DHT
+        && marker != 0xC8u8 // JPG
+        && marker != 0xCCu8 // DAC
 }
 
 /// Validates a YouTube upload JPEG buffer: SOI marker, <= 2,000,000 bytes, path outside `thumbnails/`,
-/// and zero APP11 C2PA/JUMBF segments.
+/// ITU-T T.81 marker framing (`0xFF` fill bytes, standalone markers, fail-closed truncation/desync),
+/// and zero APP11 or JUMBF C2PA payloads.
 pub fn verify_upload_jpeg_bytes(out_path: str, data: [u8]) -> u64 fails { ExportError } {
     validate_upload_jpeg_output_path(out_path)?
     if data.len() < 4u64 || data[0] != 255u8 || data[1] != 216u8 {
@@ -97,25 +88,76 @@ pub fn verify_upload_jpeg_bytes(out_path: str, data: [u8]) -> u64 fails { Export
             message: "'$out_path' is ${data.len()} bytes, exceeding YouTube 2,000,000 byte limit",
         }
     }
+    if bs.security.has_c2pa_jumbf_marker(data) {
+        fail ExportError { code: "UPLOAD_JPEG_C2PA", message: "'$out_path' contains forbidden C2PA JUMBF superbox" }
+    }
     let off: u64 = 2u64
-    while off + 4u64 <= data.len() {
+    let saw_eoi_or_sos = false
+    while off < data.len() {
         if data[off] != 255u8 {
+            fail ExportError {
+                code: "UPLOAD_JPEG_INVALID",
+                message: "'$out_path' has non-0xFF marker desync at offset $off",
+            }
+        }
+        // Skip repeated ITU-T T.81 0xFF fill bytes
+        while off < data.len() && data[off] == 255u8 {
+            off += 1u64
+        }
+        if off >= data.len() {
+            fail ExportError {
+                code: "UPLOAD_JPEG_INVALID",
+                message: "'$out_path' has truncated JPEG marker at EOF",
+            }
+        }
+        let marker = data[off]
+        off += 1u64
+        if marker == 0xD9u8 {
+            saw_eoi_or_sos = true
             break
         }
-        let marker = data[off + 1u64]
-        if marker == 217u8 || marker == 218u8 {
+        if is_jpeg_standalone_marker(marker) {
+            continue
+        }
+        if off + 2u64 > data.len() {
+            fail ExportError {
+                code: "UPLOAD_JPEG_INVALID",
+                message: "'$out_path' has truncated JPEG segment length at offset $off",
+            }
+        }
+        let seg_len = jpeg_be_u16(data, off)
+        if seg_len < 2u64 || off + seg_len > data.len() {
+            fail ExportError {
+                code: "UPLOAD_JPEG_INVALID",
+                message: "'$out_path' has out-of-bounds JPEG segment length $seg_len at offset $off",
+            }
+        }
+        let body = off + 2u64
+        let body_end = off + seg_len
+        if marker == 0xDAu8 {
+            saw_eoi_or_sos = true
             break
         }
-        let seg_len = jpeg_be_u16(data, off + 2u64)
-        if seg_len < 2u64 || off + 2u64 + seg_len > data.len() {
-            break
+        if is_jpeg_sof_marker(marker) && seg_len >= 7u64 {
+            let h = jpeg_be_u16(data, body + 1u64)
+            let w = jpeg_be_u16(data, body + 3u64)
+            if w == 0u64 || h == 0u64 {
+                fail ExportError {
+                    code: "UPLOAD_JPEG_INVALID",
+                    message: "'$out_path' has zero JPEG SOF dimensions (${w}x${h})",
+                }
+            }
         }
-        let body = off + 4u64
-        let body_end = off + 2u64 + seg_len
-        if marker == 235u8 && jpeg_range_has_c2pa(data, body, body_end) {
+        if marker == 0xEBu8 && bs.png.range_has_c2pa_ascii(data, body, body_end) {
             fail ExportError { code: "UPLOAD_JPEG_C2PA", message: "'$out_path' contains forbidden APP11 C2PA/JUMBF payload" }
         }
         off = body_end
+    }
+    if !saw_eoi_or_sos {
+        fail ExportError {
+            code: "UPLOAD_JPEG_INVALID",
+            message: "'$out_path' is truncated before SOS/EOI marker",
+        }
     }
     data.len()
 }

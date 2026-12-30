@@ -1,0 +1,146 @@
+/// Wave 4 hardening unit tests for `bs.png`:
+/// - Compressed iTXt C2PA detection & stripping in inject_srgb_png_chunks
+/// - Token-bounded C2PA matching (no false positives on "jumble" / "jumbo")
+/// - Structural caBX/jumb JUMBF superbox validation
+/// - Decompression bomb budget enforcement
+/// - All-chunk CRC-32 validation (IHDR/IEND), duplicate IHDR, and non-13-byte IHDR rejection
+namespace bs.png
+
+priv fn make_itxt_payload(keyword: str, compressed: bool, text: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str(keyword)
+    b.push_byte(0u8) // NUL after keyword
+    b.push_byte(if compressed { 1u8 } else { 0u8 }) // compression flag
+    b.push_byte(0u8) // compression method (zlib)
+    b.push_byte(0u8) // NUL after language tag
+    b.push_byte(0u8) // NUL after translated keyword
+    if compressed {
+        let zc = std.compress.deflate.deflate_zlib(std.bytes.of_str(text).view_of())
+        b.push_bytes(zc.view_of())
+    } else {
+        b.push_str(text)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_png_c2pa_jumbf() -> Vec<u8> {
+    let manifest_uuid: Vec<u8> = [
+        0x63u8, 0x32u8, 0x70u8, 0x61u8, 0x00u8, 0x11u8, 0x00u8, 0x10u8,
+        0x80u8, 0x00u8, 0x00u8, 0xaau8, 0x00u8, 0x38u8, 0x9bu8, 0x71u8,
+    ]
+    let jumd = std.bytes.Bytes.new()
+    jumd.push_bytes(manifest_uuid.view_of())
+    jumd.push_byte(0x03u8)
+    jumd.push_str("c2pa")
+    jumd.push_byte(0u8)
+    let jumd_len = (8u64 + jumd.len()).to_u32()
+
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(8u32 + jumd_len)
+    out.push_str("jumb")
+    out.push_u32_be(jumd_len)
+    out.push_str("jumd")
+    out.push_bytes(jumd.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "Wave 4: compressed iTXt C2PA is detected and stripped while 'jumble'/'jumbo' do not false-positive" {
+    let base = encode_rgb_png(2u64, 1u64, [10u8, 20u8, 30u8, 40u8, 50u8, 60u8])
+    let empty: Vec<u8> = []
+
+    // 1. Compressed iTXt containing C2PA is detected and stripped by inject_srgb_png_chunks
+    let itxt_c2pa = make_itxt_payload("XML:com.adobe.xmp", true, "Content Credentials C2PA manifest")
+    assert itxt_payload_has_c2pa(itxt_c2pa.view_of())
+    let dirty = std.bytes.Bytes.new()
+    dirty.push_bytes(base[0u64..(base.len() - 12u64)])
+    push_png_chunk(mut dirty, "iTXt", itxt_c2pa.view_of())
+    push_png_chunk(mut dirty, "IEND", empty.view_of())
+    let dirty_vec = std.bytes.Bytes.into_vec(move dirty)
+    assert inspect_png_metadata(dirty_vec.view_of()).has_c2pa
+
+    let cleaned = inject_srgb_png_chunks(dirty_vec.view_of())?
+    assert !inspect_png_metadata(cleaned.view_of()).has_c2pa
+
+    // 2. Harmless words "jumble" and "jumbo" must NOT trigger false positives
+    let itxt_benign = make_itxt_payload("Description", true, "A jumbo jumble of colorful tiles")
+    assert !itxt_payload_has_c2pa(itxt_benign.view_of())
+    let benign = std.bytes.Bytes.new()
+    benign.push_bytes(base[0u64..(base.len() - 12u64)])
+    push_png_chunk(mut benign, "iTXt", itxt_benign.view_of())
+    push_png_chunk(mut benign, "tEXt", std.bytes.of_str("Title\0jumbo jumble").view_of())
+    push_png_chunk(mut benign, "IEND", empty.view_of())
+    let benign_vec = std.bytes.Bytes.into_vec(move benign)
+    assert !inspect_png_metadata(benign_vec.view_of()).has_c2pa
+}
+
+test "Wave 4: structural caBX/jumb JUMBF check and decompression budget exhaustion" {
+    let base = encode_rgb_png(2u64, 1u64, [10u8, 20u8, 30u8, 40u8, 50u8, 60u8])
+    let empty: Vec<u8> = []
+
+    // Valid C2PA JUMBF superbox in caBX is flagged
+    let with_cabx = std.bytes.Bytes.new()
+    with_cabx.push_bytes(base[0u64..(base.len() - 12u64)])
+    let jumb = make_png_c2pa_jumbf()
+    push_png_chunk(mut with_cabx, "caBX", jumb.view_of())
+    push_png_chunk(mut with_cabx, "IEND", empty.view_of())
+    assert inspect_png_metadata(std.bytes.Bytes.into_vec(move with_cabx).view_of()).has_c2pa
+
+    // Highly compressible >1 MiB zTXt payload trips the per-chunk inflate budget and fails closed
+    let big_plain = Vec.filled(1200000u64, 65u8)
+    let zc = std.compress.deflate.deflate_zlib(big_plain.view_of())
+    let ztxt = std.bytes.Bytes.new()
+    ztxt.push_str("Bomb")
+    ztxt.push_bytes([0u8, 0u8])
+    ztxt.push_bytes(zc.view_of())
+    let bomb_png = std.bytes.Bytes.new()
+    bomb_png.push_bytes(base[0u64..(base.len() - 12u64)])
+    push_png_chunk(mut bomb_png, "zTXt", ztxt.view_of())
+    push_png_chunk(mut bomb_png, "IEND", empty.view_of())
+    let meta_bomb = inspect_png_metadata(std.bytes.Bytes.into_vec(move bomb_png).view_of())
+    assert !meta_bomb.valid_signature && meta_bomb.error.contains("budget")
+}
+
+test "Wave 4: all-chunk CRC-32, duplicate IHDR, and non-13-byte IHDR fail closed in metadata & decode" {
+    let base = encode_rgb_png(2u64, 1u64, [10u8, 20u8, 30u8, 40u8, 50u8, 60u8])
+    let empty: Vec<u8> = []
+
+    // 1. Corrupt IEND CRC-32 fails both inspect_png_metadata and decode_png_rgb
+    let bad_iend = base.clone()
+    let n = bad_iend.len()
+    bad_iend[n - 1u64] = bad_iend[n - 1u64] ^ 0xFFu8
+    let m_bad_crc = inspect_png_metadata(bad_iend.view_of())
+    assert !m_bad_crc.crc_valid && m_bad_crc.error.contains("CRC-32")
+    let d_bad_crc = try decode_png_rgb(bad_iend.view_of())
+    assert d_bad_crc is .Err(e) && e.message.contains("CRC-32")
+
+    // 2. Duplicate IHDR fails both inspect_png_metadata and decode_png_rgb
+    let ihdr = std.bytes.Bytes.new()
+    ihdr.push_u32_be(2u32)
+    ihdr.push_u32_be(1u32)
+    ihdr.push_bytes([8u8, 2u8, 0u8, 0u8, 0u8])
+    let dup = std.bytes.Bytes.new()
+    dup.push_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8])
+    push_png_chunk(mut dup, "IHDR", ihdr.view_of())
+    push_png_chunk(mut dup, "IHDR", ihdr.view_of())
+    push_png_chunk(mut dup, "IEND", empty.view_of())
+    let dup_vec = std.bytes.Bytes.into_vec(move dup)
+    let m_dup = inspect_png_metadata(dup_vec.view_of())
+    assert !m_dup.valid_signature && m_dup.error.contains("duplicate IHDR")
+    let d_dup = try decode_png_rgb(dup_vec.view_of())
+    assert d_dup is .Err(e) && e.message.contains("duplicate IHDR")
+
+    // 3. Non-13-byte IHDR (14 bytes) fails both inspect_png_metadata and decode_png_rgb
+    let ihdr14 = std.bytes.Bytes.new()
+    ihdr14.push_u32_be(2u32)
+    ihdr14.push_u32_be(1u32)
+    ihdr14.push_bytes([8u8, 2u8, 0u8, 0u8, 0u8, 0u8])
+    let bad_len = std.bytes.Bytes.new()
+    bad_len.push_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8])
+    push_png_chunk(mut bad_len, "IHDR", ihdr14.view_of())
+    push_png_chunk(mut bad_len, "IEND", empty.view_of())
+    let bad_len_vec = std.bytes.Bytes.into_vec(move bad_len)
+    let m_len = inspect_png_metadata(bad_len_vec.view_of())
+    assert !m_len.valid_signature && m_len.error.contains("invalid IHDR length")
+    let d_len = try decode_png_rgb(bad_len_vec.view_of())
+    assert d_len is .Err(e) && e.message.contains("invalid IHDR length")
+}

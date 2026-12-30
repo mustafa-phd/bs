@@ -54,7 +54,7 @@ pub fn range_has_c2pa_ascii(data: [u8], start: u64, end: u64) -> bool {
 pub fn inspect_png_bytes(data: [u8]) -> PngInspectReport {
     let m = bs.png.inspect_png_metadata(data)
     let rep = PngInspectReport {
-        valid_png: m.valid_signature,
+        valid_png: m.valid_signature && m.crc_valid && !m.truncated,
         width: m.width,
         height: m.height,
         has_cicp: m.has_cicp,
@@ -85,56 +85,79 @@ pub fn inspect_png_bytes(data: [u8]) -> PngInspectReport {
     rep
 }
 
-/// Inspects a JPEG byte stream for SOI, SOF0/SOF2 dimensions, byte size, and APP11 C2PA JUMBF.
+priv fn is_jpeg_standalone_marker(marker: u8) -> bool {
+    marker == 0x01u8 // TEM
+        || (marker >= 0xD0u8 && marker <= 0xD7u8) // RST0..RST7
+        || marker == 0xD8u8 // SOI
+        || marker == 0xD9u8 // EOI
+}
+
+priv fn is_jpeg_sof_marker(marker: u8) -> bool {
+    marker >= 0xC0u8
+        && marker <= 0xCFu8
+        && marker != 0xC4u8 // DHT
+        && marker != 0xC8u8 // JPG
+        && marker != 0xCCu8 // DAC
+}
+
+/// Inspects a JPEG byte stream per ITU-T T.81: SOI, repeated `0xFF` fill bytes, standalone markers,
+/// all `SOF0..SOF15` dimensions, byte size, `APP11` + `bs.security.has_c2pa_jumbf_marker` C2PA scan,
+/// and fail-closed truncation/desync detection.
 pub fn inspect_jpeg_bytes(data: [u8]) -> JpegInspectReport {
     let rep = JpegInspectReport { byte_size: data.len() }
     if data.len() < 4u64 || data[0] != 255u8 || data[1] != 216u8 {
         return rep
     }
-    rep.valid_jpeg = true
+    if bs.security.has_c2pa_jumbf_marker(data) {
+        rep.has_c2pa = true
+    }
 
     let off: u64 = 2u64
-    while off + 4u64 <= data.len() {
+    let saw_eoi_or_sos = false
+    while off < data.len() {
         if data[off] != 255u8 {
+            return rep
+        }
+        // Skip repeated ITU-T T.81 0xFF fill bytes
+        while off < data.len() && data[off] == 255u8 {
+            off += 1u64
+        }
+        if off >= data.len() {
+            return rep
+        }
+        let marker = data[off]
+        off += 1u64
+        if marker == 0xD9u8 {
+            saw_eoi_or_sos = true
             break
         }
-        let marker = data[off + 1u64]
-        if marker == 217u8 || marker == 218u8 {
+        if is_jpeg_standalone_marker(marker) {
+            continue
+        }
+        if off + 2u64 > data.len() {
+            return rep
+        }
+        let seg_len = img_be_u16(data, off)
+        if seg_len < 2u64 || off + seg_len > data.len() {
+            return rep
+        }
+        let body = off + 2u64
+        let body_end = off + seg_len
+        if marker == 0xDAu8 {
+            saw_eoi_or_sos = true
             break
         }
-        let seg_len = img_be_u16(data, off + 2u64)
-        if seg_len < 2u64 || off + 2u64 + seg_len > data.len() {
-            break
-        }
-        let body = off + 4u64
-        let body_end = off + 2u64 + seg_len
-        if (marker == 192u8 || marker == 194u8) && seg_len >= 7u64 {
+        if is_jpeg_sof_marker(marker) && seg_len >= 7u64 {
             rep.height = img_be_u16(data, body + 1u64)
             rep.width = img_be_u16(data, body + 3u64)
         }
-        if marker == 235u8 && range_has_c2pa_ascii(data, body, body_end) {
+        if marker == 0xEBu8 && range_has_c2pa_ascii(data, body, body_end) {
             rep.has_c2pa = true
         }
         off = body_end
     }
+    if saw_eoi_or_sos {
+        rep.valid_jpeg = true
+    }
     rep
-}
-
-/// Pinned read-only waiver for the 12 frozen untouched Chapter 1 PNGs in
-/// `videos/iraq-digital-govt/` whose legacy bytes carry ICC v4 + both `iCCP` and `sRGB`.
-/// Still requires `cICP 1/13/0/1`, valid `iCCP`, pre-`IDAT` ordering, exact dimensions,
-/// decoded `IDAT`, and zero C2PA.
-pub fn is_frozen_legacy_episode_png(path: str, byte_len: u64) -> bool {
-    (path.ends_with("ch01_s01_hook.png") && byte_len == 688349u64)
-        || (path.ends_with("ch01_s02_no_law.png") && byte_len == 675735u64)
-        || (path.ends_with("ch01_s02b_court_decision.png") && byte_len == 707297u64)
-        || (path.ends_with("ch01_s02c_legislation.png") && byte_len == 671498u64)
-        || (path.ends_with("ch01_s03_expansion_cost.png") && byte_len == 557961u64)
-        || (path.ends_with("ch01_s04_second_after_oil.png") && byte_len == 589138u64)
-        || (path.ends_with("ch01_s05_gtmi.png") && byte_len == 505305u64)
-        || (path.ends_with("ch01_s06_title.png") && byte_len == 572472u64)
-        || (path.ends_with("ch01_s07_promise.png") && byte_len == 524339u64)
-        || (path.ends_with("ch01_s08_four_goals.png") && byte_len == 635883u64)
-        || (path.ends_with("facebook_1080p.png") && byte_len == 867177u64)
-        || (path.ends_with("youtube_4k.png") && byte_len == 2715887u64)
 }
