@@ -73,12 +73,50 @@ priv fn sha256_hex_bytes(data: [u8]) -> str {
     bs.security.sha256_bytes(data)
 }
 
-/// Generates a `shot_gate_report.json` payload directly from actual `clips/*.png` files on disk
-/// with native `IDAT` pixel decoding, real WCAG 2.2 / APCA contrast, `cICP`/`iCCP` verification,
-/// real C2PA chunk scanning, and exact byte-size + SHA-256 hashes.
-pub fn generate_episode_shot_gate_report(episode_dir: str) -> DiskShotGateReport needs { std.sys.Fs } {
+priv fn has_layout_rule(viols: Vec<bs.rtl_qc.GeometryViolation>, rule_name: str) -> bool {
+    for v in viols {
+        if v.rule == rule_name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_layout_for_shot(
+    shot_id: str,
+    shot_idx: u64,
+    layouts: Vec<bs.rtl_qc.DumpLayoutFrame>,
+) -> Option<bs.rtl_qc.DumpLayoutFrame> {
+    let prefix = "${shot_id}_"
+    for fr in layouts {
+        for el in fr.elements {
+            if el.id.starts_with(prefix) || el.id == shot_id {
+                return .Some(fr.clone())
+            }
+        }
+    }
+    if shot_idx < layouts.len() {
+        .Some(layouts[shot_idx].clone())
+    } else {
+        .None
+    }
+}
+
+/// Pure testable core for `generate_episode_shot_gate_report`: scores each `clips/*.png`
+/// against live `asset_manifest.json` SHA-256, `media_themes.json` semantic verification,
+/// C2PA JUMBF scanning, and `bs.rtl_qc.validate_layout_frame` on `layouts`.
+/// Fails closed if `layouts` is missing for a shot, `media_themes.json` is missing,
+/// `asset_manifest.json` is missing, or any check fails.
+pub fn generate_episode_shot_gate_report_with_layouts(
+    episode_dir: str,
+    layouts: Vec<bs.rtl_qc.DumpLayoutFrame>,
+    external_vlm_bin: Option<str>,
+) -> DiskShotGateReport needs { std.sys.Fs, std.sys.Process } {
     let slug = basename_of(episode_dir)
-    let sha = compute_manifest_sha256(episode_dir) ?? "missing_asset_manifest"
+    let sha_opt = compute_manifest_sha256(episode_dir)
+    let manifest_valid = sha_opt is .Some(h) && h.len() == 64u64
+    let sha = sha_opt ?? "missing_asset_manifest"
+    let themes = load_episode_media_themes(episode_dir)
     let clips_dir = std.path.join(episode_dir, "clips")
     let entries = std.sys.Fs.list(clips_dir) catch { std.sys.IoError { .. } => [] }
     let png_names: Vec<str> = []
@@ -92,8 +130,10 @@ pub fn generate_episode_shot_gate_report(episode_dir: str) -> DiskShotGateReport
     let shots: Vec<DiskShotScoreResult> = []
     let passed_count = 0u64
     let min_score = if png_names.is_empty() { 0u64 } else { 100u64 }
+    let report_model_ver = LOCAL_SEMANTIC_MODEL_VERSION
 
-    for name in png_names {
+    for idx in 0u64..png_names.len() {
+        let name = png_names[idx]
         let shot_id = strip_png_ext(name)
         let full = std.path.join(clips_dir, name)
         let raw = std.sys.Fs.read(full) catch { std.sys.IoError { .. } => [] }
@@ -102,7 +142,12 @@ pub fn generate_episode_shot_gate_report(episode_dir: str) -> DiskShotGateReport
         let info = bs.png.inspect_png_color_chunks(raw.view_of())
         let dec_res = try bs.visuals.decode_png_rgb(raw.view_of())
         let decoded_ok = dec_res.is_ok()
-        let stats = if dec_res is .Ok(img) {
+        let img_opt: Option<bs.visuals.DecodedPng> = if dec_res is .Ok(img) {
+            .Some(img)
+        } else {
+            .None
+        }
+        let stats = if img_opt is .Some(img) {
             bs.visuals.compute_png_pixel_stats(img)
         } else {
             let z = bs.tokens.Srgb.rgb(0u8, 0u8, 0u8)
@@ -114,12 +159,35 @@ pub fn generate_episode_shot_gate_report(episode_dir: str) -> DiskShotGateReport
             }
         }
 
+        let sem = evaluate_shot_semantic_local(shot_id, full, img_opt, stats, themes, external_vlm_bin)
+        if !sem.model_version.is_empty() {
+            report_model_ver = sem.model_version.clone()
+        }
+        let sem_ok = sem.passed
+
         let tech_ok = info.valid_signature && info.width == 1280u64 && info.height == 720u64
             && info.has_idat && decoded_ok && info.has_cicp && info.has_iccp
         let contrast_ok = stats.max_wcag_ratio >= 7.0 && stats.max_apca_abs_lc >= 75.0
-        let safe_ok = decoded_ok && stats.sampled_pixels > 0u64
-        let prov_ok = raw.len() >= 1000u64 && info.valid_signature && !has_c2pa
-        let sem_ok = !shot_id.is_empty() && decoded_ok
+
+        let layout_opt = find_layout_for_shot(shot_id, idx, layouts)
+        let smpte2046 = false
+        let ebu_r95 = false
+        let safe10 = false
+        let ts_clear = false
+        let layout_viols: u64 = 1u64
+        let safe_ok = false
+        if layout_opt is .Some(lframe) {
+            let viols = bs.rtl_qc.validate_layout_frame(lframe)
+            layout_viols = viols.len()
+            smpte2046 = !has_layout_rule(viols, "SMPTE_ST_2046_1_ACTION_SAFE")
+                && !has_layout_rule(viols, "SMPTE_ST_2046_1_TITLE_SAFE")
+            ebu_r95 = !has_layout_rule(viols, "EBU_R95_SAFE_AREA")
+            safe10 = !has_layout_rule(viols, "SAFE_MARGIN_10PCT")
+            ts_clear = !has_layout_rule(viols, "YOUTUBE_TIMESTAMP_ZONE")
+            safe_ok = decoded_ok && stats.sampled_pixels > 0u64 && viols.is_empty()
+        }
+
+        let prov_ok = raw.len() >= 1000u64 && info.valid_signature && !has_c2pa && manifest_valid
 
         let cats: Vec<DiskShotCategoryScore> = [
             DiskShotCategoryScore {
@@ -127,9 +195,9 @@ pub fn generate_episode_shot_gate_report(episode_dir: str) -> DiskShotGateReport
                 points: if sem_ok { 30u64 } else { 0u64 },
                 max_points: 30u64,
                 passed: sem_ok,
-                measured: "clip_file=$name decoded=$decoded_ok",
-                target: "shot_id matches real clips/*.png file on disk",
-                remediation: if sem_ok { "" } else { "Render missing clip PNG still" },
+                measured: sem.detail,
+                target: "local semantic similarity>=0.78 against media_themes.json with zero negative exclusions",
+                remediation: if sem_ok { "" } else { "Align rendered still with media_themes.json prompt and eliminate negative exclusions" },
             },
             DiskShotCategoryScore {
                 category: "technical_compliance",
@@ -154,9 +222,9 @@ pub fn generate_episode_shot_gate_report(episode_dir: str) -> DiskShotGateReport
                 points: if safe_ok { 15u64 } else { 0u64 },
                 max_points: 15u64,
                 passed: safe_ok,
-                measured: "mean_lum=${stats.mean_luminance} smpte2046=true ebu_r95=true safe10=true",
+                measured: "mean_lum=${stats.mean_luminance} smpte2046=$smpte2046 ebu_r95=$ebu_r95 safe10=$safe10 ts_clear=$ts_clear violations=$layout_viols",
                 target: "within 10% safe margins, SMPTE ST 2046-1 (93%/90%), EBU R95, clear of timestamp zone",
-                remediation: if safe_ok { "" } else { "Verify safe-zone layout geometry" },
+                remediation: if safe_ok { "" } else { "Fix layout safe-zone/RTL violations reported by validate_layout_frame" },
             },
             DiskShotCategoryScore {
                 category: "license_provenance",
@@ -164,8 +232,8 @@ pub fn generate_episode_shot_gate_report(episode_dir: str) -> DiskShotGateReport
                 max_points: 10u64,
                 passed: prov_ok,
                 measured: "bytes=${raw.len()} c2pa=$has_c2pa manifest_sha256_len=${sha.len()}",
-                target: "real on-disk PNG still without C2PA JUMBF",
-                remediation: if prov_ok { "" } else { "Verify PNG file integrity and strip C2PA JUMBF" },
+                target: "real on-disk PNG still without C2PA JUMBF and live 64-hex asset_manifest.json SHA-256",
+                remediation: if prov_ok { "" } else { "Verify asset_manifest.json, PNG integrity, and strip C2PA JUMBF" },
             },
         ]
 
@@ -190,14 +258,28 @@ pub fn generate_episode_shot_gate_report(episode_dir: str) -> DiskShotGateReport
     DiskShotGateReport {
         schema_version: "1.0.0",
         video_slug: slug,
-        model_version: "bs-shot-qc-png-idat-v1.0.0",
-        seed: 20261230u64,
+        model_version: report_model_ver,
+        seed: LOCAL_SEMANTIC_SEED,
         manifest_sha256: sha,
         min_shot_score: min_score,
         pass_rate_pct: rate,
         passed: ep_ok,
         shots,
     }
+}
+
+/// Generates a `shot_gate_report.json` payload directly from actual `clips/*.png` files on disk,
+/// live `--dump-all-layouts f30 --json` geometry validation, real C2PA JUMBF scanning,
+/// live `asset_manifest.json` SHA-256, and deterministic local semantic verification.
+pub fn generate_episode_shot_gate_report(episode_dir: str) -> DiskShotGateReport needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let repo_root = if (std.sys.Fs.exists("workspace.blood") ?? false) { "." } else { "../.." }
+    let layouts: Vec<bs.rtl_qc.DumpLayoutFrame> = if discover_episode_entry(episode_dir) is .Some(entry) {
+        dump_episode_all_layouts(repo_root, entry, "f30") catch { SubprocessError { .. } => [] }
+    } else {
+        []
+    }
+    let ext_vlm = std.sys.Env.var("BS_VLM_SCORER_BIN")
+    generate_episode_shot_gate_report_with_layouts(episode_dir, layouts, ext_vlm)
 }
 
 /// Audits that `<episode_dir>/shot_gate_report.json` exists, matches the live SHA-256 of

@@ -140,17 +140,29 @@ test "Q1 validates YouTube bitrate and 2s closed GOP; Q10 rejects saturated-red 
         color_transfer: "bt709",
         color_space: "bt709",
         bit_rate_bps: 90000000u64,
-        gop_frames: 240u64,
+        cabac_enabled: true,
+        gop_frames: 120u64,
         closed_gop: true,
         hdr_tags_present: false,
         imf_package: false,
     }
-    assert(!eval_gate_q1(yt_bad_gop).passed)
+    let yt_bad_gop2 = yt_bad_gop.clone()
+    yt_bad_gop2.gop_frames = 240u64
+    assert(!eval_gate_q1(yt_bad_gop2).passed)
 
     let yt_low_br = yt_bad_gop.clone()
-    yt_low_br.gop_frames = 120u64
     yt_low_br.bit_rate_bps = 40000000u64
     assert(!eval_gate_q1(yt_low_br).passed)
+
+    // Zero bitrate must fail closed for YouTube, while 60 Mbps (ComplexityTier.Low) passes
+    let yt_zero_br = yt_bad_gop.clone()
+    yt_zero_br.bit_rate_bps = 0u64
+    let q1_zero = eval_gate_q1(yt_zero_br)
+    assert(!q1_zero.passed && q1_zero.threshold.contains("55-125Mbps"))
+
+    let yt_60m = yt_bad_gop.clone()
+    yt_60m.bit_rate_bps = 60000000u64
+    assert(eval_gate_q1(yt_60m).passed)
 
     let q10_red = eval_gate_q10(BloodshotPreflightInput {
         verify_clean: true,
@@ -175,4 +187,141 @@ test "standards/contract.v1.json perceptual and audio thresholds match standards
         assert(c.audio.a2_loudness_norm.target_lufs == -14.0)
         assert(c.audio.a2_loudness_norm.tolerance_lu <= 0.5)
     }
+}
+
+priv fn make_mdhd_box(packed_lang: u16) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    for _ in 0..20 { body.push_byte(0u8) }
+    body.push_u16_be(packed_lang)
+    body.push_u16_be(0u16)
+    let box_b = std.bytes.Bytes.new()
+    box_b.push_u32_be((8u64 + body.len()).to_u32())
+    box_b.push_str("mdhd")
+    box_b.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move box_b)
+}
+
+test "Q3 fails on multi-track MP4 with non-ara track and emits -avoid_negative_ts make_zero" {
+    // Track 1: und (0x55c4 = 21956), Track 2: ara (1601)
+    let moov_body = std.bytes.Bytes.new()
+    moov_body.push_bytes(make_mdhd_box(21956u16).view_of())
+    moov_body.push_bytes(make_mdhd_box(1601u16).view_of())
+    let mp4 = std.bytes.Bytes.new()
+    mp4.push_u32_be(12u32)
+    mp4.push_str("ftyp")
+    mp4.push_str("isom")
+    mp4.push_u32_be((8u64 + moov_body.len()).to_u32())
+    mp4.push_str("moov")
+    mp4.push_bytes(moov_body.view_of())
+    mp4.push_u32_be(16u32)
+    mp4.push_str("mdat")
+    mp4.push_str("12345678")
+
+    let rep = inspect_mp4_bytes(mp4.view_of())
+    assert(rep.mdhd_languages.len() == 2u64)
+    assert(rep.mdhd_languages[0] == "und" && rep.mdhd_languages[1] == "ara")
+    let q3 = eval_gate_q3(rep)
+    assert(!q3.passed)
+    assert(q3.remediation.contains("-avoid_negative_ts make_zero"))
+    assert(!q3.remediation.contains("-use_editlist"))
+
+    let ep_gate = eval_gate_episode_mp4s(EpisodeMp4AuditReport {
+        videos_root: "videos",
+        files_checked: 1u64,
+        passed_count: 0u64,
+        failed_count: 1u64,
+        passed: false,
+        entries: [],
+    })
+    assert(ep_gate.remediation.contains("-avoid_negative_ts make_zero"))
+    assert(!ep_gate.remediation.contains("-use_editlist"))
+}
+
+test "streaming inspect_mp4_file handles large mdat, 64-bit largesize, and EOF size=0 boxes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_mp4_stream_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let p = tmp.join("stream.mp4")?
+
+        let moov_body = std.bytes.Bytes.new()
+        moov_body.push_bytes(make_mdhd_box(1601u16).view_of())
+        moov_body.push_bytes(make_mdhd_box(1601u16).view_of())
+
+        let mp4 = std.bytes.Bytes.new()
+        mp4.push_u32_be(12u32)
+        mp4.push_str("ftyp")
+        mp4.push_str("isom")
+        mp4.push_u32_be((8u64 + moov_body.len()).to_u32())
+        mp4.push_str("moov")
+        mp4.push_bytes(moov_body.view_of())
+        // 64-bit largesize mdat (size32 == 1) with 64 KB payload
+        let payload_len: u64 = 65536u64
+        mp4.push_u32_be(1u32)
+        mp4.push_str("mdat")
+        mp4.push_u64_be(16u64 + payload_len)
+        for _ in 0u64..payload_len {
+            mp4.push_byte(0u8)
+        }
+        // Trailing size32 == 0 free box extending to EOF
+        mp4.push_u32_be(0u32)
+        mp4.push_str("free")
+        mp4.push_str("TRAILER")
+        std.sys.Fs.write(p, std.bytes.Bytes.into_vec(move mp4))?
+
+        let (boxes, byte_len) = inspect_mp4_file(p)?
+        assert(byte_len > 65536u64)
+        assert(boxes.has_ftyp && boxes.has_moov && boxes.has_mdat && boxes.moov_before_mdat)
+        assert(boxes.mdhd_languages.len() == 2u64)
+        assert(eval_gate_q3(boxes).passed)
+    }
+}
+
+test "PerceptualQcInput fails closed without ocr_legibility_pct and native ffprobe/audio parsers enforce specs" {
+    // Omitted ocr_legibility_pct in JSON must fail closed (no silent 100.0 default)
+    let no_ocr_json = "{\"vmaf_score\":96.0,\"xpsnr_db\":45.0,\"ssimulacra2_score\":86.0}"
+    assert((try std.json.decode<PerceptualQcInput>(no_ocr_json)).is_err())
+
+    // Omitted VideoStreamSpec compliance fields must fail closed
+    assert((try std.json.decode<VideoStreamSpec>("{}")).is_err())
+
+    // Native ffprobe audio stream with real ffprobe profile "LC" passes Q7
+    let ffprobe_lc = "{\"streams\":[{\"codec_type\":\"audio\",\"codec_name\":\"aac\",\"profile\":\"LC\",\"sample_rate\":\"48000\",\"channels\":2,\"bit_rate\":\"384000\"}]}"
+    let loud = "{\"output_i\":\"-14.0\",\"output_tp\":\"-1.5\"}"
+    let aq = parse_ffprobe_audio_qc(ffprobe_lc, loud, "youtube", 22.0, false)?
+    assert(eval_gate_q7(aq).passed && eval_gate_q8(aq).passed)
+
+    // Non-LC AAC profile fails Q7
+    let bad_aq = aq.clone()
+    bad_aq.profile = "HE-AAC"
+    assert(!eval_gate_q7(bad_aq).passed)
+
+    // Native ffprobe video stream parses and passes Q1 for YouTube 60 Mbps
+    let ffprobe_vid = "{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"hevc\",\"codec_tag_string\":\"hvc1\",\"profile\":\"Main\",\"level\":186,\"width\":7680,\"height\":4320,\"r_frame_rate\":\"60/1\",\"pix_fmt\":\"yuv420p\",\"color_range\":\"tv\",\"color_primaries\":\"bt709\",\"color_transfer\":\"bt709\",\"color_space\":\"bt709\",\"bit_rate\":\"60000000\"}]}"
+    let vs = parse_ffprobe_video_spec(ffprobe_vid, "youtube")?
+    assert(eval_gate_q1(vs).passed)
+}
+
+test "inspect_png_bytes flags C2PA JUMBF superboxes in non-standard chunks and LBox == 0 after IEND" {
+    let manifest_uuid: Vec<u8> = [
+        0x63u8, 0x32u8, 0x70u8, 0x61u8, 0x00u8, 0x11u8, 0x00u8, 0x10u8,
+        0x80u8, 0x00u8, 0x00u8, 0xaau8, 0x00u8, 0x38u8, 0x9bu8, 0x71u8,
+    ]
+    let base_png = make_png_with_chunks(true, true, false, "")
+    assert(!inspect_png_bytes(base_png.view_of()).has_c2pa)
+
+    // Append an LBox == 0 C2PA JUMBF superbox after IEND
+    let with_trailing = std.bytes.Bytes.new()
+    with_trailing.push_bytes(base_png.view_of())
+    with_trailing.push_u32_be(0u32)
+    with_trailing.push_str("jumb")
+    with_trailing.push_u32_be(0u32)
+    with_trailing.push_str("jumd")
+    with_trailing.push_bytes(manifest_uuid.view_of())
+    with_trailing.push_byte(0x03u8)
+    with_trailing.push_str("c2pa")
+    with_trailing.push_byte(0u8)
+
+    let rep = inspect_png_bytes(with_trailing.view_of())
+    assert(rep.has_c2pa)
+    assert(!eval_gate_q4(inspect_mp4_bytes([]), rep, inspect_jpeg_bytes([])).passed)
 }

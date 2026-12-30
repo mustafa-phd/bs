@@ -81,29 +81,148 @@ pub fn parse_vmaf_stderr(stderr_text: str) -> f64 fails { PerceptualParseError }
     val
 }
 
+/// Canonical external perceptual measurement command specification shared across
+/// `bs.export` and `bs.shot_qc`.
+@derive(Eq, std.Json)
+pub struct PerceptualCmd {
+    pub stage: str
+    pub program: str
+    pub args: Vec<str>
+}
+
+/// Canonical FFmpeg `libvmaf` command builder with explicit JSON `log_path`.
+pub fn build_vmaf_cmd(
+    ffmpeg_bin: str,
+    distorted_path: str,
+    reference_path: str,
+    log_json_path: str,
+) -> PerceptualCmd {
+    let filt = "libvmaf=log_fmt=json:log_path=$log_json_path"
+    PerceptualCmd {
+        stage: "perceptual_vmaf",
+        program: ffmpeg_bin.clone(),
+        args: [
+            "-hide_banner",
+            "-i",
+            distorted_path.clone(),
+            "-i",
+            reference_path.clone(),
+            "-lavfi",
+            filt,
+            "-f",
+            "null",
+            "-",
+        ],
+    }
+}
+
+/// Canonical FFmpeg `xpsnr` command builder with reference input FIRST and distorted input SECOND
+/// per the FFmpeg `vf_xpsnr` specification.
+pub fn build_xpsnr_cmd(
+    ffmpeg_bin: str,
+    reference_path: str,
+    distorted_path: str,
+) -> PerceptualCmd {
+    PerceptualCmd {
+        stage: "perceptual_xpsnr",
+        program: ffmpeg_bin.clone(),
+        args: [
+            "-hide_banner",
+            "-i",
+            reference_path.clone(),
+            "-i",
+            distorted_path.clone(),
+            "-lavfi",
+            "xpsnr",
+            "-f",
+            "null",
+            "-",
+        ],
+    }
+}
+
+/// Canonical `ssimulacra2` command builder (`<reference_png> <distorted_png>`).
+pub fn build_ssimulacra2_cmd(
+    ssimulacra2_bin: str,
+    reference_png: str,
+    distorted_png: str,
+) -> PerceptualCmd {
+    PerceptualCmd {
+        stage: "perceptual_ssimulacra2",
+        program: ssimulacra2_bin.clone(),
+        args: [reference_png.clone(), distorted_png.clone()],
+    }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8
+}
+
+/// Extracts the payload after an `XPSNR` summary header on a single line.
+/// Matches either `XPSNR <rest>` at line start or `[Parsed_xpsnr...] XPSNR <rest>`.
+priv fn extract_xpsnr_summary_body(line: str) -> Option<str> {
+    let trimmed = line.trim()
+    if trimmed.starts_with("XPSNR") {
+        if trimmed.len() > 5u64 && is_ascii_ws(trimmed.byte(5u64)) {
+            return .Some(trimmed[5u64..trimmed.len()].clone())
+        }
+        return .None
+    }
+    if trimmed.starts_with("[") {
+        let close_pos = trimmed.find("]") catch { NotFound { .. } => return .None }
+        let after_bracket = trimmed[(close_pos + 1u64)..trimmed.len()].trim()
+        if after_bracket.starts_with("XPSNR")
+            && after_bracket.len() > 5u64
+            && is_ascii_ws(after_bracket.byte(5u64))
+        {
+            return .Some(after_bracket[5u64..after_bracket.len()].clone())
+        }
+    }
+    .None
+}
+
+/// Finds `lbl` (e.g. `"y:"`) inside `body` only when preceded by whitespace or at index 0.
+priv fn find_plane_label(body: str, lbl: str) -> Option<u64> {
+    let off: u64 = 0u64
+    while off < body.len() {
+        let found = body.find_from(lbl, off) catch { NotFound { .. } => return .None }
+        if found == 0u64 || is_ascii_ws(body.byte(found - 1u64)) {
+            return .Some(found)
+        }
+        off = found + 1u64
+    }
+    .None
+}
+
 /// Parses FFmpeg `xpsnr` stderr (`XPSNR  y: 44.1234  u: 46.5000  v: 47.1000` or `XPSNR  r: ... g: ... b: ...`).
+/// Scans lines starting with an `XPSNR` summary header (with optional `[Parsed_xpsnr...]` prefix)
+/// and matches plane labels only on whitespace or start boundaries.
 /// Returns the conservative minimum plane dB score (or `inf` mapped to `100.0`).
 pub fn parse_xpsnr_stderr(stderr_text: str) -> f64 fails { PerceptualParseError } {
-    let pos = stderr_text.find("XPSNR") catch {
-        NotFound { .. } => fail PerceptualParseError {
+    let summary_body_opt: Option<str> = for raw_line in stderr_text.lines() {
+        if extract_xpsnr_summary_body(raw_line) is .Some(body) {
+            break .Some(body)
+        }
+    } else {
+        .None
+    }
+    let .Some(summary_body) = summary_body_opt else {
+        fail PerceptualParseError {
             code: "XPSNR_MISSING",
             message: "FFmpeg stderr missing 'XPSNR' summary line",
         }
     }
-    let tail = stderr_text[pos..stderr_text.len()]
-    let line_end = tail.find("\n") catch { NotFound { .. } => tail.len() }
-    let line = tail[0u64..line_end]
 
     let min_db = 999.0
     let found_planes: u64 = 0u64
     let labels: Vec<str> = ["y:", "u:", "v:", "r:", "g:", "b:"]
     for lbl in labels {
-        let p = line.find(lbl) catch { NotFound { .. } => continue }
-        let after = line[(p + lbl.len())..line.len()].trim()
+        let .Some(p) = find_plane_label(summary_body, lbl) else { continue }
+        let after = summary_body[(p + lbl.len())..summary_body.len()].trim()
         let v = if after.starts_with("inf") || after.starts_with("INF") {
             100.0
         } else {
-            parse_first_float_after(line, p + lbl.len())?
+            parse_first_float_after(summary_body, p + lbl.len())?
         }
         if v < min_db {
             min_db = v
@@ -113,7 +232,7 @@ pub fn parse_xpsnr_stderr(stderr_text: str) -> f64 fails { PerceptualParseError 
     if found_planes == 0u64 {
         fail PerceptualParseError {
             code: "XPSNR_MALFORMED",
-            message: "XPSNR line '$line' contained no plane dB measurements",
+            message: "XPSNR line '$summary_body' contained no plane dB measurements",
         }
     }
     min_db

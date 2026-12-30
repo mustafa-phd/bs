@@ -1,0 +1,304 @@
+/// Pure-Blood baseline sequential DCT JPEG decoder (`SOF0`/`SOF1`) targeting a shared
+/// `64x36` downsampled RGB grid for YouTube upload JPEG visual parity verification.
+/// Runs full Huffman entropy decoding while performing 8x8 IDCT selectively on MCUs
+/// intersecting the `64x36` sample grid for fast 4K verification with minimal memory.
+namespace bs.seo
+
+/// Decodes a baseline sequential DCT JPEG (`SOF0`/`SOF1`) onto a `64x36` RGB grid.
+pub fn decode_jpeg_grid_64x36(data: [u8]) -> DecodedJpegGrid fails { JpegDecodeError } {
+    if data.len() < 4u64 || data[0] != 255u8 || data[1] != 216u8 {
+        fail JpegDecodeError { message: "missing JPEG SOI marker" }
+    }
+
+    let qtables: Vec<Vec<u64>> = [
+        Vec.filled(64u64, 1u64),
+        Vec.filled(64u64, 1u64),
+        Vec.filled(64u64, 1u64),
+        Vec.filled(64u64, 1u64),
+    ]
+    let dc_tables: Vec<HuffTable> = [HuffTable {}, HuffTable {}, HuffTable {}, HuffTable {}]
+    let ac_tables: Vec<HuffTable> = [HuffTable {}, HuffTable {}, HuffTable {}, HuffTable {}]
+    let comps: Vec<JpegComp> = []
+    let width: u64 = 0u64
+    let height: u64 = 0u64
+    let restart_interval: u64 = 0u64
+    let scan_start: u64 = 0u64
+    let saw_sof = false
+
+    let off: u64 = 2u64
+    while off + 2u64 <= data.len() {
+        while off < data.len() && data[off] == 255u8 {
+            off += 1u64
+        }
+        if off >= data.len() { break }
+        let marker = data[off]
+        off += 1u64
+        if marker == 217u8 { break }
+        if marker == 0u8 || (marker >= 208u8 && marker <= 215u8) { continue }
+        if off + 2u64 > data.len() {
+            fail JpegDecodeError { message: "truncated JPEG marker segment" }
+        }
+        let seg_len = jpeg_u16_be(data, off)
+        if seg_len < 2u64 || off + seg_len > data.len() {
+            fail JpegDecodeError { message: "invalid JPEG segment length" }
+        }
+        let seg_start = off + 2u64
+        let seg_end = off + seg_len
+
+        if marker == 219u8 {
+            let p = seg_start
+            while p < seg_end {
+                let pq_tq = data[p].to_u64()
+                p += 1u64
+                let pq = pq_tq >> 4u64
+                let tq = pq_tq & 15u64
+                if tq >= 4u64 {
+                    fail JpegDecodeError { message: "invalid JPEG DQT table id $tq" }
+                }
+                let qt = Vec.filled(64u64, 1u64)
+                if pq == 0u64 {
+                    if p + 64u64 > seg_end { fail JpegDecodeError { message: "truncated 8-bit DQT" } }
+                    for i in 0u64..64u64 {
+                        qt[i] = data[p + i].to_u64()
+                    }
+                    p += 64u64
+                } else {
+                    if p + 128u64 > seg_end { fail JpegDecodeError { message: "truncated 16-bit DQT" } }
+                    for i in 0u64..64u64 {
+                        qt[i] = jpeg_u16_be(data, p + i * 2u64)
+                    }
+                    p += 128u64
+                }
+                qtables[tq] = qt
+            }
+        } else if marker == 196u8 {
+            let p = seg_start
+            while p < seg_end {
+                if p + 17u64 > seg_end { fail JpegDecodeError { message: "truncated DHT header" } }
+                let tc_th = data[p].to_u64()
+                p += 1u64
+                let tc = tc_th >> 4u64
+                let th = tc_th & 15u64
+                if th >= 4u64 { fail JpegDecodeError { message: "invalid JPEG DHT table id $th" } }
+                let counts: Vec<u64> = []
+                let total_syms: u64 = 0u64
+                for i in 0u64..16u64 {
+                    let c = data[p + i].to_u64()
+                    counts.push(c)
+                    total_syms += c
+                }
+                p += 16u64
+                if p + total_syms > seg_end { fail JpegDecodeError { message: "truncated DHT symbols" } }
+                let syms: Vec<u8> = []
+                for i in 0u64..total_syms {
+                    syms.push(data[p + i])
+                }
+                p += total_syms
+                let ht = build_huff_table(move counts, move syms)
+                if tc == 0u64 {
+                    dc_tables[th] = ht
+                } else {
+                    ac_tables[th] = ht
+                }
+            }
+        } else if marker == 221u8 {
+            if seg_len >= 4u64 {
+                restart_interval = jpeg_u16_be(data, seg_start)
+            }
+        } else if marker == 194u8 {
+            fail JpegDecodeError { message: "progressive JPEG (SOF2) is unsupported for upload pixel parity; export baseline JPEG (SOF0)" }
+        } else if marker == 192u8 || marker == 193u8 {
+            if seg_len < 8u64 { fail JpegDecodeError { message: "truncated SOF0 segment" } }
+            let prec = data[seg_start]
+            if prec != 8u8 { fail JpegDecodeError { message: "unsupported JPEG sample precision $prec" } }
+            height = jpeg_u16_be(data, seg_start + 1u64)
+            width = jpeg_u16_be(data, seg_start + 3u64)
+            let nf = data[seg_start + 5u64].to_u64()
+            if (nf != 1u64 && nf != 3u64) || seg_start + 6u64 + nf * 3u64 > seg_end {
+                fail JpegDecodeError { message: "unsupported JPEG component count $nf" }
+            }
+            comps.clear()
+            for ci in 0u64..nf {
+                let cpos = seg_start + 6u64 + ci * 3u64
+                let cid = data[cpos]
+                let hv = data[cpos + 1u64].to_u64()
+                let tq = data[cpos + 2u64].to_u64()
+                let hs = hv >> 4u64
+                let vs = hv & 15u64
+                if hs == 0u64 || vs == 0u64 || hs > 4u64 || vs > 4u64 || tq >= 4u64 {
+                    fail JpegDecodeError { message: "invalid JPEG component sampling factor" }
+                }
+                comps.push(JpegComp { id: cid, h_samp: hs, v_samp: vs, qt_id: tq })
+            }
+            saw_sof = true
+        } else if marker == 218u8 {
+            if !saw_sof { fail JpegDecodeError { message: "SOS encountered before SOF0" } }
+            let ns = data[seg_start].to_u64()
+            if ns != comps.len() || seg_start + 1u64 + ns * 2u64 > seg_end {
+                fail JpegDecodeError { message: "unsupported multi-scan JPEG" }
+            }
+            for si in 0u64..ns {
+                let cid = data[seg_start + 1u64 + si * 2u64]
+                let td_ta = data[seg_start + 2u64 + si * 2u64].to_u64()
+                let td = td_ta >> 4u64
+                let ta = td_ta & 15u64
+                if td >= 4u64 || ta >= 4u64 { fail JpegDecodeError { message: "invalid SOS Huffman selector" } }
+                for ci in 0u64..comps.len() {
+                    if comps[ci].id == cid {
+                        comps[ci].dc_tab = td
+                        comps[ci].ac_tab = ta
+                    }
+                }
+            }
+            scan_start = seg_end
+            break
+        }
+        off = seg_end
+    }
+
+    if !saw_sof || width == 0u64 || height == 0u64 || scan_start == 0u64 {
+        fail JpegDecodeError { message: "incomplete JPEG headers or missing scan data" }
+    }
+
+    let max_h: u64 = 1u64
+    let max_v: u64 = 1u64
+    for c in comps {
+        if c.h_samp > max_h { max_h = c.h_samp }
+        if c.v_samp > max_v { max_v = c.v_samp }
+    }
+    let mcu_w = max_h * 8u64
+    let mcu_h = max_v * 8u64
+    let mcus_x = (width + mcu_w - 1u64) / mcu_w
+    let mcus_y = (height + mcu_h - 1u64) / mcu_h
+
+    let gx: u64 = 64u64
+    let gy: u64 = 36u64
+    let sx: Vec<u64> = []
+    for i in 0u64..gx {
+        let px = (i * width + width / 2u64) / gx
+        sx.push(if px >= width { width - 1u64 } else { px })
+    }
+    let sy: Vec<u64> = []
+    for j in 0u64..gy {
+        let py = (j * height + height / 2u64) / gy
+        sy.push(if py >= height { height - 1u64 } else { py })
+    }
+
+    let grid_rgb = Vec.filled(gx * gy * 3u64, 0u8)
+    let zz = zigzag_table()
+    let cos_tab = idct_cos_table()
+    let br = BitReader { pos: scan_start, bit_buf: 0u64, bit_cnt: 0u64, hit_marker: false }
+    let mcu_idx: u64 = 0u64
+    let ncomp = comps.len()
+
+    for my in 0u64..mcus_y {
+        let y0 = my * mcu_h
+        let y1 = y0 + mcu_h
+        let hit_js: Vec<u64> = []
+        for j in 0u64..gy {
+            if sy[j] >= y0 && sy[j] < y1 {
+                hit_js.push(j)
+            }
+        }
+        for mx in 0u64..mcus_x {
+            if restart_interval > 0u64 && mcu_idx > 0u64 && (mcu_idx % restart_interval) == 0u64 {
+                br_skip_restart(data, mut br)
+                for ci in 0u64..ncomp {
+                    comps[ci].dc_pred = 0i64
+                }
+            }
+            let x0 = mx * mcu_w
+            let x1 = x0 + mcu_w
+            let hit_is: Vec<u64> = []
+            if !hit_js.is_empty() {
+                for i in 0u64..gx {
+                    if sx[i] >= x0 && sx[i] < x1 {
+                        hit_is.push(i)
+                    }
+                }
+            }
+            let need_idct = !hit_js.is_empty() && !hit_is.is_empty()
+
+            let comp_planes: Vec<Vec<f64>> = []
+            for ci in 0u64..ncomp {
+                let hs = comps[ci].h_samp
+                let vs = comps[ci].v_samp
+                let plane_w = hs * 8u64
+                let plane_h = vs * 8u64
+                let plane: Vec<f64> = if need_idct { Vec.filled(plane_w * plane_h, 128.0f64) } else { [] }
+                let dc_t = dc_tables[comps[ci].dc_tab]
+                let ac_t = ac_tables[comps[ci].ac_tab]
+                let qt = qtables[comps[ci].qt_id]
+                let pred = comps[ci].dc_pred
+                for bv in 0u64..vs {
+                    for bh in 0u64..hs {
+                        let coeffs = decode_jpeg_block(data, mut br, dc_t, ac_t, qt, zz, mut pred, need_idct)?
+                        if need_idct {
+                            let spatial = idct_8x8(coeffs, cos_tab)
+                            for py in 0u64..8u64 {
+                                let dst_row = (bv * 8u64 + py) * plane_w + bh * 8u64
+                                let src_row = py * 8u64
+                                for px in 0u64..8u64 {
+                                    plane[dst_row + px] = spatial[src_row + px]
+                                }
+                            }
+                        }
+                    }
+                }
+                comps[ci].dc_pred = pred
+                if need_idct {
+                    comp_planes.push(plane)
+                }
+            }
+
+            if need_idct {
+                for j in hit_js {
+                    let ly = sy[j] - y0
+                    for i in hit_is {
+                        let lx = sx[i] - x0
+                        let y_pw = comps[0].h_samp * 8u64
+                        let y_x = (lx * comps[0].h_samp) / max_h
+                        let y_y = (ly * comps[0].v_samp) / max_v
+                        let yv = comp_planes[0][y_y * y_pw + y_x]
+                        let r_u8: u8 = 0u8
+                        let g_u8: u8 = 0u8
+                        let b_u8: u8 = 0u8
+                        if ncomp == 1u64 {
+                            let gray = clamp_u8_f64(yv)
+                            r_u8 = gray
+                            g_u8 = gray
+                            b_u8 = gray
+                        } else {
+                            let cb_pw = comps[1].h_samp * 8u64
+                            let cb_x = (lx * comps[1].h_samp) / max_h
+                            let cb_y = (ly * comps[1].v_samp) / max_v
+                            let cb = comp_planes[1][cb_y * cb_pw + cb_x] - 128.0
+
+                            let cr_pw = comps[2].h_samp * 8u64
+                            let cr_x = (lx * comps[2].h_samp) / max_h
+                            let cr_y = (ly * comps[2].v_samp) / max_v
+                            let cr = comp_planes[2][cr_y * cr_pw + cr_x] - 128.0
+
+                            r_u8 = clamp_u8_f64(yv + 1.402 * cr)
+                            g_u8 = clamp_u8_f64(yv - 0.344136 * cb - 0.714136 * cr)
+                            b_u8 = clamp_u8_f64(yv + 1.772 * cb)
+                        }
+                        let dst = (j * gx + i) * 3u64
+                        grid_rgb[dst] = r_u8
+                        grid_rgb[dst + 1u64] = g_u8
+                        grid_rgb[dst + 2u64] = b_u8
+                    }
+                }
+            }
+            mcu_idx += 1u64
+        }
+    }
+
+    DecodedJpegGrid {
+        width,
+        height,
+        grid_w: gx,
+        grid_h: gy,
+        rgb: grid_rgb,
+    }
+}

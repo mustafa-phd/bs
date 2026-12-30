@@ -32,10 +32,12 @@ pub struct Mp4BoxReport {
     pub colr_matrix: u64 = 0u64
     pub colr_full_range: u64 = 0u64
     pub mdhd_language: str = ""
+    pub mdhd_languages: Vec<str> = []
     pub has_c2pa_jumbf: bool = false
 }
 
 /// Video stream properties (from `ffprobe`) verified by Q1 and Q2.
+/// All compliance-critical fields are required (no silent passing defaults).
 @derive(Eq, std.Json)
 pub struct VideoStreamSpec {
     pub target_platform: str
@@ -52,11 +54,11 @@ pub struct VideoStreamSpec {
     pub color_transfer: str
     pub color_space: str
     pub bit_rate_bps: u64
-    pub cabac_enabled: bool = true
-    pub gop_frames: u64 = 120u64
-    pub closed_gop: bool = true
-    pub hdr_tags_present: bool = false
-    pub imf_package: bool = false
+    pub cabac_enabled: bool
+    pub gop_frames: u64
+    pub closed_gop: bool
+    pub hdr_tags_present: bool
+    pub imf_package: bool
 }
 
 priv fn be_u16(data: [u8], off: u64) -> u64 {
@@ -126,7 +128,7 @@ priv fn scan_mp4_range(data: [u8], start: u64, end: u64, depth: u64, mut rep: Mp
         } else {
             size32
         }
-        if box_size < hdr_len || off + box_size > end {
+        if box_size < hdr_len || box_size > end - off {
             break
         }
         let body_start = off + hdr_len
@@ -171,7 +173,9 @@ priv fn scan_mp4_range(data: [u8], start: u64, end: u64, depth: u64, mut rep: Mp
                 let ver = data[body_start]
                 let lang_off = if ver == 1u8 { body_start + 32u64 } else { body_start + 20u64 }
                 if lang_off + 2u64 <= body_end {
-                    rep.mdhd_language = decode_iso639_lang(be_u16(data, lang_off))
+                    let lang = decode_iso639_lang(be_u16(data, lang_off))
+                    rep.mdhd_language = lang.clone()
+                    rep.mdhd_languages.push(lang)
                 }
             }
         } else if kind == "colr" {
@@ -202,17 +206,168 @@ priv fn scan_mp4_range(data: [u8], start: u64, end: u64, depth: u64, mut rep: Mp
 }
 
 /// Inspects an MP4 byte buffer (skipping `mdat` payloads) for container hygiene, `colr nclx`,
-/// `mdhd` language, and C2PA JUMBF boxes.
+/// `mdhd` language across all tracks, and C2PA JUMBF boxes.
 pub fn inspect_mp4_bytes(data: [u8]) -> Mp4BoxReport {
     let rep = Mp4BoxReport {}
     scan_mp4_range(data, 0u64, data.len(), 0u64, mut rep)
     rep
 }
 
+/// Streams ISO BMFF boxes directly from an open file descriptor via `read_exact_at`,
+/// seeking past `mdat` payloads without reading video frames into memory.
+/// Safely handles 64-bit `largesize` (`size32 == 1`) and EOF (`size32 == 0`) boxes.
+priv fn scan_mp4_fd(
+    fd: std.os.Fd,
+    start: u64,
+    end: u64,
+    depth: u64,
+    mut rep: Mp4BoxReport,
+) needs { std.sys.Fs } {
+    if depth > 10u64 || start > end {
+        return
+    }
+    let off = start
+    while end - off >= 8u64 {
+        let hdr = std.sys.Fs.read_exact_at(fd, off, 8u64) catch {
+            std.sys.IoError { .. } => break
+        }
+        if hdr.len() < 8u64 {
+            break
+        }
+        let size32 = be_u32(hdr.view_of(), 0u64)
+        let kind = fourcc_str(hdr.view_of(), 4u64)
+        let hdr_len: u64 = 8u64
+        let box_size: u64 = if size32 == 0u64 {
+            end - off
+        } else if size32 == 1u64 {
+            if end - off < 16u64 {
+                break
+            }
+            let ext = std.sys.Fs.read_exact_at(fd, off + 8u64, 8u64) catch {
+                std.sys.IoError { .. } => break
+            }
+            if ext.len() < 8u64 {
+                break
+            }
+            hdr_len = 16u64
+            let hi = be_u32(ext.view_of(), 0u64)
+            let lo = be_u32(ext.view_of(), 4u64)
+            (hi << 32u64) | lo
+        } else {
+            size32
+        }
+        if box_size < hdr_len || box_size > end - off {
+            break
+        }
+        let body_start = off + hdr_len
+        let body_len = box_size - hdr_len
+        let body_end = off + box_size
+
+        if kind == "ftyp" {
+            rep.has_ftyp = true
+        } else if kind == "moov" {
+            rep.has_moov = true
+            if !rep.has_mdat {
+                rep.moov_before_mdat = true
+            }
+            scan_mp4_fd(fd, body_start, body_end, depth + 1u64, mut rep)
+        } else if kind == "mdat" {
+            // Streaming rule: seek past mdat payload bytes without reading into memory
+            rep.has_mdat = true
+        } else if kind == "elst" {
+            rep.elst_count += 1u64
+        } else if kind == "udta" {
+            rep.udta_count += 1u64
+            scan_mp4_fd(fd, body_start, body_end, depth + 1u64, mut rep)
+        } else if kind == "meta" {
+            rep.meta_count += 1u64
+            if body_len >= 4u64 {
+                scan_mp4_fd(fd, body_start + 4u64, body_end, depth + 1u64, mut rep)
+            }
+        } else if kind == "ilst" {
+            rep.ilst_count += 1u64
+        } else if kind == "jumb" || kind == "c2pa" {
+            rep.has_c2pa_jumbf = true
+        } else if kind == "uuid" {
+            if body_len >= 4u64 {
+                let to_read = if body_len > 65536u64 { 65536u64 } else { body_len }
+                let ubuf = std.sys.Fs.read_exact_at(fd, body_start, to_read) catch {
+                    std.sys.IoError { .. } => []
+                }
+                if ubuf.len() >= 4u64
+                    && ((ubuf[0] == 216u8 && ubuf[1] == 254u8 && ubuf[2] == 195u8 && ubuf[3] == 214u8)
+                        || range_has_c2pa_ascii(ubuf.view_of(), 0u64, ubuf.len()))
+                {
+                    rep.has_c2pa_jumbf = true
+                }
+            }
+        } else if kind == "mdhd" {
+            if body_len >= 22u64 {
+                let to_read = if body_len > 36u64 { 36u64 } else { body_len }
+                let mbuf = std.sys.Fs.read_exact_at(fd, body_start, to_read) catch {
+                    std.sys.IoError { .. } => []
+                }
+                if mbuf.len() >= 22u64 {
+                    let ver = mbuf[0]
+                    let lang_off = if ver == 1u8 { 32u64 } else { 20u64 }
+                    if lang_off + 2u64 <= mbuf.len() {
+                        let lang = decode_iso639_lang(be_u16(mbuf.view_of(), lang_off))
+                        rep.mdhd_language = lang.clone()
+                        rep.mdhd_languages.push(lang)
+                    }
+                }
+            }
+        } else if kind == "colr" {
+            if body_len >= 11u64 {
+                let cbuf = std.sys.Fs.read_exact_at(fd, body_start, 11u64) catch {
+                    std.sys.IoError { .. } => []
+                }
+                if cbuf.len() >= 11u64 && fourcc_str(cbuf.view_of(), 0u64) == "nclx" {
+                    rep.has_colr_nclx = true
+                    rep.colr_primaries = be_u16(cbuf.view_of(), 4u64)
+                    rep.colr_transfer = be_u16(cbuf.view_of(), 6u64)
+                    rep.colr_matrix = be_u16(cbuf.view_of(), 8u64)
+                    rep.colr_full_range = if cbuf[10u64] >= 128u8 { 1u64 } else { 0u64 }
+                }
+            }
+        } else if kind == "trak" || kind == "mdia" || kind == "minf" || kind == "stbl" || kind == "edts" {
+            scan_mp4_fd(fd, body_start, body_end, depth + 1u64, mut rep)
+        } else if kind == "stsd" {
+            if body_len >= 8u64 {
+                scan_mp4_fd(fd, body_start + 8u64, body_end, depth + 1u64, mut rep)
+            }
+        } else if kind == "hvc1" || kind == "hev1" || kind == "avc1" {
+            if body_len >= 78u64 {
+                scan_mp4_fd(fd, body_start + 78u64, body_end, depth + 1u64, mut rep)
+            }
+        }
+
+        off += box_size
+    }
+}
+
+/// Inspects an MP4 file on disk using streaming file-offset reads (`read_exact_at`),
+/// skipping `mdat` payloads so multi-gigabyte 8K60 files use bounded RAM.
+/// Returns `(Mp4BoxReport, file_byte_len)`.
+pub fn inspect_mp4_file(path: str) -> (Mp4BoxReport, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer {
+        std.sys.Fs.close_quiet(move fd)
+    }
+    let st = std.sys.Fs.stat_fd(fd)?
+    if st.len <= 65536u64 {
+        let small = std.sys.Fs.read_exact_at(fd, 0u64, st.len)?
+        return (inspect_mp4_bytes(small.view_of()), st.len)
+    }
+    let rep = Mp4BoxReport {}
+    scan_mp4_fd(fd, 0u64, st.len, 0u64, mut rep)
+    (rep, st.len)
+}
+
 /// Q1 (10 pts): MP4 codec, profile, level, pixel format, resolution, frame rate, bitrate, and 2s closed GOP.
 pub fn eval_gate_q1(s: VideoStreamSpec) -> GateResult {
     let gop_ok = s.gop_frames == 120u64 && s.closed_gop
-    let yt_br_ok = s.bit_rate_bps == 0u64 || (s.bit_rate_bps >= 80000000u64 && s.bit_rate_bps <= 120000000u64)
+    let yt_br_ok = s.bit_rate_bps >= 55000000u64 && s.bit_rate_bps <= 125000000u64
     let ok = if s.target_platform == "youtube" {
         s.codec_name == "hevc"
             && s.codec_tag == "hvc1"
@@ -254,7 +409,7 @@ pub fn eval_gate_q1(s: VideoStreamSpec) -> GateResult {
         max_points: 10u64,
         measured: "${s.codec_name}/${s.codec_tag} ${s.profile}@${s.level} ${s.width}x${s.height}@${s.fps}fps ${s.pix_fmt} ${s.bit_rate_bps}bps cabac=${s.cabac_enabled} gop=${s.gop_frames} closed=${s.closed_gop}",
         threshold: if s.target_platform == "youtube" {
-            "hevc/hvc1 Main@186 7680x4320@60fps yuv420p 80-120Mbps gop=120 closed=true"
+            "hevc/hvc1 Main@186 7680x4320@60fps yuv420p 55-125Mbps gop=120 closed=true"
         } else if s.target_platform == "facebook" {
             "h264/avc1 High@42 1920x1080@60fps yuv420p 10-12Mbps cabac=true gop=120 closed=true"
         } else {
@@ -291,8 +446,16 @@ pub fn eval_gate_q2(s: VideoStreamSpec, boxes: Mp4BoxReport) -> GateResult {
     }
 }
 
-/// Q3 (10 pts): Container hygiene (`moov` before `mdat`, zero `elst`, stripped `udta`/`meta`/`ilst`, `mdhd` `ara`).
+/// Q3 (10 pts): Container hygiene (`moov` before `mdat`, zero `elst`, stripped `udta`/`meta`/`ilst`,
+/// and every track's `mdhd` language equal to `ara`).
 pub fn eval_gate_q3(boxes: Mp4BoxReport) -> GateResult {
+    let all_tracks_ara = !boxes.mdhd_languages.is_empty()
+    for lang in boxes.mdhd_languages {
+        if lang != "ara" {
+            all_tracks_ara = false
+            break
+        }
+    }
     let ok = boxes.has_moov
         && boxes.has_mdat
         && boxes.moov_before_mdat
@@ -300,7 +463,12 @@ pub fn eval_gate_q3(boxes: Mp4BoxReport) -> GateResult {
         && boxes.udta_count == 0u64
         && boxes.meta_count == 0u64
         && boxes.ilst_count == 0u64
-        && boxes.mdhd_language == "ara"
+        && all_tracks_ara
+    let langs_joined = if boxes.mdhd_languages.is_empty() {
+        boxes.mdhd_language.clone()
+    } else {
+        std.text.join(boxes.mdhd_languages, ",")
+    }
 
     GateResult {
         gate_id: "Q3",
@@ -308,8 +476,8 @@ pub fn eval_gate_q3(boxes: Mp4BoxReport) -> GateResult {
         passed: ok,
         points: if ok { 10u64 } else { 0u64 },
         max_points: 10u64,
-        measured: "faststart=${boxes.moov_before_mdat} elst=${boxes.elst_count} udta=${boxes.udta_count} meta=${boxes.meta_count} ilst=${boxes.ilst_count} lang=${boxes.mdhd_language}",
+        measured: "faststart=${boxes.moov_before_mdat} elst=${boxes.elst_count} udta=${boxes.udta_count} meta=${boxes.meta_count} ilst=${boxes.ilst_count} lang=$langs_joined",
         threshold: "faststart=true elst=0 udta=0 meta=0 ilst=0 lang=ara",
-        remediation: if ok { "" } else { "Remux cleanly with -fflags +bitexact -movflags +faststart+negative_cts_offsets -use_editlist 0 -map_metadata -1 -map_chapters -1 -metadata:s:v:0 language=ara" },
+        remediation: if ok { "" } else { "Remux cleanly with -fflags +bitexact -movflags +faststart+negative_cts_offsets -avoid_negative_ts make_zero -map_metadata -1 -map_chapters -1 -metadata:s:v:0 language=ara" },
     }
 }

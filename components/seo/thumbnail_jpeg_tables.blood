@@ -1,0 +1,311 @@
+/// Huffman decoding, bit-stream reading, zigzag, and 8x8 IDCT helpers for pure-Blood baseline JPEG decoding.
+namespace bs.seo
+
+pub struct JpegDecodeError {
+    pub message: str
+}
+
+pub struct DecodedJpegGrid {
+    pub width: u64
+    pub height: u64
+    pub grid_w: u64
+    pub grid_h: u64
+    pub rgb: Vec<u8>
+}
+
+pub struct HuffTable {
+    pub valid: bool = false
+    pub counts: Vec<u64> = []
+    pub min_code: Vec<u64> = []
+    pub max_code: Vec<u64> = []
+    pub val_offset: Vec<u64> = []
+    pub symbols: Vec<u8> = []
+}
+
+@derive(Copy)
+pub struct JpegComp {
+    pub id: u8 = 0u8
+    pub h_samp: u64 = 1u64
+    pub v_samp: u64 = 1u64
+    pub qt_id: u64 = 0u64
+    pub dc_tab: u64 = 0u64
+    pub ac_tab: u64 = 0u64
+    pub dc_pred: i64 = 0i64
+}
+
+@derive(Copy)
+pub struct BitReader {
+    pub pos: u64
+    pub bit_buf: u64
+    pub bit_cnt: u64
+    pub hit_marker: bool
+}
+
+pub fn jpeg_u16_be(data: [u8], off: u64) -> u64 {
+    data[off].to_u64() * 256u64 + data[off + 1u64].to_u64()
+}
+
+priv fn br_next_byte(data: [u8], mut br: BitReader) -> u8 {
+    if br.hit_marker || br.pos >= data.len() {
+        return 0u8
+    }
+    let b = data[br.pos]
+    br.pos += 1u64
+    if b == 255u8 {
+        if br.pos < data.len() {
+            let b2 = data[br.pos]
+            if b2 == 0u8 {
+                br.pos += 1u64
+                return 255u8
+            }
+            br.pos -= 1u64
+            br.hit_marker = true
+            return 0u8
+        }
+        br.hit_marker = true
+        return 0u8
+    }
+    b
+}
+
+priv fn br_read_bit(data: [u8], mut br: BitReader) -> u64 {
+    if br.bit_cnt == 0u64 {
+        let nb = br_next_byte(data, mut br)
+        br.bit_buf = nb.to_u64()
+        br.bit_cnt = 8u64
+    }
+    br.bit_cnt -= 1u64
+    (br.bit_buf >> br.bit_cnt) & 1u64
+}
+
+pub fn br_read_bits(data: [u8], mut br: BitReader, n: u64) -> u64 {
+    let val: u64 = 0u64
+    for _ in 0u64..n {
+        val = (val << 1u64) | br_read_bit(data, mut br)
+    }
+    val
+}
+
+pub fn br_skip_restart(data: [u8], mut br: BitReader) {
+    br.bit_buf = 0u64
+    br.bit_cnt = 0u64
+    br.hit_marker = false
+    while br.pos + 1u64 < data.len() {
+        if data[br.pos] == 255u8 {
+            let m = data[br.pos + 1u64]
+            if m == 255u8 {
+                br.pos += 1u64
+                continue
+            }
+            if m >= 208u8 && m <= 215u8 {
+                br.pos += 2u64
+                return
+            }
+            return
+        }
+        br.pos += 1u64
+    }
+}
+
+pub fn extend_sign(val: u64, nbits: u64) -> i64 {
+    if nbits == 0u64 {
+        return 0i64
+    }
+    let thresh = 1u64 << (nbits - 1u64)
+    if val < thresh {
+        let full = (1u64 << nbits) - 1u64
+        val.to_i64() - full.to_i64()
+    } else {
+        val.to_i64()
+    }
+}
+
+pub fn build_huff_table(move counts: Vec<u64>, move symbols: Vec<u8>) -> HuffTable {
+    let min_code = Vec.filled(17u64, 0u64)
+    let max_code = Vec.filled(17u64, 0u64)
+    let val_offset = Vec.filled(17u64, 0u64)
+    let code: u64 = 0u64
+    let idx: u64 = 0u64
+    for bits in 1u64..=16u64 {
+        let cnt = counts[bits - 1u64]
+        val_offset[bits] = idx
+        min_code[bits] = code
+        if cnt > 0u64 {
+            max_code[bits] = code + cnt - 1u64
+        } else {
+            max_code[bits] = 0u64
+        }
+        idx += cnt
+        code = (code + cnt) * 2u64
+    }
+    HuffTable {
+        valid: true,
+        counts,
+        min_code,
+        max_code,
+        val_offset,
+        symbols,
+    }
+}
+
+pub fn huff_decode(data: [u8], mut br: BitReader, tab: HuffTable) -> u8 fails { JpegDecodeError } {
+    if !tab.valid {
+        fail JpegDecodeError { message: "missing JPEG Huffman table" }
+    }
+    let code: u64 = 0u64
+    for bits in 1u64..=16u64 {
+        code = (code << 1u64) | br_read_bit(data, mut br)
+        let cnt = tab.counts[bits - 1u64]
+        if cnt > 0u64 && code >= tab.min_code[bits] && code <= tab.max_code[bits] {
+            let sym_idx = tab.val_offset[bits] + (code - tab.min_code[bits])
+            if sym_idx >= tab.symbols.len() {
+                fail JpegDecodeError { message: "JPEG Huffman symbol index out of bounds" }
+            }
+            return tab.symbols[sym_idx]
+        }
+    }
+    fail JpegDecodeError { message: "invalid JPEG Huffman code in entropy stream" }
+}
+
+pub fn zigzag_table() -> Vec<u64> {
+    [
+        0u64, 1u64, 8u64, 16u64, 9u64, 2u64, 3u64, 10u64,
+        17u64, 24u64, 32u64, 25u64, 18u64, 11u64, 4u64, 5u64,
+        12u64, 19u64, 26u64, 33u64, 40u64, 48u64, 41u64, 34u64,
+        27u64, 20u64, 13u64, 6u64, 7u64, 14u64, 21u64, 28u64,
+        35u64, 42u64, 49u64, 56u64, 57u64, 50u64, 43u64, 36u64,
+        29u64, 22u64, 15u64, 23u64, 30u64, 37u64, 44u64, 51u64,
+        58u64, 59u64, 52u64, 45u64, 38u64, 31u64, 39u64, 46u64,
+        53u64, 60u64, 61u64, 54u64, 47u64, 55u64, 62u64, 63u64,
+    ]
+}
+
+/// Precomputed `(1/2) * C(u) * cos((2*x + 1) * u * pi / 16)` table indexed by `x * 8 + u`.
+pub fn idct_cos_table() -> Vec<f64> {
+    let c0 = 0.7071067811865476
+    let cos_lut: Vec<f64> = [
+        1.0,
+        0.9807852804032304,
+        0.9238795325112867,
+        0.8314696123025452,
+        0.7071067811865476,
+        0.5555702330196023,
+        0.3826834323650898,
+        0.1950903220161283,
+    ]
+    let tab: Vec<f64> = Vec.filled(64u64, 0.0f64)
+    for x in 0u64..8u64 {
+        for u in 0u64..8u64 {
+            let k = ((2u64 * x + 1u64) * u) % 32u64
+            let cos_val = if k == 0u64 {
+                1.0
+            } else if k < 8u64 {
+                cos_lut[k]
+            } else if k == 8u64 {
+                0.0
+            } else if k < 16u64 {
+                -cos_lut[16u64 - k]
+            } else if k == 16u64 {
+                -1.0
+            } else if k < 24u64 {
+                -cos_lut[k - 16u64]
+            } else if k == 24u64 {
+                0.0
+            } else {
+                cos_lut[32u64 - k]
+            }
+            let scale = if u == 0u64 { 0.5 * c0 } else { 0.5 }
+            tab[x * 8u64 + u] = scale * cos_val
+        }
+    }
+    tab
+}
+
+pub fn clamp_u8_f64(v: f64) -> u8 {
+    if v <= 0.0 { return 0u8 }
+    if v >= 255.0 { return 255u8 }
+    (v + 0.5).to_u64().to_u8()
+}
+
+pub fn idct_8x8(coeffs: Vec<i64>, cos_tab: Vec<f64>) -> Vec<f64> {
+    let tmp: Vec<f64> = Vec.filled(64u64, 0.0f64)
+    for v in 0u64..8u64 {
+        let row_off = v * 8u64
+        for x in 0u64..8u64 {
+            let c_off = x * 8u64
+            let sum: f64 = 0.0f64
+            for u in 0u64..8u64 {
+                let cf = coeffs[row_off + u]
+                if cf != 0i64 {
+                    sum += cf.to_f64() * cos_tab[c_off + u]
+                }
+            }
+            tmp[row_off + x] = sum
+        }
+    }
+    let out: Vec<f64> = Vec.filled(64u64, 0.0f64)
+    for y in 0u64..8u64 {
+        let c_off = y * 8u64
+        let out_off = y * 8u64
+        for x in 0u64..8u64 {
+            let sum: f64 = 0.0f64
+            for v in 0u64..8u64 {
+                sum += tmp[v * 8u64 + x] * cos_tab[c_off + v]
+            }
+            let val: f64 = sum + 128.0f64
+            out[out_off + x] = if val < 0.0f64 { 0.0f64 } else if val > 255.0f64 { 255.0f64 } else { val }
+        }
+    }
+    out
+}
+
+pub fn decode_jpeg_block(
+    data: [u8],
+    mut br: BitReader,
+    dc_tab: HuffTable,
+    ac_tab: HuffTable,
+    qt: Vec<u64>,
+    zz: Vec<u64>,
+    mut dc_pred: i64,
+    need_coeffs: bool,
+) -> Vec<i64> fails { JpegDecodeError } {
+    let coeffs = if need_coeffs { Vec.filled(64u64, 0i64) } else { [] }
+    let s = (huff_decode(data, mut br, dc_tab)?).to_u64()
+    if s > 11u64 {
+        fail JpegDecodeError { message: "invalid JPEG DC category $s" }
+    }
+    let diff = if s > 0u64 {
+        extend_sign(br_read_bits(data, mut br, s), s)
+    } else {
+        0i64
+    }
+    dc_pred += diff
+    if need_coeffs {
+        coeffs[0] = dc_pred * qt[0].to_i64()
+    }
+    let k: u64 = 1u64
+    while k < 64u64 {
+        let rs = (huff_decode(data, mut br, ac_tab)?).to_u64()
+        let run = rs >> 4u64
+        let size = rs & 15u64
+        if size == 0u64 {
+            if run == 15u64 {
+                k += 16u64
+            } else {
+                break
+            }
+        } else {
+            k += run
+            if k >= 64u64 {
+                break
+            }
+            let ac_val = extend_sign(br_read_bits(data, mut br, size), size)
+            if need_coeffs {
+                let nat = zz[k]
+                coeffs[nat] = ac_val * qt[k].to_i64()
+            }
+            k += 1u64
+        }
+    }
+    coeffs
+}

@@ -6,7 +6,9 @@ SHELL := /usr/bin/env bash
 export PATH := $(HOME)/.blood/bin:$(HOME)/.local/bin:$(PATH)
 BLOOD ?= blood
 REPO_ROOT ?= ../..
-BLOOD_DB ?= $(REPO_ROOT)/.blood-db
+BLOOD_DB ?= .blood-db
+FROZEN_FLAG := $(if $(wildcard $(REPO_ROOT)/package.lock),--frozen,)
+EPISODE ?= videos/iraq-digital-govt
 OUT_DIR ?= /tmp/bs-lookdev-preview
 AT ?= f0,f30,f60
 SET ?= exposure_ev=0.25
@@ -26,16 +28,15 @@ setup:
 	@bash ./bootstrap.sh
 
 preflight:
-	@cd $(REPO_ROOT) && $(BLOOD) --db $(BLOOD_DB) run bs.lookdev.main -- preflight --at $(AT)
+	@cd $(REPO_ROOT) && $(BLOOD) --db $(BLOOD_DB) $(FROZEN_FLAG) run bs.lookdev.main -- preflight --at $(AT)
 
 lookdev:
 	@mkdir -p $(OUT_DIR)
-	@cd $(REPO_ROOT) && $(BLOOD) --db $(BLOOD_DB) run bs.lookdev.main -- lookdev --out $(OUT_DIR) --at $(AT) --set $(SET) --pick $(PICK)
+	@cd $(REPO_ROOT) && $(BLOOD) --db $(BLOOD_DB) $(FROZEN_FLAG) run bs.lookdev.main -- lookdev --out $(OUT_DIR) --at $(AT) --set $(SET) --pick $(PICK)
 
 preview-hd:
 	@mkdir -p $(OUT_DIR)
-	@cd $(REPO_ROOT) && $(BLOOD) --db $(BLOOD_DB) run bs.lookdev.main -- preview-hd --out $(OUT_DIR) --at $(AT)
+	@cd $(REPO_ROOT) && $(BLOOD) --db $(BLOOD_DB) $(FROZEN_FLAG) run bs.lookdev.main -- preview-hd --out $(OUT_DIR) --at $(AT)
 
 gate:
-	@mkdir -p $(OUT_DIR)
-	@cd $(REPO_ROOT) && $(BLOOD) --db $(BLOOD_DB) run bs.lookdev.main -- gate --out $(OUT_DIR)
+	@cd $(REPO_ROOT) && $(BLOOD) --db $(BLOOD_DB) $(FROZEN_FLAG) run bs.lookdev.main -- gate --at $(AT) --episode $(EPISODE)

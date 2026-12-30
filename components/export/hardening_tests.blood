@@ -55,13 +55,87 @@ test "build_episode_export_plan_with_audio dynamically sizes mezzanine to max re
     assert(mob_plan.commands[1].args.contains("1280x720"))
 }
 
-test "build_strip_mp4_meta_cmd produces lossless bitexact Q3 hygiene remux command" {
-    let cmd = build_strip_mp4_meta_cmd("ffmpeg", "dirty.mp4", "clean.mp4")?
+test "build_strip_mp4_meta_cmd produces lossless bitexact Q3 hygiene remux command and enforces path guards" {
+    let cmd = build_strip_mp4_meta_cmd("ffmpeg", "videos/ep01/exports/dirty.mp4", "videos/ep01/exports/clean.mp4", true)?
     assert(cmd.args.contains("-c") && cmd.args.contains("copy"))
     assert(cmd.args.contains("-fflags") && cmd.args.contains("+bitexact"))
     assert(cmd.args.contains("-map_metadata") && cmd.args.contains("-1"))
     assert(cmd.args.contains("-map_chapters"))
+    assert(cmd.args.contains("-metadata:s:v:0"))
+    assert(cmd.args.contains("-metadata:s:a:0"))
     assert(cmd.args.contains("-movflags") && cmd.args.contains("+faststart+negative_cts_offsets"))
     assert(cmd.args.contains("-avoid_negative_ts") && cmd.args.contains("make_zero"))
     assert(!cmd.args.contains("-use_editlist"))
+
+    // Video-only mode omits -metadata:s:a:0 language=ara
+    let vo = build_strip_mp4_meta_cmd("ffmpeg", "videos/ep01/exports/video_only.mp4", "videos/ep01/exports/clean_vo.mp4", false)?
+    assert(vo.args.contains("-metadata:s:v:0"))
+    assert(!vo.args.contains("-metadata:s:a:0"))
+
+    // Protected and frozen paths are rejected on both input and output (including ./ prefixes)
+    assert((try build_strip_mp4_meta_cmd("ffmpeg", "assets/brand/logo.mp4", "videos/ep01/out.mp4", true)).is_err())
+    assert((try build_strip_mp4_meta_cmd("ffmpeg", "./assets/brand/logo.mp4", "videos/ep01/out.mp4", true)).is_err())
+    assert((try build_strip_mp4_meta_cmd("ffmpeg", "assets/icons/ic.mp4", "videos/ep01/out.mp4", true)).is_err())
+    assert((try build_strip_mp4_meta_cmd("ffmpeg", "./assets/icons/ic.mp4", "videos/ep01/out.mp4", true)).is_err())
+    assert((try build_strip_mp4_meta_cmd("ffmpeg", "videos/ep01/in.mp4", "./assets/brand/out.mp4", true)).is_err())
+    assert((try build_strip_mp4_meta_cmd("ffmpeg", "videos/ep01/in.mp4", "./assets/icons/out.mp4", true)).is_err())
+    assert((try build_strip_mp4_meta_cmd("ffmpeg", "videos/ep01/in.mp4", "dist/out.mp4", true)).is_err())
+    assert((try build_strip_mp4_meta_cmd("ffmpeg", "videos/iraq-digital-govt/clips/ch01_s02_no_law.mp4", "videos/ep01/out.mp4", true)).is_err())
+    assert((try build_strip_mp4_meta_cmd("ffmpeg", "videos/ep01/in.mp4", "./videos/iraq-digital-govt/clips/ch01_s02_no_law.mp4", true)).is_err())
+}
+
+test "native ffprobe JSON parser fails closed on missing fields and validates compliant YouTube/Facebook streams" {
+    // Omitted compliance fields on flat FfprobeVideoInfo must fail closed
+    assert((try std.json.decode<FfprobeVideoInfo>("{}")).is_err())
+    let partial_flat = "{\"codec_name\":\"hevc\",\"codec_tag_string\":\"hvc1\",\"profile\":\"Main\",\"level\":186,\"width\":7680,\"height\":4320,\"r_frame_rate\":\"60/1\",\"pix_fmt\":\"yuv420p\",\"color_range\":\"tv\",\"color_primaries\":\"bt709\",\"color_transfer\":\"bt709\",\"color_space\":\"bt709\",\"bit_rate_bps\":80000000}"
+    assert((try std.json.decode<FfprobeVideoInfo>(partial_flat)).is_err())
+
+    // Native ffprobe streams+format JSON parses and validates against youtube_8k60
+    let yt_probe = "{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"hevc\",\"codec_tag_string\":\"hvc1\",\"profile\":\"Main\",\"level\":186,\"width\":7680,\"height\":4320,\"r_frame_rate\":\"60/1\",\"pix_fmt\":\"yuv420p\",\"color_range\":\"tv\",\"color_primaries\":\"bt709\",\"color_transfer\":\"bt709\",\"color_space\":\"bt709\",\"bit_rate\":\"60000000\"}],\"format\":{\"bit_rate\":\"60384000\"}}"
+    let yt_info = parse_ffprobe_video_json(yt_probe)?
+    verify_ffprobe_against_profile(youtube_8k60(), yt_info)?
+
+    // Missing bit_rate or malformed JSON fails closed
+    let no_br = "{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"hevc\",\"codec_tag_string\":\"hvc1\",\"profile\":\"Main\",\"level\":186,\"width\":7680,\"height\":4320,\"r_frame_rate\":\"60/1\",\"pix_fmt\":\"yuv420p\",\"color_range\":\"tv\",\"color_primaries\":\"bt709\",\"color_transfer\":\"bt709\",\"color_space\":\"bt709\"}]}"
+    assert((try parse_ffprobe_video_json(no_br)).is_err())
+    assert((try parse_ffprobe_video_json("not json")).is_err())
+
+    // execute_export_plan enforces ffprobe_verify stdout parsing and profile verification
+    provide { std.sys.Host } {
+        let bad_plan = ExportPlan {
+            episode: "ep01",
+            clean_rebuild: true,
+            mezzanine_path: "videos/ep01/mezzanine/m.mkv",
+            commands: [
+                ExportCommand { stage: "ffmpeg_encode_youtube_8k60", program: "true", args: [] },
+                ExportCommand { stage: "ffprobe_verify", program: "echo", args: ["not_json"] },
+            ],
+        }
+        assert((try execute_export_plan(bad_plan, true)).is_err())
+
+        let good_plan = ExportPlan {
+            episode: "ep01",
+            clean_rebuild: true,
+            mezzanine_path: "videos/ep01/mezzanine/m.mkv",
+            commands: [
+                ExportCommand { stage: "ffmpeg_encode_youtube_8k60", program: "true", args: [] },
+                ExportCommand { stage: "ffprobe_verify", program: "echo", args: [yt_probe] },
+            ],
+        }
+        let ok_res = execute_export_plan(good_plan, true)?
+        assert(ok_res.len() == 2u64)
+    }
+}
+
+test "build_xpsnr_cmd orders reference first and distorted second, and parse_xpsnr_stderr enforces boundaries" {
+    let cmd = build_xpsnr_cmd("ffmpeg", "distorted.mp4", "reference.mp4")
+    // args: ["-hide_banner", "-i", "reference.mp4", "-i", "distorted.mp4", "-lavfi", "xpsnr", "-f", "null", "-"]
+    assert(cmd.args[1] == "-i" && cmd.args[2] == "reference.mp4")
+    assert(cmd.args[3] == "-i" && cmd.args[4] == "distorted.mp4")
+
+    // Unrelated stderr lines with 'error:' or 'filter:' must not be misparsed as plane labels
+    assert((try parse_xpsnr_stderr("XPSNR error: 12.3 filter: 9.0\n")).is_err())
+    assert((try parse_xpsnr_stderr("warning: XPSNR filter: 10.0 error: 5.0\n")).is_err())
+    let ok_val = parse_xpsnr_stderr("error: 1.0\n[Parsed_xpsnr_0 @ 0x1] XPSNR  y: 43.5  u: 45.2  v: 46.1\n")?
+    assert(ok_val > 43.4 && ok_val < 43.6)
 }
