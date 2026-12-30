@@ -1,0 +1,238 @@
+/// 8K (`7680x4320`) sRGB Plate Loader, Manifest Validator, and Area-Average Downsampler (`bs.visuals`).
+/// Pure (no `Fs` capability required): callers pass manifest JSON text or PNG byte buffers.
+/// Rejects any Iraqi flag or Iraq map path, validates `7680x4320` SDR sRGB / BT.709 plates,
+/// and provides deterministic box area-average downsampling (e.g., `7680x4320 -> 1280x720`).
+namespace bs.visuals
+
+/// Lightweight manifest asset entry decoded from `videos/<slug>/asset_manifest.json`.
+@derive(std.Json)
+pub struct ManifestPlateEntry {
+    pub id: str
+    pub role: str
+    pub path: str
+    pub width: u64 = 0u64
+    pub height: u64 = 0u64
+    pub color_space: str = ""
+    pub pix_fmt: str = ""
+    pub color_range: str = ""
+    pub hdr_enabled: bool = false
+}
+
+/// Lightweight manifest container decoded from `videos/<slug>/asset_manifest.json`.
+@derive(std.Json)
+pub struct ManifestPlateIndex {
+    pub schema_version: str = "1.0.0"
+    pub video_slug: str = ""
+    pub assets: Vec<ManifestPlateEntry> = []
+}
+
+/// Error returned when loading or validating an 8K sRGB plate fails.
+@derive(Eq, std.Json)
+pub struct Plate8KError {
+    pub code: str
+    pub message: str
+}
+
+/// Validated decoded RGB plate ready for preview downsampling or compositing.
+pub struct LoadedPlateRgb {
+    pub id: str
+    pub path: str
+    pub src_width: u64
+    pub src_height: u64
+    pub dst_width: u64
+    pub dst_height: u64
+    pub sampled_bg: bs.tokens.Srgb
+    pub rgb: Vec<u8>
+}
+
+/// Parses `asset_manifest.json` text into a `ManifestPlateIndex`.
+pub fn parse_manifest_plate_index(raw_json: str) -> ManifestPlateIndex fails { Plate8KError } {
+    std.json.decode<ManifestPlateIndex>(raw_json) catch {
+        std.json.Bad { .. } => fail Plate8KError {
+            code: "MANIFEST_JSON_INVALID",
+            message: "failed to parse asset_manifest.json for 8K plate lookup",
+        }
+    }
+}
+
+/// Validates a manifest entry as a registered `7680x4320` SDR sRGB / BT.709 plate
+/// and rejects any Iraqi flag or Iraq map path.
+pub fn validate_manifest_plate_entry(entry: ManifestPlateEntry) -> Plate8KSpec fails { Plate8KError } {
+    if is_forbidden_video_flag_path(entry.path) || is_forbidden_video_flag_path(entry.id) {
+        fail Plate8KError {
+            code: "FLAG_FORBIDDEN_IN_PLATE",
+            message: "Iraqi flag asset '${entry.path}' is forbidden in video shots",
+        }
+    }
+    if is_forbidden_video_iraq_map_path(entry.path) || is_forbidden_video_iraq_map_path(entry.id) {
+        fail Plate8KError {
+            code: "IRAQ_MAP_FORBIDDEN_IN_PLATE",
+            message: "Iraq map asset '${entry.path}' is forbidden in video shots",
+        }
+    }
+    if entry.role != "background_8k" {
+        fail Plate8KError {
+            code: "NOT_8K_PLATE_ROLE",
+            message: "asset '${entry.id}' has role '${entry.role}', expected 'background_8k'",
+        }
+    }
+    if entry.width != PLATE_8K_WIDTH_PX || entry.height != PLATE_8K_HEIGHT_PX {
+        fail Plate8KError {
+            code: "PLATE_NOT_8K",
+            message: "plate '${entry.id}' must be 7680x4320, got ${entry.width}x${entry.height}",
+        }
+    }
+    let cs_ok = entry.color_space == "sRGB" || entry.color_space == "ITU-R BT.709"
+    if !cs_ok || entry.hdr_enabled {
+        fail Plate8KError {
+            code: "PLATE_COLOR_SPACE_INVALID",
+            message: "plate '${entry.id}' must be SDR sRGB or ITU-R BT.709 with hdr_enabled=false",
+        }
+    }
+    Plate8KSpec {
+        id: entry.id.clone(),
+        source_path: entry.path.clone(),
+        width_px: entry.width,
+        height_px: entry.height,
+        sampled_bg: color_indigo_deep(),
+        is_environment_plate: true,
+    }
+}
+
+/// Finds and validates a registered 8K plate by `shot_id` (matching `id == shot_id` or
+/// `id == "plate_8k_${shot_id}"`) from a parsed `ManifestPlateIndex`.
+pub fn lookup_registered_8k_plate(
+    index: ManifestPlateIndex,
+    shot_id: str,
+) -> Plate8KSpec fails { Plate8KError } {
+    let prefixed = "plate_8k_${shot_id}"
+    for a in index.assets {
+        if a.id == shot_id || a.id == prefixed {
+            return validate_manifest_plate_entry(a)?
+        }
+    }
+    fail Plate8KError {
+        code: "PLATE_NOT_FOUND",
+        message: "no registered 8K plate found for shot '$shot_id'",
+    }
+}
+
+/// Deterministic box area-average downsampler for RGB24 buffers.
+/// For exact integer ratios like `7680x4320 -> 1280x720` (`6x6` blocks), averages every
+/// contributing source pixel in each `[x0..x1) x [y0..y1)` cell with integer rounding.
+pub fn downsample_rgb_area_average(
+    src_rgb: [u8],
+    src_w: u64,
+    src_h: u64,
+    dst_w: u64,
+    dst_h: u64,
+) -> Vec<u8> fails { Plate8KError } {
+    if src_w == 0u64 || src_h == 0u64 || dst_w == 0u64 || dst_h == 0u64 {
+        fail Plate8KError {
+            code: "INVALID_DIMENSIONS",
+            message: "source and destination dimensions must be non-zero",
+        }
+    }
+    let expected_src = src_w * src_h * 3u64
+    if src_rgb.len() < expected_src {
+        fail Plate8KError {
+            code: "BUFFER_TOO_SHORT",
+            message: "source RGB buffer (${src_rgb.len()} bytes) smaller than ${expected_src}",
+        }
+    }
+
+    let out = Vec.filled(dst_w * dst_h * 3u64, 0u8)
+    for dy in 0u64..dst_h {
+        let sy0 = (dy * src_h) / dst_h
+        let sy1_raw = ((dy + 1u64) * src_h) / dst_h
+        let sy1 = if sy1_raw > sy0 { sy1_raw } else { sy0 + 1u64 }
+        for dx in 0u64..dst_w {
+            let sx0 = (dx * src_w) / dst_w
+            let sx1_raw = ((dx + 1u64) * src_w) / dst_w
+            let sx1 = if sx1_raw > sx0 { sx1_raw } else { sx0 + 1u64 }
+
+            let sum_r = 0u64
+            let sum_g = 0u64
+            let sum_b = 0u64
+            let count = 0u64
+
+            for sy in sy0..sy1 {
+                let row_off = sy * src_w * 3u64
+                for sx in sx0..sx1 {
+                    let off = row_off + sx * 3u64
+                    sum_r += src_rgb[off].to_u64()
+                    sum_g += src_rgb[off + 1u64].to_u64()
+                    sum_b += src_rgb[off + 2u64].to_u64()
+                    count += 1u64
+                }
+            }
+
+            let half = count / 2u64
+            let dst_off = (dy * dst_w + dx) * 3u64
+            out[dst_off] = ((sum_r + half) / count).to_u8()
+            out[dst_off + 1u64] = ((sum_g + half) / count).to_u8()
+            out[dst_off + 2u64] = ((sum_b + half) / count).to_u8()
+        }
+    }
+    out
+}
+
+/// Decodes a PNG byte buffer, validates its path against flag/map guardrails and optional
+/// 8K resolution requirement, and area-average downsamples it to `dst_w x dst_h`.
+pub fn decode_and_downsample_plate_png(
+    plate_id: str,
+    plate_path: str,
+    png_bytes: [u8],
+    require_8k: bool,
+    dst_w: u64,
+    dst_h: u64,
+) -> LoadedPlateRgb fails { Plate8KError } {
+    if is_forbidden_video_flag_path(plate_path) || is_forbidden_video_flag_path(plate_id) {
+        fail Plate8KError {
+            code: "FLAG_FORBIDDEN_IN_PLATE",
+            message: "Iraqi flag asset '$plate_path' is forbidden in video shots",
+        }
+    }
+    if is_forbidden_video_iraq_map_path(plate_path) || is_forbidden_video_iraq_map_path(plate_id) {
+        fail Plate8KError {
+            code: "IRAQ_MAP_FORBIDDEN_IN_PLATE",
+            message: "Iraq map asset '$plate_path' is forbidden in video shots",
+        }
+    }
+
+    let decoded = decode_png_rgb(png_bytes) catch {
+        PngDecodeError { message } => fail Plate8KError {
+            code: "PNG_DECODE_FAIL",
+            message,
+        }
+    }
+    if require_8k && (decoded.width != PLATE_8K_WIDTH_PX || decoded.height != PLATE_8K_HEIGHT_PX) {
+        fail Plate8KError {
+            code: "PLATE_NOT_8K",
+            message: "plate '$plate_id' decoded as ${decoded.width}x${decoded.height}, expected 7680x4320",
+        }
+    }
+
+    let resized = if decoded.width == dst_w && decoded.height == dst_h {
+        decoded.rgb.clone()
+    } else {
+        downsample_rgb_area_average(decoded.rgb.view_of(), decoded.width, decoded.height, dst_w, dst_h)?
+    }
+
+    // Sample center pixel as representative background color
+    let cx = dst_w / 2u64
+    let cy = dst_h / 2u64
+    let c_off = (cy * dst_w + cx) * 3u64
+    let sampled = bs.tokens.Srgb.rgb(resized[c_off], resized[c_off + 1u64], resized[c_off + 2u64])
+
+    LoadedPlateRgb {
+        id: plate_id.clone(),
+        path: plate_path.clone(),
+        src_width: decoded.width,
+        src_height: decoded.height,
+        dst_width: dst_w,
+        dst_height: dst_h,
+        sampled_bg: sampled,
+        rgb: resized,
+    }
+}
