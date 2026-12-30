@@ -34,12 +34,17 @@ All verification runs locally via `Makefile` (backed by `$BLOOD_DB` and `--froze
 make setup        # Verify Clang 16+, Blood 0.0.28 (SHA-256), Bloodshot, glslc, ffmpeg/ffprobe
 make standards    # Validate standards/contract.v1.json against contract.schema.json + standards-check
 make test         # Run blood check, blood lint, blood test
-make preflight    # Run standards, test, static security/hygiene guardrails, and optional FILM preflight
+make preflight    # Run standards, test, static security/hygiene guardrails, and optional FILM preflight (f0..f60)
+make smoke        # Fast smoke check (standards + test + check-env + optional 1280x720 HD stills via FILM_BIN)
 make qc           # Full local gate (+ optional MEDIA=path.mp4 bloodshot qa)
 make cache-prune  # Run blood cache prune --max-gb 4 (DRY_RUN=1 supported)
 make bench        # Run blood --self-profile check and blood bench
 make profile      # Run BLOODSHOT_GPU_INFO=1 diagnostics and blood profile
 ```
+
+### Verification & Smoke Render Policy
+- Final YouTube (8K60) and Facebook (1080p60) deliverables are **never** rendered during `make test`, `make preflight`, `make smoke`, or `make qc`; final delivery renders only run when explicitly invoked by the user.
+- Verification, tuning, and smoke renders in `tools/preflight/` and `Makefile` default to crisp `1280x720` HD preview shots/frames (`--size 1280x720 --scale 1`) with targeted `--stills` (`f0,f30,f60`) or `--from`/`--to` (`f0`..`f60`) ranges for fast turnaround and visual clarity.
 
 ## Canonical Episode Layout (`videos/<video-name>/`)
 

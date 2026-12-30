@@ -7,21 +7,31 @@ BLOODSHOT ?= bloodshot
 BLOOD_VER ?= 0.0.28
 BLOOD_DB ?= $(CURDIR)/.blood-db
 MAX_GB ?= 4
+PREVIEW_SIZE ?= 1280x720
+PREVIEW_SCALE ?= 1
+PREVIEW_STILLS ?= f0,f30,f60
+PREVIEW_FROM ?= f0
+PREVIEW_TO ?= f60
 FROZEN_FLAG := $(if $(wildcard package.lock),--frozen,)
 DB_FLAGS := --db $(BLOOD_DB) $(FROZEN_FLAG)
 
-.PHONY: help setup standards test preflight qc cache-prune bench profile
+.PHONY: help setup standards test preflight smoke qc cache-prune bench profile
 
 help:
 	@echo "Local quality gate targets for mustafa-phd/bs:"
 	@echo "  make setup        Verify Clang 16+, Blood $(BLOOD_VER) (SHA-256), Bloodshot, glslc, ffmpeg/ffprobe"
 	@echo "  make standards    Validate standards/contract.v1.json schema & run standards-check"
 	@echo "  make test         Run blood check, blood lint, and blood test using BLOOD_DB"
-	@echo "  make preflight    Run standards, test, workspace guardrails, and optional FILM preflight"
+	@echo "  make preflight    Run standards, test, guardrails, and optional FILM preflight ($(PREVIEW_FROM)..$(PREVIEW_TO))"
+	@echo "  make smoke        Fast smoke check (standards + test + check-env + optional $(PREVIEW_SIZE) stills via FILM_BIN)"
 	@echo "  make qc           Full local gate (standards + test + preflight + optional MEDIA qa)"
 	@echo "  make cache-prune  Prune Blood store cache (MAX_GB=$(MAX_GB), DRY_RUN=1 optional)"
 	@echo "  make bench        Run blood bench with --self-profile"
 	@echo "  make profile      Run blood profile and BLOODSHOT_GPU_INFO=1 diagnostics"
+	@echo ""
+	@echo "Render policy: test/preflight/smoke/qc default to crisp $(PREVIEW_SIZE) HD targeted previews"
+	@echo "(--stills $(PREVIEW_STILLS) / --from $(PREVIEW_FROM) --to $(PREVIEW_TO)) and NEVER render final"
+	@echo "YouTube (8K60) or Facebook (1080p60) deliverables unless explicitly invoked by the user."
 
 setup:
 	@echo "=== Checking Clang >= 16 ==="
@@ -70,7 +80,14 @@ test:
 preflight: standards test
 	@$(BLOOD) $(DB_FLAGS) run bs.preflight.main -- check-env
 	@if [ -n "$${FILM:-}" ]; then \
-	  $(BLOOD) $(DB_FLAGS) run bs.preflight.main -- preflight "$$FILM" "$${AT_FRAME:-f0}"; \
+	  $(BLOOD) $(DB_FLAGS) run bs.preflight.main -- preflight "$$FILM" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)"; \
+	fi
+
+# Fast smoke check: crisp 1280x720 HD targeted stills only (never renders final YouTube/Facebook deliverables).
+smoke: standards test
+	@$(BLOOD) $(DB_FLAGS) run bs.preflight.main -- check-env
+	@if [ -n "$${FILM_BIN:-}" ]; then \
+	  $(BLOOD) $(DB_FLAGS) run bs.preflight.main -- smoke "$$FILM_BIN" "$${OUT_DIR:-target/smoke-stills}" "$(PREVIEW_STILLS)"; \
 	fi
 
 qc: preflight
