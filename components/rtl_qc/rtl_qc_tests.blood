@@ -1,0 +1,453 @@
+/// Comprehensive unit tests for `bs.rtl_qc`:
+/// - Arabic RTL shaping (NFC, Eastern->Western numerals, percent/unary-plus, NBSP, UAX #9 BiDi)
+/// - OpenType Noto Kufi Arabic Bold `OS/2 usWeightClass >= 700` binary parser
+/// - Arabic editorial linter (forbidden letters, كوكل vs غوغل, WooCommerce, sensationalism)
+/// - Dual WCAG 2.2 AA/AAA + APCA-W3 `0.0.98G-4g` contrast evaluator & token suite
+/// - Layout geometry (10% safe margins, RTL primary-right, auto-centering, open layout)
+/// - Typography hierarchy (48-54pt bold single-line titles, <=2/3 lighter body, >=24pt floor)
+namespace bs.rtl_qc
+
+priv fn assert_true(cond: bool, msg: str) {
+    let _ = msg
+    assert cond
+}
+
+priv fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    let diff = if a > b { a - b } else { b - a }
+    diff <= tol
+}
+
+/// Builds a minimal valid OpenType `sfnt` binary buffer containing an `OS/2` table with `weight_class`.
+priv fn make_synthetic_sfnt_with_os2(weight_class: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    // sfnt offset table (12 bytes): sfntVersion=0x00010000, numTables=1, searchRange/entrySelector/rangeShift=0
+    b.push_u32_be(65536u32)
+    b.push_u16_be(1u16)
+    b.push_u16_be(0u16)
+    b.push_u16_be(0u16)
+    b.push_u16_be(0u16)
+    // Table record (16 bytes): tag="OS/2", checkSum=0, offset=28, length=8
+    b.push_str("OS/2")
+    b.push_u32_be(0u32)
+    b.push_u32_be(28u32)
+    b.push_u32_be(8u32)
+    // OS/2 table (8 bytes): version=4, xAvgCharWidth=500, usWeightClass=weight_class, usWidthClass=5
+    b.push_u16_be(4u16)
+    b.push_u16_be(500u16)
+    b.push_u16_be(weight_class)
+    b.push_u16_be(5u16)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "nfc_normalizes_arabic_alef_hamza_and_shadda" {
+    // ا (U+0627) + combining hamza above (U+0654) -> أ (U+0623)
+    let raw = ""
+    std.text.push_scalar(mut raw, 1575u32)
+    std.text.push_scalar(mut raw, 1620u32)
+    let (norm, count) = normalize_nfc_arabic(raw)
+    assert_true(count == 1u64, "expected 1 NFC composition")
+    assert_true(norm == "أ", "expected composed Alef with Hamza Above")
+}
+
+test "numerals_convert_eastern_to_western_and_canonicalize_percent_plus" {
+    let (nums, count) = normalize_numerals("زيادة + ٢٥٪ خلال ٢٠٢٦")
+    assert_true(count == 7u64, "expected 7 Eastern numeral/percent conversions")
+    assert_true(nums == "زيادة + 25% خلال 2026", "expected Western ASCII digits and %")
+
+    let canon = canonicalize_percent_and_plus("نمو + 25 % سنويا")
+    assert_true(canon == "نمو +25% سنويا", "expected canonical unary-plus and percent")
+}
+
+test "nbsp_binds_numerals_to_units" {
+    let (bound, n) = bind_units_nbsp("بدقة 1280 px ومعدل 60 fps خلال 10 ثانية")
+    assert_true(n == 3u64, "expected 3 NBSP unit bindings")
+    let nbsp = std.text.from_scalar(CHAR_NBSP)
+    assert_true(bound.contains("1280${nbsp}px"), "expected 1280<NBSP>px")
+    assert_true(bound.contains("60${nbsp}fps"), "expected 60<NBSP>fps")
+    assert_true(bound.contains("10${nbsp}ثانية"), "expected 10<NBSP>ثانية")
+}
+
+test "bidi_isolates_wrap_latin_and_numbers_in_arabic_sentence" {
+    let res = shape_rtl_text("تحليل متجر WooCommerce بنسبة + ٥٠ ٪ في كوكل")
+    let lri = std.text.from_scalar(CHAR_LRI)
+    let rli = std.text.from_scalar(CHAR_RLI)
+    let pdi = std.text.from_scalar(CHAR_PDI)
+    assert_true(res.shaped.starts_with(rli), "expected outer RLI")
+    assert_true(res.shaped.ends_with(pdi), "expected outer PDI")
+    assert_true(res.shaped.contains("${lri}WooCommerce${pdi}"), "expected LRI..PDI around WooCommerce")
+    assert_true(res.shaped.contains("${lri}+50%${pdi}"), "expected LRI..PDI around +50%")
+    assert_true(res.numerals_converted == 3u64, "expected Eastern numerals and Arabic percent converted")
+    assert_true(res.isolates_inserted >= 3u64, "expected outer RLI + 2 LRI isolates")
+}
+
+test "noto_kufi_bold_os2_weight_class_validation" {
+    let bold_bytes = make_synthetic_sfnt_with_os2(700u16)
+    let face = validate_noto_kufi_bold_bytes("assets/fonts/NotoKufiArabic-Bold.ttf", bold_bytes.view_of()) catch {
+        _ => {
+            assert false
+            FontFace { family: "", path: "", weight_class: 0u16, is_bold: false }
+        }
+    }
+    assert_true(face.weight_class == 700u16 && face.is_bold, "expected weight 700 bold")
+
+    let regular_bytes = make_synthetic_sfnt_with_os2(400u16)
+    let rejected = false
+    let _ = validate_noto_kufi_bold_bytes("assets/fonts/NotoKufiArabic-Regular.ttf", regular_bytes.view_of()) catch {
+        e => {
+            assert_true(e.code == "FONT_WEIGHT_TOO_LIGHT", "expected FONT_WEIGHT_TOO_LIGHT")
+            rejected = true
+            FontFace { family: "", path: "", weight_class: 0u16, is_bold: false }
+        }
+    }
+    assert_true(rejected, "expected weight 400 font to be rejected")
+}
+
+test "editorial_linter_blocks_forbidden_letters_google_woocommerce_and_sensationalism" {
+    let bad_copy = "تقرير پ چ گ ژ ڤ\nمحرك غوغل الجديد\nمتجر ووكومرس\nالمستقبل على المحك و على هلاك محقق"
+    let report = lint_editorial_text("scene.blood", bad_copy)
+    assert_true(report.status == "FAIL", "expected FAIL status on violations")
+
+    let saw_char = false
+    let saw_google = false
+    let saw_wc = false
+    let saw_tone = false
+    for f in report.findings {
+        if f.rule_id == "ARABIC_FORBIDDEN_CHAR" { saw_char = true }
+        if f.rule_id == "ARABIC_BRAND_GOOGLE" { saw_google = true }
+        if f.rule_id == "ARABIC_BRAND_WOOCOMMERCE" { saw_wc = true }
+        if f.rule_id == "EDITORIAL_SENSATIONALISM" { saw_tone = true }
+    }
+    assert_true(saw_char, "expected ARABIC_FORBIDDEN_CHAR finding")
+    assert_true(saw_google, "expected ARABIC_BRAND_GOOGLE finding")
+    assert_true(saw_wc, "expected ARABIC_BRAND_WOOCOMMERCE finding")
+    assert_true(saw_tone, "expected EDITORIAL_SENSATIONALISM finding")
+}
+
+test "editorial_linter_passes_compliant_arabic_copy" {
+    let good_copy = "تحليل عملي لأداء متجر WooCommerce في نتائج بحث كوكل خلال 2026"
+    let report = lint_editorial_text("metadata_seo.md", good_copy)
+    assert_true(report.status == "PASS", "expected PASS for compliant copy")
+    assert_true(report.findings.is_empty(), "expected 0 editorial findings")
+}
+
+test "wcag_22_and_apca_w3_reference_vectors_and_polarity" {
+    let black = SrgbColor.rgb(0u8, 0u8, 0u8)
+    let white = SrgbColor.rgb(255u8, 255u8, 255u8)
+    // WCAG 2.2 black/white = 21.0:1
+    let r_bw = wcag_contrast_ratio(black, white)
+    assert_true(approx_eq(r_bw, 21.0, 0.01), "expected 21:1 black on white")
+
+    // APCA-W3 0.0.98G-4g reference vectors:
+    // #000000 on #FFFFFF -> +106.04 Lc (within 0.1 Lc tolerance)
+    // #FFFFFF on #000000 -> -107.88 Lc (within 0.1 Lc tolerance)
+    let lc_bow = apca_w3_lc(black, white)
+    let lc_wob = apca_w3_lc(white, black)
+    assert_true(approx_eq(lc_bow, 106.04, 0.1), "expected BoW Lc ~ +106.04, got $lc_bow")
+    assert_true(approx_eq(lc_wob, -107.88, 0.1), "expected WoB Lc ~ -107.88, got $lc_wob")
+
+    // Mid-gray polarity flip: #888888 on #FFFFFF vs #FFFFFF on #888888
+    let gray = SrgbColor.rgb(136u8, 136u8, 136u8)
+    let lc_g_w = apca_w3_lc(gray, white)
+    let lc_w_g = apca_w3_lc(white, gray)
+    assert_true(lc_g_w > 0.0, "expected positive Lc for gray on white")
+    assert_true(lc_w_g < 0.0, "expected negative Lc for white on gray")
+}
+
+test "all_registered_studio_tokens_pass_dual_wcag_and_apca" {
+    let reports = verify_registered_tokens()
+    assert_true(reports.len() >= 10u64, "expected at least 10 registered token pairs")
+    for rep in reports {
+        assert_true(rep.pass_tier, "token pair '${rep.label}' failed tier '${rep.tier}': wcag=${rep.wcag_ratio}, apca=${rep.apca_lc}")
+    }
+}
+
+test "parse_srgb_supports_rgb_hex_and_pick_format" {
+    let c1 = parse_srgb("245,247,250") catch {
+        _ => {
+            assert false
+            SrgbColor.rgb(0u8, 0u8, 0u8)
+        }
+    }
+    let c2 = parse_srgb("#F5F7FA") catch {
+        _ => {
+            assert false
+            SrgbColor.rgb(0u8, 0u8, 0u8)
+        }
+    }
+    let c3 = parse_srgb("640,360=#f5f7fa") catch {
+        _ => {
+            assert false
+            SrgbColor.rgb(0u8, 0u8, 0u8)
+        }
+    }
+    assert_true(c1 == c2 && c2 == c3, "expected identical parsed sRGB colors")
+}
+
+priv fn make_compliant_rtl_frame() -> DumpLayoutFrame {
+    let primary_rect = place_rtl_primary_visual(STAGE_WIDTH_PT, STAGE_HEIGHT_PT, 220.0, 320.0)
+    DumpLayoutFrame {
+        frame: 30u64,
+        frame_w: STAGE_WIDTH_PT,
+        frame_h: STAGE_HEIGHT_PT,
+        rtl: true,
+        elements: [
+            DumpLayoutElement {
+                id: "hero_portrait",
+                role: "primary_visual",
+                x: primary_rect.x,
+                y: primary_rect.y,
+                w: primary_rect.w,
+                h: primary_rect.h,
+            },
+            DumpLayoutElement {
+                id: "main_title",
+                role: "title",
+                x: 110.0,
+                y: 80.0,
+                w: 480.0,
+                h: 64.0,
+                font_size_pt: 52.0,
+                font_weight: 700u16,
+                bold: true,
+                line_count: 1u64,
+                framed: false,
+            },
+            DumpLayoutElement {
+                id: "sub_title",
+                role: "subtitle",
+                x: 110.0,
+                y: 160.0,
+                w: 480.0,
+                h: 60.0,
+                font_size_pt: 50.0,
+                font_weight: 700u16,
+                bold: true,
+                line_count: 1u64,
+                framed: false,
+            },
+            DumpLayoutElement {
+                id: "body_copy",
+                role: "body",
+                x: 110.0,
+                y: 240.0,
+                w: 460.0,
+                h: 90.0,
+                font_size_pt: 30.0,
+                font_weight: 400u16,
+                bold: false,
+                line_count: 2u64,
+                framed: false,
+            },
+            DumpLayoutElement {
+                id: "secondary_chart",
+                role: "secondary",
+                x: 110.0,
+                y: 350.0,
+                w: 300.0,
+                h: 110.0,
+            },
+        ],
+    }
+}
+
+test "layout_validator_passes_compliant_rtl_frame" {
+    let frame = make_compliant_rtl_frame()
+    let violations = validate_layout_frame(frame)
+    assert_true(violations.is_empty(), "expected 0 layout violations for compliant frame")
+}
+
+test "layout_validator_catches_margin_rtl_typography_and_excess_frames" {
+    let bad = DumpLayoutFrame {
+        frame: 90u64,
+        frame_w: STAGE_WIDTH_PT,
+        frame_h: STAGE_HEIGHT_PT,
+        rtl: true,
+        elements: [
+            // 9% margin violation (x=86 < 96) + LTR primary placement (left of secondary)
+            DumpLayoutElement {
+                id: "hero_left",
+                role: "primary_visual",
+                x: 86.0,
+                y: 110.0,
+                w: 200.0,
+                h: 300.0,
+            },
+            DumpLayoutElement {
+                id: "sec_right",
+                role: "secondary",
+                x: 520.0,
+                y: 260.0,
+                w: 200.0,
+                h: 120.0,
+            },
+            // Title 58pt (>54pt), non-bold, wrapped to 2 lines, framed
+            DumpLayoutElement {
+                id: "bad_title",
+                role: "title",
+                x: 320.0,
+                y: 60.0,
+                w: 400.0,
+                h: 140.0,
+                font_size_pt: 58.0,
+                font_weight: 400u16,
+                bold: false,
+                line_count: 2u64,
+                framed: true,
+            },
+            // Body 22pt (<24pt), framed
+            DumpLayoutElement {
+                id: "tiny_body",
+                role: "body",
+                x: 320.0,
+                y: 210.0,
+                w: 200.0,
+                h: 36.0,
+                font_size_pt: 22.0,
+                font_weight: 400u16,
+                bold: false,
+                line_count: 1u64,
+                framed: true,
+            },
+        ],
+    }
+    let violations = validate_layout_frame(bad)
+    let saw_margin = false
+    let saw_rtl = false
+    let saw_title_size = false
+    let saw_title_bold = false
+    let saw_title_wrap = false
+    let saw_min_24 = false
+    let saw_open = false
+    for v in violations {
+        if v.rule == "SAFE_MARGIN_10PCT" { saw_margin = true }
+        if v.rule == "RTL_PRIMARY_RIGHT" { saw_rtl = true }
+        if v.rule == "TITLE_SIZE_48_54PT" { saw_title_size = true }
+        if v.rule == "TITLE_MUST_BE_BOLD" { saw_title_bold = true }
+        if v.rule == "TITLE_SINGLE_LINE" { saw_title_wrap = true }
+        if v.rule == "MIN_TEXT_24PT" { saw_min_24 = true }
+        if v.rule == "OPEN_LAYOUT_NO_EXCESS_FRAMES" { saw_open = true }
+    }
+    assert_true(saw_margin, "expected SAFE_MARGIN_10PCT")
+    assert_true(saw_rtl, "expected RTL_PRIMARY_RIGHT")
+    assert_true(saw_title_size, "expected TITLE_SIZE_48_54PT")
+    assert_true(saw_title_bold, "expected TITLE_MUST_BE_BOLD")
+    assert_true(saw_title_wrap, "expected TITLE_SINGLE_LINE")
+    assert_true(saw_min_24, "expected MIN_TEXT_24PT")
+    assert_true(saw_open, "expected OPEN_LAYOUT_NO_EXCESS_FRAMES")
+}
+
+test "layout_validator_catches_caption_centering_body_ratio_bold_body_and_title_spread" {
+    let bad = DumpLayoutFrame {
+        frame: 45u64,
+        frame_w: STAGE_WIDTH_PT,
+        frame_h: STAGE_HEIGHT_PT,
+        rtl: true,
+        elements: [
+            // Primary visual pushed near top instead of centered, while caption sits dead-center
+            DumpLayoutElement {
+                id: "hero",
+                role: "primary_visual",
+                x: 620.0,
+                y: 60.0,
+                w: 220.0,
+                h: 140.0,
+            },
+            DumpLayoutElement {
+                id: "cap",
+                role: "caption",
+                x: 110.0,
+                y: 250.0,
+                w: 320.0,
+                h: 40.0,
+                font_size_pt: 24.0,
+                font_weight: 400u16,
+                bold: false,
+                line_count: 1u64,
+            },
+            // Title 54pt and Subtitle 48pt (spread 6pt > 4pt max)
+            DumpLayoutElement {
+                id: "t1",
+                role: "title",
+                x: 110.0,
+                y: 60.0,
+                w: 440.0,
+                h: 64.0,
+                font_size_pt: 54.0,
+                font_weight: 700u16,
+                bold: true,
+                line_count: 1u64,
+            },
+            DumpLayoutElement {
+                id: "t2",
+                role: "subtitle",
+                x: 110.0,
+                y: 135.0,
+                w: 440.0,
+                h: 60.0,
+                font_size_pt: 48.0,
+                font_weight: 700u16,
+                bold: true,
+                line_count: 1u64,
+            },
+            // Body 40pt (> 2/3 of 54pt = 36pt) and bold
+            DumpLayoutElement {
+                id: "b1",
+                role: "body",
+                x: 110.0,
+                y: 340.0,
+                w: 440.0,
+                h: 70.0,
+                font_size_pt: 40.0,
+                font_weight: 700u16,
+                bold: true,
+                line_count: 1u64,
+            },
+        ],
+    }
+    let violations = validate_layout_frame(bad)
+    let saw_center = false
+    let saw_spread = false
+    let saw_ratio = false
+    let saw_lighter = false
+    for v in violations {
+        if v.rule == "AUTO_CENTER_PRIMARY" { saw_center = true }
+        if v.rule == "TITLE_UNIFORM_SIZE" { saw_spread = true }
+        if v.rule == "BODY_TWO_THIRDS_RATIO" { saw_ratio = true }
+        if v.rule == "BODY_LIGHTER_WEIGHT" { saw_lighter = true }
+    }
+    assert_true(saw_center, "expected AUTO_CENTER_PRIMARY")
+    assert_true(saw_spread, "expected TITLE_UNIFORM_SIZE")
+    assert_true(saw_ratio, "expected BODY_TWO_THIRDS_RATIO")
+    assert_true(saw_lighter, "expected BODY_LIGHTER_WEIGHT")
+}
+
+test "resolve_noto_kufi_bold_and_editorial_directory_scan_on_disk" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_rtl_qc_")?
+        let root = tmp.path().clone()
+        defer {
+            let _ = try std.r#test.TempDir.close(move tmp)
+        }
+        let font_path = std.path.join(root, "NotoKufiArabic-Bold.ttf")
+        std.sys.Fs.write(font_path, make_synthetic_sfnt_with_os2(700u16))?
+        let face = resolve_noto_kufi_bold(font_path) catch {
+            _ => {
+                assert false
+                FontFace { family: "", path: "", weight_class: 0u16, is_bold: false }
+            }
+        }
+        assert_true(face.is_bold && face.weight_class == 700u16, "expected resolved bold font on disk")
+
+        let ep_dir = std.path.join(root, "episode_sample")
+        let cap_dir = std.path.join(ep_dir, "captions")
+        std.sys.Fs.make_dir_all(cap_dir)?
+        std.sys.write_text(std.path.join(ep_dir, "metadata_seo.md"), "شرح عملي لمتجر WooCommerce ومحرك كوكل")?
+        std.sys.write_text(std.path.join(cap_dir, "ep.srt"), "نتائج واقعية واضحة للمستخدمين")?
+        let ok_rep = scan_editorial_path(ep_dir)
+        assert_true(ok_rep.status == "PASS" && ok_rep.files_scanned == 2u64, "expected PASS on compliant episode dir")
+
+        std.sys.write_text(std.path.join(ep_dir, "engagement_kit.md"), "تحديث غوغل على المحك")?
+        let bad_rep = scan_editorial_path(ep_dir)
+        assert_true(bad_rep.status == "FAIL" && bad_rep.findings.len() == 2u64, "expected FAIL with 2 findings")
+    }
+}

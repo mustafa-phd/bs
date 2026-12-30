@@ -1,0 +1,411 @@
+/// Bloodshot CLI bridge, 1280x720 HD mobile preview planner, `measure`/`qa`/`--lint`
+/// JSON parsers, local toolchain preflight check, and canonical episode scaffold generator.
+namespace bs.shot_qc
+
+pub const PREVIEW_SIZE: str = "1280x720"
+pub const PREVIEW_SCALE: str = "1"
+pub const PREVIEW_WIDTH: u64 = 1280u64
+pub const PREVIEW_HEIGHT: u64 = 720u64
+pub const PREVIEW_DEFAULT_STILLS: str = "f0,f30,f60"
+pub const PREVIEW_DEFAULT_FROM: str = "f0"
+pub const PREVIEW_DEFAULT_TO: str = "f60"
+
+/// Bloodshot `measure` and `qa` compliance thresholds.
+pub const MEASURE_MIN_SSIM: f64 = 0.98
+pub const MEASURE_MAX_DELTA_E: f64 = 2.0
+pub const QA_MAX_FLASHES_PER_SEC: f64 = 2.0
+pub const QA_TARGET_LUFS: f64 = -14.0
+pub const QA_LUFS_TOLERANCE: f64 = 0.5
+pub const QA_MAX_TRUE_PEAK_DBTP: f64 = -1.0
+
+/// Structured command specification testable without spawning external processes.
+@derive(Eq, std.Json)
+pub struct CommandSpec {
+    pub program: str
+    pub args: Vec<str>
+}
+
+/// Error returned when a verification render violates the targeted 1280x720 preview policy.
+@derive(Eq, std.Json)
+pub struct PreviewPolicyError {
+    pub message: str
+}
+
+/// Single CPU preflight defect parsed from `./target/<film> --lint --json` (up to 64 per pass).
+@derive(Eq, std.Json)
+pub struct LintDefect {
+    pub frame: u64 = 0u64
+    pub kind: str = ""
+    pub message: str = ""
+}
+
+/// Envelope parsed from `./target/<film> --lint --json`.
+@derive(Eq, std.Json)
+pub struct LintReport {
+    pub status: str = "CLEAN"
+    pub defects: Vec<LintDefect> = []
+}
+
+/// Output parsed from `./scripts/bloodshot measure <ref.png> <cand.png> --json`.
+@derive(Copy, std.Json)
+pub struct MeasureReport {
+    pub ssim: f64 = 1.0
+    pub delta_e: f64 = 0.0
+}
+
+/// Output parsed from `./scripts/bloodshot qa <media> --json` (video, audio BS.1770-4, WCAG 2.3.1 flash).
+@derive(Copy, std.Json)
+pub struct QaReport {
+    pub video_ok: bool = true
+    pub audio_lufs: f64 = -14.0
+    pub audio_true_peak_dbtp: f64 = -1.2
+    pub flashes_per_sec: f64 = 0.0
+    pub saturated_red_flashes: u64 = 0u64
+}
+
+/// Record confirming targeted 1280x720 HD mobile preview inspection for a shot.
+@derive(Eq, std.Json)
+pub struct MobilePreviewRecord {
+    pub width: u64 = PREVIEW_WIDTH
+    pub height: u64 = PREVIEW_HEIGHT
+    pub stills_generated: u64 = 0u64
+    pub sheet_path: str = ""
+    pub verified: bool = false
+}
+
+/// Delivery container/stream metadata for YouTube 8K60 H.265 and Facebook 1080p60 H.264 validation.
+@derive(std.Json)
+pub struct DeliverySpec {
+    pub target: str
+    pub width: u64
+    pub height: u64
+    pub fps: u64
+    pub codec: str
+    pub color_space: str
+    pub color_range: str
+    pub faststart: bool
+    pub audio_codec: str
+    pub audio_hz: u64
+    pub bitrate_mbps: f64
+}
+
+/// Availability status for a single local toolchain binary.
+@derive(Eq, std.Json)
+pub struct ToolStatus {
+    pub name: str
+    pub available: bool
+    pub hint: str
+}
+
+/// Aggregated local toolchain preflight report.
+@derive(Eq, std.Json)
+pub struct ToolchainReport {
+    pub ready: bool
+    pub tools: Vec<ToolStatus>
+}
+
+/// Result of canonical episode scaffolding (`videos/<video-name>/`).
+@derive(Eq, std.Json)
+pub struct ScaffoldResult {
+    pub episode_dir: str
+    pub created_dirs: Vec<str>
+    pub created_files: Vec<str>
+    pub ok: bool
+}
+
+/// Returns true if an argument attempts a final YouTube/Facebook or 8K60 render.
+pub fn is_blocked_final_render_arg(arg: str) -> bool {
+    let lower = std.text.ascii_lower_str(arg)
+    lower.contains("youtube")
+        || lower.contains("facebook")
+        || lower.contains("8k60")
+        || lower.contains("7680x4320")
+        || lower.contains("final_delivery")
+        || lower.contains("deliverable")
+}
+
+/// Validates that a verification/preview render command ONLY runs targeted 1280x720 HD
+/// stills or bounded short ranges and NEVER renders full-length or final deliverables.
+pub fn validate_preview_command(spec: CommandSpec) fails { PreviewPolicyError } {
+    let has_stills = false
+    let has_at = false
+    let has_from = false
+    let has_to = false
+    let has_video_out = false
+
+    for idx in 0..spec.args.len() {
+        let a = spec.args[idx]
+        if is_blocked_final_render_arg(a) {
+            fail PreviewPolicyError {
+                message: "final YouTube/Facebook or 8K60 render blocked in shot QC mode: $a",
+            }
+        }
+        if a == "--stills" { has_stills = true }
+        if a == "--at" { has_at = true }
+        if a == "--from" {
+            has_from = true
+            if idx + 1u64 < spec.args.len() {
+                let bound = std.text.ascii_lower_str(spec.args[idx + 1u64])
+                if bound == "all" || bound == "full" || bound.is_empty() {
+                    fail PreviewPolicyError {
+                        message: "unbounded --from '$bound' blocked in shot QC mode",
+                    }
+                }
+            }
+        }
+        if a == "--to" {
+            has_to = true
+            if idx + 1u64 < spec.args.len() {
+                let bound = std.text.ascii_lower_str(spec.args[idx + 1u64])
+                if bound == "all" || bound == "full" || bound.is_empty() {
+                    fail PreviewPolicyError {
+                        message: "unbounded --to '$bound' blocked in shot QC mode",
+                    }
+                }
+            }
+        }
+        let lower = std.text.ascii_lower_str(a)
+        if a == "-o" || lower.ends_with(".mp4") || lower.ends_with(".mov") {
+            has_video_out = true
+        }
+    }
+
+    if has_stills && !has_at {
+        fail PreviewPolicyError {
+            message: "targeted stills preview must specify --at frames",
+        }
+    }
+    if has_video_out && !has_stills && (!has_from || !has_to) {
+        fail PreviewPolicyError {
+            message: "targeted video preview must specify bounded --from and --to range",
+        }
+    }
+}
+
+pub fn build_verify_cmd(bloodshot_bin: str, film: str) -> CommandSpec {
+    CommandSpec {
+        program: bloodshot_bin.clone(),
+        args: ["verify", film.clone()],
+    }
+}
+
+pub fn build_lint_cmd(film_bin: str, from_frame: str, to_frame: str, loop_mode: bool) -> CommandSpec {
+    let args: Vec<str> = ["--lint", "--json"]
+    if !from_frame.is_empty() {
+        args.push("--from")
+        args.push(from_frame.clone())
+    }
+    if !to_frame.is_empty() {
+        args.push("--to")
+        args.push(to_frame.clone())
+    }
+    if loop_mode {
+        args.push("--loop")
+    }
+    CommandSpec { program: film_bin.clone(), args }
+}
+
+pub fn build_dump_layout_cmd(film_bin: str, at_frame: str) -> CommandSpec {
+    CommandSpec {
+        program: film_bin.clone(),
+        args: ["--dump-layout", at_frame.clone(), "--json"],
+    }
+}
+
+/// Options for targeted `1280x720` HD mobile preview stills.
+@derive(Eq, std.Json)
+pub struct PreviewStillsOpts {
+    pub at_frames: str = PREVIEW_DEFAULT_STILLS
+    pub crop: str = ""
+    pub pick: str = ""
+    pub sets: Vec<str> = []
+    pub params_json: str = ""
+}
+
+/// Options for Bloodshot `qa`.
+@derive(Copy, Eq, std.Json)
+pub struct QaOpts {
+    pub audio: bool = false
+    pub strict_peak: bool = false
+}
+
+/// Builds a targeted `1280x720` HD mobile preview stills command with optional `--crop`,
+/// `--pick`, `--set`, and `--params-json`, validated against the preview render policy.
+pub fn build_mobile_preview_stills_cmd(
+    film_bin: str,
+    out_dir: str,
+    opts: PreviewStillsOpts,
+) -> CommandSpec fails { PreviewPolicyError } {
+    let frames = if opts.at_frames.is_empty() { PREVIEW_DEFAULT_STILLS } else { opts.at_frames }
+    let args: Vec<str> = [
+        "--size",
+        PREVIEW_SIZE,
+        "--scale",
+        PREVIEW_SCALE,
+        "--stills",
+        out_dir.clone(),
+        "--at",
+        frames.clone(),
+    ]
+    for s in opts.sets {
+        args.push("--set")
+        args.push(s.clone())
+    }
+    if !opts.params_json.is_empty() {
+        args.push("--params-json")
+        args.push(opts.params_json.clone())
+    }
+    if !opts.crop.is_empty() {
+        args.push("--crop")
+        args.push(opts.crop.clone())
+    }
+    if !opts.pick.is_empty() {
+        args.push("--pick")
+        args.push(opts.pick.clone())
+    }
+    let spec = CommandSpec { program: film_bin.clone(), args }
+    validate_preview_command(spec)?
+    spec
+}
+
+pub fn build_sheet_cmd(bloodshot_bin: str, stills_dir: str, out_png: str) -> CommandSpec {
+    CommandSpec {
+        program: bloodshot_bin.clone(),
+        args: ["sheet", stills_dir.clone(), "-o", out_png.clone()],
+    }
+}
+
+pub fn build_measure_cmd(bloodshot_bin: str, ref_png: str, cand_png: str) -> CommandSpec {
+    CommandSpec {
+        program: bloodshot_bin.clone(),
+        args: ["measure", ref_png.clone(), cand_png.clone(), "--json"],
+    }
+}
+
+pub fn build_qa_cmd(bloodshot_bin: str, media_path: str, opts: QaOpts) -> CommandSpec {
+    let args: Vec<str> = ["qa"]
+    if opts.audio { args.push("--audio") }
+    if opts.strict_peak { args.push("--strict-peak") }
+    args.push(media_path.clone())
+    CommandSpec { program: bloodshot_bin.clone(), args }
+}
+
+pub fn parse_lint_report(json_text: str) -> LintReport fails { std.json.Bad } {
+    std.json.decode<LintReport>(json_text)?
+}
+
+pub fn parse_measure_report(json_text: str) -> MeasureReport fails { std.json.Bad } {
+    std.json.decode<MeasureReport>(json_text)?
+}
+
+pub fn parse_qa_report(json_text: str) -> QaReport fails { std.json.Bad } {
+    std.json.decode<QaReport>(json_text)?
+}
+
+/// Validates YouTube 8K60 H.265 SDR BT.709 and Facebook 1080p60 H.264 High@L4.2 delivery specs.
+pub fn validate_delivery_spec(spec: DeliverySpec) -> Vec<str> {
+    let errors: Vec<str> = []
+    if spec.color_space != "bt709" {
+        errors.push("delivery color_space must be bt709 (SDR ITU-R BT.709), got '${spec.color_space}'")
+    }
+    if spec.color_range != "tv" {
+        errors.push("delivery color_range must be tv, got '${spec.color_range}'")
+    }
+    if !spec.faststart {
+        errors.push("delivery container must enable +faststart")
+    }
+    if spec.audio_codec != "aac" || spec.audio_hz != 48000u64 {
+        errors.push("delivery audio must be AAC-LC 48000 Hz, got ${spec.audio_codec}@${spec.audio_hz}")
+    }
+    if spec.target == "youtube_8k60" {
+        if spec.width != 7680u64 || spec.height != 4320u64 || spec.fps != 60u64 {
+            errors.push("youtube_8k60 must be 7680x4320@60fps, got ${spec.width}x${spec.height}@${spec.fps}")
+        }
+        if spec.codec != "libx265" && spec.codec != "hevc" {
+            errors.push("youtube_8k60 codec must be libx265/hevc, got '${spec.codec}'")
+        }
+    } else if spec.target == "facebook_1080p60" {
+        if spec.width != 1920u64 || spec.height != 1080u64 || spec.fps != 60u64 {
+            errors.push("facebook_1080p60 must be 1920x1080@60fps, got ${spec.width}x${spec.height}@${spec.fps}")
+        }
+        if spec.codec != "libx264" && spec.codec != "h264" {
+            errors.push("facebook_1080p60 codec must be libx264/h264, got '${spec.codec}'")
+        }
+        if spec.bitrate_mbps < 10.0 || spec.bitrate_mbps > 12.0 {
+            errors.push("facebook_1080p60 bitrate must be 10..12 Mbps, got ${spec.bitrate_mbps} Mbps")
+        }
+    }
+    errors
+}
+
+priv fn is_binary_available(bin_name: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    cmd.args.push("-c")
+    cmd.args.push("command -v $bin_name >/dev/null 2>&1")
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => return false
+    }
+    true
+}
+
+/// Checks local binary availability for `blood`, `bloodshot`, `ffmpeg`, and `ffprobe`
+/// and returns actionable bootstrap instructions for any missing tool.
+pub fn check_local_toolchain() -> ToolchainReport needs { std.sys.Process } {
+    let specs: Vec<(str, str)> = [
+        ("blood", "Run `make setup` to install Blood 0.0.28 into $$HOME/.blood/bin"),
+        ("bloodshot", "Install Bloodshot v0.1.1 CLI or set BLOODSHOT_BIN=/path/to/bloodshot"),
+        ("ffmpeg", "Install ffmpeg with libx265/libx264/aac support for local media inspection"),
+        ("ffprobe", "Install ffprobe (bundled with ffmpeg) for local stream validation"),
+    ]
+    let tools: Vec<ToolStatus> = []
+    let all_ready = true
+    for item in specs {
+        let (name, hint) = item
+        let ok = is_binary_available(name)
+        if !ok { all_ready = false }
+        tools.push(ToolStatus {
+            name: name.clone(),
+            available: ok,
+            hint: hint.clone(),
+        })
+    }
+    ToolchainReport { ready: all_ready, tools }
+}
+
+/// Creates canonical episode scaffold under `episode_dir` (`videos/<video-name>/`)
+/// with `clips/`, `captions/`, `thumbnails/`, `metadata_seo.md`, `engagement_kit.md`,
+/// `analytics_cadence.json`, and `localization_manifest.json`.
+pub fn scaffold_episode(episode_dir: str) -> ScaffoldResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let subdirs: Vec<str> = ["clips", "captions", "thumbnails"]
+    let created_dirs: Vec<str> = []
+    let created_files: Vec<str> = []
+
+    std.sys.Fs.make_dir_all(episode_dir)?
+    for d in subdirs {
+        let full = std.path.join(episode_dir, d)
+        std.sys.Fs.make_dir_all(full)?
+        created_dirs.push(full)
+    }
+
+    let files: Vec<(str, str)> = [
+        ("metadata_seo.md", "# عنوان الحلقة\n\nوصف تحليلي واقعي باللغة العربية الفصحى.\n"),
+        ("engagement_kit.md", "# حزمة التفاعل\n\n- سؤال نقاش عملي للجمهور.\n"),
+        ("analytics_cadence.json", "{\n  \"checkpoints_hours\": [1, 24, 72, 168]\n}\n"),
+        ("localization_manifest.json", "{\n  \"primary_language\": \"ara\",\n  \"rtl\": true\n}\n"),
+    ]
+    for entry in files {
+        let (name, body) = entry
+        let full = std.path.join(episode_dir, name)
+        if !(std.sys.Fs.exists(full) ?? false) {
+            std.sys.write_text(full, body)?
+            created_files.push(full)
+        }
+    }
+
+    ScaffoldResult {
+        episode_dir: episode_dir.clone(),
+        created_dirs,
+        created_files,
+        ok: true,
+    }
+}

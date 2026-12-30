@@ -1,0 +1,272 @@
+/// Unified 100/100 Shot-by-Shot QC Gate combining all 6 mandatory verification gates:
+///   1. Bloodshot CPU preflight (`verify` + `--lint --json`, CLEAN required)         [20 pts]
+///   2. Layout geometry & typography hierarchy (`--dump-layout --json`)              [20 pts]
+///   3. Arabic RTL shaping & editorial linter                                        [15 pts]
+///   4. Dual WCAG 3.0 (APCA-W3 0.0.98G-4g) + WCAG 2.2 AA/AAA contrast (`--pick`)     [20 pts]
+///   5. Bloodshot `measure` (SSIM/Delta-E) & `qa` (WCAG 2.3.1 flash + BS.1770-4)     [15 pts]
+///   6. Targeted `1280x720` HD mobile preview inspection record                      [10 pts]
+/// Total = 100 points. Zero tolerance: ANY single violation drops score < 100 and fails the gate.
+namespace bs.shot_qc
+
+pub const WEIGHT_CPU_PREFLIGHT: u64 = 20u64
+pub const WEIGHT_LAYOUT_TYPOGRAPHY: u64 = 20u64
+pub const WEIGHT_ARABIC_EDITORIAL: u64 = 15u64
+pub const WEIGHT_DUAL_CONTRAST: u64 = 20u64
+pub const WEIGHT_MEASURE_QA: u64 = 15u64
+pub const WEIGHT_MOBILE_PREVIEW: u64 = 10u64
+pub const MAX_GATE_SCORE: u64 = 100u64
+
+/// Pixel sample pair from `--pick x,y` (or color token pair) for dual contrast verification.
+@derive(Eq, std.Json)
+pub struct PickContrastSample {
+    pub label: str
+    pub fg: str
+    pub bg: str
+    pub tier: str = "body"
+}
+
+/// Complete verification bundle for a single shot/clip.
+@derive(std.Json)
+pub struct ShotQcInput {
+    pub shot_id: str
+    pub lint: LintReport
+    pub layout_frames: Vec<DumpLayoutFrame>
+    pub editorial_texts: Vec<str>
+    pub contrast_picks: Vec<PickContrastSample>
+    pub measure: MeasureReport
+    pub qa: QaReport
+    pub mobile_preview: MobilePreviewRecord
+}
+
+/// Breakdown for a single scored gate category.
+@derive(Eq, std.Json)
+pub struct GateBreakdown {
+    pub gate: str
+    pub weight: u64
+    pub earned: u64
+    pub passed: bool
+    pub violations: Vec<str>
+}
+
+/// Unified 100/100 shot-level QC report.
+@derive(Eq, std.Json)
+pub struct ShotQcReport {
+    pub shot_id: str
+    pub score: u64
+    pub max_score: u64
+    pub passed: bool
+    pub status: str
+    pub breakdowns: Vec<GateBreakdown>
+    pub findings: Vec<str>
+}
+
+/// Episode-level aggregation across all shots in `videos/<video-name>/clips/`.
+@derive(Eq, std.Json)
+pub struct EpisodeQcReport {
+    pub episode_id: str
+    pub total_shots: u64
+    pub passed_shots: u64
+    pub min_score: u64
+    pub passed: bool
+    pub status: str
+    pub shots: Vec<ShotQcReport>
+}
+
+priv fn score_gate(gate: str, weight: u64, violations: Vec<str>) -> GateBreakdown {
+    if violations.is_empty() {
+        return GateBreakdown {
+            gate: gate.clone(),
+            weight,
+            earned: weight,
+            passed: true,
+            violations: [],
+        }
+    }
+    // Zero-tolerance deduction: each violation deducts at least 5 pts (capped at category weight).
+    let penalty = violations.len() * 5u64
+    let earned = if penalty >= weight { 0u64 } else { weight - penalty }
+    GateBreakdown {
+        gate: gate.clone(),
+        weight,
+        earned,
+        passed: false,
+        violations: violations.clone(),
+    }
+}
+
+priv fn abs_f64(v: f64) -> f64 {
+    if v < 0.0 { -v } else { v }
+}
+
+/// Evaluates a single shot against all 6 mandatory quality gates and computes a deterministic
+/// score out of 100. Passes ONLY when `score == 100` and `findings.is_empty()`.
+pub fn evaluate_shot_gate(input: ShotQcInput) -> ShotQcReport {
+    let breakdowns: Vec<GateBreakdown> = []
+    let all_findings: Vec<str> = []
+
+    // 1. Bloodshot CPU Preflight (verify + --lint --json) [20 pts]
+    let v_lint: Vec<str> = []
+    if input.lint.status != "CLEAN" {
+        v_lint.push("lint status is '${input.lint.status}', required CLEAN")
+    }
+    for d in input.lint.defects {
+        v_lint.push("frame ${d.frame} [${d.kind}]: ${d.message}")
+    }
+    let b_lint = score_gate("bloodshot_cpu_preflight", WEIGHT_CPU_PREFLIGHT, v_lint)
+    for m in b_lint.violations { all_findings.push("[preflight] $m") }
+    breakdowns.push(b_lint)
+
+    // 2. Layout Geometry & Typography Hierarchy (--dump-layout --json) [20 pts]
+    let v_layout: Vec<str> = []
+    if input.layout_frames.is_empty() {
+        v_layout.push("no --dump-layout frames provided for geometry verification")
+    } else {
+        for frame in input.layout_frames {
+            let geom_errs = validate_layout_frame(frame)
+            for ge in geom_errs {
+                v_layout.push("frame ${ge.frame} element '${ge.element_id}' [${ge.rule}]: measured ${ge.measured}, required ${ge.required}")
+            }
+        }
+    }
+    let b_layout = score_gate("layout_geometry_typography", WEIGHT_LAYOUT_TYPOGRAPHY, v_layout)
+    for m in b_layout.violations { all_findings.push("[layout] $m") }
+    breakdowns.push(b_layout)
+
+    // 3. Arabic RTL Shaping & Editorial Linter [15 pts]
+    let v_editorial: Vec<str> = []
+    for idx in 0..input.editorial_texts.len() {
+        let label = "${input.shot_id}#text_${idx}"
+        let ed_findings = scan_editorial_text(label, input.editorial_texts[idx])
+        for ef in ed_findings {
+            v_editorial.push("${ef.file}:${ef.line} [${ef.rule_id}]: ${ef.message} (${ef.remediation})")
+        }
+    }
+    let b_editorial = score_gate("arabic_rtl_editorial", WEIGHT_ARABIC_EDITORIAL, v_editorial)
+    for m in b_editorial.violations { all_findings.push("[editorial] $m") }
+    breakdowns.push(b_editorial)
+
+    // 4. Dual WCAG 3.0 (APCA) + WCAG 2.2 AA/AAA Contrast (--pick) [20 pts]
+    let v_contrast: Vec<str> = []
+    if input.contrast_picks.is_empty() {
+        v_contrast.push("no --pick foreground/background samples provided for WCAG/APCA verification")
+    } else {
+        for sample in input.contrast_picks {
+            let fg_opt = try parse_srgb(sample.fg)
+            let bg_opt = try parse_srgb(sample.bg)
+            if fg_opt.is_err() || bg_opt.is_err() {
+                v_contrast.push("sample '${sample.label}': invalid RGB pick fg='${sample.fg}' bg='${sample.bg}'")
+                continue
+            }
+            let fg = fg_opt.ok() ?? SrgbColor.rgb(0u8, 0u8, 0u8)
+            let bg = bg_opt.ok() ?? SrgbColor.rgb(0u8, 0u8, 0u8)
+            let rep = evaluate_dual_contrast(sample.label, fg, bg, sample.tier)
+            if !rep.pass_tier {
+                v_contrast.push("sample '${sample.label}' (${sample.tier}) failed contrast: WCAG=${rep.wcag_ratio}:1, APCA Lc=${rep.apca_lc}")
+            }
+        }
+    }
+    let b_contrast = score_gate("dual_wcag_apca_contrast", WEIGHT_DUAL_CONTRAST, v_contrast)
+    for m in b_contrast.violations { all_findings.push("[contrast] $m") }
+    breakdowns.push(b_contrast)
+
+    // 5. Bloodshot `measure` (SSIM/Delta-E) & `qa` (WCAG 2.3.1 flash + BS.1770-4 loudness) [15 pts]
+    let v_mqa: Vec<str> = []
+    if input.measure.ssim < MEASURE_MIN_SSIM {
+        v_mqa.push("measure SSIM=${input.measure.ssim} below required >=${MEASURE_MIN_SSIM}")
+    }
+    if input.measure.delta_e > MEASURE_MAX_DELTA_E {
+        v_mqa.push("measure DeltaE=${input.measure.delta_e} exceeds required <=${MEASURE_MAX_DELTA_E}")
+    }
+    if !input.qa.video_ok {
+        v_mqa.push("bloodshot qa reported video encoding/decode failure")
+    }
+    if input.qa.flashes_per_sec > QA_MAX_FLASHES_PER_SEC {
+        v_mqa.push("WCAG 2.3.1 flash violation: ${input.qa.flashes_per_sec} flashes/s exceeds <=${QA_MAX_FLASHES_PER_SEC}/s")
+    }
+    if input.qa.saturated_red_flashes > 0u64 {
+        v_mqa.push("WCAG 2.3.1 saturated-red flash violation: ${input.qa.saturated_red_flashes} events")
+    }
+    if abs_f64(input.qa.audio_lufs - QA_TARGET_LUFS) > QA_LUFS_TOLERANCE {
+        v_mqa.push("audio loudness ${input.qa.audio_lufs} LUFS outside ${QA_TARGET_LUFS} +/- ${QA_LUFS_TOLERANCE} LUFS")
+    }
+    if input.qa.audio_true_peak_dbtp > QA_MAX_TRUE_PEAK_DBTP {
+        v_mqa.push("audio true peak ${input.qa.audio_true_peak_dbtp} dBTP exceeds <=${QA_MAX_TRUE_PEAK_DBTP} dBTP")
+    }
+    let b_mqa = score_gate("bloodshot_measure_and_qa", WEIGHT_MEASURE_QA, v_mqa)
+    for m in b_mqa.violations { all_findings.push("[measure/qa] $m") }
+    breakdowns.push(b_mqa)
+
+    // 6. Targeted 1280x720 HD Mobile Preview Verification Record [10 pts]
+    let v_preview: Vec<str> = []
+    if !input.mobile_preview.verified {
+        v_preview.push("HD 1280x720 mobile preview inspection not verified")
+    }
+    if input.mobile_preview.width != PREVIEW_WIDTH || input.mobile_preview.height != PREVIEW_HEIGHT {
+        v_preview.push("mobile preview resolution ${input.mobile_preview.width}x${input.mobile_preview.height} must be 1280x720")
+    }
+    if input.mobile_preview.stills_generated == 0u64 {
+        v_preview.push("at least 1 targeted 1280x720 preview still must be generated")
+    }
+    let b_preview = score_gate("hd_mobile_preview_1280x720", WEIGHT_MOBILE_PREVIEW, v_preview)
+    for m in b_preview.violations { all_findings.push("[preview] $m") }
+    breakdowns.push(b_preview)
+
+    let total_score: u64 = 0u64
+    for b in breakdowns {
+        total_score += b.earned
+    }
+    let passed = total_score == MAX_GATE_SCORE && all_findings.is_empty()
+    let status = if passed { "PASS" } else { "FAIL" }
+
+    ShotQcReport {
+        shot_id: input.shot_id.clone(),
+        score: total_score,
+        max_score: MAX_GATE_SCORE,
+        passed,
+        status,
+        breakdowns,
+        findings: all_findings,
+    }
+}
+
+/// Evaluates all shots in an episode; the episode passes ONLY if every shot scores 100/100.
+pub fn evaluate_episode_shots(episode_id: str, shots: Vec<ShotQcInput>) -> EpisodeQcReport {
+    let reports: Vec<ShotQcReport> = []
+    let passed_count: u64 = 0u64
+    let min_score: u64 = if shots.is_empty() { 0u64 } else { MAX_GATE_SCORE }
+
+    for s in shots {
+        let rep = evaluate_shot_gate(s)
+        if rep.passed { passed_count += 1 }
+        if rep.score < min_score { min_score = rep.score }
+        reports.push(rep)
+    }
+
+    let ep_passed = !reports.is_empty() && passed_count == reports.len() && min_score == MAX_GATE_SCORE
+    let status = if ep_passed { "PASS" } else { "FAIL" }
+    EpisodeQcReport {
+        episode_id: episode_id.clone(),
+        total_shots: reports.len(),
+        passed_shots: passed_count,
+        min_score,
+        passed: ep_passed,
+        status,
+        shots: reports,
+    }
+}
+
+/// Formats a concise plain-text summary of a `ShotQcReport`.
+pub fn format_shot_summary(report: ShotQcReport) -> str {
+    let out = "SHOT ${report.shot_id}: ${report.score}/${report.max_score} ${report.status}\n"
+    for b in report.breakdowns {
+        let mark = if b.passed { "PASS" } else { "FAIL" }
+        out.push("  - ${b.gate}: ${b.earned}/${b.weight} [${mark}]\n")
+    }
+    if !report.findings.is_empty() {
+        out.push("Findings (${report.findings.len()}):\n")
+        for f in report.findings {
+            out.push("  * $f\n")
+        }
+    }
+    out
+}
