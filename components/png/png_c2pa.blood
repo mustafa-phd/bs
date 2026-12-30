@@ -1,0 +1,303 @@
+/// Pure-Blood Tier-0 PNG C2PA structural JUMBF & bounded text/compressed chunk scanner (`bs.png`).
+/// Zero host capabilities and zero external dependencies.
+namespace bs.png
+
+/// Maximum input byte size accepted by `inspect_png_metadata` (50 MiB).
+pub const PNG_METADATA_MAX_BYTES: u64 = 52428800u64
+
+/// Cumulative decompression budget across all metadata chunks (`iCCP`, `zTXt`, `iTXt`) = 4 MiB.
+pub const PNG_METADATA_TOTAL_INFLATE_BUDGET: u64 = 4194304u64
+
+/// Per-chunk decompression cap for metadata chunks (`iCCP`, `zTXt`, `iTXt`) = 1 MiB.
+pub const PNG_METADATA_CHUNK_INFLATE_CAP: u64 = 1048576u64
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn match_ascii_ci(data: [u8], pos: u64, end: u64, pat: [u8]) -> bool {
+    if pos + pat.len() > end {
+        return false
+    }
+    for i in 0u64..pat.len() {
+        if ascii_lower_byte(data[pos + i]) != pat[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Token-bounded case-insensitive scan for C2PA keys/URIs (`c2pa`, `jumbf`, standalone `jumb`)
+/// in `data[start..end]`. Prevents false positives on ordinary English words like `jumble`/`jumbo`.
+pub fn range_has_c2pa_ascii(data: [u8], start: u64, end: u64) -> bool {
+    if end < start + 4u64 {
+        return false
+    }
+    let pat_c2pa: Vec<u8> = [99u8, 50u8, 112u8, 97u8] // "c2pa"
+    let pat_jumbf: Vec<u8> = [106u8, 117u8, 109u8, 98u8, 102u8] // "jumbf"
+    let pat_jumb: Vec<u8> = [106u8, 117u8, 109u8, 98u8] // "jumb"
+
+    for i in start..(end - 3u64) {
+        let prev_ok = i == start || !is_ascii_alnum(data[i - 1u64])
+        if !prev_ok {
+            continue
+        }
+        if match_ascii_ci(data, i, end, pat_c2pa.view_of()) {
+            let after = i + 4u64
+            if after == end || !is_ascii_alnum(data[after]) {
+                return true
+            }
+        }
+        if match_ascii_ci(data, i, end, pat_jumbf.view_of()) {
+            let after = i + 5u64
+            if after == end || !is_ascii_alnum(data[after]) {
+                return true
+            }
+        }
+        if match_ascii_ci(data, i, end, pat_jumb.view_of()) {
+            let after = i + 4u64
+            if after == end || !is_ascii_alnum(data[after]) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn read_u64_be(data: [u8], off: u64) -> u64 {
+    let hi = read_u32_be(data, off)
+    let lo = read_u32_be(data, off + 4u64)
+    (hi << 32u64) | lo
+}
+
+priv fn parse_jumbf_hdr(data: [u8], off: u64, limit: u64) -> (bool, u64, u64) {
+    if off + 8u64 > limit {
+        return (false, 0u64, 0u64)
+    }
+    let size32 = read_u32_be(data, off)
+    if size32 == 0u64 {
+        let box_size = limit - off
+        if box_size < 24u64 {
+            return (false, 0u64, 0u64)
+        }
+        return (true, 8u64, box_size)
+    }
+    if size32 == 1u64 {
+        if off + 16u64 > limit {
+            return (false, 0u64, 0u64)
+        }
+        let xlbox = read_u64_be(data, off + 8u64)
+        if xlbox < 24u64 || xlbox > limit - off {
+            return (false, 0u64, 0u64)
+        }
+        return (true, 16u64, xlbox)
+    }
+    if size32 < 24u64 || size32 > limit - off {
+        return (false, 0u64, 0u64)
+    }
+    (true, 8u64, size32)
+}
+
+priv fn is_c2pa_uuid_at(data: [u8], off: u64) -> bool {
+    let manifest_uuid: Vec<u8> = [
+        0x63u8, 0x32u8, 0x70u8, 0x61u8, 0x00u8, 0x11u8, 0x00u8, 0x10u8,
+        0x80u8, 0x00u8, 0x00u8, 0xaau8, 0x00u8, 0x38u8, 0x9bu8, 0x71u8,
+    ]
+    let claim_uuid: Vec<u8> = [
+        0xd8u8, 0xfeu8, 0xc3u8, 0xd6u8, 0x1bu8, 0x0eu8, 0x48u8, 0x3cu8,
+        0x92u8, 0x97u8, 0x58u8, 0x28u8, 0x87u8, 0x7eu8, 0xc4u8, 0x81u8,
+    ]
+    let m_ok = true
+    let c_ok = true
+    for i in 0u64..16u64 {
+        if data[off + i] != manifest_uuid[i] { m_ok = false }
+        if data[off + i] != claim_uuid[i] { c_ok = false }
+    }
+    m_ok || c_ok
+}
+
+priv fn is_c2pa_jumd_at(data: [u8], off: u64, limit: u64) -> bool {
+    if off + 8u64 > limit || !tag_eq(data, off + 4u64, 0x6Au8, 0x75u8, 0x6Du8, 0x64u8) {
+        return false
+    }
+    let (ok, hdr, sz) = parse_jumbf_hdr(data, off, limit)
+    if !ok {
+        return false
+    }
+    let box_end = off + sz
+    let uuid_off = off + hdr
+    if uuid_off + 16u64 > box_end {
+        return false
+    }
+    if is_c2pa_uuid_at(data, uuid_off) {
+        return true
+    }
+    if uuid_off + 17u64 < box_end {
+        let toggles = data[uuid_off + 16u64]
+        if (toggles & 0x02u8) != 0u8 && range_has_c2pa_ascii(data, uuid_off + 17u64, box_end) {
+            return true
+        }
+    }
+    false
+}
+
+/// Structurally validates a PNG `caBX` or `jumb` chunk payload for an ISO/IEC 19566-5 JUMBF
+/// superbox (`jumb` + nested `jumd`) or direct `jumd` description box with C2PA UUID/label.
+pub fn has_c2pa_jumbf_structure(payload: [u8]) -> bool {
+    if payload.len() < 24u64 {
+        return false
+    }
+    // Direct `jumd` inside a `jumb` chunk payload
+    if is_c2pa_jumd_at(payload, 0u64, payload.len()) {
+        return true
+    }
+    if payload.len() < 32u64 {
+        return false
+    }
+    let limit = payload.len() - 31u64
+    for off in 0u64..limit {
+        if payload[off + 4u64] == 0x6Au8
+            && tag_eq(payload, off + 4u64, 0x6Au8, 0x75u8, 0x6Du8, 0x62u8)
+        {
+            let (j_ok, j_hdr, j_sz) = parse_jumbf_hdr(payload, off, payload.len())
+            if j_ok && is_c2pa_jumd_at(payload, off + j_hdr, off + j_sz) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Inflates a zlib payload bounded by both `PNG_METADATA_CHUNK_INFLATE_CAP` and `remaining` budget.
+/// Returns `(inflated_opt, budget_exhausted)`.
+pub fn inflate_metadata_budgeted(zdata: [u8], mut remaining: u64) -> (Option<Vec<u8>>, bool) {
+    if remaining == 0u64 {
+        return (.None, true)
+    }
+    let cap = if remaining < PNG_METADATA_CHUNK_INFLATE_CAP {
+        remaining
+    } else {
+        PNG_METADATA_CHUNK_INFLATE_CAP
+    }
+    let res = try std.compress.deflate.inflate_zlib(
+        zdata,
+        std.compress.deflate.Options { max_out: cap, max_blocks: 65536u64 },
+    )
+    match res {
+        .Ok(inflated) => {
+            if inflated.len() >= remaining {
+                remaining = 0u64
+            } else {
+                remaining -= inflated.len()
+            }
+            (.Some(inflated), false)
+        }
+        .Err(_) => {
+            // Fail closed when per-chunk (1 MiB) or cumulative (4 MiB) inflate limit is exceeded or stream is invalid
+            (.None, true)
+        }
+    }
+}
+
+priv fn find_nul(data: [u8], start: u64) -> Option<u64> {
+    for i in start..data.len() {
+        if data[i] == 0u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Checks a PNG `zTXt` chunk payload (keyword + budgeted zlib text) for C2PA tokens.
+/// Returns `(has_c2pa, budget_exhausted)`.
+pub fn ztxt_payload_has_c2pa_budgeted(payload: [u8], mut remaining: u64) -> (bool, bool) {
+    let .Some(nul_pos) = find_nul(payload, 0u64) else {
+        return (false, false)
+    }
+    if range_has_c2pa_ascii(payload, 0u64, nul_pos) {
+        return (true, false)
+    }
+    if nul_pos + 2u64 >= payload.len() || payload[nul_pos + 1u64] != 0u8 {
+        return (false, false)
+    }
+    let zdata = payload[(nul_pos + 2u64)..payload.len()]
+    let (inf_opt, exhausted) = inflate_metadata_budgeted(zdata, mut remaining)
+    if exhausted {
+        return (false, true)
+    }
+    let .Some(inflated) = inf_opt else { return (false, false) }
+    (range_has_c2pa_ascii(inflated.view_of(), 0u64, inflated.len()), false)
+}
+
+/// Checks a PNG `zTXt` chunk payload (keyword + zlib-decompressed text) for C2PA tokens.
+pub fn ztxt_payload_has_c2pa(payload: [u8]) -> bool {
+    let budget = PNG_METADATA_CHUNK_INFLATE_CAP
+    let (has, _) = ztxt_payload_has_c2pa_budgeted(payload, mut budget)
+    has
+}
+
+/// Checks a PNG `iTXt` chunk payload (keyword, compression_flag, compression_method,
+/// language tag, translated keyword, and raw or zlib-compressed text) for C2PA tokens.
+/// Returns `(has_c2pa, budget_exhausted)`.
+pub fn itxt_payload_has_c2pa_budgeted(payload: [u8], mut remaining: u64) -> (bool, bool) {
+    let .Some(kw_nul) = find_nul(payload, 0u64) else {
+        return (false, false)
+    }
+    if range_has_c2pa_ascii(payload, 0u64, kw_nul) {
+        return (true, false)
+    }
+    // Need compression_flag + compression_method after keyword NUL
+    if kw_nul + 3u64 > payload.len() {
+        return (false, false)
+    }
+    let comp_flag = payload[kw_nul + 1u64]
+    let comp_method = payload[kw_nul + 2u64]
+    let lang_start = kw_nul + 3u64
+    let .Some(lang_nul) = find_nul(payload, lang_start) else {
+        return (false, false)
+    }
+    if range_has_c2pa_ascii(payload, lang_start, lang_nul) {
+        return (true, false)
+    }
+    let trans_start = lang_nul + 1u64
+    if trans_start > payload.len() {
+        return (false, false)
+    }
+    let .Some(trans_nul) = find_nul(payload, trans_start) else {
+        return (false, false)
+    }
+    if range_has_c2pa_ascii(payload, trans_start, trans_nul) {
+        return (true, false)
+    }
+    let text_start = trans_nul + 1u64
+    if text_start >= payload.len() {
+        return (false, false)
+    }
+    if comp_flag == 0u8 {
+        return (range_has_c2pa_ascii(payload, text_start, payload.len()), false)
+    }
+    if comp_flag == 1u8 && comp_method == 0u8 {
+        let zdata = payload[text_start..payload.len()]
+        let (inf_opt, exhausted) = inflate_metadata_budgeted(zdata, mut remaining)
+        if exhausted {
+            return (false, true)
+        }
+        let .Some(inflated) = inf_opt else { return (false, false) }
+        let v = inflated.view_of()
+        return (range_has_c2pa_ascii(v, 0u64, v.len()) || has_c2pa_jumbf_structure(v), false)
+    }
+    (false, false)
+}
+
+/// Checks a PNG `iTXt` chunk payload (uncompressed or zlib-compressed) for C2PA tokens.
+pub fn itxt_payload_has_c2pa(payload: [u8]) -> bool {
+    let budget = PNG_METADATA_CHUNK_INFLATE_CAP
+    let (has, _) = itxt_payload_has_c2pa_budgeted(payload, mut budget)
+    has
+}
