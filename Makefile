@@ -124,6 +124,12 @@ qc: preflight
 	@$(BLOOD) $(DB_FLAGS) run bs.brand_qc.main -- audit assets/brand
 	@$(BLOOD) $(DB_FLAGS) run bs.retention_qa.main -- selftest
 	@$(BLOOD) $(DB_FLAGS) run bs.seo_qc.main -- validate --all --repo-root .
+	@for ep in videos/*/episode.json; do \
+	  ep_dir=$$(dirname "$$ep"); \
+	  $(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-episode-pngs "$$ep_dir"; \
+	  $(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-captions "$$ep_dir/captions"; \
+	done
+	@$(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- audit-workspace .
 	@if [ -n "$${MEDIA:-}" ]; then \
 	  $(BLOOD) $(DB_FLAGS) run bs.preflight.main -- qa "$$MEDIA" --audio --strict-peak; \
 	fi

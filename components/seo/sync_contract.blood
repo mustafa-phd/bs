@@ -72,14 +72,17 @@ pub fn generate_bloodshot_timing_blood(spec: EpisodeSpec) -> str {
     out
 }
 
-/// Generates synchronized SRT captions (`ar` or `en`) from `spec.lip_sync_cues`.
+/// Generates synchronized SRT captions (`ar` or `en`) from `spec.lip_sync_cues`,
+/// applying UAX #9 RTL BiDi isolates to Arabic cues.
 pub fn generate_srt_captions(spec: EpisodeSpec, lang: str) -> str {
+    let is_en = lang == "en" || lang == "eng"
     let out = ""
     let idx: u64 = 1u64
     for cue in spec.lip_sync_cues {
         let start_s = format_srt_timestamp(cue.start_ns)
         let end_s = format_srt_timestamp(cue.start_ns + cue.duration_ns)
-        let body = if lang == "en" || lang == "eng" { cue.text_en } else { cue.text_ar }
+        let raw_body = if is_en { cue.text_en } else { cue.text_ar }
+        let body = format_cue_text_for_lang(raw_body, !is_en)
         out.push("$idx\n$start_s --> $end_s\n$body\n\n")
         idx += 1u64
     }
@@ -258,6 +261,25 @@ pub fn validate_timeline_sync(
         }
     }
 
+    // 2b. Ensure every chapter in spec.chapters is covered by at least one lip-sync cue
+    for ch in spec.chapters {
+        let covered = for cue in spec.lip_sync_cues {
+            if cue.chapter_id == ch.id {
+                break true
+            }
+        } else {
+            false
+        }
+        if !covered {
+            issues.push(SyncDriftIssue {
+                rule_id: "SYNC_CHAPTER_NO_CUES",
+                file: "episode.json",
+                message: "chapter '${ch.id}' has zero lip-sync cues",
+                hint: "add synchronized lip_sync_cues covering every chapter in episode.json",
+            })
+        }
+    }
+
     // 3. Check metadata_seo.md chapter lines match canonical spec 1:1
     let md_chapters = extract_metadata_chapter_lines(metadata_seo_md)
     if md_chapters.len() != spec.chapters.len() {
@@ -281,7 +303,7 @@ pub fn validate_timeline_sync(
         }
     }
 
-    // 4. Check localization_manifest.json chapters match canonical spec 1:1
+    // 4. Check localization_manifest.json chapters, ISO 639-2 codes, and 6 caption tracks
     let loc = std.json.decode<LocalizationManifest>(localization_json) catch {
         std.json.Bad { .. } => {
             issues.push(SyncDriftIssue {
@@ -295,6 +317,41 @@ pub fn validate_timeline_sync(
                 chapters_checked: spec.chapters.len(),
                 cues_checked: spec.lip_sync_cues.len(),
                 issues,
+            }
+        }
+    }
+    if loc.primary_language != "ara" || loc.direction != "rtl" {
+        issues.push(SyncDriftIssue {
+            rule_id: "SYNC_LOC_ISO639_2",
+            file: "localization_manifest.json",
+            message: "localization_manifest.json must declare primary_language='ara' and direction='rtl'",
+            hint: "regenerate localization_manifest.json with ISO 639-2 language codes",
+        })
+    }
+    if !bs.editorial.is_valid_rfc3339_timestamp(loc.generated_at) {
+        issues.push(SyncDriftIssue {
+            rule_id: "SYNC_LOC_TIMESTAMP",
+            file: "localization_manifest.json",
+            message: "localization_manifest.json generated_at '${loc.generated_at}' is not a valid RFC 3339 timestamp",
+            hint: "use an RFC 3339 UTC or offset timestamp (e.g. 2026-12-30T00:00:00Z)",
+        })
+    }
+    if loc.caption_tracks.len() < 6u64 {
+        issues.push(SyncDriftIssue {
+            rule_id: "SYNC_LOC_CAPTION_TRACKS",
+            file: "localization_manifest.json",
+            message: "localization_manifest.json must declare all 6 caption tracks (ara/eng x srt/vtt/ttml)",
+            hint: "regenerate localization_manifest.json from episode.json",
+        })
+    } else {
+        for tr in loc.caption_tracks {
+            if tr.lang != "ara" && tr.lang != "eng" {
+                issues.push(SyncDriftIssue {
+                    rule_id: "SYNC_LOC_TRACK_LANG",
+                    file: "localization_manifest.json",
+                    message: "caption track '${tr.path}' uses non-ISO-639-2 lang '${tr.lang}'",
+                    hint: "use ISO 639-2 codes 'ara' and 'eng'",
+                })
             }
         }
     }
@@ -340,29 +397,32 @@ pub fn validate_timeline_sync(
             hint: "rerun sync generator from episode.json",
         })
     }
-    if !artifacts.ar_vtt.is_empty() {
-        let expected_ar_vtt = generate_vtt_captions(spec, "ara")
-        if artifacts.ar_vtt.trim() != expected_ar_vtt.trim() {
-            issues.push(SyncDriftIssue {
-                rule_id: "SYNC_AR_VTT_DRIFT",
-                file: "captions/ar.vtt",
-                message: "captions/ar.vtt drifted from canonical lip_sync_cues",
-                hint: "rerun sync generator from episode.json",
-            })
-        }
+    let expected_ar_vtt = generate_vtt_captions(spec, "ara")
+    if artifacts.ar_vtt.trim().is_empty() || artifacts.ar_vtt.trim() != expected_ar_vtt.trim() {
+        issues.push(SyncDriftIssue {
+            rule_id: "SYNC_AR_VTT_DRIFT",
+            file: "captions/ar.vtt",
+            message: "captions/ar.vtt is missing or drifted from canonical lip_sync_cues",
+            hint: "rerun sync generator from episode.json",
+        })
     }
-    if !artifacts.en_vtt.is_empty() {
-        let expected_en_vtt = generate_vtt_captions(spec, "eng")
-        if artifacts.en_vtt.trim() != expected_en_vtt.trim() {
-            issues.push(SyncDriftIssue {
-                rule_id: "SYNC_EN_VTT_DRIFT",
-                file: "captions/en.vtt",
-                message: "captions/en.vtt drifted from canonical lip_sync_cues",
-                hint: "rerun sync generator from episode.json",
-            })
-        }
+    let expected_en_vtt = generate_vtt_captions(spec, "eng")
+    if artifacts.en_vtt.trim().is_empty() || artifacts.en_vtt.trim() != expected_en_vtt.trim() {
+        issues.push(SyncDriftIssue {
+            rule_id: "SYNC_EN_VTT_DRIFT",
+            file: "captions/en.vtt",
+            message: "captions/en.vtt is missing or drifted from canonical lip_sync_cues",
+            hint: "rerun sync generator from episode.json",
+        })
     }
-    if !artifacts.ar_ttml.is_empty() {
+    if artifacts.ar_ttml.trim().is_empty() {
+        issues.push(SyncDriftIssue {
+            rule_id: "SYNC_AR_TTML_MISSING",
+            file: "captions/ar.ttml",
+            message: "captions/ar.ttml is required and cannot be empty",
+            hint: "rerun sync generator from episode.json",
+        })
+    } else {
         let ttml_ok = try { bs.security.validate_ttml(artifacts.ar_ttml)?; true } catch { bs.security.SecurityError { .. } => false }
         if !ttml_ok {
             issues.push(SyncDriftIssue {
@@ -383,7 +443,14 @@ pub fn validate_timeline_sync(
             }
         }
     }
-    if !artifacts.en_ttml.is_empty() {
+    if artifacts.en_ttml.trim().is_empty() {
+        issues.push(SyncDriftIssue {
+            rule_id: "SYNC_EN_TTML_MISSING",
+            file: "captions/en.ttml",
+            message: "captions/en.ttml is required and cannot be empty",
+            hint: "rerun sync generator from episode.json",
+        })
+    } else {
         let ttml_ok = try { bs.security.validate_ttml(artifacts.en_ttml)?; true } catch { bs.security.SecurityError { .. } => false }
         if !ttml_ok {
             issues.push(SyncDriftIssue {
@@ -462,6 +529,7 @@ pub fn scaffold_or_sync_episode(
     }
     let src_json = bs.editorial.render_sources_manifest_json(src_manifest)
     let thumb_manifest = generate_thumbnail_manifest(spec.slug, spec.thumbnail)
+    thumb_manifest.generated_at = spec.updated_at.clone()
     let thumb_json = render_thumbnail_manifest_json(thumb_manifest)
     let ar_srt = generate_srt_captions(spec, "ar")
     let en_srt = generate_srt_captions(spec, "en")

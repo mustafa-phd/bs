@@ -18,11 +18,13 @@ pub const SINGLE_LINE_HEIGHT_MULT: f64 = 1.65
 
 pub const WCAG_AA_NORMAL: f64 = 4.5
 pub const WCAG_AA_LARGE: f64 = 3.0
+pub const WCAG_NON_TEXT_CONTRAST: f64 = 3.0
 pub const WCAG_AAA_NORMAL: f64 = 7.0
 pub const WCAG_AAA_LARGE: f64 = 4.5
 pub const APCA_FLUENT_BODY_LC: f64 = 75.0
 pub const APCA_BODY_LC: f64 = 60.0
 pub const APCA_LARGE_DISPLAY_LC: f64 = 45.0
+pub const OCR_MIN_LEGIBILITY_PCT: f64 = 95.0
 
 @derive(Copy, Eq, std.Json)
 pub struct SrgbColor {
@@ -190,6 +192,7 @@ pub fn evaluate_dual_contrast(label: str, fg: SrgbColor, bg: SrgbColor, tier: st
         "fluent_body" => pass_aa_normal && pass_aaa_normal && pass_apca_fluent_body
         "body" => pass_aa_normal && pass_apca_body
         "large_display" => pass_aa_large && pass_aaa_large && pass_apca_large_display
+        "non_text" => ratio >= WCAG_NON_TEXT_CONTRAST
         _ => pass_aa_normal && pass_apca_body
     }
     DualContrastReport {
@@ -258,9 +261,26 @@ priv fn forbidden_letter_label(cp: u32) -> str {
     }
 }
 
+priv fn strip_diacritics_and_tatweel(s: str) -> str {
+    let out = ""
+    for ch in s.chars() {
+        let cp: u32 = ch
+        let is_haraka = (cp >= 0x064Bu32 && cp <= 0x065Fu32)
+            || cp == 0x0640u32
+            || cp == 0x0670u32
+            || (cp >= 0x0610u32 && cp <= 0x061Au32)
+            || (cp >= 0x06D6u32 && cp <= 0x06EDu32)
+        if !is_haraka {
+            out.push_char(ch)
+        }
+    }
+    out
+}
+
 pub fn scan_editorial_text(file_path: str, content: str) -> Vec<EditorialFinding> {
     let findings: Vec<EditorialFinding> = []
     let lines = content.lines()
+    let bad_google: Vec<str> = ["غوغل", "قوغل", "جوجل"]
     let bad_wc: Vec<str> = ["ووكومرس", "ووكوميرس", "وو كومرس", "ووكوميرز", "ووكوميرص"]
     let sensational: Vec<str> = [
         "على المحك", "على هلاك", "نهاية العالم", "كارثة كبرى",
@@ -270,6 +290,7 @@ pub fn scan_editorial_text(file_path: str, content: str) -> Vec<EditorialFinding
     for idx in 0..lines.len() {
         let line_no = idx + 1u64
         let line = lines[idx]
+        let norm = strip_diacritics_and_tatweel(line)
         for ch in line.chars() {
             let cp: u32 = ch
             let label = forbidden_letter_label(cp)
@@ -284,18 +305,20 @@ pub fn scan_editorial_text(file_path: str, content: str) -> Vec<EditorialFinding
                 })
             }
         }
-        if line.contains("غوغل") {
-            findings.push(EditorialFinding {
-                file: file_path.clone(),
-                line: line_no,
-                rule_id: "ARABIC_BRAND_GOOGLE",
-                matched: "غوغل",
-                message: "forbidden Google spelling 'غوغل'",
-                remediation: "use mandatory 'كوكل'",
-            })
+        for bg in bad_google {
+            if norm.contains(bg) {
+                findings.push(EditorialFinding {
+                    file: file_path.clone(),
+                    line: line_no,
+                    rule_id: "ARABIC_BRAND_GOOGLE",
+                    matched: bg.clone(),
+                    message: "forbidden Google spelling '$bg'",
+                    remediation: "use mandatory 'كوكل'",
+                })
+            }
         }
         for wc in bad_wc {
-            if line.contains(wc) {
+            if norm.contains(wc) {
                 findings.push(EditorialFinding {
                     file: file_path.clone(),
                     line: line_no,
@@ -307,7 +330,7 @@ pub fn scan_editorial_text(file_path: str, content: str) -> Vec<EditorialFinding
             }
         }
         for ph in sensational {
-            if line.contains(ph) {
+            if norm.contains(ph) {
                 findings.push(EditorialFinding {
                     file: file_path.clone(),
                     line: line_no,
@@ -516,5 +539,81 @@ pub fn validate_layout_frame(frame: DumpLayoutFrame) -> Vec<GeometryViolation> {
         })
     }
 
+    // Pairwise bounding-box overlap detection across non-container elements
+    let n = frame.elements.len()
+    for i in 0..n {
+        let a = frame.elements[i]
+        if a.role == "frame_box" { continue }
+        let ra = LayoutRect { x: a.x, y: a.y, w: a.w, h: a.h }
+        let j = i + 1u64
+        while j < n {
+            let b = frame.elements[j]
+            if b.role != "frame_box" {
+                let rb = LayoutRect { x: b.x, y: b.y, w: b.w, h: b.h }
+                if ra.intersects(rb) {
+                    violations.push(GeometryViolation {
+                        frame: frame.frame,
+                        element_id: "${a.id}+${b.id}",
+                        rule: "NO_OVERLAP",
+                        measured: "a=(${a.x},${a.y},${a.w}x${a.h}) intersects b=(${b.x},${b.y},${b.w}x${b.h})",
+                        required: "zero element overlap",
+                        message: "elements '${a.id}' and '${b.id}' overlap",
+                    })
+                }
+            }
+            j += 1u64
+        }
+    }
+
     violations
+}
+
+/// ISO 9241-11/210 ergonomics & OCR legibility report for a rendered layout frame.
+@derive(std.Json)
+pub struct Iso9241OcrReport {
+    pub frame: u64
+    pub legibility_pct: f64
+    pub passed: bool
+    pub issues: Vec<str>
+}
+
+pub fn evaluate_iso9241_ocr_legibility(
+    frame: DumpLayoutFrame,
+    min_apca_lc: f64,
+    min_wcag_ratio: f64,
+) -> Iso9241OcrReport {
+    let issues: Vec<str> = []
+    let geom = validate_layout_frame(frame)
+    for g in geom {
+        issues.push("[ISO9241_GEOM] ${g.element_id} (${g.rule}): ${g.message}")
+    }
+    if min_apca_lc < APCA_BODY_LC {
+        issues.push("[OCR_APCA] minimum APCA Lc ${min_apca_lc} below 60.0 legibility floor")
+    }
+    if min_wcag_ratio < WCAG_AA_NORMAL {
+        issues.push("[OCR_WCAG] minimum WCAG ratio ${min_wcag_ratio} below 4.5:1 legibility floor")
+    }
+    let text_els: u64 = 0u64
+    let legible_els: u64 = 0u64
+    for el in frame.elements {
+        if is_text_role(el.role) {
+            text_els += 1u64
+            let min_h = el.font_size_pt * 1.1
+            if el.font_size_pt >= TEXT_MIN_PT && el.h >= min_h && el.w >= el.font_size_pt {
+                legible_els += 1u64
+            } else {
+                issues.push("[OCR_TEXT_BOX] '${el.id}' (${el.font_size_pt}pt, ${el.w}x${el.h}) fails ISO 9241 legibility sizing")
+            }
+        }
+    }
+    let pct = if text_els == 0u64 { 100.0 } else { (legible_els.to_f64() * 100.0) / text_els.to_f64() }
+    if pct < OCR_MIN_LEGIBILITY_PCT {
+        issues.push("[OCR_LEGIBILITY] ${pct}% below ${OCR_MIN_LEGIBILITY_PCT}% threshold")
+    }
+    Iso9241OcrReport {
+        frame: frame.frame,
+        legibility_pct: pct,
+        passed: issues.is_empty(),
+        issues,
+    }
 }

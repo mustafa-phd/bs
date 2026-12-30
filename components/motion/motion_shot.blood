@@ -120,13 +120,34 @@ pub fn eval_motion_shot(
     }
 }
 
-/// WCAG 2.3.1 flash-safety audit report over a sequence of frame relative luminances (`[0.0..1.0]`).
+/// WCAG 2.3.1 flash-safety audit report over a sequence of frame relative luminances (`[0.0..1.0]`)
+/// and optional sRGB frames for saturated-red flash detection.
 @derive(Copy, std.Json)
 pub struct FlashAuditReport {
     pub total_frames: u64
     pub max_flashes_in_any_second: u64
+    pub max_red_flashes_in_any_second: u64 = 0u64
     pub pass_recommended: bool
     pub pass_wcag_231: bool
+    pub pass_saturated_red: bool = true
+}
+
+priv fn count_max_in_sliding_second(transition_frames: Vec<u64>, fps: u64) -> u64 {
+    let max_in_win = 0u64
+    let m = transition_frames.len()
+    for i in 0..m {
+        let start_f = transition_frames[i]
+        let count = 0u64
+        for j in i..m {
+            if transition_frames[j] < start_f + fps {
+                count += 1u64
+            }
+        }
+        if count > max_in_win {
+            max_in_win = count
+        }
+    }
+    max_in_win
 }
 
 /// Evaluates WCAG 2.3.1 general flash threshold (`|delta_Y| >= 0.10` with darker frame `< 0.80`)
@@ -138,8 +159,10 @@ pub fn audit_wcag_flash_safety(frame_luminances: Vec<f64>, fps: u64) -> FlashAud
         return FlashAuditReport {
             total_frames: n,
             max_flashes_in_any_second: 0u64,
+            max_red_flashes_in_any_second: 0u64,
             pass_recommended: true,
             pass_wcag_231: true,
+            pass_saturated_red: true,
         }
     }
     // Count opposing luminance transitions (each flash = one pair of opposing >=0.10 changes)
@@ -159,24 +182,85 @@ pub fn audit_wcag_flash_safety(frame_luminances: Vec<f64>, fps: u64) -> FlashAud
             prev_dir = dir
         }
     }
-    let max_in_win = 0u64
-    let m = transition_frames.len()
-    for i in 0..m {
-        let start_f = transition_frames[i]
-        let count = 0u64
-        for j in i..m {
-            if transition_frames[j] < start_f + fps {
-                count += 1u64
-            }
-        }
-        if count > max_in_win {
-            max_in_win = count
-        }
-    }
+    let max_in_win = count_max_in_sliding_second(transition_frames, fps)
     FlashAuditReport {
         total_frames: n,
         max_flashes_in_any_second: max_in_win,
+        max_red_flashes_in_any_second: 0u64,
         pass_recommended: max_in_win <= 2u64,
         pass_wcag_231: max_in_win <= 3u64,
+        pass_saturated_red: true,
+    }
+}
+
+priv fn srgb_lin_ch(v: u8) -> f64 {
+    let c = v.to_f64() / 255.0
+    if c <= 0.04045 { c / 12.92 } else { std.f64.pow((c + 0.055) / 1.055, 2.4) }
+}
+
+priv fn is_saturated_red(c: bs.tokens.Srgb) -> bool {
+    let r = srgb_lin_ch(c.r)
+    let g = srgb_lin_ch(c.g)
+    let b = srgb_lin_ch(c.b)
+    let sum = r + g + b
+    sum > 0.0001 && (r / sum) >= 0.8
+}
+
+priv fn red_metric_320(c: bs.tokens.Srgb) -> f64 {
+    let r = srgb_lin_ch(c.r)
+    let g = srgb_lin_ch(c.g)
+    let b = srgb_lin_ch(c.b)
+    let raw = r - g - b
+    if raw > 0.0 { raw * 320.0 } else { 0.0 }
+}
+
+/// Evaluates BOTH WCAG 2.3.1 general luminance flash AND saturated-red flash thresholds
+/// (`R / (R + G + B) >= 0.8` and `|delta((R - G - B) * 320)| >= 20`) over an sRGB frame sequence.
+pub fn audit_wcag_rgb_flash_safety(frames: Vec<bs.tokens.Srgb>, fps: u64) -> FlashAuditReport {
+    let n = frames.len()
+    if n < 2u64 || fps == 0u64 {
+        return FlashAuditReport {
+            total_frames: n,
+            max_flashes_in_any_second: 0u64,
+            max_red_flashes_in_any_second: 0u64,
+            pass_recommended: true,
+            pass_wcag_231: true,
+            pass_saturated_red: true,
+        }
+    }
+    let lums: Vec<f64> = []
+    for f in frames {
+        lums.push(bs.tokens.relative_luminance(f))
+    }
+    let base = audit_wcag_flash_safety(lums, fps)
+
+    let red_transitions: Vec<u64> = []
+    let prev_red_dir = 0i64
+    for i in 1..n {
+        let a = frames[i - 1]
+        let b = frames[i]
+        if is_saturated_red(a) || is_saturated_red(b) {
+            let ma = red_metric_320(a)
+            let mb = red_metric_320(b)
+            let diff = mb - ma
+            let abs_diff = if diff < 0.0 { -diff } else { diff }
+            if abs_diff >= 20.0 {
+                let dir = if diff > 0.0 { 1i64 } else { -1i64 }
+                if prev_red_dir != 0i64 && dir != prev_red_dir {
+                    red_transitions.push(i)
+                }
+                prev_red_dir = dir
+            }
+        }
+    }
+    let max_red = count_max_in_sliding_second(red_transitions, fps)
+    let pass_red = max_red <= 3u64
+    FlashAuditReport {
+        total_frames: n,
+        max_flashes_in_any_second: base.max_flashes_in_any_second,
+        max_red_flashes_in_any_second: max_red,
+        pass_recommended: base.pass_recommended && max_red <= 2u64,
+        pass_wcag_231: base.pass_wcag_231 && pass_red,
+        pass_saturated_red: pass_red,
     }
 }
