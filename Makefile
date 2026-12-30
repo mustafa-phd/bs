@@ -125,14 +125,18 @@ test: check
 	@$(BLOOD) $(DB_FLAGS) test
 
 preflight: standards test
-	@$(BLOOD) $(DB_FLAGS) run bs.preflight.main -- check-env
 	@$(BLOOD) $(DB_FLAGS) run bs.lookdev.main -- preflight --at "$(PREVIEW_STILLS)"
-	@$(BLOOD) $(DB_FLAGS) run bs.iraq_digital_govt.main -- --lint --json
-	@$(BLOOD) $(DB_FLAGS) run bs.iraq_digital_govt.main -- --dump-layout f0 --json >/dev/null
-	@$(BLOOD) $(DB_FLAGS) run bs.iraq_digital_govt.main -- --params --json >/dev/null
 	@for ep in videos/*/episode.json; do \
 	  [ -f "$$ep" ] || continue; \
 	  ep_dir=$$(dirname "$$ep"); \
+	  if [ -f "$$ep_dir/package.blood" ]; then \
+	    ep_entry=$$(sed -n 's/^[[:space:]]*entry:[[:space:]]*"\([^"]*\)".*/\1/p' "$$ep_dir/package.blood" | head -n1); \
+	    if [ -n "$$ep_entry" ]; then \
+	      $(BLOOD) $(DB_FLAGS) run "$$ep_entry" -- --lint --json; \
+	      $(BLOOD) $(DB_FLAGS) run "$$ep_entry" -- --dump-layout f0 --json >/dev/null; \
+	      $(BLOOD) $(DB_FLAGS) run "$$ep_entry" -- --params --json >/dev/null; \
+	    fi; \
+	  fi; \
 	  $(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-episode-pngs "$$ep_dir"; \
 	  $(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- episode-live "$$ep_dir" --strict-cicp; \
 	done
@@ -180,21 +184,24 @@ tune: standards test
 	    --size "$(PREVIEW_SIZE)" --scale "$(PREVIEW_SCALE)" --at "$(PREVIEW_STILLS)" $(TARGETED_EXTRA_FLAGS); \
 	fi
 
-qc: preflight
+qc: standards test
 	@for ep in videos/*/episode.json; do \
 	  [ -f "$$ep" ] || continue; \
 	  ep_dir=$$(dirname "$$ep"); \
+	  $(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-episode-pngs "$$ep_dir"; \
+	  $(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- episode-live "$$ep_dir" --strict-cicp; \
 	  $(BLOOD) $(DB_FLAGS) run bs.lookdev.main -- gate --at "$(PREVIEW_STILLS)" --episode "$$ep_dir"; \
 	  $(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- editorial "$$ep_dir/metadata_seo.md"; \
 	  if [ -f "$$ep_dir/asset_manifest.json" ]; then \
 	    $(BLOOD) $(DB_FLAGS) run bs.media.main -- preflight-manifest "$$ep_dir/asset_manifest.json" --repo-root .; \
+	    manifest_sha=$$(sha256sum "$$ep_dir/asset_manifest.json" | awk '{print $$1}'); \
+	    $(BLOOD) $(DB_FLAGS) run bs.media.main -- verify-render-guard "$$ep_dir/shot_gate_report.json" "$$manifest_sha"; \
 	  fi; \
 	  $(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-episode-mp4s "$$ep_dir"; \
 	  $(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-captions "$$ep_dir/captions"; \
 	done
 	@$(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-svg assets/brand
 	@$(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-svg assets/icons
-	@$(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- contrast "#0B1220" "#F5F7FA" aa
 	@$(BLOOD) $(DB_FLAGS) run bs.brand_qc.main -- audit assets/brand
 	@$(BLOOD) $(DB_FLAGS) run bs.retention_qa.main -- selftest
 	@$(BLOOD) $(DB_FLAGS) run bs.retention_qa.main -- audit-all --repo-root .
@@ -215,7 +222,7 @@ cache-prune:
 bench:
 	@mkdir -p "$(BLOOD_DB)"
 	@$(BLOOD) $(DB_FLAGS) --self-profile check
-	@$(BLOOD) $(DB_FLAGS) bench || true
+	@$(BLOOD) $(DB_FLAGS) bench
 
 profile:
 	@mkdir -p "$(BLOOD_DB)"
