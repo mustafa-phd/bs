@@ -1,0 +1,124 @@
+/// Unit tests for dual-platform thumbnail specification parity, A/B title pipeline,
+/// backward-compatible EpisodeSpec parsing, and upload JPEG dimension/pixel parity.
+namespace bs.seo
+
+priv fn make_solid_gray_jpeg(w: u64, h: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(12000u64)
+    // SOI
+    out.push_bytes([255u8, 216u8])
+    // DQT (table 0, 8-bit, all 1s)
+    out.push_bytes([255u8, 219u8, 0u8, 67u8, 0u8])
+    for _ in 0u64..64u64 { out.push_byte(1u8) }
+    // SOF0 (8-bit, 3 components 4:4:4)
+    out.push_bytes([255u8, 192u8, 0u8, 17u8, 8u8])
+    out.push_u16_be(h.to_u16())
+    out.push_u16_be(w.to_u16())
+    out.push_bytes([3u8, 1u8, 17u8, 0u8, 2u8, 17u8, 0u8, 3u8, 17u8, 0u8])
+    // DHT DC table 0: 1 symbol of length 1 -> 0x00 (code 0)
+    out.push_bytes([255u8, 196u8, 0u8, 20u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    // DHT AC table 0: 1 symbol of length 1 -> 0x00 EOB (code 0)
+    out.push_bytes([255u8, 196u8, 0u8, 20u8, 16u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    // SOS (3 components using DC0/AC0)
+    out.push_bytes([255u8, 218u8, 0u8, 12u8, 3u8, 1u8, 0u8, 2u8, 0u8, 3u8, 0u8, 0u8, 63u8, 0u8])
+    let mcus = ((w + 7u64) / 8u64) * ((h + 7u64) / 8u64)
+    let scan_bytes = (mcus * 6u64 + 7u64) / 8u64 + 2u64
+    for _ in 0u64..scan_bytes { out.push_byte(0u8) }
+    // EOI
+    out.push_bytes([255u8, 217u8])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "generate_metadata_seo emits YouTube and Facebook thumbnail copy and A/B title variants" {
+    let spec = sample_episode_spec("ep-dual-thumb-ab")
+    let md = generate_metadata_seo(spec)
+    assert md.contains("## A/B Title Variants (48h CTR Test)\n")
+    assert md.contains("- Variant A (AR Primary): ${spec.title_ar}")
+    assert md.contains("- Variant B (AR Challenger): ${spec.title_ar_ab}")
+    assert md.contains("- Variant B (EN Challenger): ${spec.title_en_ab}")
+    assert md.contains("- YouTube Headline (AR): ${spec.thumbnail.youtube_headline_ar}")
+    assert md.contains("- YouTube Subtitle (AR): ${spec.thumbnail.youtube_subtitle_ar}")
+    assert md.contains("- Facebook Headline (AR): ${spec.thumbnail.facebook_headline_ar}")
+    assert md.contains("- Facebook Subtitle (AR): ${spec.thumbnail.facebook_subtitle_ar}")
+
+    let eng = generate_engagement_kit(spec)
+    assert eng.contains("## 48h Single-Variable A/B Title Test\n")
+    assert eng.contains("- Variant B (AR Challenger): ${spec.title_ar_ab}")
+
+    // Fallback to headline_ar/subtitle_ar when youtube_headline_ar/youtube_subtitle_ar are empty
+    let fb_spec = sample_episode_spec("ep-fallback")
+    fb_spec.thumbnail.youtube_headline_ar = ""
+    fb_spec.thumbnail.youtube_subtitle_ar = ""
+    let fb_md = generate_metadata_seo(fb_spec)
+    assert fb_md.contains("- YouTube Headline (AR): ${fb_spec.thumbnail.headline_ar}")
+    assert fb_md.contains("- YouTube Subtitle (AR): ${fb_spec.thumbnail.subtitle_ar}")
+}
+
+test "EpisodeSpec parses backward-compatibly when title_ar_ab and title_en_ab are omitted" {
+    let spec = sample_episode_spec("ep-compat")
+    let json_raw = render_episode_spec_json(spec)
+    let stripped = json_raw
+        .replace("\"title_ar_ab\": \"${spec.title_ar_ab}\",", "")
+        .replace("\"title_en_ab\": \"${spec.title_en_ab}\",", "")
+    let parsed = parse_episode_spec(stripped)?
+    assert parsed.title_ar_ab.is_empty()
+    assert parsed.title_en_ab.is_empty()
+    assert parsed.title_ar == spec.title_ar
+}
+
+test "validate_timeline_sync catches drifted thumbnail copy in metadata_seo.md" {
+    let spec = sample_episode_spec("ep-thumb-drift")
+    let seo_md = generate_metadata_seo(spec)
+    let loc_json = render_localization_manifest_json(spec)
+    let ar_srt = generate_srt_captions(spec, "ar")
+    let en_srt = generate_srt_captions(spec, "en")
+    let ar_vtt = generate_vtt_captions(spec, "ara")
+    let en_vtt = generate_vtt_captions(spec, "eng")
+    let ar_ttml = generate_ttml_captions(spec, "ara")
+    let en_ttml = generate_ttml_captions(spec, "eng")
+
+    let drifted_md = seo_md.replace(spec.thumbnail.youtube_headline_ar, "عنوان قديم متروك")
+    let rep = validate_timeline_sync(
+        spec,
+        SyncArtifacts {
+            metadata_seo_md: drifted_md,
+            localization_json: loc_json,
+            ar_srt,
+            en_srt,
+            ar_vtt,
+            en_vtt,
+            ar_ttml,
+            en_ttml,
+        },
+    )
+    assert !rep.passed
+    let saw_thumb_drift = false
+    for iss in rep.issues {
+        if iss.rule_id == "SYNC_MD_THUMB_DRIFT" { saw_thumb_drift = true }
+    }
+    assert saw_thumb_drift
+}
+
+test "upload JPEG dimension check and 64x36 RGB parity pass matching image and reject mismatch" {
+    assert is_valid_upload_jpeg_dimensions(1280u64, 720u64)
+    assert is_valid_upload_jpeg_dimensions(1920u64, 1080u64)
+    assert is_valid_upload_jpeg_dimensions(3840u64, 2160u64)
+    assert !is_valid_upload_jpeg_dimensions(640u64, 360u64)
+    assert !is_valid_upload_jpeg_dimensions(1280u64, 800u64)
+    assert !is_valid_upload_jpeg_dimensions(4096u64, 2304u64)
+
+    let jpg = make_solid_gray_jpeg(1280u64, 720u64)
+    let jinfo = inspect_upload_jpeg_bytes(jpg.view_of())
+    assert jinfo.valid_jpeg && jinfo.width == 1280u64 && jinfo.height == 720u64
+
+    // Matching 128x72 solid gray PNG passes parity
+    let gray_rgb = Vec.filled(128u64 * 72u64 * 3u64, 128u8)
+    let gray_png = encode_strict_rgb_png(128u64, 72u64, gray_rgb)
+    assert verify_upload_jpeg_parity(gray_png.view_of(), jpg.view_of()).is_empty()
+
+    // Mismatched solid dark PNG fails parity
+    let dark_rgb = Vec.filled(128u64 * 72u64 * 3u64, 10u8)
+    let dark_png = encode_strict_rgb_png(128u64, 72u64, dark_rgb)
+    let errs = verify_upload_jpeg_parity(dark_png.view_of(), jpg.view_of())
+    assert !errs.is_empty()
+    assert errs[0].contains("THUMB_UPLOAD_JPEG_PARITY")
+}

@@ -5,6 +5,12 @@
 - [ ] All statistics match `sources_manifest.json` 100/100.
 - [ ] Arabic and English captions (`captions/ar.srt`, `captions/ar.vtt`, `captions/ar.ttml`, `captions/en.srt`, `captions/en.vtt`, `captions/en.ttml`) verified.
 
+## 48h Single-Variable A/B Title Test
+- Rule: Change at most one variable (title OR thumbnail) at 48h if CTR < 6.0% (`analytics_cadence.json`).
+- Variant A (AR Primary): وزارة الاقتصاد الرقمي بالعراق: عراق باس أم رسوم تطبيقات؟
+- Variant B (AR Challenger): وزارة الاقتصاد الرقمي بالعراق: صفر نقد لو رسوم تطبيقات؟
+- Variant B (EN Challenger): Iraq Digital Economy Ministry: Zero Cash or App Fees?
+
 ## Iraqi-Dialect Pinned Comment
 شنو أكثر معاملة حكومية تعبتكم بالورق والمراجعات؟ وتتوقعون تطبيق «عراق باس» يخلصكم منها فعلاً، لو تبقى القصة رسوم تطبيقات وتوصيل؟ اكتبولنا بالتعليقات حتى نختار معاملة وحدة ونختبرها عملياً من الموبايل بحلقة المتابعة الجاية!
 
