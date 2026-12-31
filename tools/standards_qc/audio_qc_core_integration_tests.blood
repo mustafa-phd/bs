@@ -1,0 +1,78 @@
+/// Wave 9 integration tests for `bs.standards_qc` audio QC backed by `bs.audio_qc_core`:
+/// - `is_inline_loudness_text` LUFS path detection
+/// - `Pass2Output` last-block linear loudnorm enforcement
+/// - Mandatory ISO 639-2 `tags.language` (`ara`/`eng`) and mandatory `--pre-aac-tp` headroom
+/// - Strict RIFF/WAVE extensible header validation (`wValidBitsPerSample`, `cbSize`, reset, alignment)
+namespace bs.standards_qc
+
+priv fn make_qc_ext_wav(cb_size: u16, valid_bits: u16, data_len: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le(4u32 + 48u32 + 8u32 + data_len)
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    b.push_u32_le(40u32)
+    b.push_u16_le(65534u16)
+    b.push_u16_le(2u16)
+    b.push_u32_le(48000u32)
+    b.push_u32_le(288000u32)
+    b.push_u16_le(6u16)
+    b.push_u16_le(24u16)
+    b.push_u16_le(cb_size)
+    b.push_u16_le(valid_bits)
+    b.push_u32_le(3u32)
+    b.push_bytes([0x01u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x10u8, 0u8, 0x80u8, 0u8, 0u8, 0xAAu8, 0u8, 0x38u8, 0x9Bu8, 0x71u8])
+    b.push_str("data")
+    b.push_u32_le(data_len)
+    for _ in 0u32..data_len { b.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "Wave 9 standards_qc: LUFS path detection, dynamic loudnorm rejection, and missing language/headroom fail closed" {
+    // LUFS file path is not misclassified as inline text
+    assert(!is_inline_loudness_text("tmp/ep1_LUFS.log"))
+    assert(is_inline_loudness_text("Output Integrated: -14.0 LUFS"))
+    assert(is_inline_loudness_text("{\"input_i\":\"-14.0\",\"input_tp\":\"-1.6\"}"))
+
+    let prov = MasteringProvenance {
+        standard: "ITU-R BS.1770-6",
+        ebu_r128_compliant: true,
+        resampler: "soxr",
+        resampler_precision: 28u64,
+    }
+    let ok_probe = "{\"streams\":[{\"codec_type\":\"audio\",\"codec_name\":\"aac\",\"profile\":\"LC\",\"sample_rate\":\"48000\",\"channels\":2,\"bit_rate\":\"384000\",\"tags\":{\"language\":\"eng\"}}]}"
+    let no_lang_probe = "{\"streams\":[{\"codec_type\":\"audio\",\"codec_name\":\"aac\",\"profile\":\"LC\",\"sample_rate\":\"48000\",\"channels\":2,\"bit_rate\":\"384000\"}]}"
+    let dyn_loud = "{\"output_i\":\"-14.0\",\"output_tp\":\"-1.6\",\"normalization_type\":\"dynamic\"}"
+    let lin_loud = "{\"output_i\":\"-14.0\",\"output_tp\":\"-1.6\",\"normalization_type\":\"linear\"}"
+
+    // Dynamic loudnorm rejected in Pass2Output
+    assert((try parse_qc_loudness(dyn_loud, LoudnessMode.Pass2Output)).is_err())
+    let (lufs, tp) = parse_qc_loudness(lin_loud, LoudnessMode.Pass2Output)?
+    assert(lufs == -14.0 && tp == -1.6)
+
+    // Missing tags.language rejected fail-closed
+    let lang_err = try {
+        let _ = parse_ffprobe_audio_qc(no_lang_probe, lin_loud, LoudnessMode.Pass2Output, prov, "youtube", 22.0, .Some(-1.6), .None, false)?
+        false
+    } catch { e => e.code == "FFPROBE_LANGUAGE" }
+    assert(lang_err)
+
+    // eval_gate_q7 fails closed when language is empty or pre_aac_headroom_measured is false
+    let valid_stem = inspect_wav_stem_bytes(make_qc_ext_wav(22u16, 24u16, 12u32).view_of())?
+    let aq = parse_ffprobe_audio_qc(ok_probe, lin_loud, LoudnessMode.Pass2Output, prov, "youtube", 22.0, .Some(-1.6), .Some(valid_stem), false)?
+    assert(eval_gate_q7(aq).passed && eval_gate_q8(aq).passed)
+
+    let aq_no_lang = aq.clone()
+    aq_no_lang.language = ""
+    assert(!eval_gate_q7(aq_no_lang).passed)
+
+    let aq_unmeasured = aq.clone()
+    aq_unmeasured.pre_aac_headroom_measured = false
+    assert(!eval_gate_q7(aq_unmeasured).passed)
+}
+
+test "Wave 9 standards_qc: inspect_wav_stem_bytes rejects packed 16-bit extensible, bad cbSize, and unaligned data" {
+    assert((try inspect_wav_stem_bytes(make_qc_ext_wav(22u16, 16u16, 12u32).view_of())).is_err())
+    assert((try inspect_wav_stem_bytes(make_qc_ext_wav(30u16, 24u16, 12u32).view_of())).is_err())
+    assert((try inspect_wav_stem_bytes(make_qc_ext_wav(22u16, 24u16, 10u32).view_of())).is_err())
+}
