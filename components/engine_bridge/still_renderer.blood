@@ -90,6 +90,8 @@ priv fn shade_scene_hit(
     rd: bs.visuals.V3,
     mats: Vec<CachedMaterial>,
     lights: Vec<CachedLight>,
+    studio_hdri: bs.visuals.HdriEnvMap,
+    has_hdri: bool,
     seed: u32,
 ) -> bs.visuals.V3 {
     let m_idx = if h.mat_idx < mats.len() { h.mat_idx } else { 0u64 }
@@ -136,6 +138,19 @@ priv fn shade_scene_hit(
         let lcol = bs.visuals.v3_scale(l.color_lin, atten)
         let contrib = bs.visuals.eval_direct_pbr(h.n, v, ldir, lcol, surf, 1.0)
         accum = bs.visuals.v3_add(accum, contrib)
+    }
+    if has_hdri {
+        let refl = bs.visuals.v3_sub(rd, bs.visuals.v3_scale(h.n, 2.0 * bs.visuals.v3_dot(rd, h.n)))
+        let ibl_diff = bs.visuals.sample_hdri_equirect(studio_hdri, h.n)
+        let ibl_spec = bs.visuals.sample_hdri_equirect(studio_hdri, refl)
+        let fres = std.f64.pow(1.0 - std.num.max(0.0, bs.visuals.v3_dot(h.n, v)), 4.0)
+        let ibl_d_gain = 0.28 * ao * (1.0 - surf.metallic * 0.65)
+        let ibl_s_gain = (0.14 + 0.44 * surf.metallic + 0.24 * fres) * (1.0 - surf.roughness * 0.62)
+        accum = bs.visuals.v3_add(accum, bs.visuals.v3(
+            surf.albedo.x * ibl_diff.x * ibl_d_gain + ibl_spec.x * ibl_s_gain,
+            surf.albedo.y * ibl_diff.y * ibl_d_gain + ibl_spec.y * ibl_s_gain,
+            surf.albedo.z * ibl_diff.z * ibl_d_gain + ibl_spec.z * ibl_s_gain,
+        ))
     }
     let fog_t = std.num.clamp(1.0 - std.f64.exp(-h.t * h.t * 0.0014), 0.0, 0.85)
     bs.visuals.v3_mix(accum, bs.visuals.v3(0.025, 0.035, 0.070), fog_t)
@@ -239,6 +254,11 @@ pub fn render_native_still_png(
     let aspect = w.to_f64() / h.to_f64()
     let ev_sky = std.f64.pow(2.0, desc.controls.exposure_ev)
     let seed_u32 = desc.controls.seed.to_u32()
+    let has_hdri = desc.studio_hdri.is_valid()
+    let has_plate = desc.plate_width > 0u64
+        && desc.plate_height > 0u64
+        && desc.bg_plate_rgb.len() == desc.plate_width * desc.plate_height * 3u64
+    let miss_mask: Vec<bool> = if has_plate { Vec.filled(w * h, false) } else { [] }
 
     for y in 0u64..h {
         let v = 1.0 - 2.0 * ((y.to_f64() + 0.5) / h.to_f64())
@@ -247,7 +267,12 @@ pub fn render_native_still_png(
             let rd = bs.visuals.camera_ray_dir(basis, u, v)
             let hit = trace_descriptor_scene(desc.scene, bounds, basis.eye, rd, floor_mat_idx)
             let lin_col = if hit.hit {
-                shade_scene_hit(hit, rd, cached_mats, cached_lights, seed_u32)
+                shade_scene_hit(hit, rd, cached_mats, cached_lights, desc.studio_hdri, has_hdri, seed_u32)
+            } else if has_plate {
+                miss_mask[y * w + x] = true
+                bs.visuals.v3(0.0, 0.0, 0.0)
+            } else if has_hdri {
+                bs.visuals.v3_scale(bs.visuals.sample_hdri_equirect(desc.studio_hdri, rd), 0.55 * ev_sky)
             } else {
                 let sky_t = std.num.clamp(0.5 * (rd.y + 1.0), 0.0, 1.0)
                 let cell = ngen.worley2(u.to_f32() * 1.6f32, v.to_f32() * 1.6f32)
@@ -259,6 +284,22 @@ pub fn render_native_still_png(
     }
 
     let rgb = desc.grade.grade_linear_buffer(lin_buf)
+    if has_plate {
+        for y in 0u64..h {
+            let py = std.num.min((y * desc.plate_height) / h, desc.plate_height - 1u64)
+            for x in 0u64..w {
+                let pix_i = y * w + x
+                if miss_mask[pix_i] {
+                    let px = std.num.min((x * desc.plate_width) / w, desc.plate_width - 1u64)
+                    let p_off = (py * desc.plate_width + px) * 3u64
+                    let r_off = pix_i * 3u64
+                    rgb[r_off] = std.num.min(desc.bg_plate_rgb[p_off], 248u8)
+                    rgb[r_off + 1u64] = std.num.min(desc.bg_plate_rgb[p_off + 1u64], 248u8)
+                    rgb[r_off + 2u64] = std.num.min(desc.bg_plate_rgb[p_off + 2u64], 248u8)
+                }
+            }
+        }
+    }
     composite_stage_headline(mut rgb, w, h, desc.stage, desc.headline, t_ns)
     if desc.canvas.deep {
         let rgb16 = Vec.with_capacity(rgb.len())

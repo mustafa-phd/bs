@@ -23,17 +23,126 @@ test "wave16 run_episode_engine_audit delegates to bs.engine_bridge truthfully" 
     assert(audit_preview.runtime_covered_count == 8u64)
 }
 
+priv fn wave16_minimal_plate_png() -> Vec<u8> {
+    let rgb = Vec.filled(2u64 * 2u64 * 3u64, 120u8)
+    bs.png.encode_rgb_png(2u64, 2u64, rgb)
+}
+
 test "wave16 render_chapter_shot_native_png_at renders valid PNG via bs.engine_bridge with zero .Process" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "bs_w16_native_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
         let ch2 = ch02_chapter_spec()
         let spec = ch2.shots[0]
         let controls = bs.params.ShotControls {}
-        let out_path = render_chapter_shot_native_png_at(spec, "/native_out", "ch02_s01.png", spec.hero_t_s, controls)?
-        assert(out_path == "/native_out/ch02_s01.png")
+        let out_dir = std.path.join(tmp.path(), "native_out")
+        let out_path = render_chapter_shot_native_png_at(spec, out_dir, "ch02_s01.png", spec.hero_t_s, controls)?
+        assert(out_path == std.path.join(out_dir, "ch02_s01.png"))
         let bytes = std.sys.Fs.read(out_path)?
         assert(bytes.len() > 1000u64)
-        // PNG magic signature
+        // PNG magic signature and W3C cICP/iCCP chunks
         assert(bytes[0] == 137u8 && bytes[1] == 80u8 && bytes[2] == 78u8 && bytes[3] == 71u8)
+        let info = bs.png.inspect_png_color_chunks(bytes.view_of())
+        assert(info.valid_signature && info.has_cicp && info.has_iccp && !info.has_srgb)
+    }
+}
+
+priv fn expect_native_asset_layout_error(
+    resolver: bs.visuals.MediaResolver,
+    root: str,
+    spec: ChapterShotSpec,
+    out_dir: str,
+    out_name: str,
+    controls: bs.params.ShotControls,
+) -> str needs { std.sys.Fs } {
+    let _ = render_chapter_shot_native_png_with_resolver(resolver, root, spec, out_dir, out_name, spec.hero_t_s, controls) catch {
+        bs.visuals.AssetLayoutError { code, .. } => return code
+        std.sys.IoError { .. } => return "UNEXPECTED_IO_ERROR"
+    }
+    ""
+}
+
+test "wave16 render_chapter_shot_native_png fails closed on missing manifest, plate, HDRI, and forbidden flag or map paths" {
+    let ch2 = ch02_chapter_spec()
+    let spec = ch2.shots[0]
+    let controls = bs.params.ShotControls {}
+
+    // 1) Missing media_manifest.json fails closed with AssetLayoutError
+    provide { std.sys.MemFs } {
+        let miss_manifest_code: str = render_chapter_shot_native_png_at(spec, "/out", "m.png", spec.hero_t_s, controls) catch {
+            bs.visuals.AssetLayoutError { code, .. } => code
+            std.sys.IoError { .. } => "IO_ERR"
+        }
+        assert(miss_manifest_code == "MEDIA_MANIFEST_UNREADABLE")
+    }
+
+    provide { std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "bs_w16_fc_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let ws = std.path.join(tmp.path(), "ws")
+        let out_dir = std.path.join(tmp.path(), "out")
+        let plate_rel = "assets/plates/${spec.plate_id}.png"
+        let hdri_rel = "assets/hdri/studio_test.hdr"
+        std.sys.Fs.make_dir_all(std.path.join(ws, "assets/plates"))?
+        std.sys.Fs.make_dir_all(std.path.join(ws, "assets/hdri"))?
+        std.sys.Fs.write(std.path.join(ws, plate_rel), wave16_minimal_plate_png())?
+        std.sys.Fs.write(std.path.join(ws, hdri_rel), minimal_valid_hdr_bytes())?
+
+        // 2) Missing plate file fails closed
+        let missing_plate_res = bs.visuals.MediaResolver {
+            video_slug: "iraq-digital-govt",
+            mappings: [
+                bs.visuals.ResolvedShotMapping { shot_id: spec.shot_id.clone(), asset_path: "assets/plates/does_not_exist.png", bloodshot_interface: "Tex2D", width: 2u64, height: 2u64 },
+                bs.visuals.ResolvedShotMapping { shot_id: spec.shot_id.clone(), asset_path: hdri_rel.clone(), bloodshot_interface: "Color2D.upload_env_hdr" },
+            ],
+            existing_paths: [hdri_rel.clone()],
+            default_hdri_path: hdri_rel.clone(),
+        }
+        let c_no_plate = expect_native_asset_layout_error(missing_plate_res, ws, spec, out_dir, "np.png", controls)
+        assert(!c_no_plate.is_empty() && c_no_plate != "UNEXPECTED_IO_ERROR" && c_no_plate != "SYMLINK_ESCAPE")
+
+        // 3) Missing HDRI file fails closed (after plate loads cleanly)
+        let missing_hdri_res = bs.visuals.MediaResolver {
+            video_slug: "iraq-digital-govt",
+            mappings: [
+                bs.visuals.ResolvedShotMapping { shot_id: spec.shot_id.clone(), asset_path: plate_rel.clone(), bloodshot_interface: "Tex2D", width: 2u64, height: 2u64 },
+                bs.visuals.ResolvedShotMapping { shot_id: spec.shot_id.clone(), asset_path: "assets/hdri/missing.hdr", bloodshot_interface: "Color2D.upload_env_hdr" },
+            ],
+            existing_paths: [plate_rel.clone()],
+            default_hdri_path: "assets/hdri/missing.hdr",
+        }
+        let c_no_hdri = expect_native_asset_layout_error(missing_hdri_res, ws, spec, out_dir, "nh.png", controls)
+        assert(!c_no_hdri.is_empty() && c_no_hdri != "UNEXPECTED_IO_ERROR" && c_no_hdri != "SYMLINK_ESCAPE")
+
+        // 4) Forbidden Iraqi flag path fails closed
+        let flag_rel = "assets/plates/iraq_flag_plate.png"
+        std.sys.Fs.write(std.path.join(ws, flag_rel), wave16_minimal_plate_png())?
+        let flag_res = bs.visuals.MediaResolver {
+            video_slug: "iraq-digital-govt",
+            mappings: [
+                bs.visuals.ResolvedShotMapping { shot_id: spec.shot_id.clone(), asset_path: flag_rel.clone(), bloodshot_interface: "Tex2D", width: 2u64, height: 2u64 },
+                bs.visuals.ResolvedShotMapping { shot_id: spec.shot_id.clone(), asset_path: hdri_rel.clone(), bloodshot_interface: "Color2D.upload_env_hdr" },
+            ],
+            existing_paths: [flag_rel, hdri_rel.clone()],
+            default_hdri_path: hdri_rel.clone(),
+        }
+        let c_flag = expect_native_asset_layout_error(flag_res, ws, spec, out_dir, "fl.png", controls)
+        assert(c_flag == "FLAG_FORBIDDEN_IN_SHOT")
+
+        // 5) Forbidden Iraq map path fails closed
+        let map_rel = "assets/plates/iraq_map_overview.png"
+        std.sys.Fs.write(std.path.join(ws, map_rel), wave16_minimal_plate_png())?
+        let map_res = bs.visuals.MediaResolver {
+            video_slug: "iraq-digital-govt",
+            mappings: [
+                bs.visuals.ResolvedShotMapping { shot_id: spec.shot_id.clone(), asset_path: map_rel.clone(), bloodshot_interface: "Tex2D", width: 2u64, height: 2u64 },
+                bs.visuals.ResolvedShotMapping { shot_id: spec.shot_id.clone(), asset_path: hdri_rel.clone(), bloodshot_interface: "Color2D.upload_env_hdr" },
+            ],
+            existing_paths: [map_rel, hdri_rel.clone()],
+            default_hdri_path: hdri_rel,
+        }
+        let c_map = expect_native_asset_layout_error(map_res, ws, spec, out_dir, "mp.png", controls)
+        assert(c_map == "IRAQ_MAP_FORBIDDEN_IN_SHOT")
     }
 }
 
