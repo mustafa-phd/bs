@@ -34,20 +34,28 @@ REQUIRED_SEMANTIC_GROUPS = [
     "GF_Structure_Slabs_Walls",
     "GF_OpticalIllusions",
     "GF_Doors",
+    "GF_External_Front_Garden_Fountain",
+    "GF_External_WC",
+    "GF_External_Washbasin",
     "GF_Vestibule",
-    "GF_Majlis_Living",
+    "GF_Diwan",
+    "GF_Reception_Hall",
+    "GF_Internal_WC",
+    "GF_Internal_Washbasin",
     "GF_Dining",
     "GF_Kitchen",
     "GF_Prayer_Alcove",
-    "GF_Guest_Bathroom",
+    "GF_Bathroom",
     "GF_Floating_Staircase",
     "GF_Courtyard_Lightwell",
     "GF_Badgir_Waterfall_Shaft",
+    "GF_Large_Windows",
     "GF_Mashrabiya_UpperWalls",
     "FirstFloor",
     "FF_Structure_Slabs_Walls",
     "FF_OpticalIllusions",
     "FF_Doors",
+    "FF_Large_Windows",
     "FF_Courtyard_Gallery_Mashrabiya",
     "FF_Mashrabiya_UpperWalls",
     "FF_Master_Bedroom",
@@ -61,12 +69,14 @@ REQUIRED_SEMANTIC_GROUPS = [
     "RooftopResort",
     "Roof_Structure_Slab_Parapet",
     "Roof_Access_Pavilion",
+    "Roof_Safety_Lock_Door",
     "Roof_Pergola_Mashrabiya",
     "Roof_Garden_Planters",
     "Roof_Resort_Lounge",
     "Roof_Water_Feature",
     "Roof_Lanterns_Bollards",
     "Badgir_Windcatcher_Tower",
+    "Islamic_Ornaments_Engravings",
 ]
 
 
@@ -136,6 +146,9 @@ class ValidationReport:
     world_bbox_max: tuple[float, float, float] = (0.0, 0.0, 0.0)
     doors: dict[str, tuple[float, float]] = field(default_factory=dict)
     group_triangles: dict[str, int] = field(default_factory=dict)
+    node_bboxes: dict[str, tuple[tuple[float, float, float], tuple[float, float, float]]] = field(default_factory=dict)
+    wall_alpha: float | None = None
+    wall_alpha_mode: str | None = None
     errors: list[str] = field(default_factory=list)
 
     @property
@@ -268,25 +281,47 @@ def validate_glb(path: Path) -> ValidationReport:
         if "mirror" in node.get("name", "").lower():
             errors.append(f"Forbidden mirror node found: '{node.get('name')}' (index {idx})")
 
-    # Verify white floor material exists and meets bright white spec
+    # Verify white floor material exists, is bright white, and opaque
     white_floor_idx = None
+    white_wall_idx = None
+    clear_glass_idx = None
     for idx, mat in enumerate(materials):
-        if mat.get("name") == "white_floor":
+        mname = mat.get("name")
+        if mname == "white_floor":
             white_floor_idx = idx
             bc = mat.get("pbrMetallicRoughness", {}).get("baseColorFactor", [0, 0, 0, 1])
             if not (bc[0] >= 0.90 and bc[1] >= 0.90 and bc[2] >= 0.90):
                 errors.append(f"white_floor baseColorFactor {bc} is not bright white (>= 0.90)")
-            break
+            if mat.get("alphaMode", "OPAQUE") != "OPAQUE" or bc[3] < 0.99:
+                errors.append(f"white_floor must be opaque, got alphaMode={mat.get('alphaMode')}, alpha={bc[3]}")
+        elif mname == "white_wall":
+            white_wall_idx = idx
+            bc = mat.get("pbrMetallicRoughness", {}).get("baseColorFactor", [0, 0, 0, 1])
+            am = mat.get("alphaMode", "OPAQUE")
+            report.wall_alpha = float(bc[3])
+            report.wall_alpha_mode = am
+            if am != "BLEND":
+                errors.append(f"white_wall alphaMode must be 'BLEND' for semi-transparent walls, got '{am}'")
+            if not (0.20 <= bc[3] <= 0.45):
+                errors.append(f"white_wall alpha {bc[3]:.3f} outside semi-transparent range [0.20, 0.45]")
+            if not mat.get("doubleSided", False):
+                errors.append("white_wall must have doubleSided=True for semi-transparent viewing")
+        elif mname == "clear_glass":
+            clear_glass_idx = idx
     if white_floor_idx is None:
         errors.append("Missing required 'white_floor' PBR material")
+    if white_wall_idx is None:
+        errors.append("Missing required 'white_wall' PBR material")
 
     # 3. Validate every mesh primitive (positions, normals, indices, degenerate tris, accessor min/max)
     mesh_positions: list[list[tuple[float, float, float]]] = []
     mesh_tri_counts: list[int] = []
+    mesh_glass_positions: list[list[tuple[float, float, float]]] = []
     white_floor_used = False
 
     for m_idx, mesh in enumerate(meshes):
         m_pts: list[tuple[float, float, float]] = []
+        m_glass_pts: list[tuple[float, float, float]] = []
         m_tris = 0
         for p_idx, prim in enumerate(mesh.get("primitives", [])):
             attrs = prim.get("attributes", {})
@@ -323,7 +358,10 @@ def validate_glb(path: Path) -> ValidationReport:
                 xs.append(float(vx))
                 ys.append(float(vy))
                 zs.append(float(vz))
-                m_pts.append((float(vx), float(vy), float(vz)))
+                pt = (float(vx), float(vy), float(vz))
+                m_pts.append(pt)
+                if clear_glass_idx is not None and mat_i == clear_glass_idx:
+                    m_glass_pts.append(pt)
 
             pos_acc = gltf["accessors"][pos_acc_idx]
             if xs and "min" in pos_acc and "max" in pos_acc:
@@ -371,6 +409,7 @@ def validate_glb(path: Path) -> ValidationReport:
             report.unique_triangles += tri_c
 
         mesh_positions.append(m_pts)
+        mesh_glass_positions.append(m_glass_pts)
         mesh_tri_counts.append(m_tris)
 
     if not white_floor_used:
@@ -381,9 +420,11 @@ def validate_glb(path: Path) -> ValidationReport:
     g_max = [-math.inf, -math.inf, -math.inf]
     node_bboxes: dict[str, tuple[list[float], list[float]]] = {}
     node_tris: dict[str, int] = {}
+    boundary_glass_nodes = {"GF_Large_Windows", "FF_Large_Windows", "GF_OpticalIllusions", "FF_OpticalIllusions"}
 
     def walk(node_idx: int, parent_m: list[float]) -> tuple[int, list[float], list[float]]:
         nd = nodes[node_idx]
+        nname = nd.get("name", f"node_{node_idx}")
         local_m = _mat4_trs(nd.get("translation"), nd.get("rotation"), nd.get("scale"))
         world_m = _mat4_mul(parent_m, local_m)
         sub_min = [math.inf, math.inf, math.inf]
@@ -401,6 +442,15 @@ def validate_glb(path: Path) -> ValidationReport:
                 sub_max[0] = max(sub_max[0], wx)
                 sub_max[1] = max(sub_max[1], wy)
                 sub_max[2] = max(sub_max[2], wz)
+            # Check that no window/clerestory glazing touches the 3 solid attached party walls (West, East, North)
+            if nname in boundary_glass_nodes:
+                for px, py, pz in mesh_glass_positions[m_idx]:
+                    wx, _wy, wz = _transform_point(world_m, px, py, pz)
+                    if wx <= 0.21 or wx >= 9.79 or wz >= 19.79:
+                        errors.append(
+                            f"Glazing in '{nname}' punches into solid attached party wall at ({wx:.2f}, {wz:.2f})"
+                        )
+                        break
 
         for child_idx in nd.get("children", []):
             ct, cmin, cmax = walk(child_idx, world_m)
@@ -409,7 +459,6 @@ def validate_glb(path: Path) -> ValidationReport:
                 sub_min[k] = min(sub_min[k], cmin[k])
                 sub_max[k] = max(sub_max[k], cmax[k])
 
-        nname = nd.get("name", f"node_{node_idx}")
         node_tris[nname] = sub_tris
         if sub_tris > 0:
             node_bboxes[nname] = (sub_min, sub_max)
@@ -429,6 +478,9 @@ def validate_glb(path: Path) -> ValidationReport:
                 errors.append(f"Door '{nname}' width {door_w:.3f}m violates standard human-scale limits [0.75, 1.10]")
             if door_h > 2.25 or door_h < 2.00:
                 errors.append(f"Door '{nname}' height {door_h:.3f}m violates standard human-scale limits [2.00, 2.25]")
+            # Doors must not punch through the 3 attached party walls (West, East, North)
+            if sub_min[0] <= 0.05 or sub_max[0] >= 9.95 or sub_max[2] >= 19.95:
+                errors.append(f"Door '{nname}' punches through a solid attached party wall")
 
         return sub_tris, sub_min, sub_max
 
@@ -446,6 +498,9 @@ def validate_glb(path: Path) -> ValidationReport:
     report.world_bbox_min = (g_min[0], g_min[1], g_min[2])
     report.world_bbox_max = (g_max[0], g_max[1], g_max[2])
     report.group_triangles = {k: node_tris.get(k, 0) for k in REQUIRED_SEMANTIC_GROUPS}
+    report.node_bboxes = {
+        k: ((v[0][0], v[0][1], v[0][2]), (v[1][0], v[1][1], v[1][2])) for k, v in node_bboxes.items()
+    }
 
     # 5. Architectural dimension verification
     fp_x = g_max[0] - g_min[0]
@@ -471,16 +526,51 @@ def validate_glb(path: Path) -> ValidationReport:
         if abs(rf_min[1] - 6.75) > 1e-2:
             errors.append(f"Roof slab bottom Y={rf_min[1]:.3f}m != 6.75m")
 
-    # Verify structural wall thickness metadata
+    # Verify structural wall thickness & v2 attached-wall metadata
     extras = gltf.get("asset", {}).get("extras", {})
     if abs(extras.get("wall_thickness_m", 0.0) - 0.20) > 1e-4:
         errors.append(f"wall_thickness_m metadata {extras.get('wall_thickness_m')} != 0.20")
     if abs(extras.get("floor_clear_height_m", 0.0) - 3.25) > 1e-4:
         errors.append(f"floor_clear_height_m metadata {extras.get('floor_clear_height_m')} != 3.25")
+    if extras.get("attached_party_walls") != ["west", "east", "north"]:
+        errors.append(f"attached_party_walls metadata {extras.get('attached_party_walls')} != ['west', 'east', 'north']")
+    if extras.get("open_facades") != ["south"]:
+        errors.append(f"open_facades metadata {extras.get('open_facades')} != ['south']")
+    if abs(extras.get("rear_setback_m", -1.0)) > 1e-4:
+        errors.append(f"rear_setback_m metadata {extras.get('rear_setback_m')} != 0.0")
+
+    # Verify v2 spatial placement of External Front Garden, Internal Courtyard, and Mashrabiya
+    if "GF_External_Front_Garden_Fountain" in node_bboxes:
+        _fg_min, fg_max = node_bboxes["GF_External_Front_Garden_Fountain"]
+        if fg_max[2] >= 4.50:
+            errors.append(f"GF_External_Front_Garden_Fountain max Z={fg_max[2]:.2f}m must be in front setback (< 4.50m)")
+    if "GF_Courtyard_Lightwell" in node_bboxes:
+        ct_min, ct_max = node_bboxes["GF_Courtyard_Lightwell"]
+        if ct_min[2] <= 4.50 or ct_max[2] >= 19.00:
+            errors.append(
+                f"GF_Courtyard_Lightwell Z=[{ct_min[2]:.2f}, {ct_max[2]:.2f}] must be enclosed inside the house"
+            )
+    for mash_grp in ("GF_Mashrabiya_UpperWalls", "FF_Mashrabiya_UpperWalls"):
+        if mash_grp in node_bboxes:
+            m_min, m_max = node_bboxes[mash_grp]
+            if m_min[0] <= 0.21 or m_max[0] >= 9.79 or m_max[2] >= 19.79:
+                errors.append(f"'{mash_grp}' must not punch through West/East/North attached party walls")
+
+    # Verify required v2 doors: Diwan dual doors + Rooftop safety lock door
+    for req_door in ("door_gf_diwan_external", "door_gf_diwan_internal", "door_roof_safety_lock"):
+        if req_door not in report.doors:
+            errors.append(f"Missing required v2 standard door: '{req_door}'")
+    if "door_gf_diwan_external" in node_bboxes and "door_gf_diwan_internal" in node_bboxes:
+        ext_z = node_bboxes["door_gf_diwan_external"][0][2]
+        int_z = node_bboxes["door_gf_diwan_internal"][0][2]
+        if ext_z >= 5.0 or int_z <= 5.0:
+            errors.append(
+                f"Diwan doors misaligned: external Z={ext_z:.2f}m should be on front facade (<5m), internal Z={int_z:.2f}m (>5m)"
+            )
 
     # Verify doors count
-    if len(report.doors) < 8:
-        errors.append(f"Expected at least 8 standard doors across house, found {len(report.doors)}")
+    if len(report.doors) < 10:
+        errors.append(f"Expected at least 10 standard doors across v2 house, found {len(report.doors)}")
 
     # Verify all required semantic groups exist and contain non-empty geometry
     for grp in REQUIRED_SEMANTIC_GROUPS:

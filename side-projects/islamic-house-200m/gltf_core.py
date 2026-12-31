@@ -77,8 +77,15 @@ def build_architectural_materials() -> list[MaterialDef]:
     return [
         # 0: Unified white architectural floor (bright satin/matte white)
         MaterialDef("white_floor", (0.95, 0.95, 0.94, 1.0), metallic=0.0, roughness=0.38),
-        # 1: Unified warm-white plaster walls
-        MaterialDef("white_wall", (0.96, 0.96, 0.95, 1.0), metallic=0.0, roughness=0.72),
+        # 1: Unified warm-white semi-transparent structural plaster walls (v2: interior clearly visible)
+        MaterialDef(
+            "white_wall",
+            (0.95, 0.95, 0.94, 0.32),
+            metallic=0.0,
+            roughness=0.68,
+            alpha_mode="BLEND",
+            double_sided=True,
+        ),
         # 2: Architectural ceiling matte white
         MaterialDef("white_ceiling", (0.97, 0.97, 0.96, 1.0), metallic=0.0, roughness=0.82),
         # 3: Travertine / carved limestone (courtyard, fountain, Badgir, planters)
@@ -169,6 +176,8 @@ def build_architectural_materials() -> list[MaterialDef]:
         MaterialDef("filament_orange", (0.88, 0.42, 0.14, 1.0), metallic=0.0, roughness=0.45),
         # 30: Ceramic white sanitaryware (toilets, sinks, bathtub)
         MaterialDef("ceramic_white", (0.96, 0.96, 0.97, 1.0), metallic=0.0, roughness=0.22),
+        # 31: Opaque matte white cabinetry / pillows / interior fixtures (non-structural)
+        MaterialDef("white_cabinet", (0.96, 0.96, 0.95, 1.0), metallic=0.0, roughness=0.62),
     ]
 
 
@@ -657,6 +666,198 @@ class MeshBuilder:
         add_bar_2d(-s1, s1, -hw + fw, hh - fw, bar_t * 0.8)
         add_bar_2d(s1, -s1, hw - fw, -hh + fw, bar_t * 0.8)
         add_bar_2d(-s1, -s1, -hw + fw, -hh + fw, bar_t * 0.8)
+
+    def add_islamic_star_medallion(
+        self,
+        radius: float,
+        depth: float,
+        mat_stone: str = "travertine_stone",
+        mat_accent: str = "brushed_brass",
+    ) -> None:
+        """Build a centered 3D carved 8-pointed Islamic star (Khatam) medallion relief.
+
+        Local space: X/Y in [-radius, radius], Z in [0, depth] protruding along +Z.
+        """
+        r_out = radius
+        r_sq = radius * 0.72
+        r_in = radius * 0.34
+        d1 = depth * 0.55
+        d2 = depth
+
+        # Base carved octagonal backing plaque
+        n = 8
+        pts_b0: list[Vec3] = []
+        pts_b1: list[Vec3] = []
+        for i in range(n):
+            ang = math.pi / 8.0 + 2.0 * math.pi * i / n
+            ca, sa = math.cos(ang), math.sin(ang)
+            pts_b0.append((r_out * ca, r_out * sa, 0.0))
+            pts_b1.append((r_out * ca, r_out * sa, d1))
+        for i in range(n):
+            j = (i + 1) % n
+            self.add_triangle((0.0, 0.0, d1), pts_b1[i], pts_b1[j], mat_stone, (0.0, 0.0, 1.0))
+            self.add_triangle((0.0, 0.0, 0.0), pts_b0[j], pts_b0[i], mat_stone, (0.0, 0.0, -1.0))
+            self.add_quad(pts_b0[i], pts_b0[j], pts_b1[j], pts_b1[i], mat_stone)
+
+        # Raised 8-pointed star (2 overlapping rotated squares)
+        self.add_box(-r_sq, -r_sq, d1, r_sq, r_sq, d2 * 0.88, mat_accent)
+        # Rotated 45-degree square extruded along Z
+        sq_r0 = [(0.0, -r_out * 0.94, d1), (r_out * 0.94, 0.0, d1), (0.0, r_out * 0.94, d1), (-r_out * 0.94, 0.0, d1)]
+        sq_r1 = [(p[0], p[1], d2 * 0.92) for p in sq_r0]
+        self.add_quad(sq_r1[0], sq_r1[1], sq_r1[2], sq_r1[3], mat_accent, (0.0, 0.0, 1.0))
+        self.add_quad(sq_r0[3], sq_r0[2], sq_r0[1], sq_r0[0], mat_accent, (0.0, 0.0, -1.0))
+        for i in range(4):
+            j = (i + 1) % 4
+            self.add_quad(sq_r0[i], sq_r0[j], sq_r1[j], sq_r1[i], mat_accent)
+
+        # Central carved rosette boss
+        self.add_box(-r_in, -r_in, d2 * 0.85, r_in, r_in, d2, mat_stone)
+
+    def add_islamic_frieze_band(
+        self,
+        axis: str,
+        fixed_pos: float,
+        protrude_dir: float,
+        span_min: float,
+        span_max: float,
+        y0: float,
+        height: float,
+        depth: float = 0.045,
+        mat_base: str = "travertine_stone",
+        mat_accent: str = "brushed_brass",
+    ) -> None:
+        """Build a 3D carved geometric Islamic interlocking frieze band along a wall or cornice."""
+        d0 = fixed_pos
+        d1 = fixed_pos + protrude_dir * depth
+        f_min, f_max = (min(d0, d1), max(d0, d1))
+        m_min = min(fixed_pos, fixed_pos + protrude_dir * (depth * 0.55))
+        m_max = max(fixed_pos, fixed_pos + protrude_dir * (depth * 0.55))
+
+        def emit(s0: float, s1: float, yy0: float, yy1: float, a: float, b: float, mat: str) -> None:
+            if axis == "x":
+                self.add_box(s0, yy0, a, s1, yy1, b, mat)
+            else:
+                self.add_box(a, yy0, s0, b, yy1, s1, mat)
+
+        # Upper and lower carved stone stringcourse moldings
+        mold_h = height * 0.18
+        emit(span_min, span_max, y0, y0 + mold_h, f_min, f_max, mat_base)
+        emit(span_min, span_max, y0 + height - mold_h, y0 + height, f_min, f_max, mat_base)
+        # Backing band
+        emit(span_min, span_max, y0 + mold_h, y0 + height - mold_h, m_min, m_max, mat_base)
+
+        # Repeating 3D stepped geometric diamond/merlon relief units
+        pitch = max(height * 1.15, 0.28)
+        count = max(1, int((span_max - span_min) / pitch))
+        actual_pitch = (span_max - span_min) / count
+        ym = y0 + height * 0.5
+        inner_h = height - 2.0 * mold_h
+        for i in range(count):
+            sc = span_min + (i + 0.5) * actual_pitch
+            hw = actual_pitch * 0.32
+            hh = inner_h * 0.36
+            # Outer stepped stone frame + inner brass geometric jewel
+            emit(sc - hw, sc + hw, ym - hh, ym + hh, m_min, f_max, mat_base)
+            emit(sc - hw * 0.52, sc + hw * 0.52, ym - hh * 0.55, ym + hh * 0.55, f_min, f_max, mat_accent)
+            # Connecting horizontal geometric bar
+            emit(sc - actual_pitch * 0.46, sc + actual_pitch * 0.46, ym - 0.014, ym + 0.014, m_min, f_max, mat_accent)
+
+    def add_muqarnas_portal_crown(
+        self,
+        axis: str,
+        fixed_pos: float,
+        protrude_dir: float,
+        span_min: float,
+        span_max: float,
+        y_head: float,
+        mat_stone: str = "travertine_stone",
+        mat_accent: str = "brushed_brass",
+    ) -> None:
+        """Build a stepped Islamic muqarnas-inspired corbelled crown & pilasters framing a doorway."""
+        def emit(s0: float, s1: float, yy0: float, yy1: float, depth: float, mat: str) -> None:
+            d0 = fixed_pos
+            d1 = fixed_pos + protrude_dir * depth
+            a, b = min(d0, d1), max(d0, d1)
+            if axis == "x":
+                self.add_box(s0, yy0, a, s1, yy1, b, mat)
+            else:
+                self.add_box(a, yy0, s0, b, yy1, s1, mat)
+
+        # Side carved pilasters flanking portal
+        pw = 0.10
+        emit(span_min - pw, span_min, y_head - 2.15, y_head + 0.10, 0.045, mat_stone)
+        emit(span_max, span_max + pw, y_head - 2.15, y_head + 0.10, 0.045, mat_stone)
+        # 3 stepped muqarnas corbelled tiers above head
+        for tier in range(3):
+            ty0 = y_head + 0.06 + tier * 0.11
+            ty1 = ty0 + 0.10
+            pad = pw + tier * 0.06
+            depth = 0.045 + tier * 0.025
+            emit(span_min - pad, span_max + pad, ty0, ty1, depth, mat_stone)
+            # Brass geometric inlay rib between tiers
+            emit(span_min - pad * 0.85, span_max + pad * 0.85, ty1 - 0.018, ty1, depth + 0.008, mat_accent)
+
+    def add_large_architectural_window(
+        self,
+        axis: str,
+        wall_min: float,
+        wall_max: float,
+        span_min: float,
+        span_max: float,
+        y0: float,
+        y1: float,
+        mat_frame: str = "charcoal_metal",
+        mat_glass: str = "clear_glass",
+        mat_sill: str = "travertine_stone",
+        mat_accent: str = "brushed_brass",
+    ) -> None:
+        """Build a large panoramic Islamic architectural window with slim mullions & geometric transom."""
+        w = span_max - span_min
+        h = y1 - y0
+        if w < 0.40 or h < 0.40:
+            return
+        mid_f = (wall_min + wall_max) * 0.5
+        ft = 0.055  # outer frame thickness
+        fd = (wall_max - wall_min) * 0.55
+
+        def emit(s0: float, s1: float, yy0: float, yy1: float, f0: float, f1: float, mat: str) -> None:
+            if axis == "x":
+                self.add_box(s0, yy0, f0, s1, yy1, f1, mat)
+            else:
+                self.add_box(f0, yy0, s0, f1, yy1, s1, mat)
+
+        # Travertine sill ledge (flush within wall envelope + subtle interior/exterior lip)
+        emit(span_min - 0.04, span_max + 0.04, y0 - 0.04, y0 + 0.02, wall_min - 0.02, wall_max + 0.02, mat_sill)
+
+        # Outer dark bronze/charcoal frame
+        f0, f1 = mid_f - fd * 0.5, mid_f + fd * 0.5
+        emit(span_min, span_max, y0 + 0.02, y0 + 0.02 + ft, f0, f1, mat_frame)
+        emit(span_min, span_max, y1 - ft, y1, f0, f1, mat_frame)
+        emit(span_min, span_min + ft, y0 + 0.02, y1, f0, f1, mat_frame)
+        emit(span_max - ft, span_max, y0 + 0.02, y1, f0, f1, mat_frame)
+
+        # Horizontal transom bar separating main panoramic glass from upper geometric transom
+        transom_y = y1 - min(0.42, h * 0.22)
+        emit(span_min + ft, span_max - ft, transom_y - 0.022, transom_y + 0.022, f0, f1, mat_frame)
+
+        # Slim vertical mullions dividing wide span into balanced architectural panes
+        num_panes = 3 if w >= 2.00 else 2
+        pane_w = (w - 2.0 * ft) / num_panes
+        for i in range(1, num_panes):
+            ms = span_min + ft + i * pane_w
+            emit(ms - 0.018, ms + 0.018, y0 + 0.02 + ft, y1 - ft, f0 + 0.01, f1 - 0.01, mat_frame)
+
+        # Geometric brass Islamic diamond accents inside upper transom band
+        tc_y = (transom_y + 0.022 + y1 - ft) * 0.5
+        for i in range(num_panes):
+            ps0 = span_min + ft + i * pane_w + 0.05
+            ps1 = span_min + ft + (i + 1) * pane_w - 0.05
+            pc = (ps0 + ps1) * 0.5
+            emit(ps0, ps1, tc_y - 0.010, tc_y + 0.010, mid_f - 0.018, mid_f + 0.018, mat_accent)
+            emit(pc - 0.045, pc + 0.045, tc_y - 0.055, tc_y + 0.055, mid_f - 0.020, mid_f + 0.020, mat_accent)
+
+        # Clear architectural glazing pane
+        emit(span_min + ft, span_max - ft, y0 + 0.02 + ft, y1 - ft, mid_f - 0.008, mid_f + 0.008, mat_glass)
 
 
 @dataclass
