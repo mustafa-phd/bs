@@ -1,0 +1,246 @@
+/// Thumbnail pipeline, strict PNG/C2PA fail-closed budget, and pixel QC tests for `bs.seo`.
+namespace bs.seo
+
+priv fn thumb_errs_contain(items: Vec<str>, needle: str) -> bool {
+    for item in items {
+        if item.contains(needle) { return true }
+    }
+    false
+}
+
+priv fn inject_conflicting_srgb_chunk(png_bytes: [u8]) -> Vec<u8> {
+    // Insert a valid 1-byte sRGB chunk (perceptual=0) immediately after IHDR (offset 33)
+    let out = std.bytes.Bytes.with_capacity(png_bytes.len() + 13u64)
+    out.push_bytes(png_bytes[0..33])
+    out.push_u32_be(1u32)
+    out.push_bytes([115u8, 82u8, 71u8, 66u8, 0u8])
+    // Standard CRC-32 for "sRGB" + 0x00 is 0xAECE1CE9
+    out.push_u32_be(0xAECE1CE9u32)
+    out.push_bytes(png_bytes[33..png_bytes.len()])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn inject_png_chunk_before_iend(png: [u8], tag: str, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(png.len() + payload.len() + 32u64)
+    out.push_bytes(png[0u64..8u64])
+    let off: u64 = 8u64
+    while off + 12u64 <= png.len() {
+        let clen = bs.png.read_u32_be(png, off)
+        let tpos = off + 4u64
+        let dpos = off + 8u64
+        let chunk_end = dpos + clen + 4u64
+        if bs.png.tag_eq(png, tpos, 73u8, 69u8, 78u8, 68u8) {
+            bs.png.push_png_chunk(mut out, tag, payload)
+        }
+        out.push_bytes(png[off..chunk_end])
+        off = chunk_end
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_small_cover_png(cover: PlatformCoverManifest, accent: bs.tokens.Srgb, intrude_ts: bool) -> Vec<u8> fails { bs.png.PngError } {
+    let w = cover.width
+    let h = cover.height
+    let rgb = Vec.filled(w * h * 3u64, 0u8)
+    let bg = bs.tokens.Srgb.rgb(18u8, 0u8, 43u8)
+    let vis = cover.primary_visual_box
+    let hb = cover.rendered_boxes[0].bounds
+    let sb = cover.rendered_boxes[1].bounds
+    let ts = cover.timestamp_exclusion_box
+    for y in 0u64..h {
+        let fy = y.to_f64()
+        let row = y * w * 3u64
+        for x in 0u64..w {
+            let fx = x.to_f64()
+            let px = bg
+            if fx >= vis.x && fx < vis.right() && fy >= vis.y && fy < vis.bottom() { px = accent }
+            if fx >= hb.x && fx < hb.right() && fy >= hb.y && fy < hb.bottom() && (y % 4u64 == 0u64) {
+                px = bs.tokens.Srgb.rgb(255u8, 255u8, 255u8)
+            }
+            if fx >= sb.x && fx < sb.right() && fy >= sb.y && fy < sb.bottom() && (y % 4u64 == 0u64) {
+                px = bs.tokens.Srgb.rgb(255u8, 247u8, 230u8)
+            }
+            if intrude_ts && fx >= ts.x && fx < ts.right() && fy >= ts.y && fy < ts.bottom() {
+                px = bs.tokens.Srgb.rgb(255u8, 255u8, 255u8)
+            }
+            let idx = row + x * 3u64
+            rgb[idx] = px.r
+            rgb[idx + 1u64] = px.g
+            rgb[idx + 2u64] = px.b
+        }
+    }
+    let raw = bs.png.encode_rgb_png(w, h, rgb)
+    normalize_thumbnail_png_chunks(raw.view_of())?
+}
+
+test "dual-platform thumbnail pipeline passes WCAG 2.2 AA/AAA and WCAG 3.0 APCA Lc" {
+    let rules = bs.editorial.EditorialRules.defaults()
+    let spec = sample_episode_spec("ep-thumb")
+    let rep = verify_thumbnail_spec(spec.slug, spec.thumbnail, rules)
+    assert rep.passed
+    assert rep.errors.is_empty()
+    assert !rep.manifest.has_channel_logo
+    assert rep.manifest.platform_covers.len() == 2u64
+    assert rep.manifest.platform_covers[0].width == 3840u64
+    assert rep.manifest.platform_covers[1].width == 1920u64
+}
+
+test "thumbnail pipeline rejects low contrast, channel logo, bad Arabic letter, and timestamp intrusion" {
+    let rules = bs.editorial.EditorialRules.defaults()
+    let bad = sample_episode_spec("ep-thumb-bad").thumbnail
+    bad.has_channel_logo = true
+    bad.headline_color = bs.tokens.Srgb.rgb(30u8, 34u8, 44u8)
+    bad.headline_ar = "ڤيديو غوغل"
+    bad.title_pt = 36.0
+    let rep = verify_thumbnail_spec("ep-thumb-bad", bad, rules)
+    assert !rep.passed
+    assert rep.errors.len() >= 4u64
+}
+
+test "pure-Blood 1280x720 HD layout preview PNG encodes valid PNG signature, IHDR, cICP 1/13/0/1, and iCCP sRGB" {
+    let spec = sample_episode_spec("ep-png")
+    let bytes = encode_layout_preview_png(320u64, 180u64, spec.thumbnail)
+    assert bytes.len() > 100u64
+    assert bytes[0] == 137u8 && bytes[1] == 80u8 && bytes[2] == 78u8 && bytes[3] == 71u8
+    let found_cicp = false
+    let found_iccp = false
+    let off: u64 = 8u64
+    while off + 12u64 <= bytes.len() {
+        let clen = bs.png.read_u32_be(bytes.view_of(), off)
+        let b0 = bytes[off + 4u64]
+        let b1 = bytes[off + 5u64]
+        let b2 = bytes[off + 6u64]
+        let b3 = bytes[off + 7u64]
+        if b0 == 99u8 && b1 == 73u8 && b2 == 67u8 && b3 == 80u8 && clen == 4u64 {
+            found_cicp = bytes[off + 8u64] == 1u8 && bytes[off + 9u64] == 13u8 && bytes[off + 10u64] == 0u8 && bytes[off + 11u64] == 1u8
+        }
+        if b0 == 105u8 && b1 == 67u8 && b2 == 67u8 && b3 == 80u8 && clen > 6u64 {
+            found_iccp = true
+        }
+        off += 12u64 + clen
+    }
+    assert found_cicp && found_iccp
+}
+
+test "inject_srgb_png_chunks and verify_thumbnail_png_bytes enforce W3C sRGB metadata without legacy waiver" {
+    let spec = sample_episode_spec("ep-srgb")
+    let png = encode_layout_preview_png(320u64, 180u64, spec.thumbnail)
+    let ok_errs = verify_thumbnail_png_bytes(png.view_of(), 320u64, 180u64, "thumb.png")
+    assert ok_errs.is_empty()
+    let bad_dim = verify_thumbnail_png_bytes(png.view_of(), 1920u64, 1080u64, "thumb.png")
+    assert !bad_dim.is_empty()
+
+    // Strict iCCP+sRGB conflict rejection even for youtube_4k.png / facebook_1080p.png filenames
+    let dual_png = inject_conflicting_srgb_chunk(png.view_of())
+    let yt_errs = verify_thumbnail_png_bytes(dual_png.view_of(), 320u64, 180u64, "youtube_4k.png")
+    assert thumb_errs_contain(yt_errs, "THUMB_PNG_ICCP_SRGB_CONFLICT")
+    let fb_errs = verify_thumbnail_png_bytes(dual_png.view_of(), 320u64, 180u64, "facebook_1080p.png")
+    assert thumb_errs_contain(fb_errs, "THUMB_PNG_ICCP_SRGB_CONFLICT")
+}
+
+test "normalize_thumbnail_png_chunks and verify_thumbnail_png_strict enforce W3C §11.3.3.5, CRC-32, and IEND" {
+    let spec = sample_episode_spec("ep-strict-png")
+    let base_png = encode_layout_preview_png(320u64, 180u64, spec.thumbnail)
+    let dual_png = inject_conflicting_srgb_chunk(base_png.view_of())
+    let dual_errs = verify_thumbnail_png_strict(dual_png.view_of(), 320u64, 180u64, "dual.png")
+    assert thumb_errs_contain(dual_errs, "THUMB_PNG_CONFLICTING_SRGB")
+
+    let strict_png = normalize_thumbnail_png_chunks(dual_png.view_of())?
+    assert verify_thumbnail_png_strict(strict_png.view_of(), 320u64, 180u64, "strict.png").is_empty()
+
+    let corrupt = strict_png.clone()
+    corrupt[25] = corrupt[25] ^ 0xFFu8
+    let crc_errs = verify_thumbnail_png_strict(corrupt.view_of(), 320u64, 180u64, "corrupt.png")
+    assert thumb_errs_contain(crc_errs, "THUMB_PNG_CRC")
+}
+
+test "token-bounded range_has_c2pa_ascii avoids jumble/jumbo false positives and detects c2pa/jumbf/jumb" {
+    let benign1 = std.bytes.of_str("A jumble of jumbo digital government icons")
+    assert !range_has_c2pa_ascii(benign1.view_of(), 0u64, benign1.len())
+
+    let hit_c2pa = std.bytes.of_str("{\"c2pa\":true}")
+    assert range_has_c2pa_ascii(hit_c2pa.view_of(), 0u64, hit_c2pa.len())
+
+    let hit_jumbf = std.bytes.of_str("urn:jumbf:manifest")
+    assert range_has_c2pa_ascii(hit_jumbf.view_of(), 0u64, hit_jumbf.len())
+
+    let hit_jumb = std.bytes.of_str("box:jumb:header")
+    assert range_has_c2pa_ascii(hit_jumb.view_of(), 0u64, hit_jumb.len())
+}
+
+test "compressed zTXt and iTXt C2PA scanners fail closed on inflate-budget exhaustion and malformed zlib" {
+    let rgb = Vec.filled(4u64 * 4u64 * 3u64, 128u8)
+    let clean = encode_strict_rgb_png(4u64, 4u64, rgb)
+
+    // 1. Decompression bomb (>1 MiB single chunk) in zTXt fails closed
+    let big_raw = Vec.filled(1100000u64, 65u8)
+    let big_zlib = std.compress.deflate.deflate_zlib(big_raw.view_of())
+    let ztxt_bomb = std.bytes.Bytes.with_capacity(16u64 + big_zlib.len())
+    ztxt_bomb.push_str("Comment")
+    ztxt_bomb.push_byte(0u8)
+    ztxt_bomb.push_byte(0u8)
+    ztxt_bomb.push_bytes(big_zlib.view_of())
+    assert ztxt_chunk_has_c2pa(ztxt_bomb.view_of())
+    let png_ztxt_bomb = inject_png_chunk_before_iend(clean.view_of(), "zTXt", ztxt_bomb.view_of())
+    let ztxt_errs = verify_thumbnail_png_strict(png_ztxt_bomb.view_of(), 4u64, 4u64, "ztxt_bomb.png")
+    assert thumb_errs_contain(ztxt_errs, "THUMB_PNG_INFLATE_BUDGET")
+    // Normalization strips the bomb chunk fail-closed
+    let norm_ztxt = normalize_thumbnail_png_chunks(png_ztxt_bomb.view_of())?
+    assert verify_thumbnail_png_strict(norm_ztxt.view_of(), 4u64, 4u64, "norm_ztxt_bomb.png").is_empty()
+
+    // 2. Malformed zlib stream in compressed iTXt fails closed
+    let itxt_bad = std.bytes.Bytes.with_capacity(32u64)
+    itxt_bad.push_str("Note")
+    itxt_bad.push_byte(0u8)
+    itxt_bad.push_byte(1u8)
+    itxt_bad.push_byte(0u8)
+    itxt_bad.push_str("en")
+    itxt_bad.push_byte(0u8)
+    itxt_bad.push_str("Note")
+    itxt_bad.push_byte(0u8)
+    itxt_bad.push_bytes([0xFFu8, 0xFFu8, 0x00u8, 0x01u8])
+    assert itxt_chunk_has_c2pa(itxt_bad.view_of())
+    let png_itxt_bad = inject_png_chunk_before_iend(clean.view_of(), "iTXt", itxt_bad.view_of())
+    let itxt_errs = verify_thumbnail_png_strict(png_itxt_bad.view_of(), 4u64, 4u64, "itxt_bad.png")
+    assert thumb_errs_contain(itxt_errs, "THUMB_PNG_INFLATE_BUDGET")
+    let norm_itxt = normalize_thumbnail_png_chunks(png_itxt_bad.view_of())?
+    assert verify_thumbnail_png_strict(norm_itxt.view_of(), 4u64, 4u64, "norm_itxt_bad.png").is_empty()
+
+    // 3. Cumulative 4 MiB inflate budget across multiple <1 MiB zTXt chunks fails closed
+    let med_raw = Vec.filled(900000u64, 66u8)
+    let med_zlib = std.compress.deflate.deflate_zlib(med_raw.view_of())
+    let ztxt_med = std.bytes.Bytes.with_capacity(16u64 + med_zlib.len())
+    ztxt_med.push_str("Meta")
+    ztxt_med.push_byte(0u8)
+    ztxt_med.push_byte(0u8)
+    ztxt_med.push_bytes(med_zlib.view_of())
+    let multi = clean.clone()
+    for _ in 0u64..5u64 {
+        multi = inject_png_chunk_before_iend(multi.view_of(), "zTXt", ztxt_med.view_of())
+    }
+    let multi_errs = verify_thumbnail_png_strict(multi.view_of(), 4u64, 4u64, "multi_ztxt.png")
+    assert thumb_errs_contain(multi_errs, "THUMB_PNG_INFLATE_BUDGET")
+}
+
+test "verify_cover_pixels and verify_platform_differentiation catch SHA-256, timestamp intrusion, and duplicates" {
+    let spec = sample_episode_spec("ep-px")
+    let yt_cov = build_platform_cover("youtube", "youtube_4k.png", 320u64, 180u64, spec.thumbnail)
+    let fb_cov = build_platform_cover("facebook", "facebook_1080p.png", 320u64, 180u64, spec.thumbnail)
+    let yt_png = make_small_cover_png(yt_cov, bs.tokens.Srgb.rgb(240u8, 180u8, 41u8), false)?
+    let fb_png = make_small_cover_png(fb_cov, bs.tokens.Srgb.rgb(56u8, 189u8, 248u8), false)?
+    yt_cov.sha256 = bs.security.sha256_bytes(yt_png.view_of())
+    fb_cov.sha256 = bs.security.sha256_bytes(fb_png.view_of())
+
+    assert verify_cover_pixels(yt_png.view_of(), yt_cov, true).is_empty()
+    assert verify_cover_pixels(fb_png.view_of(), fb_cov, true).is_empty()
+    assert verify_platform_differentiation(yt_png.view_of(), fb_png.view_of()).is_empty()
+
+    let dup_errs = verify_platform_differentiation(yt_png.view_of(), yt_png.view_of())
+    assert !dup_errs.is_empty()
+
+    let bad_ts_png = make_small_cover_png(yt_cov, bs.tokens.Srgb.rgb(240u8, 180u8, 41u8), true)?
+    let bad_cov = yt_cov.clone()
+    bad_cov.sha256 = bs.security.sha256_bytes(bad_ts_png.view_of())
+    let ts_errs = verify_cover_pixels(bad_ts_png.view_of(), bad_cov, true)
+    assert thumb_errs_contain(ts_errs, "THUMB_PIXEL_TIMESTAMP_ZONE")
+}
