@@ -44,7 +44,7 @@ FROZEN_FLAG := $(if $(wildcard package.lock),--frozen,)
 DB_FLAGS := --db $(BLOOD_DB) $(FROZEN_FLAG)
 TARGETED_EXTRA_FLAGS := $(if $(PREVIEW_CROP),--crop $(PREVIEW_CROP),) $(if $(PREVIEW_PICK),--pick $(PREVIEW_PICK),) $(if $(PREVIEW_PARAMS_JSON),--params-json $(PREVIEW_PARAMS_JSON),) $(if $(PREVIEW_SET),--set $(PREVIEW_SET),)
 
-.PHONY: help setup pkg-fetch shot-gate-report build-release preflight-bins qc-bins standards py-check py-test check test preflight glb-export geom-qa sheet flash-limit smoke preview project-preview tune qc cache-prune bench profile
+.PHONY: help setup pkg-fetch shot-gate-report build-release preflight-bins qc-bins standards py-check py-test check test gate install-hooks preflight glb-export geom-qa sheet flash-limit smoke preview project-preview tune qc cache-prune bench profile
 
 help:
 	@echo "Local quality gate targets for mustafa-phd/bs:"
@@ -55,6 +55,8 @@ help:
 	@echo "  make standards      Validate standards/contract.v1.json schema, standards-check, and standards_qc contract"
 	@echo "  make check          Run blood check and blood lint across the unified workspace using BLOOD_DB"
 	@echo "  make test           Run make check and blood test across the unified workspace using BLOOD_DB"
+	@echo "  make gate           Run full local verification gate (standards + check + py-test + blood --db .blood-db --frozen test)"
+	@echo "  make install-hooks  Configure git core.hooksPath=.githooks for opt-in pre-push make gate checks"
 	@echo "  make glb-export     Export studio/episode Scene3D to .glb (OUT_GLB=target/scene.glb, SCENE_ID optional)"
 	@echo "  make geom-qa        Run pre-render .glb geometry QA (bounds, overlap, clipping, ground contact) across episodes"
 	@echo "  make sheet          Build contact sheet via bloodshot sheet (STILLS_DIR, OUT_SHEET; fails closed when STRICT_MEDIA=1 or missing bloodshot)"
@@ -306,6 +308,15 @@ check: py-check
 test: check py-test
 	@$(BLOOD) $(DB_FLAGS) test
 
+gate: standards check py-test
+	@mkdir -p "$(BLOOD_DB)"
+	@$(BLOOD) $(DB_FLAGS) test
+
+install-hooks:
+	@chmod +x .githooks/pre-push
+	@git config core.hooksPath .githooks
+	@echo "Configured git core.hooksPath=.githooks (pre-push runs make gate)"
+
 glb-export: preflight-bins
 	@mkdir -p target
 	@"$(QC_BIN_DIR)/bs_preflight" glb-export "$${OUT_GLB:-target/studio_preflight.glb}" "$${SCENE_ID:-studio_preflight}"
@@ -358,6 +369,7 @@ preflight: standards test geom-qa
 	    if [ -n "$$ep_entry" ]; then \
 	      ep_bin="$(QC_BIN_DIR)/ep_$$(printf '%s' "$$ep_entry" | tr '.-' '__')"; \
 	      ( \
+	        set -euo pipefail; \
 	        live_lint=$$(mktemp); \
 	        live_layout=$$(mktemp); \
 	        live_timeline=$$(mktemp); \
@@ -372,6 +384,12 @@ preflight: standards test geom-qa
 	          exit 1; \
 	        fi; \
 	        echo "CLEAN: $$ep_entry qa-glb passed"; \
+	        for live_f in "$$live_lint" "$$live_layout" "$$live_timeline"; do \
+	          if [ ! -s "$$live_f" ]; then \
+	            echo "ERROR: empty live retention QA capture file: $$live_f" >&2; \
+	            exit 1; \
+	          fi; \
+	        done; \
 	        "$(QC_BIN_DIR)/bs_retention_qa" audit --episode "$$ep_dir" --live-lint "$$live_lint" --live-layout "$$live_layout" --live-timeline "$$live_timeline"; \
 	      ); \
 	    fi; \
@@ -429,6 +447,7 @@ qc: qc-bins preflight
 	  [ -f "$$ep" ] || continue; \
 	  ep_dir=$$(dirname "$$ep"); \
 	  ( \
+	    set -euo pipefail; \
 	    digests_file=$$(mktemp); \
 	    trap 'rm -f "$$digests_file"' EXIT; \
 	    lookdev_flags=(); \
@@ -462,6 +481,12 @@ qc: qc-bins preflight
 	        "$$ep_bin" --lint --json >"$$live_lint"; \
 	        "$$ep_bin" --dump-layout f0 --json >"$$live_layout"; \
 	        "$$ep_bin" --dump-retention-timeline >"$$live_timeline"; \
+	        for live_f in "$$live_lint" "$$live_layout" "$$live_timeline"; do \
+	          if [ ! -s "$$live_f" ]; then \
+	            echo "ERROR: empty live retention QA capture file: $$live_f" >&2; \
+	            exit 1; \
+	          fi; \
+	        done; \
 	        "$(QC_BIN_DIR)/bs_retention_qa" audit --episode "$$ep_dir" --live-lint "$$live_lint" --live-layout "$$live_layout" --live-timeline "$$live_timeline"; \
 	      fi; \
 	    fi; \
