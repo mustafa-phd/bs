@@ -18,9 +18,16 @@ pub fn has_balanced_bidi_isolates(line: str, require_wrapping: bool) -> bool {
     bs.rtl_qc.has_balanced_bidi_isolates(line, require_wrapping)
 }
 
-priv fn has_valid_webvtt_first_line(trimmed_start: str) -> bool {
+priv fn strip_optional_utf8_bom(raw: str) -> str {
+    if raw.len() >= 3u64 && raw.byte(0u64) == 0xEFu8 && raw.byte(1u64) == 0xBBu8 && raw.byte(2u64) == 0xBFu8 {
+        return raw[3u64..raw.len()].clone()
+    }
+    raw.clone()
+}
+
+priv fn has_valid_webvtt_first_line(content: str) -> bool {
     let first_line = ""
-    for ln in trimmed_start.lines() {
+    for ln in content.lines() {
         first_line = ln.trim_end().clone()
         break
     }
@@ -34,26 +41,108 @@ priv fn has_valid_webvtt_first_line(trimmed_start: str) -> bool {
     next_b == 32u8 || next_b == 9u8
 }
 
-priv fn ttml_header_has_direction(header_no_comments: str, expected_dir: str) -> bool {
+priv fn is_open_tag_named(tag: str, name: str) -> bool {
+    if !tag.starts_with("<$name") {
+        return false
+    }
+    let after = 1u64 + name.len()
+    if after >= tag.len() {
+        return false
+    }
+    let b = tag.byte(after)
+    b == 62u8 || b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 47u8
+}
+
+priv fn ttml_has_body_and_div(clean_xml: str) -> bool {
+    let body_open: Option<u64> = .None
     let pos: u64 = 0u64
-    let n = header_no_comments.len()
+    let n = clean_xml.len()
     while pos < n {
-        let lt = header_no_comments.find_from("<", pos) catch { NotFound => break }
-        let gt = header_no_comments.find_from(">", lt + 1u64) catch { NotFound => break }
-        let tag = header_no_comments[lt..(gt + 1u64)]
-        let is_tt = tag.starts_with("<tt ") || tag.starts_with("<tt\t") || tag.starts_with("<tt\n") || tag.starts_with("<tt\r")
-        let is_style = tag.starts_with("<style ") || tag.starts_with("<style\t") || tag.starts_with("<style\n") || tag.starts_with("<style\r")
-        if is_tt || is_style {
-            if extract_xml_attr(tag, "tts:direction") == .Some(expected_dir.clone()) {
-                return true
-            }
+        let lt = clean_xml.find_from("<", pos) catch { NotFound => break }
+        let gt = clean_xml.find_from(">", lt + 1u64) catch { NotFound => break }
+        let tag = clean_xml[lt..(gt + 1u64)]
+        if is_open_tag_named(tag, "body") {
+            body_open = .Some(gt + 1u64)
+            break
         }
         pos = gt + 1u64
+    }
+    let .Some(body_inner_start) = body_open else { return false }
+    let body_close = clean_xml.find_from("</body>", body_inner_start) catch { NotFound => return false }
+    let body_inner = clean_xml[body_inner_start..body_close]
+    let dpos: u64 = 0u64
+    while dpos < body_inner.len() {
+        let lt = body_inner.find_from("<", dpos) catch { NotFound => break }
+        let gt = body_inner.find_from(">", lt + 1u64) catch { NotFound => break }
+        let tag = body_inner[lt..(gt + 1u64)]
+        if is_open_tag_named(tag, "div") {
+            let div_close = body_inner.find_from("</div>", gt + 1u64) catch { NotFound => return false }
+            return div_close > gt
+        }
+        dpos = gt + 1u64
     }
     false
 }
 
-/// Validates WebVTT (`WEBVTT`, `Kind: captions`, `Language: ar|en`) header block or TTML root `<tt>` (`xmlns`, `xml:lang`, `tts:direction`) attributes.
+priv fn style_attr_refs_any(style_attr: str, ids: Vec<str>) -> bool {
+    for tok in style_attr.split_whitespace() {
+        if ids.contains(tok) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ttml_has_effective_direction(clean_xml: str, expected_dir: str) -> bool {
+    let dir_style_ids: Vec<str> = []
+    let pos: u64 = 0u64
+    let n = clean_xml.len()
+    while pos < n {
+        let lt = clean_xml.find_from("<", pos) catch { NotFound => break }
+        let gt = clean_xml.find_from(">", lt + 1u64) catch { NotFound => break }
+        let tag = clean_xml[lt..(gt + 1u64)]
+        if is_open_tag_named(tag, "tt") || is_open_tag_named(tag, "body") || is_open_tag_named(tag, "div") {
+            if extract_xml_attr(tag, "tts:direction") == .Some(expected_dir.clone()) {
+                return true
+            }
+        } else if is_open_tag_named(tag, "style") {
+            if extract_xml_attr(tag, "tts:direction") == .Some(expected_dir.clone()) {
+                if extract_xml_attr(tag, "xml:id") is .Some(sid) {
+                    let trimmed_id = sid.trim()
+                    if !trimmed_id.is_empty() {
+                        dir_style_ids.push(trimmed_id.clone())
+                    }
+                }
+            }
+        }
+        pos = gt + 1u64
+    }
+    if dir_style_ids.is_empty() {
+        return false
+    }
+    let pos2: u64 = 0u64
+    while pos2 < n {
+        let lt = clean_xml.find_from("<", pos2) catch { NotFound => break }
+        let gt = clean_xml.find_from(">", lt + 1u64) catch { NotFound => break }
+        let tag = clean_xml[lt..(gt + 1u64)]
+        if is_open_tag_named(tag, "tt")
+            || is_open_tag_named(tag, "body")
+            || is_open_tag_named(tag, "div")
+            || is_open_tag_named(tag, "p")
+        {
+            if extract_xml_attr(tag, "style") is .Some(sref) {
+                if style_attr_refs_any(sref, dir_style_ids) {
+                    return true
+                }
+            }
+        }
+        pos2 = gt + 1u64
+    }
+    false
+}
+
+/// Validates WebVTT (`WEBVTT`, `Kind: captions`, `Language: ar|en`, blank line) header block or
+/// TTML root `<tt>` (`xmlns`, `xmlns:tts`, `xml:lang`, `<body>`/`<div>`, effective `tts:direction`).
 pub fn validate_caption_format_header(
     file: str,
     format: str,
@@ -63,15 +152,24 @@ pub fn validate_caption_format_header(
 ) {
     let lang = if lang_is_ar { "ar" } else { "en" }
     if format == "vtt" {
-        let trimmed_start = raw.trim_start()
-        let has_webvtt = has_valid_webvtt_first_line(trimmed_start)
+        let content = strip_optional_utf8_bom(raw)
+        let has_webvtt = has_valid_webvtt_first_line(content)
         let has_kind = false
         let has_lang = false
+        let has_blank = false
         let line_idx: u64 = 0u64
-        for raw_line in trimmed_start.lines() {
+        for raw_line in content.lines() {
             let t = raw_line.trim()
-            if t.is_empty() { break }
+            if t.is_empty() {
+                if line_idx > 0u64 {
+                    has_blank = true
+                }
+                break
+            }
             if line_idx > 0u64 {
+                if t.contains("-->") {
+                    break
+                }
                 if t == "Kind: captions" {
                     has_kind = true
                 }
@@ -81,12 +179,12 @@ pub fn validate_caption_format_header(
             }
             line_idx += 1u64
         }
-        if !(has_webvtt && has_kind && has_lang) {
+        if !(has_webvtt && has_kind && has_lang && has_blank) {
             issues.push(SyncDriftIssue {
                 rule_id: "SYNC_CAPTION_HEADER",
                 file: file.clone(),
-                message: "$file missing required WebVTT header (WEBVTT, Kind: captions, Language: $lang)",
-                hint: "emit WEBVTT, Kind: captions, and BCP 47 Language: ar|en header",
+                message: "$file missing required WebVTT header (WEBVTT, Kind: captions, Language: $lang, blank line)",
+                hint: "emit WEBVTT at byte 0 (optional UTF-8 BOM only), Kind: captions, Language: ar|en, and a blank line",
             })
         }
     } else if format == "ttml" {
@@ -103,22 +201,18 @@ pub fn validate_caption_format_header(
             }
         }
         let root = extract_ttml_root_tag(clean_xml)
-        let is_tt_root = root.starts_with("<tt ")
-            || root.starts_with("<tt\t")
-            || root.starts_with("<tt\n")
-            || root.starts_with("<tt\r")
-            || root.starts_with("<tt>")
+        let is_tt_root = is_open_tag_named(root, "tt")
         let has_xmlns = extract_xml_attr(root, "xmlns") == .Some("http://www.w3.org/ns/ttml")
+        let has_xmlns_tts = extract_xml_attr(root, "xmlns:tts") == .Some("http://www.w3.org/ns/ttml#styling")
         let xml_lang = (extract_xml_attr(root, "xml:lang") ?? "").trim().clone()
-        let body_pos = clean_xml.find("<body") catch { NotFound => clean_xml.len() }
-        let header_region = clean_xml[0..body_pos]
-        let has_dir = ttml_header_has_direction(header_region, expected_dir)
-        if !(is_tt_root && has_xmlns && xml_lang == lang && has_dir) {
+        let has_body_div = ttml_has_body_and_div(clean_xml)
+        let has_dir = ttml_has_effective_direction(clean_xml, expected_dir)
+        if !(is_tt_root && has_xmlns && has_xmlns_tts && xml_lang == lang && has_body_div && has_dir) {
             issues.push(SyncDriftIssue {
                 rule_id: "SYNC_CAPTION_HEADER",
                 file: file.clone(),
-                message: "$file missing required TTML header attributes (xmlns=\"http://www.w3.org/ns/ttml\", xml:lang=\"$lang\", tts:direction=\"$expected_dir\")",
-                hint: "emit TTML 1.0 xmlns, xml:lang, and tts:direction on <tt> or <style> before <body>",
+                message: "$file missing required TTML header/structure (xmlns, xmlns:tts, xml:lang=\"$lang\", <body><div>, referenced tts:direction=\"$expected_dir\")",
+                hint: "emit TTML 1.0 xmlns, xmlns:tts, xml:lang, <body><div>, and tts:direction on <tt>/<body>/<div> or a referenced <style>",
             })
         }
     }

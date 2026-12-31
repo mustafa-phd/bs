@@ -1,0 +1,151 @@
+/// Wave 14 Bundle 4 regression tests for `bs.audio_master`:
+/// - Archival 48 kHz 24-bit stereo `pcm_s24le` M&E stem bounce (`soxr` precision 28, zero ADM)
+/// - Post-resample `master_wav` peak audit enforcing `-1.5 dBTP` headroom
+/// - `--platform mla` and `--platform mobile` (256k AAC-LC + single-platform `--mux-video`)
+/// - Manifest-driven `beat-grid` scheduling + real WAV PCM silence & seamless-loop verification
+namespace bs.audio_master
+
+priv fn make_test_wav_pcm24_stereo(samples_l: [i64], samples_r: [i64]) -> Vec<u8> {
+    let n = samples_l.len()
+    let data_bytes = (n * 6u64).to_u32()
+    let riff_size = 36u32 + data_bytes
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le(riff_size)
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    b.push_u32_le(16u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(2u16)
+    b.push_u32_le(48000u32)
+    b.push_u32_le(288000u32)
+    b.push_u16_le(6u16)
+    b.push_u16_le(24u16)
+    b.push_str("data")
+    b.push_u32_le(data_bytes)
+    for i in 0u64..n {
+        let l = if samples_l[i] < 0i64 { (samples_l[i] + 16777216i64).to_u64() } else { samples_l[i].to_u64() }
+        let r = if samples_r[i] < 0i64 { (samples_r[i] + 16777216i64).to_u64() } else { samples_r[i].to_u64() }
+        b.push_byte((l & 0xFFu64).to_u8())
+        b.push_byte(((l >> 8u64) & 0xFFu64).to_u8())
+        b.push_byte(((l >> 16u64) & 0xFFu64).to_u8())
+        b.push_byte((r & 0xFFu64).to_u8())
+        b.push_byte(((r >> 8u64) & 0xFFu64).to_u8())
+        b.push_byte(((r >> 16u64) & 0xFFu64).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "Wave 14 audio_master: M&E stem bounce command and bounced WAV validation" {
+    let stems = StemSet.for_episode("ep14")?
+    let cmd = build_me_stem_bounce_cmd("ffmpeg", stems, DuckingConfig.wcag_default(), AudioMasterSpec.canonical())
+    assert(cmd.stage == "ffmpeg_me_stem_bounce")
+    assert(cmd.args.contains("pcm_s24le"))
+    assert(cmd.args.contains("48000"))
+    assert(cmd.args.contains("2"))
+    assert(cmd.args.contains("-map_metadata"))
+    assert(cmd.args.contains("videos/ep14/stems/me_stem_48khz.wav"))
+    let has_soxr = for a in cmd.args {
+        if a.contains("aresample=48000:resampler=soxr:precision=28") { break true }
+    } else { false }
+    assert(has_soxr)
+
+    let wav_bytes = make_test_wav_pcm24_stereo([0i64, 1000i64, 0i64], [0i64, -1000i64, 0i64])
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("videos/ep14/stems")?
+        std.sys.Fs.write("videos/ep14/stems/me_stem_48khz.wav", wav_bytes)?
+        let info = validate_bounced_stem_wav_file("videos/ep14/stems/me_stem_48khz.wav")?
+        assert(info.sample_rate_hz == 48000u64 && info.bits_per_sample == 24u64 && info.channels == 2u64 && !info.has_adm_chunk)
+    }
+}
+
+test "Wave 14 audio_master: post-resample master WAV audit enforces -1.5 dBTP headroom" {
+    let spec = AudioMasterSpec.canonical()
+    let cmd = build_post_resample_master_audit_cmd("ffmpeg", "videos/ep14/stems/master_bs1770_6.wav", spec)
+    assert(cmd.stage == "ffmpeg_post_resample_audit")
+    assert(cmd.args.contains("videos/ep14/stems/master_bs1770_6.wav"))
+
+    let ok_stderr = "{\"input_i\":\"-14.05\",\"input_tp\":\"-1.62\",\"input_lra\":\"6.0\",\"input_thresh\":\"-24.0\",\"target_offset\":\"0.05\"}"
+    let m_ok = verify_post_resample_master_stderr(ok_stderr, spec)?
+    assert(m_ok.integrated_lufs == -14.05 && m_ok.true_peak_dbtp == -1.62)
+
+    let hot_stderr = "{\"input_i\":\"-14.00\",\"input_tp\":\"-1.20\",\"input_lra\":\"6.0\",\"input_thresh\":\"-24.0\",\"target_offset\":\"0.00\"}"
+    let r_hot = try verify_post_resample_master_stderr(hot_stderr, spec)
+    assert(r_hot is .Err(e) && e.code == "Q7_AAC_HEADROOM")
+}
+
+test "Wave 14 audio_master: plan supports mla and mobile 256k AAC-LC with single-platform mux and --use-me-stem" {
+    let bins = AudioToolchainBins { ffmpeg_bin: "ffmpeg", ffprobe_bin: "ffprobe", bloodshot_bin: "bloodshot" }
+    let stems = StemSet.for_episode("ep14")?
+    let p1 = LoudnormMeasurement {
+        input_i: "-18.0", input_tp: "-3.0", input_lra: "7.0", input_thresh: "-28.0", target_offset: "0.0",
+    }
+    let mix_3 = DuckMixPaths {
+        dialogue_wav: stems.dialogue_wav.clone(),
+        music_wav: stems.music_bed_wav.clone(),
+        sfx_wav: stems.sfx_bus_wav.clone(),
+        out_mix_wav: "videos/ep14/stems/mix_unmastered_48khz.wav",
+    }
+    let mla_cmds = build_audio_master_plan_cmds(bins, "ep14", mix_3, DuckingConfig.wcag_default(), AudioMasterSpec.canonical(), p1, "mla", "in.mp4", "out_mla.mp4")
+    let has_mla_m4a = for c in mla_cmds {
+        if c.stage == "ffmpeg_aac_encode_256k" && c.args.contains("videos/ep14/stems/audio_mla_256k.m4a") { break true }
+    } else { false }
+    let has_mla_mux = for c in mla_cmds {
+        if c.stage == "ffmpeg_mux_audio_copy" && c.args.contains("videos/ep14/stems/audio_mla_256k.m4a") { break true }
+    } else { false }
+    assert(has_mla_m4a && has_mla_mux)
+
+    let mob_cmds = build_audio_master_plan_cmds(bins, "ep14", mix_3, DuckingConfig.wcag_default(), AudioMasterSpec.canonical(), p1, "mobile", "in.mp4", "out_mob.mp4")
+    let has_mob_m4a = for c in mob_cmds {
+        if c.stage == "ffmpeg_aac_encode_256k" && c.args.contains("videos/ep14/stems/audio_mobile_256k.m4a") { break true }
+    } else { false }
+    let has_mob_mux = for c in mob_cmds {
+        if c.stage == "ffmpeg_mux_audio_copy" && c.args.contains("videos/ep14/stems/audio_mobile_256k.m4a") { break true }
+    } else { false }
+    assert(has_mob_m4a && has_mob_mux)
+
+    // When --use-me-stem is set (empty sfx_wav), M&E stem bounce stage is omitted
+    let mix_me = DuckMixPaths {
+        dialogue_wav: stems.dialogue_wav,
+        music_wav: stems.me_stem_wav,
+        sfx_wav: "",
+        out_mix_wav: "videos/ep14/stems/mix_unmastered_48khz.wav",
+    }
+    let me_cmds = build_audio_master_plan_cmds(bins, "ep14", mix_me, DuckingConfig.wcag_default(), AudioMasterSpec.canonical(), p1, "youtube", "", "")
+    assert(me_cmds[0].stage == "ffmpeg_ducking_mix")
+}
+
+test "Wave 14 audio_master: beat-grid manifest verifies real WAV PCM silence and seamless loops" {
+    let manifest_json = "{\"bpm\":120.0,\"sample_rate_hz\":48000,\"cues\":[{\"name\":\"hook\",\"bus\":\"dialogue\",\"beat\":0,\"gain_db\":0.0},{\"name\":\"hit\",\"bus\":\"sfx\",\"beat\":4,\"gain_db\":-6.0}],\"silence_windows\":[{\"start_sample\":0,\"length_samples\":2}],\"loop_windows\":[{\"start_sample\":2,\"length_samples\":4}],\"max_loop_step_delta\":0.01}"
+    let manifest = parse_beat_grid_manifest_json(manifest_json)?
+    assert(manifest.cues.len() == 2u64)
+
+    // Clean WAV: samples 0..2 are digital zero; samples 2..6 start & end at 0
+    let clean_wav = make_test_wav_pcm24_stereo([0i64, 0i64, 0i64, 100000i64, 50000i64, 0i64], [0i64, 0i64, 0i64, -100000i64, -50000i64, 0i64])
+    let rep = verify_beat_grid_manifest(manifest, .Some(clean_wav.clone()))?
+    assert(rep.wav_checked && rep.silence_windows_checked == 1u64 && rep.loop_windows_checked == 1u64)
+    assert(rep.graph.cues.len() == 2u64 && rep.graph.cues[1].start_sample == 96000u64)
+
+    // Non-silent gap fails with BEAT_GRID_SILENCE
+    let noisy_wav = make_test_wav_pcm24_stereo([0i64, 50000i64, 0i64, 100000i64, 50000i64, 0i64], [0i64, 0i64, 0i64, 0i64, 0i64, 0i64])
+    let r_sil = try verify_beat_grid_manifest(manifest, .Some(noisy_wav))
+    assert(r_sil is .Err(e) && e.code == "BEAT_GRID_SILENCE")
+
+    // Discontinuous loop edge fails with BEAT_GRID_LOOP
+    let click_wav = make_test_wav_pcm24_stereo([0i64, 0i64, 0i64, 100000i64, 50000i64, 2000000i64], [0i64, 0i64, 0i64, 0i64, 0i64, 0i64])
+    let r_loop = try verify_beat_grid_manifest(manifest, .Some(click_wav))
+    assert(r_loop is .Err(e) && e.code == "BEAT_GRID_LOOP")
+
+    // CLI round-trip via MemFs
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/tmp/bg")?
+            std.sys.write_text("/tmp/bg/cues.json", manifest_json)?
+            std.sys.Fs.write("/tmp/bg/stem.wav", clean_wav)?
+            let rc_ok = run_beat_grid_cli(["beat-grid", "--manifest", "/tmp/bg/cues.json", "--wav", "/tmp/bg/stem.wav"])
+            assert(rc_ok == 0u8)
+            let rc_missing = run_beat_grid_cli(["beat-grid"])
+            assert(rc_missing == 2u8)
+        }
+    }
+}
