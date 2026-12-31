@@ -33,9 +33,23 @@ priv fn match_ascii_ci(data: [u8], pos: u64, end: u64, pat: [u8]) -> bool {
     true
 }
 
+/// Chunk boundary flags for streaming `range_has_c2pa_ascii_chunk` scans.
+@derive(Copy, Eq)
+pub struct ChunkScanBounds {
+    pub at_blob_start: bool = true
+    pub at_blob_end: bool = true
+}
+
 /// Token-bounded case-insensitive scan for C2PA keys/URIs (`c2pa`, `jumbf`, standalone `jumb`)
-/// in `data[start..end]`. Prevents false positives on ordinary English words like `jumble`/`jumbo`.
-pub fn range_has_c2pa_ascii(data: [u8], start: u64, end: u64) -> bool {
+/// across `data[start..end]`, supporting streaming chunk overlap boundaries.
+/// When `!bounds.at_blob_start`, matches starting at `start` are skipped (covered by previous chunk overlap).
+/// When `!bounds.at_blob_end`, matches ending at `end` are skipped (covered by next chunk overlap).
+pub fn range_has_c2pa_ascii_chunk(
+    data: [u8],
+    start: u64,
+    end: u64,
+    bounds: ChunkScanBounds,
+) -> bool {
     if end < start + 4u64 {
         return false
     }
@@ -44,30 +58,39 @@ pub fn range_has_c2pa_ascii(data: [u8], start: u64, end: u64) -> bool {
     let pat_jumb: Vec<u8> = [106u8, 117u8, 109u8, 98u8] // "jumb"
 
     for i in start..(end - 3u64) {
-        let prev_ok = i == start || !is_ascii_alnum(data[i - 1u64])
-        if !prev_ok {
+        if i == start {
+            if !bounds.at_blob_start {
+                continue
+            }
+        } else if is_ascii_alnum(data[i - 1u64]) {
             continue
         }
         if match_ascii_ci(data, i, end, pat_c2pa.view_of()) {
             let after = i + 4u64
-            if after == end || !is_ascii_alnum(data[after]) {
+            if (after == end && bounds.at_blob_end) || (after < end && !is_ascii_alnum(data[after])) {
                 return true
             }
         }
         if match_ascii_ci(data, i, end, pat_jumbf.view_of()) {
             let after = i + 5u64
-            if after == end || !is_ascii_alnum(data[after]) {
+            if (after == end && bounds.at_blob_end) || (after < end && !is_ascii_alnum(data[after])) {
                 return true
             }
         }
         if match_ascii_ci(data, i, end, pat_jumb.view_of()) {
             let after = i + 4u64
-            if after == end || !is_ascii_alnum(data[after]) {
+            if (after == end && bounds.at_blob_end) || (after < end && !is_ascii_alnum(data[after])) {
                 return true
             }
         }
     }
     false
+}
+
+/// Token-bounded case-insensitive scan for C2PA keys/URIs (`c2pa`, `jumbf`, standalone `jumb`)
+/// in `data[start..end]`. Prevents false positives on ordinary English words like `jumble`/`jumbo`.
+pub fn range_has_c2pa_ascii(data: [u8], start: u64, end: u64) -> bool {
+    range_has_c2pa_ascii_chunk(data, start, end, ChunkScanBounds {})
 }
 
 priv fn read_u64_be(data: [u8], off: u64) -> u64 {
@@ -76,7 +99,9 @@ priv fn read_u64_be(data: [u8], off: u64) -> u64 {
     (hi << 32u64) | lo
 }
 
-priv fn parse_jumbf_hdr(data: [u8], off: u64, limit: u64) -> (bool, u64, u64) {
+/// Parses an ISO/IEC 19566-5 JUMBF box header at `off` within `limit`.
+/// Returns `(ok, header_len, box_size)`.
+pub fn parse_jumbf_hdr(data: [u8], off: u64, limit: u64) -> (bool, u64, u64) {
     if off + 8u64 > limit {
         return (false, 0u64, 0u64)
     }
@@ -104,7 +129,11 @@ priv fn parse_jumbf_hdr(data: [u8], off: u64, limit: u64) -> (bool, u64, u64) {
     (true, 8u64, size32)
 }
 
-priv fn is_c2pa_uuid_at(data: [u8], off: u64) -> bool {
+/// Returns true when the 16 bytes at `data[off..off+16]` match a C2PA manifest or claim UUID.
+pub fn is_c2pa_uuid_16(data: [u8], off: u64) -> bool {
+    if off + 16u64 > data.len() {
+        return false
+    }
     let manifest_uuid: Vec<u8> = [
         0x63u8, 0x32u8, 0x70u8, 0x61u8, 0x00u8, 0x11u8, 0x00u8, 0x10u8,
         0x80u8, 0x00u8, 0x00u8, 0xaau8, 0x00u8, 0x38u8, 0x9bu8, 0x71u8,
@@ -122,7 +151,8 @@ priv fn is_c2pa_uuid_at(data: [u8], off: u64) -> bool {
     m_ok || c_ok
 }
 
-priv fn is_c2pa_jumd_at(data: [u8], off: u64, limit: u64) -> bool {
+/// Checks whether a `jumd` description box at `off..limit` carries a C2PA UUID or label.
+pub fn is_c2pa_jumd_at(data: [u8], off: u64, limit: u64) -> bool {
     if off + 8u64 > limit || !tag_eq(data, off + 4u64, 0x6Au8, 0x75u8, 0x6Du8, 0x64u8) {
         return false
     }
@@ -135,7 +165,7 @@ priv fn is_c2pa_jumd_at(data: [u8], off: u64, limit: u64) -> bool {
     if uuid_off + 16u64 > box_end {
         return false
     }
-    if is_c2pa_uuid_at(data, uuid_off) {
+    if is_c2pa_uuid_16(data, uuid_off) {
         return true
     }
     if uuid_off + 17u64 < box_end {
