@@ -1,0 +1,111 @@
+/// Wave 7 unit tests for `bs.png` JPEG `APP2 ICC_PROFILE` inspection.
+namespace bs.png
+
+priv fn w7_push_app0_jfif(mut out: std.bytes.Bytes) {
+    // 16-byte APP0 JFIF 1.01 segment (0xFFE0, len=16, "JFIF\0", 1.1, 0, 1x1, 0x0)
+    out.push_bytes([
+        0xFFu8, 0xE0u8, 0x00u8, 0x10u8,
+        0x4Au8, 0x46u8, 0x49u8, 0x46u8, 0x00u8,
+        0x01u8, 0x01u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8,
+    ])
+}
+
+priv fn w7_push_app2_icc(mut out: std.bytes.Bytes, seq: u8, cnt: u8, payload: [u8]) {
+    let seg_len = (2u64 + 14u64 + payload.len()).to_u16()
+    out.push_bytes([0xFFu8, 0xE2u8])
+    out.push_u16_be(seg_len)
+    out.push_str("ICC_PROFILE")
+    out.push_bytes([0u8, seq, cnt])
+    out.push_bytes(payload)
+}
+
+priv fn w7_push_sof_eoi(mut out: std.bytes.Bytes) {
+    out.push_bytes([
+        0xFFu8, 0xC0u8, 0x00u8, 0x0Bu8, 8u8, 0x02u8, 0xD0u8, 0x05u8, 0x00u8, 1u8, 1u8, 0x11u8, 0u8,
+        0xFFu8, 0xD9u8,
+    ])
+}
+
+test "Wave 7: inspect_jpeg_bytes validates single and multi-segment sRGB APP2 ICC_PROFILE and rejects untagged/malformed ICC" {
+    // 1. Untagged JPEG (APP0 JFIF + SOF0 + EOI, no APP2) -> valid_jpeg=true, has_icc=false, icc_valid=false
+    let untagged = std.bytes.Bytes.new()
+    untagged.push_bytes([0xFFu8, 0xD8u8])
+    w7_push_app0_jfif(mut untagged)
+    w7_push_sof_eoi(mut untagged)
+    let r_untagged = inspect_jpeg_bytes(untagged.view_of())
+    assert r_untagged.valid_jpeg && !r_untagged.has_icc && !r_untagged.icc_valid && !r_untagged.has_c2pa
+
+    // 2. Single-segment canonical sRGB APP2 ICC_PROFILE after APP0 JFIF -> has_icc=true, icc_valid=true
+    let icc = srgb_icc_profile_bytes()
+    let single = std.bytes.Bytes.new()
+    single.push_bytes([0xFFu8, 0xD8u8])
+    w7_push_app0_jfif(mut single)
+    w7_push_app2_icc(mut single, 1u8, 1u8, icc.view_of())
+    w7_push_sof_eoi(mut single)
+    let r_single = inspect_jpeg_bytes(single.view_of())
+    assert r_single.valid_jpeg && r_single.has_icc && r_single.icc_valid && !r_single.has_c2pa
+
+    // 3. Multi-segment (2 chunks, emitted out-of-order 2/2 then 1/2) -> has_icc=true, icc_valid=true
+    let multi = std.bytes.Bytes.new()
+    multi.push_bytes([0xFFu8, 0xD8u8])
+    w7_push_app0_jfif(mut multi)
+    w7_push_app2_icc(mut multi, 2u8, 2u8, icc[200u64..icc.len()])
+    w7_push_app2_icc(mut multi, 1u8, 2u8, icc[0u64..200u64])
+    w7_push_sof_eoi(mut multi)
+    let r_multi = inspect_jpeg_bytes(multi.view_of())
+    assert r_multi.valid_jpeg && r_multi.has_icc && r_multi.icc_valid
+
+    // 4. Truncated ICC payload (< 128 bytes) -> has_icc=true, icc_valid=false
+    let trunc_icc = std.bytes.Bytes.new()
+    trunc_icc.push_bytes([0xFFu8, 0xD8u8])
+    w7_push_app2_icc(mut trunc_icc, 1u8, 1u8, icc[0u64..64u64])
+    w7_push_sof_eoi(mut trunc_icc)
+    let r_trunc = inspect_jpeg_bytes(trunc_icc.view_of())
+    assert r_trunc.valid_jpeg && r_trunc.has_icc && !r_trunc.icc_valid
+
+    // 5. Wrong ICC signature / non-RGB color space / unsupported version -> has_icc=true, icc_valid=false
+    let bad_sig_bytes = icc.clone()
+    bad_sig_bytes[36u64] = 88u8
+    let bad_sig = std.bytes.Bytes.new()
+    bad_sig.push_bytes([0xFFu8, 0xD8u8])
+    w7_push_app2_icc(mut bad_sig, 1u8, 1u8, bad_sig_bytes.view_of())
+    w7_push_sof_eoi(mut bad_sig)
+    let r_bad_sig = inspect_jpeg_bytes(bad_sig.view_of())
+    assert r_bad_sig.valid_jpeg && r_bad_sig.has_icc && !r_bad_sig.icc_valid
+
+    let cmyk_bytes = icc.clone()
+    cmyk_bytes[16u64] = 67u8 // 'C'
+    cmyk_bytes[17u64] = 77u8 // 'M'
+    cmyk_bytes[18u64] = 89u8 // 'Y'
+    cmyk_bytes[19u64] = 75u8 // 'K'
+    let bad_cs = std.bytes.Bytes.new()
+    bad_cs.push_bytes([0xFFu8, 0xD8u8])
+    w7_push_app2_icc(mut bad_cs, 1u8, 1u8, cmyk_bytes.view_of())
+    w7_push_sof_eoi(mut bad_cs)
+    let r_bad_cs = inspect_jpeg_bytes(bad_cs.view_of())
+    assert r_bad_cs.valid_jpeg && r_bad_cs.has_icc && !r_bad_cs.icc_valid
+
+    let bad_ver_bytes = icc.clone()
+    bad_ver_bytes[8u64] = 3u8
+    let bad_ver = std.bytes.Bytes.new()
+    bad_ver.push_bytes([0xFFu8, 0xD8u8])
+    w7_push_app2_icc(mut bad_ver, 1u8, 1u8, bad_ver_bytes.view_of())
+    w7_push_sof_eoi(mut bad_ver)
+    let r_bad_ver = inspect_jpeg_bytes(bad_ver.view_of())
+    assert r_bad_ver.valid_jpeg && r_bad_ver.has_icc && !r_bad_ver.icc_valid
+
+    // 6. Missing chunk (1/2 only) and invalid seq=0 -> has_icc=true, icc_valid=false
+    let missing_chunk = std.bytes.Bytes.new()
+    missing_chunk.push_bytes([0xFFu8, 0xD8u8])
+    w7_push_app2_icc(mut missing_chunk, 1u8, 2u8, icc[0u64..200u64])
+    w7_push_sof_eoi(mut missing_chunk)
+    let r_miss = inspect_jpeg_bytes(missing_chunk.view_of())
+    assert r_miss.valid_jpeg && r_miss.has_icc && !r_miss.icc_valid
+
+    let bad_seq = std.bytes.Bytes.new()
+    bad_seq.push_bytes([0xFFu8, 0xD8u8])
+    w7_push_app2_icc(mut bad_seq, 0u8, 1u8, icc.view_of())
+    w7_push_sof_eoi(mut bad_seq)
+    let r_seq0 = inspect_jpeg_bytes(bad_seq.view_of())
+    assert r_seq0.valid_jpeg && r_seq0.has_icc && !r_seq0.icc_valid
+}
