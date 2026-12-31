@@ -1,0 +1,128 @@
+/// Shared media path validator and FFmpeg protocol hardening helpers for `bs.security`.
+/// Enforces lexical containment, protected workspace paths, frozen Chapter 1 clips,
+/// leading-dash option injection rejection, FFmpeg `:` protocol prefix rejection,
+/// NUL-byte rejection, filesystem symlink containment, and `-protocol_whitelist` + `--`.
+namespace bs.security
+
+/// FFmpeg protocol whitelist for strictly local file I/O.
+pub const FFMPEG_PROTOCOL_WHITELIST_FILE: str = "file"
+
+/// FFmpeg protocol whitelist allowing local files plus internal FIFO pipe streams (`yuv4mpegpipe`).
+pub const FFMPEG_PROTOCOL_WHITELIST_FILE_PIPE: str = "file,pipe"
+
+/// Trims whitespace and strips any leading `./` path segments.
+pub fn normalize_rel_media_path(path: str) -> str {
+    let p = path.trim().clone()
+    while p.starts_with("./") {
+        p = p[2u64..p.len()].clone()
+    }
+    p
+}
+
+/// Validates a relative media path lexically:
+/// - rejects NUL bytes, empty paths, `..`, leading `/`, and `\`
+/// - rejects leading `-` (FFmpeg option injection) and `:` (FFmpeg protocol prefixes)
+/// - rejects protected paths (`dist/`, `IMAGE-SOURCES.md`, `assets/brand/`, `assets/icons/`)
+/// - rejects frozen Chapter 1 clip paths (`videos/iraq-digital-govt/clips/ch01_*`)
+pub fn validate_safe_media_path(path: str) -> str fails { SecurityError } {
+    for i in 0u64..path.len() {
+        if path.byte(i) == 0u8 {
+            fail SecurityError {
+                code: "PATH_NUL",
+                message: "media path contains NUL byte",
+            }
+        }
+    }
+    let p = normalize_rel_media_path(path)
+    if p.is_empty() || p.contains("..") || p.starts_with("/") || p.contains("\\") {
+        fail SecurityError {
+            code: "PATH_TRAVERSAL",
+            message: "media path must be relative without '..': '$path'",
+        }
+    }
+    if p.starts_with("-") {
+        fail SecurityError {
+            code: "PATH_LEADING_DASH",
+            message: "media path must not start with '-': '$path'",
+        }
+    }
+    if p.contains(":") {
+        fail SecurityError {
+            code: "PATH_PROTOCOL",
+            message: "media path must not contain ':' protocol prefix: '$path'",
+        }
+    }
+    let lower = std.text.ascii_lower_str(p)
+    if lower == "dist" || lower.starts_with("dist/") || lower.contains("/dist/") {
+        fail SecurityError {
+            code: "FORBIDDEN_DIST",
+            message: "root dist/ path is forbidden: '$path'",
+        }
+    }
+    if lower == "image-sources.md"
+        || lower == "assets/brand"
+        || lower.starts_with("assets/brand/")
+        || lower == "assets/icons"
+        || lower.starts_with("assets/icons/")
+    {
+        fail SecurityError {
+            code: "PROTECTED_PATH",
+            message: "access to protected path '$path' is forbidden",
+        }
+    }
+    if lower.starts_with("videos/iraq-digital-govt/clips/ch01_") {
+        fail SecurityError {
+            code: "FROZEN_OUTPUT",
+            message: "refusing to modify frozen Chapter 1 clip path '$path'",
+        }
+    }
+    p
+}
+
+/// Validates a relative media path lexically via `validate_safe_media_path` and enforces
+/// filesystem symlink containment against `workspace_root` using `check_symlink_target`.
+/// For non-existent output paths, walks up to the nearest existing ancestor directory
+/// below `workspace_root` and verifies that it does not traverse a symlink outside `workspace_root`.
+pub fn validate_safe_media_path_fs(
+    workspace_root: str,
+    path: str,
+) -> str needs { std.sys.Fs } fails { SecurityError } {
+    let safe_rel = validate_safe_media_path(path)?
+    let norm_root = std.path.normalize(workspace_root)
+    let candidate = check_contained_path(norm_root, safe_rel)?
+    if (try std.sys.Fs.lstat(candidate)).is_ok() {
+        check_symlink_target(norm_root, candidate)?
+        return safe_rel
+    }
+    let cur = candidate
+    while true {
+        let parent = std.path.parent(cur) catch { NotFound => break }
+        let norm_parent = std.path.normalize(parent)
+        if norm_parent.is_empty() || norm_parent == norm_root || norm_parent == cur {
+            break
+        }
+        if (try std.sys.Fs.lstat(norm_parent)).is_ok() {
+            check_symlink_target(norm_root, norm_parent)?
+            break
+        }
+        cur = norm_parent
+    }
+    safe_rel
+}
+
+/// Appends `-protocol_whitelist file` (or `file,pipe` when `allow_pipe` is true for internal
+/// FIFO pipe stages) to an FFmpeg argument vector.
+pub fn push_ffmpeg_protocol_whitelist(mut args: Vec<str>, allow_pipe: bool) {
+    args.push("-protocol_whitelist")
+    if allow_pipe {
+        args.push(FFMPEG_PROTOCOL_WHITELIST_FILE_PIPE.clone())
+    } else {
+        args.push(FFMPEG_PROTOCOL_WHITELIST_FILE.clone())
+    }
+}
+
+/// Appends `--` followed by a positional FFmpeg output path to prevent option injection.
+pub fn push_ffmpeg_output_path(mut args: Vec<str>, output_path: str) {
+    args.push("--")
+    args.push(output_path.clone())
+}

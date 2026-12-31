@@ -20,7 +20,7 @@ test "Wave 18: direct_pipe_fifo_script succeeds without deadlock when consumer s
         )?
         std.sys.write_text(
             slow_ff,
-            "#!/usr/bin/env bash\nset -euo pipefail\nsleep 0.15\n[ \"$$5\" = \"pipe:0\" ]\npayload=$$(cat)\nout=\"$${@: -1}\"\nprintf '%s' \"$$payload\" > \"$$out\"\n",
+            "#!/usr/bin/env bash\nset -euo pipefail\nsleep 0.15\n[ \"$$2\" = \"-protocol_whitelist\" ] && [ \"$$3\" = \"file,pipe\" ] && [ \"$$7\" = \"pipe:0\" ]\npayload=$$(cat)\nout=\"$${@: -1}\"\nprintf '%s' \"$$payload\" > \"$$out\"\n",
         )?
         let _ = execute_export_command(
             ExportCommand { stage: "chmod", program: "chmod", args: ["+x", fast_bs.clone(), slow_ff.clone()] },
@@ -160,3 +160,63 @@ test "Wave 18: strip-mp4-meta ensure_parent_dir creates missing nested output di
         assert(std.sys.Fs.read_text(nested_out)? == "CLEAN_MP4")
     }
 }
+
+test "export FFmpeg builders enforce protocol_whitelist, -- output delimiter, and shared media path guards" {
+    let pv = preview_360p15()
+    let enc = build_ffmpeg_encode_cmd("ffmpeg", pv, "videos/ep01/in.y4m", "videos/ep01/audio/a.m4a", "videos/ep01/out.mp4")?
+    assert(enc.args.contains("-protocol_whitelist") && enc.args.contains("file"))
+    assert(!enc.args.contains("file,pipe"))
+    assert(enc.args[enc.args.len() - 2u64] == "--" && enc.args[enc.args.len() - 1u64] == "videos/ep01/out.mp4")
+
+    let pipe_args = build_ffmpeg_encode_args(
+        pv,
+        FfmpegEncodeInput { video_input: "pipe:0", input_format: "yuv4mpegpipe", output_path: "videos/ep01/out.mp4" },
+    )?
+    assert(pipe_args.contains("-protocol_whitelist") && pipe_args.contains("file,pipe"))
+    assert(pipe_args[pipe_args.len() - 2u64] == "--")
+
+    let mez = build_mezzanine_bridge_cmd("ffmpeg", "videos/ep01/in.y4m", "videos/ep01/mez.mkv", MezzanineSpec.ffv1_16bit(), 60u64)?
+    assert(mez.args.contains("-protocol_whitelist") && mez.args.contains("file"))
+    assert(mez.args[mez.args.len() - 2u64] == "--" && mez.args[mez.args.len() - 1u64] == "videos/ep01/mez.mkv")
+
+    let strip = build_strip_mp4_meta_cmd("ffmpeg", "videos/ep01/in.mp4", "videos/ep01/clean.mp4", true)?
+    assert(strip.args.contains("-protocol_whitelist") && strip.args.contains("file"))
+    assert(strip.args[strip.args.len() - 2u64] == "--" && strip.args[strip.args.len() - 1u64] == "videos/ep01/clean.mp4")
+
+    let jpg = build_upload_jpeg_cmd_sized("ffmpeg", "videos/ep01/thumb.png", "videos/ep01/thumb.jpg", 3u64, 1920u64, 1080u64)?
+    assert(jpg.contains("-protocol_whitelist") && jpg.contains("file"))
+    assert(jpg[jpg.len() - 2u64] == "--" && jpg[jpg.len() - 1u64] == "videos/ep01/thumb.jpg")
+
+    let rejected: Vec<(str, str)> = [
+        ("-evil.mp4", "PATH_LEADING_DASH"),
+        ("https://example.com/a.mp4", "PATH_PROTOCOL"),
+        ("concat:a.mp4|b.mp4", "PATH_PROTOCOL"),
+        ("IMAGE-SOURCES.md", "PROTECTED_PATH"),
+        ("videos/iraq-digital-govt/clips/ch01_01.mp4", "FROZEN_OUTPUT"),
+    ]
+    for item in rejected {
+        let bad = item.0
+        let want = item.1
+        assert((try { build_ffmpeg_encode_cmd("ffmpeg", pv, bad, "", "videos/ep01/ok.mp4")?; false } catch { e => e.code == want }))
+        assert((try { build_ffmpeg_encode_cmd("ffmpeg", pv, "videos/ep01/ok.y4m", "", bad)?; false } catch { e => e.code == want }))
+        assert((try { build_mezzanine_bridge_cmd("ffmpeg", bad, "videos/ep01/ok.mkv", MezzanineSpec.ffv1_16bit(), 60u64)?; false } catch { e => e.code == want }))
+        assert((try { build_upload_jpeg_cmd_sized("ffmpeg", bad, "videos/ep01/ok.jpg", 3u64, 1920u64, 1080u64)?; false } catch { e => e.code == want }))
+    }
+}
+
+test "validate_safe_media_path_fs rejects symlink escapes in export" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_export_symlink_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let root = tmp.join("ws")?
+        let outside = tmp.join("outside")?
+        std.sys.Fs.make_dir_all("$root/videos")?
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.write_text("$outside/secret.mp4", "secret")?
+        let link = "$root/videos/escape_dir"
+        let _ = execute_export_command(ExportCommand { stage: "ln", program: "ln", args: ["-s", outside, link] }, true)?
+        let res = try validate_safe_media_path_fs(root, "videos/escape_dir/new_out.mp4")
+        assert(res is .Err(e) && e.code == "SYMLINK_ESCAPE")
+    }
+}
+

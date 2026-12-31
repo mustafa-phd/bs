@@ -22,14 +22,7 @@ pub fn validate_upload_jpeg_output_path(out_path: str) fails { ExportError } {
 }
 
 priv fn validate_upload_jpeg_source_path(source_png: str) -> str fails { ExportError } {
-    let p = normalize_rel_path(source_png)
-    if p.is_empty() || p.contains("..") || p.starts_with("/") || p.contains("\\") {
-        fail ExportError {
-            code: "PATH_TRAVERSAL",
-            message: "upload JPEG source path must be relative without '..': '$source_png'",
-        }
-    }
-    p
+    validate_safe_media_path(source_png)?
 }
 
 /// Builds a deterministic FFmpeg command to transcode a canonical 4K sRGB PNG into a <= 2,000,000 B
@@ -56,20 +49,28 @@ pub fn build_upload_jpeg_cmd_sized(
             message: "upload JPEG dimensions must be 16:9 within 1280x720..3840x2160, got ${width}x${height}",
         }
     }
-    [
-        ffmpeg_bin.clone(),
-        "-y",
-        "-i", safe_src,
-        "-frames:v", "1",
-        "-vf", "scale=${width}:${height}:flags=lanczos",
-        "-color_primaries", "bt709",
-        "-color_trc", "iec61966-2-1",
-        "-colorspace", "bt709",
-        "-q:v", "$qscale",
-        "-fflags", "+bitexact",
-        "-map_metadata", "-1",
-        safe_out,
-    ]
+    let args: Vec<str> = [ffmpeg_bin.clone(), "-y"]
+    bs.security.push_ffmpeg_protocol_whitelist(mut args, false)
+    args.push("-i")
+    args.push(safe_src)
+    args.push("-frames:v")
+    args.push("1")
+    args.push("-vf")
+    args.push("scale=${width}:${height}:flags=lanczos")
+    args.push("-color_primaries")
+    args.push("bt709")
+    args.push("-color_trc")
+    args.push("iec61966-2-1")
+    args.push("-colorspace")
+    args.push("bt709")
+    args.push("-q:v")
+    args.push("$qscale")
+    args.push("-fflags")
+    args.push("+bitexact")
+    args.push("-map_metadata")
+    args.push("-1")
+    bs.security.push_ffmpeg_output_path(mut args, safe_out)
+    args
 }
 
 /// Builds a deterministic FFmpeg command to transcode a canonical 4K sRGB PNG into a <= 2,000,000 B
@@ -213,8 +214,8 @@ pub fn execute_make_upload_jpeg_sized(
     height: u64,
 ) -> CommandExecResult needs { std.sys.Fs, std.sys.Process } fails { ExportError } {
     validate_upload_jpeg_output_path(out_jpeg)?
-    let safe_src = validate_upload_jpeg_source_path(source_png)?
-    let safe_out = normalize_rel_path(out_jpeg)
+    let safe_src = validate_safe_media_path_fs(".", source_png)?
+    let safe_out = validate_safe_media_path_fs(".", out_jpeg)?
     if !is_valid_upload_jpeg_dimensions(width, height) {
         fail ExportError {
             code: "UPLOAD_JPEG_DIM",
@@ -222,8 +223,8 @@ pub fn execute_make_upload_jpeg_sized(
         }
     }
     ensure_parent_dir(safe_out)?
-    let staging_jpeg = "${safe_out}.staging.jpg"
-    let tmp_jpeg = "${safe_out}.tmp.jpg"
+    let staging_jpeg = validate_safe_media_path_fs(".", "${safe_out}.staging.jpg")?
+    let tmp_jpeg = validate_safe_media_path_fs(".", "${safe_out}.tmp.jpg")?
     defer {
         let _ = try std.sys.Fs.remove(staging_jpeg)
         let _ = try std.sys.Fs.remove(tmp_jpeg)
@@ -252,8 +253,9 @@ pub fn execute_make_upload_jpeg_sized(
                 },
                 true,
             )?
-            let raw = std.sys.Fs.read(staging_jpeg) catch {
-                _ => fail ExportError { code: "READ", message: "unable to read staged JPEG $staging_jpeg" }
+            let _ = validate_safe_media_path_fs(".", staging_jpeg)?
+            let raw = bs.security.read_bytes_guarded_capped(staging_jpeg, bs.security.DEFAULT_MAX_IMAGE_BYTES) catch {
+                bs.security.GuardedReadError { message, .. } => fail ExportError { code: "READ", message: "unable to read staged JPEG $staging_jpeg: $message" }
             }
             let candidate = embed_srgb_icc_in_jpeg(raw.view_of())?
             last_res = .Some(res)
@@ -270,14 +272,16 @@ pub fn execute_make_upload_jpeg_sized(
         fail ExportError { code: "UPLOAD_JPEG_FAILED", message: "no upload JPEG candidate executed" }
     }
     let _ = verify_upload_jpeg_bytes(safe_out, tagged.view_of())?
+    let _ = validate_safe_media_path_fs(".", tmp_jpeg)?
     std.sys.Fs.write(tmp_jpeg, tagged) catch {
         _ => fail ExportError { code: "WRITE", message: "unable to write temp ICC-tagged JPEG $tmp_jpeg" }
     }
+    let _ = validate_safe_media_path_fs(".", safe_out)?
     std.sys.Fs.rename(tmp_jpeg, safe_out) catch {
         _ => fail ExportError { code: "WRITE", message: "unable to atomically move temp JPEG $tmp_jpeg to $safe_out" }
     }
-    let persisted = std.sys.Fs.read(safe_out) catch {
-        _ => fail ExportError { code: "READ", message: "unable to read back persisted JPEG $safe_out" }
+    let persisted = bs.security.read_bytes_guarded_capped(safe_out, MAX_UPLOAD_JPEG_BYTES) catch {
+        bs.security.GuardedReadError { message, .. } => fail ExportError { code: "READ", message: "unable to read back persisted JPEG $safe_out: $message" }
     }
     let _ = verify_upload_jpeg_bytes(safe_out, persisted.view_of())?
     if persisted != tagged {
