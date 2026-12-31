@@ -7,7 +7,11 @@ BLOODSHOT ?= bloodshot
 BLOOD_VER ?= 0.0.28
 BLOOD_DB ?= $(CURDIR)/.blood-db
 QC_BIN_DIR ?= $(CURDIR)/target/qc-bin
-BLOOD_CPU ?= native
+HOST_ARCH := $(shell uname -m 2>/dev/null)
+BLOOD_CPU ?= $(if $(filter x86_64,$(HOST_ARCH)),x86-64-v3,)
+RUFF ?= ruff
+PYTEST ?= pytest
+PYTHON ?= python3
 BLOOD_JOBS ?= $(shell nproc 2>/dev/null || echo 4)
 BLOOD_THREADS ?= $(BLOOD_JOBS)
 BLOOD_BUILD_OPT ?= 3
@@ -17,7 +21,9 @@ BLOODSHOT_TRACE ?= auto
 BLOODSHOT_SPP ?= 32
 BLOODSHOT_CACHE_DIR ?= $(CURDIR)/.blood-cache/bloodshot
 BS_VLM_SCORER_BIN ?= $(CURDIR)/scripts/vlm_scorer.py
+ifneq ($(strip $(BLOOD_CPU)),)
 export BLOOD_CPU
+endif
 export BLOOD_JOBS
 export BLOOD_THREADS
 export BLOODSHOT_TRACE
@@ -36,7 +42,7 @@ FROZEN_FLAG := $(if $(wildcard package.lock),--frozen,)
 DB_FLAGS := --db $(BLOOD_DB) $(FROZEN_FLAG)
 TARGETED_EXTRA_FLAGS := $(if $(PREVIEW_CROP),--crop $(PREVIEW_CROP),) $(if $(PREVIEW_PICK),--pick $(PREVIEW_PICK),) $(if $(PREVIEW_PARAMS_JSON),--params-json $(PREVIEW_PARAMS_JSON),) $(if $(PREVIEW_SET),--set $(PREVIEW_SET),)
 
-.PHONY: help setup pkg-fetch shot-gate-report build-release preflight-bins qc-bins standards check test preflight smoke preview project-preview tune qc cache-prune bench profile
+.PHONY: help setup pkg-fetch shot-gate-report build-release preflight-bins qc-bins standards py-check py-test check test preflight smoke preview project-preview tune qc cache-prune bench profile
 
 help:
 	@echo "Local quality gate targets for mustafa-phd/bs:"
@@ -126,6 +132,8 @@ preflight-bins:
 qc-bins: preflight-bins
 	@$(BLOOD) $(DB_FLAGS) build --release bs.media.main -o "$(QC_BIN_DIR)/bs_media"
 	@$(BLOOD) $(DB_FLAGS) build --release bs.seo_qc.main -o "$(QC_BIN_DIR)/bs_seo_qc"
+	@$(BLOOD) $(DB_FLAGS) build --release bs.brand_qc.main -o "$(QC_BIN_DIR)/bs_brand_qc"
+	@$(BLOOD) $(DB_FLAGS) build --release bs.retention_qa.main -o "$(QC_BIN_DIR)/bs_retention_qa"
 
 standards: preflight-bins
 	@mkdir -p "$(BLOOD_DB)"
@@ -169,7 +177,29 @@ standards: preflight-bins
 	    fi; \
 	  fi
 
-check:
+py-check:
+	@if command -v $(RUFF) >/dev/null 2>&1; then \
+	  $(RUFF) check .; \
+	elif [ -x /opt/pipx/bin/ruff ]; then \
+	  /opt/pipx/bin/ruff check .; \
+	else \
+	  echo "ERROR: ruff not found"; exit 1; \
+	fi
+
+py-test:
+	@if $(PYTHON) -m pytest --version >/dev/null 2>&1; then \
+	  $(PYTHON) -m pytest -q; \
+	elif command -v $(PYTEST) >/dev/null 2>&1; then \
+	  py_site=$$($(PYTHON) -c 'import site; print(":".join(site.getsitepackages()))'); \
+	  PYTHONPATH="$$py_site$${PYTHONPATH:+:$$PYTHONPATH}" $(PYTEST) -q; \
+	elif [ -x /opt/pipx/bin/pytest ]; then \
+	  py_site=$$($(PYTHON) -c 'import site; print(":".join(site.getsitepackages()))'); \
+	  PYTHONPATH="$$py_site$${PYTHONPATH:+:$$PYTHONPATH}" /opt/pipx/bin/pytest -q; \
+	else \
+	  echo "ERROR: pytest not found"; exit 1; \
+	fi
+
+check: py-check
 	@mkdir -p "$(BLOOD_DB)"
 	@$(BLOOD) $(DB_FLAGS) check
 	@set +e; \
@@ -192,7 +222,7 @@ check:
 	    fi; \
 	  fi
 
-test: check
+test: check py-test
 	@$(BLOOD) $(DB_FLAGS) test
 
 preflight: standards test
@@ -252,7 +282,7 @@ tune: standards test
 	    --size "$(PREVIEW_SIZE)" --scale "$(PREVIEW_SCALE)" --at "$(PREVIEW_STILLS)" $(TARGETED_EXTRA_FLAGS); \
 	fi
 
-qc: preflight qc-bins
+qc: qc-bins preflight
 	@"$(QC_BIN_DIR)/bs_media" check-plates assets/plates
 	@for ep in videos/*/episode.json; do \
 	  [ -f "$$ep" ] || continue; \
@@ -296,9 +326,9 @@ qc: preflight qc-bins
 	@if [ -n "$${PERCEPTUAL_JSON:-}" ]; then \
 	  "$(QC_BIN_DIR)/bs_standards_qc" check-perceptual "$$PERCEPTUAL_JSON"; \
 	fi
-	@$(BLOOD) $(DB_FLAGS) run bs.brand_qc.main -- audit assets/brand
-	@$(BLOOD) $(DB_FLAGS) run bs.retention_qa.main -- selftest
-	@$(BLOOD) $(DB_FLAGS) run bs.retention_qa.main -- audit-all --repo-root .
+	@"$(QC_BIN_DIR)/bs_brand_qc" audit assets/brand
+	@"$(QC_BIN_DIR)/bs_retention_qa" selftest
+	@"$(QC_BIN_DIR)/bs_retention_qa" audit-all --repo-root .
 	@"$(QC_BIN_DIR)/bs_seo_qc" validate --all --repo-root .
 	@if [ -n "$${MEDIA:-}" ]; then \
 	  "$(QC_BIN_DIR)/bs_preflight" qa "$$MEDIA" --audio --strict-peak; \
