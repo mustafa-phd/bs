@@ -61,34 +61,30 @@ priv struct CachedPlateVisual {
     pub feat: VisualFeatureDescriptor
 }
 
-/// Runs batched local VLM scoring via `scorer_bin --manifest-batch <tmp_json> --json`.
+/// Builds the argv command for batched local VLM scoring, forwarding `--repo-root` when non-empty.
+pub fn build_vlm_manifest_batch_spec(scorer_bin: str, batch_path: str, repo_root: str) -> bs.cli_guard.CommandSpec {
+    let args: Vec<str> = ["--manifest-batch", batch_path.clone()]
+    if !repo_root.trim().is_empty() { args.push("--repo-root"); args.push(repo_root.trim().clone()) }
+    args.push("--json")
+    bs.cli_guard.CommandSpec { program: scorer_bin.clone(), args }
+}
+
+/// Runs batched local VLM scoring via `scorer_bin --manifest-batch <tmp_json> [--repo-root <dir>] --json`.
 priv fn run_vlm_manifest_batch(
-    scorer_bin: str,
-    req: VlmBatchRequest,
+    scorer_bin: str, req: VlmBatchRequest, repo_root: str,
 ) -> VlmBatchResponse needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { SubprocessError } {
     let rb = std.sys.Random.bytes(8u64) catch { std.os.Errno { .. } => Vec.filled(8u64, 1u8) }
     let nonce = bs.security.sha256_bytes(rb.view_of())[0..16]
     let tmp_path = "/tmp/bs_vlm_batch_${nonce}.json"
     let encoded = std.json.encode(req)
     std.sys.write_text(tmp_path, encoded) catch {
-        std.sys.IoError { .. } => fail SubprocessError {
-            program: scorer_bin.clone(),
-            message: "unable to write VLM batch request to $tmp_path",
-            missing_binary: false,
-        }
+        std.sys.IoError { .. } => fail SubprocessError { program: scorer_bin.clone(), message: "unable to write VLM batch request to $tmp_path", missing_binary: false }
     }
     defer { let _ = try std.sys.Fs.remove(tmp_path) }
-    let spec = bs.cli_guard.CommandSpec {
-        program: scorer_bin.clone(),
-        args: ["--manifest-batch", tmp_path.clone(), "--json"],
-    }
+    let spec = build_vlm_manifest_batch_spec(scorer_bin, tmp_path, repo_root)
     let raw = exec_command_spec(spec)?
     std.json.decode<VlmBatchResponse>(raw) catch {
-        std.json.Bad { .. } => fail SubprocessError {
-            program: scorer_bin.clone(),
-            message: "invalid JSON from VLM batch scorer '$scorer_bin'",
-            missing_binary: false,
-        }
+        std.json.Bad { .. } => fail SubprocessError { program: scorer_bin.clone(), message: "invalid JSON from VLM batch scorer '$scorer_bin'", missing_binary: false }
     }
 }
 
@@ -155,7 +151,7 @@ pub fn verify_episode_media_manifest_with_digests(
         errors.push("media_manifest.json has 0 mappings in $manifest_path")
     }
 
-    let preverified_plates = load_preverified_plates(plate_digests_path, mut errors)
+    let preverified_plates = load_preverified_plates(plate_digests_path, repo_root, mut errors)
 
     let themes = load_episode_media_themes(episode_dir)
     let theme_ids: Map<str, LocalThemeRecord> = Map.new()
@@ -168,13 +164,19 @@ pub fn verify_episode_media_manifest_with_digests(
     let has_plan = false
     if (std.sys.Fs.exists(plan_path) ?? false) {
         let plan_opt: Option<str> = try std.sys.Fs.read_text(plan_path)
-        if plan_opt is .Some(plan_raw) {
-            if (try std.json.decode<VlmShotPlanDoc>(plan_raw)) is .Ok(pdoc) {
-                has_plan = !pdoc.shots.is_empty()
-                for sp in pdoc.shots {
-                    plan_ids.insert(sp.shot_id.clone(), true)
+        match plan_opt {
+            .Some(plan_raw) => match try std.json.decode<VlmShotPlanDoc>(plan_raw) {
+                .Ok(pdoc) => {
+                    if pdoc.shots.is_empty() {
+                        errors.push("shot_plan.json has 0 shots at $plan_path")
+                    } else {
+                        has_plan = true
+                        for sp in pdoc.shots { plan_ids.insert(sp.shot_id.clone(), true) }
+                    }
                 }
+                .Err(_) => errors.push("invalid JSON in shot_plan.json at $plan_path")
             }
+            .None => errors.push("unreadable shot_plan.json at $plan_path")
         }
     }
 
@@ -258,7 +260,7 @@ pub fn verify_episode_media_manifest_with_digests(
             }
             let reused_preverified = false
             if preverified_plates.lookup(m.asset_path) is .Some(pv) {
-                let (reused, pv_sha, pv_dim, pv_err) = try_reuse_preverified_plate(pv, m.shot_id, full_plate, is_hdri, m.width, m.height, st.len, vlm_bin_str)
+                let (reused, pv_sha, pv_dim, pv_err) = try_reuse_preverified_plate(pv, m.shot_id, full_plate, is_hdri, m.width, m.height, st.len, st.modified.ns, vlm_bin_str)
                 if !pv_err.is_empty() {
                     errors.push(pv_err.clone())
                     shot_failures.push(pv_err)
@@ -389,7 +391,7 @@ pub fn verify_episode_media_manifest_with_digests(
             cache_dir,
             items: batch_items.clone(),
         }
-        let batch_res = try run_vlm_manifest_batch(vlm_bin_str, req)
+        let batch_res = try run_vlm_manifest_batch(vlm_bin_str, req, repo_root)
         match batch_res {
             .Ok(resp) => {
                 if !resp.model_version.is_empty() {

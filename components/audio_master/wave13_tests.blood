@@ -1,0 +1,163 @@
+/// Wave 13 Bundle 2 regression tests for `bs.audio_master`:
+/// - Processed 48 kHz stereo dialogue bus `ebur128` measurement (`soxr` + `speech_bus_db`)
+/// - `extract_loudnorm_json_block` delegation to `bs.audio_qc_core.scan_json_objects`
+/// - Per-platform YouTube & Facebook post-AAC telemetry preservation
+/// - `/tmp` ducked background tap path & cleanup
+/// - `plan` command parity with `execute`
+/// - Strict exit code `2` on partial/conflicting separation flags in `verify-telemetry`
+namespace bs.audio_master
+
+test "Wave 13 audio_master: processed dialogue bus ebur128 applies soxr 48kHz stereo and speech_bus_db" {
+    let duck = DuckingConfig { speech_bus_db: -3.5 }
+    let cmd = build_processed_dialogue_ebur128_cmd("ffmpeg", "videos/ep01/stems/dialogue_ar_iq.wav", duck)
+    assert(cmd.stage == "ffmpeg_ebur128_dialogue")
+    let has_af = for a in cmd.args {
+        if a.contains("aresample=48000:resampler=soxr:precision=28")
+            && a.contains("aformat=sample_fmts=fltp:channel_layouts=stereo")
+            && a.contains("volume=-3.5dB")
+            && a.contains("ebur128=framelog=verbose")
+        {
+            break true
+        }
+    } else { false }
+    assert(has_af)
+}
+
+test "Wave 13 audio_master: extract_loudnorm_json_block delegates to core scanner past unclosed brace and escaped quotes" {
+    let stderr_tricky = "[warn] stray { unclosed brace\n[Parsed_loudnorm_0 @ 0x1]\n{\"note\":\"escaped \\\" } brace\",\"input_i\":\"-18.2\",\"input_tp\":\"-2.5\",\"input_lra\":\"6.0\",\"input_thresh\":\"-28.4\",\"target_offset\":\"0.2\"}\n"
+    let blk = extract_loudnorm_json_block(stderr_tricky)?
+    assert(blk.starts_with("{") && blk.ends_with("}"))
+    let m = parse_loudnorm_from_stderr(stderr_tricky)?
+    assert(m.input_i == "-18.2" && m.input_tp == "-2.5" && m.target_offset == "0.2")
+
+    // Unclosed JSON containing input_i fails with LOUDNORM_MALFORMED
+    let unclosed = "{\"input_i\":\"-18.2\""
+    let mal_err = try { let _ = extract_loudnorm_json_block(unclosed)?; false } catch { e => e.code == "LOUDNORM_MALFORMED" }
+    assert(mal_err)
+}
+
+test "Wave 13 audio_master: per-platform post-AAC telemetry, /tmp tap cleanup, and plan parity" {
+    let telem = AudioMasterRunTelemetry {
+        episode: "ep01",
+        standard: "ITU-R BS.1770-6",
+        ebu_r128_compliant: true,
+        resampler: "soxr",
+        resampler_precision: 28u64,
+        master_wav: "videos/ep01/stems/master_bs1770_6.wav",
+        pass2_integrated_lufs: -14.0,
+        pre_aac_true_peak_dbtp: -1.6,
+        youtube_post_aac: .Some(PlatformPostAacMetrics { integrated_lufs: -14.05, true_peak_dbtp: -1.25 }),
+        facebook_post_aac: .Some(PlatformPostAacMetrics { integrated_lufs: -14.12, true_peak_dbtp: -1.18 }),
+        speech_separation_db: 22.5,
+        active_speech_frames: 40u64,
+        mean_dialogue_lufs: -15.0,
+        mean_background_lufs: -37.5,
+    }
+    let encoded = std.json.encode(telem)
+    let decoded = std.json.decode<AudioMasterRunTelemetry>(encoded) catch {
+        _ => { assert(false); telem }
+    }
+    let .Some(yt) = decoded.youtube_post_aac else { assert(false); return }
+    let .Some(fb) = decoded.facebook_post_aac else { assert(false); return }
+    assert(yt.integrated_lufs == -14.05 && yt.true_peak_dbtp == -1.25)
+    assert(fb.integrated_lufs == -14.12 && fb.true_peak_dbtp == -1.18)
+
+    // Temp tap path lives in /tmp, never in videos/<ep>/stems/
+    let tap = temp_ducked_bg_tap_path("ep01")
+    assert(tap.starts_with("/tmp/"))
+    assert(!tap.contains("videos/"))
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.write_text(tap, "temp-wav")?
+        assert(std.sys.Fs.exists(tap)?)
+        assert(cleanup_temp_file(tap))
+        assert(!std.sys.Fs.exists(tap)?)
+        // Idempotent when already removed
+        assert(!cleanup_temp_file(tap))
+    }
+
+    // Plan parity: exact command stage sequence matching execute --platform all
+    let bins = AudioToolchainBins { ffmpeg_bin: "ffmpeg", ffprobe_bin: "ffprobe", bloodshot_bin: "bloodshot" }
+    let stems = StemSet.for_episode("ep01")?
+    let mix_paths = DuckMixPaths {
+        dialogue_wav: stems.dialogue_wav,
+        music_wav: stems.music_bed_wav,
+        sfx_wav: stems.sfx_bus_wav,
+        out_mix_wav: "videos/ep01/stems/mix_unmastered_48khz.wav",
+    }
+    let p1 = LoudnormMeasurement {
+        input_i: "-18.0", input_tp: "-3.0", input_lra: "7.0", input_thresh: "-28.0", target_offset: "0.0",
+    }
+    let cmds = build_audio_master_plan_cmds(
+        bins, "ep01", mix_paths, DuckingConfig.wcag_default(), AudioMasterSpec.canonical(), p1, "all", "", "",
+    )
+    assert(cmds.len() == 11u64)
+    assert(cmds[0].stage == "ffmpeg_ducking_mix")
+    assert(cmds[1].stage == "ffmpeg_ducked_bg_tap")
+    assert(cmds[1].args.contains(tap))
+    assert(cmds[2].stage == "ffmpeg_ebur128_dialogue")
+    assert(cmds[3].stage == "ffmpeg_ebur128_ducked_bg")
+    assert(cmds[4].stage == "ffmpeg_loudnorm_pass1")
+    assert(cmds[5].stage == "ffmpeg_loudnorm_pass2")
+    assert(cmds[6].stage == "ffmpeg_aac_encode_384k")
+    assert(cmds[7].stage == "ffmpeg_post_aac_audit")
+    assert(cmds[8].stage == "ffmpeg_aac_encode_256k")
+    assert(cmds[9].stage == "ffmpeg_post_aac_audit")
+    assert(cmds[10].stage == "bloodshot_qa_audio")
+}
+
+test "Wave 13 audio_master: verify-telemetry rejects partial and conflicting separation flags with exit code 2" {
+    let probe = "{\"streams\":[{\"codec_type\":\"audio\",\"codec_name\":\"aac\",\"profile\":\"LC\",\"sample_rate\":\"48000\",\"channels\":2,\"bit_rate\":\"384000\",\"tags\":{\"language\":\"ara\"}}]}"
+    let loud = "{\"input_i\":\"-14.0\",\"input_tp\":\"-1.2\"}"
+    let dlg_log = "[Parsed_ebur128_0 @ 0x1] t: 0.1 M: -15.0 S: -15.0\n[Parsed_ebur128_0 @ 0x1] t: 0.2 M: -15.0 S: -15.0\n"
+    let bg_log = "[Parsed_ebur128_0 @ 0x1] t: 0.1 M: -38.0 S: -38.0\n[Parsed_ebur128_0 @ 0x1] t: 0.2 M: -38.0 S: -38.0\n"
+
+    provide { std.sys.Host } {
+      provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.write_text("/tmp/dlg.log", dlg_log)?
+        std.sys.write_text("/tmp/bg.log", bg_log)?
+
+        // Partial: --dialogue-ebur128 without --bg-ebur128 => exit 2
+        let rc_only_dlg = run_verify_telemetry_cli([
+            "verify-telemetry", "youtube",
+            "--ffprobe", probe.clone(), "--loudness", loud.clone(),
+            "--dialogue-ebur128", "/tmp/dlg.log",
+            "--pre-aac-tp", "-1.6", "--standard", "ITU-R BS.1770-6",
+            "--ebu-r128", "true", "--resampler", "soxr", "--resampler-precision", "28",
+        ])
+        assert(rc_only_dlg == 2u8)
+
+        // Partial: --bg-ebur128 without --dialogue-ebur128 => exit 2
+        let rc_only_bg = run_verify_telemetry_cli([
+            "verify-telemetry", "youtube",
+            "--ffprobe", probe.clone(), "--loudness", loud.clone(),
+            "--bg-ebur128", "/tmp/bg.log",
+            "--pre-aac-tp", "-1.6", "--standard", "ITU-R BS.1770-6",
+            "--ebu-r128", "true", "--resampler", "soxr", "--resampler-precision", "28",
+        ])
+        assert(rc_only_bg == 2u8)
+
+        // Conflicting: --speech-sep + --dialogue-ebur128 + --bg-ebur128 => exit 2
+        let rc_conflict = run_verify_telemetry_cli([
+            "verify-telemetry", "youtube",
+            "--ffprobe", probe.clone(), "--loudness", loud.clone(),
+            "--speech-sep", "22.0", "--dialogue-ebur128", "/tmp/dlg.log", "--bg-ebur128", "/tmp/bg.log",
+            "--pre-aac-tp", "-1.6", "--standard", "ITU-R BS.1770-6",
+            "--ebu-r128", "true", "--resampler", "soxr", "--resampler-precision", "28",
+        ])
+        assert(rc_conflict == 2u8)
+
+        // Valid pair succeeds with exit 0
+        let rc_ok = run_verify_telemetry_cli([
+            "verify-telemetry", "youtube",
+            "--ffprobe", probe.clone(), "--loudness", loud.clone(),
+            "--dialogue-ebur128", "/tmp/dlg.log", "--bg-ebur128", "/tmp/bg.log",
+            "--pre-aac-tp", "-1.6", "--standard", "ITU-R BS.1770-6",
+            "--ebu-r128", "true", "--resampler", "soxr", "--resampler-precision", "28",
+        ])
+        assert(rc_ok == 0u8)
+      }
+    }
+}

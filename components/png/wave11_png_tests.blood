@@ -1,0 +1,103 @@
+/// Wave 11 unit tests for stream-scoped CRC-32 table reuse, strict sRGB ICC profile
+/// rejection (Display P3 / AdobeRGB), and JPEG trailing bytes after EOI (`bs.png`).
+namespace bs.png
+
+priv fn make_non_srgb_icc_profile(desc_ascii: str) -> Vec<u8> {
+    let desc_bytes = std.bytes.of_str(desc_ascii)
+    let desc_tag_len = 12u64 + desc_bytes.len() + 1u64
+    let total_len = 144u64 + desc_tag_len
+    let out = std.bytes.Bytes.with_capacity(total_len)
+    out.push_u32_be(total_len.to_u32())
+    for _ in 4u64..8u64 { out.push_byte(0u8) }
+    out.push_byte(2u8)
+    out.push_byte(16u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_str("mntr")
+    out.push_str("RGB ")
+    out.push_str("XYZ ")
+    for _ in 24u64..36u64 { out.push_byte(0u8) }
+    out.push_str("acsp")
+    for _ in 40u64..128u64 { out.push_byte(0u8) }
+    // Tag count = 1 ('desc')
+    out.push_u32_be(1u32)
+    out.push_str("desc")
+    out.push_u32_be(144u32)
+    out.push_u32_be(desc_tag_len.to_u32())
+    // 'desc' tag payload
+    out.push_str("desc")
+    out.push_u32_be(0u32)
+    out.push_u32_be((desc_bytes.len() + 1u64).to_u32())
+    out.push_bytes(desc_bytes.view_of())
+    out.push_byte(0u8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_minimal_jpeg_with_icc(icc: [u8], trailing: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256u64 + icc.len() + trailing.len())
+    out.push_bytes([0xFFu8, 0xD8u8])
+    if !icc.is_empty() {
+        let seg_len = (2u64 + 14u64 + icc.len()).to_u16()
+        out.push_bytes([0xFFu8, 0xE2u8])
+        out.push_u16_be(seg_len)
+        out.push_str("ICC_PROFILE")
+        out.push_bytes([0u8, 1u8, 1u8])
+        out.push_bytes(icc)
+    }
+    // SOF0 1280x720
+    out.push_bytes([0xFFu8, 0xC0u8, 0x00u8, 0x0Bu8, 0x08u8, 0x02u8, 0xD0u8, 0x05u8, 0x00u8, 0x01u8, 0x01u8, 0x11u8, 0x00u8])
+    // EOI
+    out.push_bytes([0xFFu8, 0xD9u8])
+    out.push_bytes(trailing)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "png_crc32_parts_with_table matches png_crc32_parts identically across chunks" {
+    let tbl = png_crc32_table()
+    let tag: Vec<u8> = [73u8, 72u8, 68u8, 82u8]
+    let body: Vec<u8> = [0u8, 0u8, 0u8, 16u8, 0u8, 0u8, 0u8, 9u8, 8u8, 2u8, 0u8, 0u8, 0u8]
+    assert png_crc32_parts_with_table(tbl.view_of(), tag.view_of(), body.view_of())
+        == png_crc32_parts(tag.view_of(), body.view_of())
+
+    let rgb = Vec.filled(8u64 * 8u64 * 3u64, 42u8)
+    let png = encode_rgb_png(8u64, 8u64, rgb)
+    let meta = inspect_png_metadata(png.view_of())
+    assert meta.valid_signature && meta.crc_valid && meta.iccp_valid
+    let dec = decode_png_rgb(png.view_of())?
+    assert dec.width == 8u64 && dec.height == 8u64 && dec.rgb[0] == 42u8
+}
+
+test "inspect_jpeg_bytes and inspect_png_metadata reject Display P3 and AdobeRGB ICC profiles" {
+    let p3 = make_non_srgb_icc_profile("Display P3")
+    let adobe = make_non_srgb_icc_profile("Adobe RGB (1998)")
+    let srgb = srgb_icc_profile_bytes()
+    assert is_valid_srgb_icc_profile(srgb.view_of())
+    assert !is_valid_srgb_icc_profile(p3.view_of())
+    assert !is_valid_srgb_icc_profile(adobe.view_of())
+
+    let jpg_p3 = make_minimal_jpeg_with_icc(p3.view_of(), [])
+    let rep_p3 = inspect_jpeg_bytes(jpg_p3.view_of())
+    assert rep_p3.has_icc && !rep_p3.icc_valid
+
+    let jpg_adobe = make_minimal_jpeg_with_icc(adobe.view_of(), [])
+    let rep_adobe = inspect_jpeg_bytes(jpg_adobe.view_of())
+    assert rep_adobe.has_icc && !rep_adobe.icc_valid
+
+    let rgba = Vec.filled(4u64 * 4u64 * 4u64, 255u8)
+    let png_p3 = encode_rgba_png_srgb(4u64, 4u64, rgba, p3)
+    let meta_p3 = inspect_png_metadata(png_p3.view_of())
+    assert meta_p3.has_iccp && !meta_p3.iccp_valid
+}
+
+test "inspect_jpeg_bytes rejects trailing bytes after 0xD9 EOI" {
+    let srgb = srgb_icc_profile_bytes()
+    let clean = make_minimal_jpeg_with_icc(srgb.view_of(), [])
+    let rep_clean = inspect_jpeg_bytes(clean.view_of())
+    assert rep_clean.valid_jpeg && rep_clean.icc_valid
+
+    let bad_trailing: Vec<u8> = [0x01u8, 0x02u8, 0x03u8]
+    let dirty = make_minimal_jpeg_with_icc(srgb.view_of(), bad_trailing.view_of())
+    let rep_dirty = inspect_jpeg_bytes(dirty.view_of())
+    assert !rep_dirty.valid_jpeg
+    assert rep_dirty.error.contains("trailing bytes")
+}

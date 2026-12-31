@@ -8,12 +8,17 @@ pub fn mp4_be_u64(data: [u8], off: u64) -> u64 {
 }
 
 /// Converts `(timescale, duration)` to duration in milliseconds without overflow.
+/// Rejects indeterminate v1 `duration == std.u64.MAX` and guards `duration / timescale` before multiplying.
 pub fn mp4_duration_ms(timescale: u64, duration: u64) -> u64 {
-    if timescale == 0u64 || duration == 0u64 {
+    if timescale == 0u64 || duration == 0u64 || duration == std.u64.MAX {
         return 0u64
     }
     if duration > 18000000000000000u64 {
-        (duration / timescale) * 1000u64
+        let secs = duration / timescale
+        if secs > std.u64.MAX / 1000u64 {
+            return 0u64
+        }
+        secs * 1000u64
     } else {
         (duration * 1000u64) / timescale
     }
@@ -83,8 +88,8 @@ pub fn parse_stss_body(body: [u8]) -> Option<(u64, u64)> {
     let needed = 8u64 + count * 4u64
     if body.len() < needed { return .None }
     let first = mp4_be_u32(body, 8u64)
-    if first == 0u64 { return .None }
-    let max_gap = if first > 1u64 { first - 1u64 } else { 0u64 }
+    if first != 1u64 { return .None }
+    let max_gap: u64 = 0u64
     let prev = first
     for i in 1u64..count {
         let cur = mp4_be_u32(body, 8u64 + i * 4u64)
@@ -139,18 +144,113 @@ priv fn record_codec_config(
     }
 }
 
-/// Records `stss` sync-sample GOP telemetry into `SharedMp4Boxes` and sets `scan_error` on duplicate conflicting `stss`.
+/// Per-track state for scoping `stsz` sample-count tracking to the active video track.
+@derive(Copy)
+priv struct Mp4TrackState {
+    pub in_trak: bool = false
+    pub is_video_trak: bool = false
+    pub stsz_count: u64 = 0u64
+}
+
+priv fn commit_track_stsz(mut rep: SharedMp4Boxes, trk: Mp4TrackState) {
+    if trk.is_video_trak && trk.stsz_count > 0u64 && rep.video_sample_count == 0u64 {
+        rep.video_sample_count = trk.stsz_count
+    }
+}
+
+/// Records video sample-entry FourCC (`hvc1`/`hev1`/`avc1`/`avc3`) and flags conflicts as `scan_error`.
+priv fn record_video_sample_entry_fourcc(mut rep: SharedMp4Boxes, fourcc: str) {
+    if rep.video_sample_entry_fourcc.is_empty() {
+        rep.video_sample_entry_fourcc = fourcc.clone()
+    } else if rep.video_sample_entry_fourcc != fourcc {
+        set_shared_mp4_error(
+            mut rep,
+            "conflicting video sample-entry FourCC tags ('${rep.video_sample_entry_fourcc}' vs '$fourcc')",
+        )
+    }
+}
+
+/// Records `stss` sync-sample GOP telemetry into `SharedMp4Boxes` and sets `scan_error` on duplicate `stss`.
 priv fn record_stss_gop(mut rep: SharedMp4Boxes, max_gap: u64, last_sync: u64) {
     if !rep.has_stss {
         rep.has_stss = true
         rep.max_gop_frames = max_gap
         rep.last_sync_sample = last_sync
     } else {
-        if max_gap > rep.max_gop_frames {
-            rep.max_gop_frames = max_gap
+        set_shared_mp4_error(
+            mut rep,
+            "duplicate MP4 stss box detected (max_gap=$max_gap, last_sync=$last_sync)",
+        )
+    }
+}
+
+priv fn expected_mp4_profile_idc(codec_name: str, profile: str) -> Option<u64> {
+    if codec_name == "hevc" {
+        if profile == "Main" { return .Some(1u64) }
+        if profile == "Main 10" { return .Some(2u64) }
+        if profile == "Main Still Picture" { return .Some(3u64) }
+        if profile == "Rext" || profile == "Format Range Extensions" { return .Some(4u64) }
+        return .None
+    }
+    if codec_name == "h264" {
+        if profile == "Baseline" || profile == "Constrained Baseline" { return .Some(66u64) }
+        if profile == "Main" { return .Some(77u64) }
+        if profile == "Extended" { return .Some(88u64) }
+        if profile == "High" { return .Some(100u64) }
+        if profile == "High 10" { return .Some(110u64) }
+        if profile == "High 4:2:2" { return .Some(122u64) }
+        if profile == "High 4:4:4 Predictive" { return .Some(244u64) }
+        return .None
+    }
+    .None
+}
+
+/// Cross-checks binary MP4 box telemetry against `ffprobe` JSON claims (fail-closed on any mismatch).
+priv fn verify_mp4_probe_crosscheck(
+    b: SharedMp4Boxes,
+    codec_name: str,
+    codec_tag: str,
+    profile: str,
+    level: u64,
+    gop_frames: u64,
+) fails { VideoProbeError } {
+    if b.scan_error || b.colr_conflict || b.avcc_cabac_conflict {
+        fail VideoProbeError {
+            code: "PROBE_MP4_SCAN",
+            message: "MP4 binary box scan failed or detected conflict: ${b.error}",
         }
-        if last_sync > rep.last_sync_sample {
-            rep.last_sync_sample = last_sync
+    }
+    if b.has_codec_config && !b.video_codec.is_empty() && b.video_codec != codec_name {
+        fail VideoProbeError {
+            code: "PROBE_MP4_MISMATCH",
+            message: "MP4 binary video_codec '${b.video_codec}' disagrees with ffprobe codec_name '$codec_name'",
+        }
+    }
+    if !b.video_sample_entry_fourcc.is_empty() && b.video_sample_entry_fourcc != codec_tag {
+        fail VideoProbeError {
+            code: "PROBE_MP4_MISMATCH",
+            message: "MP4 binary sample-entry FourCC '${b.video_sample_entry_fourcc}' disagrees with ffprobe codec_tag_string '$codec_tag'",
+        }
+    }
+    if b.has_codec_config && b.codec_profile_idc > 0u64 {
+        let exp_prof = expected_mp4_profile_idc(codec_name, profile)
+        if exp_prof != .Some(b.codec_profile_idc) {
+            fail VideoProbeError {
+                code: "PROBE_MP4_MISMATCH",
+                message: "MP4 binary profile_idc ${b.codec_profile_idc} disagrees with ffprobe profile '$profile' for '$codec_name'",
+            }
+        }
+    }
+    if b.has_codec_config && b.codec_level_idc > 0u64 && b.codec_level_idc != level {
+        fail VideoProbeError {
+            code: "PROBE_MP4_MISMATCH",
+            message: "MP4 binary level_idc ${b.codec_level_idc} disagrees with ffprobe level $level",
+        }
+    }
+    if b.has_stss && b.max_gop_frames > 0u64 && b.max_gop_frames > gop_frames {
+        fail VideoProbeError {
+            code: "PROBE_MP4_MISMATCH",
+            message: "MP4 binary stss max_gop_frames ${b.max_gop_frames} exceeds ffprobe gop_frames $gop_frames",
         }
     }
 }

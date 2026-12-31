@@ -1,8 +1,12 @@
 /// Arabic editorial policy linter enforcing:
-/// 1. Standard Arabic letters only — forbids non-standard letters (`پ`, `چ`, `گ`, `ژ`, `ڤ`).
+/// 1. Standard Arabic letters only — forbids non-standard letters (`پ`, `چ`, `گ`, `ژ`, `ڤ`, Persian `ک`/`ی`).
 /// 2. Mandatory brand orthography — enforces `كوكل` instead of `غوغل`, and English `WooCommerce`.
 /// 3. Serious, constructive, realistic editorial tone — flags sensationalist/catastrophic phrases.
+/// 4. Fail-closed directory/file scanning with `Fs.stat()` regular-file + 10 MiB size caps,
+///    case-insensitive extension matching, JSON `\uXXXX` decoding, and `.vtt`/`.ttml` entity/tag decoding.
 namespace bs.rtl_qc
+
+pub const RTL_EDITORIAL_MAX_READ_BYTES: u64 = 10485760u64
 
 /// Single editorial policy violation with exact file path, 1-based line number, and rule ID.
 @derive(Eq, std.Json)
@@ -23,7 +27,8 @@ pub struct EditorialReport {
     pub findings: Vec<EditorialFinding>
 }
 
-/// Strips Arabic diacritics (U+064B..U+065F, U+0670) and tatweel (U+0640) via canonical `bs.editorial_core`.
+/// Strips Arabic diacritics (U+064B..U+065F, U+0670), tatweel (U+0640), zero-width chars,
+/// and folds Arabic Presentation Forms via canonical `bs.editorial_core`.
 pub fn strip_arabic_diacritics_and_tatweel(input: str) -> str {
     bs.editorial_core.strip_arabic_diacritics(input)
 }
@@ -38,9 +43,35 @@ priv fn map_core_rule_id(rule_id: str) -> str {
     }
 }
 
+/// Decodes JSON string escapes (`\"`, `\\`, `\/`, `\t`, `\n`, `\r`, and `\uXXXX` including
+/// UTF-16 surrogate pairs) via canonical `bs.editorial_core.decode_json_escapes`.
+pub fn decode_json_escapes_rtl(line: str) -> str {
+    bs.editorial_core.decode_json_escapes(line)
+}
+
 /// Scans a single text buffer (`file_path`, `content`) for all Arabic editorial policy rules via `bs.editorial_core`.
+/// Decodes JSON `\uXXXX` escapes for `.json` files and inline markup/entities for `.vtt`/`.ttml` files.
 pub fn scan_editorial_text(file_path: str, content: str) -> Vec<EditorialFinding> {
-    let raw = bs.editorial_core.scan_text(file_path, content, bs.editorial_core.EditorialProfile.full())
+    let lower = std.text.ascii_lower_str(file_path)
+    let is_json = lower.ends_with(".json")
+    let is_vtt = lower.ends_with(".vtt")
+    let is_ttml = lower.ends_with(".ttml")
+    let prof = bs.editorial_core.EditorialProfile.full()
+    let raw: Vec<bs.editorial_core.EditorialMatch> = []
+    let line_no: u64 = 1u64
+    for line in content.lines() {
+        let prepared = if is_json {
+            decode_json_escapes_rtl(line)
+        } else if is_vtt {
+            bs.editorial_core.normalize_caption_line_for_editorial(line, true)
+        } else if is_ttml {
+            bs.editorial_core.normalize_caption_line_for_editorial(line, false)
+        } else {
+            line.clone()
+        }
+        bs.editorial_core.scan_line(file_path, line_no, prepared, prof, mut raw)
+        line_no += 1u64
+    }
     let findings: Vec<EditorialFinding> = []
     for h in raw {
         findings.push(EditorialFinding {
@@ -67,75 +98,186 @@ pub fn lint_editorial_text(file_path: str, content: str) -> EditorialReport {
 }
 
 priv fn should_scan_filename(name: str) -> bool {
-    name.ends_with(".blood")
-        || name.ends_with(".md")
-        || name.ends_with(".srt")
-        || name.ends_with(".vtt")
-        || name.ends_with(".ttml")
-        || name.ends_with(".txt")
-        || name.ends_with(".json")
+    let lower = std.text.ascii_lower_str(name)
+    lower.ends_with(".blood")
+        || lower.ends_with(".md")
+        || lower.ends_with(".srt")
+        || lower.ends_with(".vtt")
+        || lower.ends_with(".ttml")
+        || lower.ends_with(".txt")
+        || lower.ends_with(".json")
 }
 
-priv fn collect_editorial_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
-    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+priv fn collect_editorial_files(
+    dir: str,
+    mut out: Vec<str>,
+    mut findings: Vec<EditorialFinding>,
+) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => {
+            findings.push(EditorialFinding {
+                file: dir.clone(),
+                line: 1u64,
+                rule_id: "EDITORIAL_DIR_UNREADABLE",
+                matched: dir.clone(),
+                message: "failed to list directory '$dir' during editorial scan",
+                remediation: "ensure directory exists and is readable",
+            })
+            return
+        }
+    }
     for e in entries {
-        if e.name == ".git" || e.name == "target" || e.name == ".blood" || e.name == ".blood-db" || e.name == ".cache" {
+        if e.name == ".git" || e.name == "target" || e.name == ".blood" || e.name == ".blood-db" || e.name == ".cache"
+            || e.name == "assets" || e.name == "icons" || e.name == "brand"
+        {
             continue
         }
         let full = std.path.join(dir, e.name)
-        if should_scan_filename(e.name) {
-            out.push(full)
+        let st_res = try std.sys.Fs.stat(full)
+        if st_res is .Ok(st) {
+            if st.kind == std.sys.FileKind.Dir {
+                collect_editorial_files(full, mut out, mut findings)
+            } else if should_scan_filename(e.name) {
+                out.push(full)
+            }
         } else {
-            let sub = std.sys.Fs.list(full) catch { std.sys.IoError { .. } => continue }
-            let _ = sub
-            collect_editorial_files(full, mut out)
+            findings.push(EditorialFinding {
+                file: full.clone(),
+                line: 1u64,
+                rule_id: "EDITORIAL_DIR_UNREADABLE",
+                matched: full.clone(),
+                message: "failed to stat entry '$full' during editorial scan",
+                remediation: "ensure all episode entries are accessible",
+            })
         }
     }
 }
 
-/// Scans an episode directory (or single file) in read-only mode across `.blood` scene files,
-/// `captions/`, `metadata_seo.md`, and `engagement_kit.md`, returning a structured `EditorialReport`.
-pub fn scan_editorial_path(target_path: str) -> EditorialReport needs { std.sys.Fs } {
-    let findings: Vec<EditorialFinding> = []
-    let files: Vec<str> = []
-
-    // Try listing as directory first; if that fails, treat as a single file.
-    let dir_check = std.sys.Fs.list(target_path) catch {
+priv fn read_editorial_file_rtl(
+    path: str,
+    max_bytes: u64,
+    mut findings: Vec<EditorialFinding>,
+) -> Option<str> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch {
         std.sys.IoError { .. } => {
-            let text = std.sys.Fs.read_text(target_path) catch {
-                std.sys.IoError { .. } | std.Malformed { .. } => {
-                    findings.push(EditorialFinding {
-                        file: target_path.clone(),
-                        line: 0u64,
-                        rule_id: "EDITORIAL_IO_ERROR",
-                        matched: target_path.clone(),
-                        message: "unable to read target path: $target_path",
-                        remediation: "verify the file or episode directory exists and is valid UTF-8",
-                    })
-                    return EditorialReport { status: "FAIL", files_scanned: 0u64, findings }
-                }
-            }
-            return lint_editorial_text(target_path, text)
+            findings.push(EditorialFinding {
+                file: path.clone(),
+                line: 1u64,
+                rule_id: "EDITORIAL_FILE_UNREADABLE",
+                matched: path.clone(),
+                message: "unable to stat file '$path'",
+                remediation: "ensure file exists and is readable",
+            })
+            return .None
         }
     }
-    let _ = dir_check
-    collect_editorial_files(target_path, mut files)
+    if st.kind != std.sys.FileKind.File {
+        findings.push(EditorialFinding {
+            file: path.clone(),
+            line: 1u64,
+            rule_id: "EDITORIAL_FILE_UNREADABLE",
+            matched: path.clone(),
+            message: "scannable path '$path' is not a regular file",
+            remediation: "ensure scannable targets are regular UTF-8 files",
+        })
+        return .None
+    }
+    if max_bytes > 0u64 && st.len > max_bytes {
+        findings.push(EditorialFinding {
+            file: path.clone(),
+            line: 1u64,
+            rule_id: "EDITORIAL_FILE_TOO_LARGE",
+            matched: path.clone(),
+            message: "file '$path' size (${st.len} B) exceeds ${max_bytes}-byte cap",
+            remediation: "reduce file size to <= 10 MiB before editorial scanning",
+        })
+        return .None
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => {
+            findings.push(EditorialFinding {
+                file: path.clone(),
+                line: 1u64,
+                rule_id: "EDITORIAL_FILE_UNREADABLE",
+                matched: path.clone(),
+                message: "unable to read file '$path'",
+                remediation: "verify file permissions and readability",
+            })
+            return .None
+        }
+        std.Malformed { .. } => {
+            findings.push(EditorialFinding {
+                file: path.clone(),
+                line: 1u64,
+                rule_id: "EDITORIAL_INVALID_UTF8",
+                matched: path.clone(),
+                message: "file '$path' contains invalid UTF-8 bytes",
+                remediation: "re-encode file as valid UTF-8",
+            })
+            return .None
+        }
+    }
+    .Some(text)
+}
+
+/// Scans an episode directory (or single file) with explicit byte-cap in read-only mode.
+pub fn scan_editorial_path_with_cap(target_path: str, max_bytes: u64) -> EditorialReport needs { std.sys.Fs } {
+    let findings: Vec<EditorialFinding> = []
+    let st = std.sys.Fs.stat(target_path) catch {
+        std.sys.IoError { .. } => {
+            findings.push(EditorialFinding {
+                file: target_path.clone(),
+                line: 0u64,
+                rule_id: "EDITORIAL_IO_ERROR",
+                matched: target_path.clone(),
+                message: "unable to stat target path: $target_path",
+                remediation: "verify the file or episode directory exists and is readable",
+            })
+            return EditorialReport { status: "FAIL", files_scanned: 0u64, findings }
+        }
+    }
+    if st.kind != std.sys.FileKind.Dir {
+        let text_opt = read_editorial_file_rtl(target_path, max_bytes, mut findings)
+        if text_opt is .Some(text) {
+            return lint_editorial_text(target_path, text)
+        }
+        return EditorialReport { status: "FAIL", files_scanned: 0u64, findings }
+    }
+
+    let files: Vec<str> = []
+    collect_editorial_files(target_path, mut files, mut findings)
     files.sort()
 
     let scanned: u64 = 0u64
     for f in files {
-        let text = std.sys.Fs.read_text(f) catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
-        scanned += 1
-        let file_findings = scan_editorial_text(f, text)
-        for item in file_findings {
-            findings.push(item.clone())
+        let text_opt = read_editorial_file_rtl(f, max_bytes, mut findings)
+        if text_opt is .Some(text) {
+            scanned += 1u64
+            let file_findings = scan_editorial_text(f, text)
+            for item in file_findings {
+                findings.push(item.clone())
+            }
         }
     }
-
-    let status = if findings.is_empty() { "PASS" } else { "FAIL" }
+    if scanned == 0u64 {
+        findings.push(EditorialFinding {
+            file: target_path.clone(),
+            line: 1u64,
+            rule_id: "EDITORIAL_NO_FILES_SCANNED",
+            matched: target_path.clone(),
+            message: "zero scannable files were scanned in '$target_path'",
+            remediation: "ensure target directory contains readable .blood, .md, .json, or caption files",
+        })
+    }
+    let status = if findings.is_empty() && scanned > 0u64 { "PASS" } else { "FAIL" }
     EditorialReport {
         status,
         files_scanned: scanned,
         findings,
     }
+}
+
+/// Scans an episode directory (or single file) in read-only mode with the 10 MiB pre-read cap.
+pub fn scan_editorial_path(target_path: str) -> EditorialReport needs { std.sys.Fs } {
+    scan_editorial_path_with_cap(target_path, RTL_EDITORIAL_MAX_READ_BYTES)
 }

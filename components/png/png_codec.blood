@@ -22,9 +22,9 @@ pub struct PngError {
     pub message: str
 }
 
-/// Computes IEEE 802.3 CRC-32 over `tag || data` for PNG chunks using a 256-entry lookup table.
+/// Builds the 256-entry IEEE 802.3 CRC-32 lookup table once per PNG stream.
 @overflow(wrap)
-pub fn png_crc32_parts(tag: [u8], data: [u8]) -> u32 {
+pub fn png_crc32_table() -> Vec<u32> {
     let table: Vec<u32> = Vec.with_capacity(256u64)
     for n in 0u32..256u32 {
         let c = n
@@ -37,6 +37,12 @@ pub fn png_crc32_parts(tag: [u8], data: [u8]) -> u32 {
         }
         table.push(c)
     }
+    table
+}
+
+/// Computes IEEE 802.3 CRC-32 over `tag || data` using a precomputed 256-entry `table`.
+@overflow(wrap)
+pub fn png_crc32_parts_with_table(table: [u32], tag: [u8], data: [u8]) -> u32 {
     let crc = 0xffffffffu32
     for b in tag {
         let idx = ((crc ^ b.to_u32()) & 0xffu32).to_u64()
@@ -49,20 +55,30 @@ pub fn png_crc32_parts(tag: [u8], data: [u8]) -> u32 {
     crc ^ 0xffffffffu32
 }
 
-/// Appends a complete PNG chunk (`length || tag || payload || crc32`) to `out`.
-pub fn push_png_chunk(mut out: std.bytes.Bytes, tag_str: str, payload: [u8]) {
+/// Computes IEEE 802.3 CRC-32 over `tag || data` for PNG chunks using a 256-entry lookup table.
+pub fn png_crc32_parts(tag: [u8], data: [u8]) -> u32 {
+    let table = png_crc32_table()
+    png_crc32_parts_with_table(table.view_of(), tag, data)
+}
+
+/// Appends a complete PNG chunk (`length || tag || payload || crc32`) using a precomputed CRC-32 table.
+pub fn push_png_chunk_with_table(mut out: std.bytes.Bytes, tag_str: str, payload: [u8], table: [u32]) {
     let tag = std.bytes.of_str(tag_str)
     out.push_u32_be(payload.len().to_u32())
     out.push_bytes(tag.view_of())
     out.push_bytes(payload)
-    out.push_u32_be(png_crc32_parts(tag.view_of(), payload))
+    out.push_u32_be(png_crc32_parts_with_table(table, tag.view_of(), payload))
 }
 
-/// Appends canonical W3C PNG Third Edition sRGB color chunks (`cICP` 1/13/0/1, zlib `iCCP` `sRGB`).
-/// Omits `sRGB` per W3C PNG Third Edition §11.3.3.5 mutual exclusion between `iCCP` and `sRGB`.
-pub fn push_srgb_color_chunks(mut out: std.bytes.Bytes) {
+/// Appends a complete PNG chunk (`length || tag || payload || crc32`) to `out`.
+pub fn push_png_chunk(mut out: std.bytes.Bytes, tag_str: str, payload: [u8]) {
+    let table = png_crc32_table()
+    push_png_chunk_with_table(mut out, tag_str, payload, table.view_of())
+}
+
+priv fn push_srgb_color_chunks_with_table(mut out: std.bytes.Bytes, table: [u32]) {
     let cicp: Vec<u8> = [1u8, 13u8, 0u8, 1u8]
-    push_png_chunk(mut out, "cICP", cicp.view_of())
+    push_png_chunk_with_table(mut out, "cICP", cicp.view_of(), table)
 
     let icc_zlib = std.compress.deflate.deflate_zlib(srgb_icc_profile_bytes().view_of())
     let iccp = std.bytes.Bytes.with_capacity(6u64 + icc_zlib.len())
@@ -70,7 +86,14 @@ pub fn push_srgb_color_chunks(mut out: std.bytes.Bytes) {
     iccp.push_byte(0u8)
     iccp.push_byte(0u8)
     iccp.push_bytes(icc_zlib.view_of())
-    push_png_chunk(mut out, "iCCP", iccp.view_of())
+    push_png_chunk_with_table(mut out, "iCCP", iccp.view_of(), table)
+}
+
+/// Appends canonical W3C PNG Third Edition sRGB color chunks (`cICP` 1/13/0/1, zlib `iCCP` `sRGB`).
+/// Omits `sRGB` per W3C PNG Third Edition §11.3.3.5 mutual exclusion between `iCCP` and `sRGB`.
+pub fn push_srgb_color_chunks(mut out: std.bytes.Bytes) {
+    let table = png_crc32_table()
+    push_srgb_color_chunks_with_table(mut out, table.view_of())
 }
 
 pub fn read_u32_be(bytes: [u8], off: u64) -> u64 {
@@ -109,6 +132,8 @@ pub fn inject_srgb_png_chunks(data: [u8]) -> Vec<u8> fails { PngError } {
     let out = std.bytes.Bytes.with_capacity(data.len() + 1024u64)
     out.push_bytes(data[0u64..8u64])
 
+    let crc_table = png_crc32_table()
+    let crc_tbl = crc_table.view_of()
     let off = 8u64
     let saw_ihdr = false
     let saw_idat = false
@@ -123,7 +148,7 @@ pub fn inject_srgb_png_chunks(data: [u8]) -> Vec<u8> fails { PngError } {
             fail PngError { code: "PNG_TRUNCATED", message: "truncated PNG chunk at offset $off" }
         }
         let expected_crc = read_u32_be(data, body + len).to_u32()
-        let actual_crc = png_crc32_parts(data[typ_off..(typ_off + 4u64)], data[body..(body + len)])
+        let actual_crc = png_crc32_parts_with_table(crc_tbl, data[typ_off..(typ_off + 4u64)], data[body..(body + len)])
         if actual_crc != expected_crc {
             fail PngError { code: "PNG_BAD_CRC", message: "corrupt PNG chunk CRC-32 at offset $off" }
         }
@@ -136,7 +161,7 @@ pub fn inject_srgb_png_chunks(data: [u8]) -> Vec<u8> fails { PngError } {
             }
             saw_ihdr = true
             out.push_bytes(data[off..chunk_end])
-            push_srgb_color_chunks(mut out)
+            push_srgb_color_chunks_with_table(mut out, crc_tbl)
             off = chunk_end
             continue
         }
@@ -223,6 +248,8 @@ pub fn inject_srgb_png_chunks(data: [u8]) -> Vec<u8> fails { PngError } {
 /// Encodes an 8-bit RGB24 pixel buffer (`width * height * 3`) as a deterministic W3C PNG
 /// with ITU-R BT.709 / sRGB `cICP` (`[1, 13, 0, 1]`) and `iCCP` (without conflicting `sRGB`).
 pub fn encode_rgb_png(width: u64, height: u64, rgb: Vec<u8>) -> Vec<u8> {
+    let crc_table = png_crc32_table()
+    let crc_tbl = crc_table.view_of()
     let out = std.bytes.Bytes.with_capacity(width * height + 1024u64)
     let sig: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
     out.push_bytes(sig.view_of())
@@ -235,9 +262,9 @@ pub fn encode_rgb_png(width: u64, height: u64, rgb: Vec<u8>) -> Vec<u8> {
     ihdr.push_byte(0u8)
     ihdr.push_byte(0u8)
     ihdr.push_byte(0u8)
-    push_png_chunk(mut out, "IHDR", ihdr.view_of())
+    push_png_chunk_with_table(mut out, "IHDR", ihdr.view_of(), crc_tbl)
 
-    push_srgb_color_chunks(mut out)
+    push_srgb_color_chunks_with_table(mut out, crc_tbl)
 
     let row_bytes = width * 3u64
     let raw = std.bytes.Bytes.with_capacity(height * (row_bytes + 1u64))
@@ -249,10 +276,10 @@ pub fn encode_rgb_png(width: u64, height: u64, rgb: Vec<u8>) -> Vec<u8> {
         }
     }
     let compressed = std.compress.deflate.deflate_zlib(raw.view_of())
-    push_png_chunk(mut out, "IDAT", compressed.view_of())
+    push_png_chunk_with_table(mut out, "IDAT", compressed.view_of(), crc_tbl)
 
     let empty: Vec<u8> = []
-    push_png_chunk(mut out, "IEND", empty.view_of())
+    push_png_chunk_with_table(mut out, "IEND", empty.view_of(), crc_tbl)
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -266,6 +293,8 @@ pub fn encode_rgba_png_srgb_opt(
     icc_profile: Vec<u8>,
     include_srgb_chunk: bool,
 ) -> Vec<u8> {
+    let crc_table = png_crc32_table()
+    let crc_tbl = crc_table.view_of()
     let out = std.bytes.Bytes.with_capacity(65536u64)
     let sig: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
     out.push_bytes(sig.view_of())
@@ -278,14 +307,14 @@ pub fn encode_rgba_png_srgb_opt(
     ihdr.push_byte(0u8)
     ihdr.push_byte(0u8)
     ihdr.push_byte(0u8)
-    push_png_chunk(mut out, "IHDR", ihdr.view_of())
+    push_png_chunk_with_table(mut out, "IHDR", ihdr.view_of(), crc_tbl)
 
     let cicp: Vec<u8> = [1u8, 13u8, 0u8, 1u8]
-    push_png_chunk(mut out, "cICP", cicp.view_of())
+    push_png_chunk_with_table(mut out, "cICP", cicp.view_of(), crc_tbl)
 
     if include_srgb_chunk {
         let srgb: Vec<u8> = [0u8]
-        push_png_chunk(mut out, "sRGB", srgb.view_of())
+        push_png_chunk_with_table(mut out, "sRGB", srgb.view_of(), crc_tbl)
     } else {
         let icc = if icc_profile.is_empty() { srgb_icc_profile_bytes() } else { icc_profile.clone() }
         let icc_zlib = std.compress.deflate.deflate_zlib(icc.view_of())
@@ -294,7 +323,7 @@ pub fn encode_rgba_png_srgb_opt(
         iccp.push_byte(0u8)
         iccp.push_byte(0u8)
         iccp.push_bytes(icc_zlib.view_of())
-        push_png_chunk(mut out, "iCCP", iccp.view_of())
+        push_png_chunk_with_table(mut out, "iCCP", iccp.view_of(), crc_tbl)
     }
 
     let row_bytes = width * 4u64
@@ -310,10 +339,10 @@ pub fn encode_rgba_png_srgb_opt(
         }
     }
     let idat = std.compress.deflate.deflate_zlib(raw.view_of())
-    push_png_chunk(mut out, "IDAT", idat.view_of())
+    push_png_chunk_with_table(mut out, "IDAT", idat.view_of(), crc_tbl)
 
     let empty: Vec<u8> = []
-    push_png_chunk(mut out, "IEND", empty.view_of())
+    push_png_chunk_with_table(mut out, "IEND", empty.view_of(), crc_tbl)
     std.bytes.Bytes.into_vec(move out)
 }
 

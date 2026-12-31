@@ -39,15 +39,37 @@ pub struct EpisodeMp4AuditReport {
     pub entries: Vec<EpisodeMp4AuditEntry>
 }
 
-/// Returns true for frozen Chapter 1 preview clips that must not be re-encoded without explicit user approval.
-priv fn is_frozen_ch01_preview_clip(path: str) -> bool {
-    path.contains("iraq-digital-govt/clips/")
-        && (path.ends_with("/ch01_s01_hook.mp4") || path.ends_with("/ch01_s02_no_law.mp4"))
+/// Returns the expected SHA-256 hex digest if `(path, byte_len)` matches one of the 2 frozen
+/// Chapter 1 preview MP4 clips on `main`, or `""` otherwise.
+priv fn pinned_legacy_ch01_mp4_sha256(path: str, byte_len: u64) -> str {
+    let lower = std.text.ascii_lower_str(std.path.normalize(path))
+    if !lower.contains("iraq-digital-govt/clips/") {
+        return ""
+    }
+    if lower.ends_with("/ch01_s01_hook.mp4") && byte_len == 2633165u64 {
+        "f2c3164baca9c2c88c49646fe95a167f3f50c281dc81dd08d12b8469629e15d3"
+    } else if lower.ends_with("/ch01_s02_no_law.mp4") && byte_len == 6954209u64 {
+        "e1d99cf9905c9c77d382fad93ced2a99e32df04fba3e7d88cd8d03dcdaffadbc"
+    } else {
+        ""
+    }
 }
 
-/// Validates binary MP4 stream profile limits (codec, profile_idc, level_idc, stss max GOP,
-/// and average bitrate) against `mobile_preview_720p` (clips) or `youtube_8k60`/`facebook_1080p60` (exports).
-pub fn validate_mp4_stream_profile(boxes: Mp4BoxReport, is_export_dir: bool) -> (str, bool, str) {
+/// Returns true only when `path` matches a frozen Chapter 1 preview MP4 by exact byte length and SHA-256.
+/// Fails closed (`false`) on any `SecurityError`.
+priv fn is_pinned_legacy_ch01_mp4(path: str, byte_len: u64) -> bool needs { std.sys.Fs } {
+    let expected = pinned_legacy_ch01_mp4_sha256(path, byte_len)
+    if expected.is_empty() {
+        return false
+    }
+    let digest = bs.security.sha256_file(path) catch { bs.security.SecurityError { .. } => return false }
+    digest == expected
+}
+
+/// Validates binary MP4 stream profile limits (codec, FourCC, profile_idc, level_idc, colr nclx,
+/// H.264 CABAC, stss max GOP, and average bitrate) against `mobile_preview_720p` (clips)
+/// or `youtube_8k60`/`facebook_1080p60` (exports).
+pub fn validate_mp4_stream_profile(boxes: bs.standards.SharedMp4Boxes, is_export_dir: bool) -> (str, bool, str) {
     if !boxes.has_codec_config || !boxes.has_stss || boxes.duration_ms == 0u64 {
         let prof = if is_export_dir { "export" } else { "mobile_preview_720p" }
         return (
@@ -56,9 +78,18 @@ pub fn validate_mp4_stream_profile(boxes: Mp4BoxReport, is_export_dir: bool) -> 
             "missing required binary stream telemetry (codec_config=${boxes.has_codec_config} stss=${boxes.has_stss} duration_ms=${boxes.duration_ms})",
         )
     }
+    let colr_ok = !boxes.colr_conflict
+        && boxes.has_colr_nclx
+        && boxes.colr_primaries == 1u64
+        && boxes.colr_transfer == 1u64
+        && boxes.colr_matrix == 1u64
+        && boxes.colr_full_range == 0u64
+    let cabac_ok = !boxes.avcc_cabac_conflict && boxes.avcc_cabac_enabled == .Some(true)
     if is_export_dir {
         if boxes.video_codec == "hevc" {
-            let ok = boxes.codec_profile_idc == 1u64
+            let ok = boxes.video_sample_entry_fourcc == "hvc1"
+                && colr_ok
+                && boxes.codec_profile_idc == 1u64
                 && boxes.codec_level_idc == 186u64
                 && boxes.max_gop_frames > 0u64
                 && boxes.max_gop_frames <= 120u64
@@ -67,12 +98,15 @@ pub fn validate_mp4_stream_profile(boxes: Mp4BoxReport, is_export_dir: bool) -> 
             let note = if ok {
                 ""
             } else {
-                "youtube_8k60 violation: got hevc profile=${boxes.codec_profile_idc} level=${boxes.codec_level_idc} max_gop=${boxes.max_gop_frames} bitrate=${boxes.avg_bitrate_bps}bps (required Main@186, <=120 GOP, 55-125Mbps)"
+                "youtube_8k60 violation: got hevc/${boxes.video_sample_entry_fourcc} profile=${boxes.codec_profile_idc} level=${boxes.codec_level_idc} colr=${boxes.has_colr_nclx}:${boxes.colr_primaries}/${boxes.colr_transfer}/${boxes.colr_matrix}/${boxes.colr_full_range} max_gop=${boxes.max_gop_frames} bitrate=${boxes.avg_bitrate_bps}bps (required hevc/hvc1 Main@186, BT.709 colr 1/1/1/0, <=120 GOP, 55-125Mbps)"
             }
             return ("youtube_8k60", ok, note)
         }
         if boxes.video_codec == "h264" {
-            let ok = boxes.codec_profile_idc == 100u64
+            let ok = boxes.video_sample_entry_fourcc == "avc1"
+                && colr_ok
+                && cabac_ok
+                && boxes.codec_profile_idc == 100u64
                 && boxes.codec_level_idc == 42u64
                 && boxes.max_gop_frames > 0u64
                 && boxes.max_gop_frames <= 120u64
@@ -81,13 +115,16 @@ pub fn validate_mp4_stream_profile(boxes: Mp4BoxReport, is_export_dir: bool) -> 
             let note = if ok {
                 ""
             } else {
-                "facebook_1080p60 violation: got h264 profile=${boxes.codec_profile_idc} level=${boxes.codec_level_idc} max_gop=${boxes.max_gop_frames} bitrate=${boxes.avg_bitrate_bps}bps (required High@42, <=120 GOP, 8-12Mbps)"
+                "facebook_1080p60 violation: got h264/${boxes.video_sample_entry_fourcc} profile=${boxes.codec_profile_idc} level=${boxes.codec_level_idc} colr=${boxes.has_colr_nclx}:${boxes.colr_primaries}/${boxes.colr_transfer}/${boxes.colr_matrix}/${boxes.colr_full_range} cabac=${cabac_ok} max_gop=${boxes.max_gop_frames} bitrate=${boxes.avg_bitrate_bps}bps (required h264/avc1 High@42, BT.709 colr 1/1/1/0, CABAC=true, <=120 GOP, 8-12Mbps)"
             }
             return ("facebook_1080p60", ok, note)
         }
         return ("export", false, "unsupported export video codec '${boxes.video_codec}' (expected hevc or h264)")
     }
     let ok = boxes.video_codec == "h264"
+        && boxes.video_sample_entry_fourcc == "avc1"
+        && colr_ok
+        && cabac_ok
         && boxes.codec_profile_idc == 100u64
         && boxes.codec_level_idc == 32u64
         && boxes.max_gop_frames > 0u64
@@ -97,7 +134,7 @@ pub fn validate_mp4_stream_profile(boxes: Mp4BoxReport, is_export_dir: bool) -> 
     let note = if ok {
         ""
     } else {
-        "mobile_preview_720p violation: got ${boxes.video_codec} profile=${boxes.codec_profile_idc} level=${boxes.codec_level_idc} max_gop=${boxes.max_gop_frames} bitrate=${boxes.avg_bitrate_bps}bps (required h264 High@32, <=120 GOP, 3-6Mbps)"
+        "mobile_preview_720p violation: got ${boxes.video_codec}/${boxes.video_sample_entry_fourcc} profile=${boxes.codec_profile_idc} level=${boxes.codec_level_idc} colr=${boxes.has_colr_nclx}:${boxes.colr_primaries}/${boxes.colr_transfer}/${boxes.colr_matrix}/${boxes.colr_full_range} cabac=${cabac_ok} max_gop=${boxes.max_gop_frames} bitrate=${boxes.avg_bitrate_bps}bps (required h264/avc1 High@32, BT.709 colr 1/1/1/0, CABAC=true, <=120 GOP, 3-6Mbps)"
     }
     ("mobile_preview_720p", ok, note)
 }
@@ -124,22 +161,23 @@ priv fn audit_mp4_dir(
             continue
         }
         let full = std.path.join(dir, it.name)
-        let (boxes, _) = inspect_mp4_file(full) catch {
+        let (shared, byte_len) = bs.standards.inspect_mp4_file(full) catch {
             std.sys.IoError { .. } => {
                 io_error = true
-                (Mp4BoxReport {}, 0u64)
+                (bs.standards.SharedMp4Boxes {}, 0u64)
             }
         }
+        let boxes = from_shared_mp4_report(shared.clone())
         let raw_q3 = eval_gate_q3(boxes)
         let container_ok = raw_q3.passed && !boxes.has_c2pa_jumbf && !boxes.scan_error
-        let (prof_name, stream_ok, stream_note) = validate_mp4_stream_profile(boxes, is_export_dir)
+        let (prof_name, stream_ok, stream_note) = validate_mp4_stream_profile(shared, is_export_dir)
         let waived = false
         let waiver_reason = ""
         let ok = if container_ok && stream_ok {
             true
-        } else if container_ok && !stream_ok && !is_export_dir && !strict_frozen_clips && is_frozen_ch01_preview_clip(full) {
+        } else if container_ok && !stream_ok && !is_export_dir && !strict_frozen_clips && is_pinned_legacy_ch01_mp4(full, byte_len) {
             waived = true
-            waiver_reason = "frozen Chapter 1 preview clip awaiting user-approved bs.export mobile_preview_720p re-encode (Q3 container hygiene + C2PA enforced)"
+            waiver_reason = "pinned frozen Chapter 1 preview clip awaiting user-approved bs.export mobile_preview_720p re-encode (Q3 container hygiene + C2PA enforced)"
             true
         } else {
             false

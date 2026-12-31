@@ -56,9 +56,12 @@ pub fn audit_episode_live(
             []
         }
     }
+    let png_names: Vec<str> = []
     for entry in entries {
-        let name = entry.name
-        if !name.ends_with(".png") { continue }
+        if entry.name.ends_with(".png") { png_names.push(entry.name.clone()) }
+    }
+    png_names.sort()
+    for name in png_names {
         let full_path = std.path.join(clips_dir, name)
         let bytes = std.sys.Fs.read(full_path) catch {
             std.sys.IoError { .. } => {
@@ -117,8 +120,12 @@ pub fn audit_episode_live(
     let editorial_findings = 0u64
     for rel in text_candidates {
         let p = std.path.join(episode_dir, rel)
+        if !(std.sys.Fs.exists(p) ?? false) { continue }
         let txt = std.sys.Fs.read_text(p) catch {
-            std.sys.IoError { .. } | std.Malformed { .. } => continue
+            std.sys.IoError { .. } | std.Malformed { .. } => {
+                defects.push("unreadable editorial file: $p")
+                continue
+            }
         }
         editorial_files_checked += 1u64
         let findings = bs.rtl_qc.scan_editorial_text(p, txt)
@@ -245,8 +252,11 @@ pub fn run_audit_workspace_with_opts(
             std.sys.Stdio.eprintln("WARN [shot_qc ocr] 'tesseract' not found on PATH; skipping OCR check (pass --require-ocr to fail closed)")
         }
     }
-    for e in entries {
-        let ep_dir = std.path.join(videos_dir, e.name)
+    let ep_names: Vec<str> = []
+    for e in entries { ep_names.push(e.name.clone()) }
+    ep_names.sort()
+    for ep_name in ep_names {
+        let ep_dir = std.path.join(videos_dir, ep_name)
         if !(std.sys.Fs.exists(std.path.join(ep_dir, "episode.json")) ?? false) {
             audit_write_line("SHOT_QC SKIP (isolated showcase without episode.json): $ep_dir")
             continue
@@ -322,55 +332,6 @@ pub fn run_audit_workspace_with_opts(
                 all_ok = false
                 std.sys.Stdio.eprintln("FAIL [shot_qc] $entry lint status=${lint_rep.status} (${lint_rep.defects.len()} defects)")
             }
-            let clips_dir = std.path.join(ep_dir, "clips")
-            let clip_files = std.sys.Fs.list(clips_dir) catch {
-                std.sys.IoError { .. } => {
-                    all_ok = false
-                    std.sys.Stdio.eprintln("FAIL [shot_qc] cannot list clips directory: $clips_dir")
-                    []
-                }
-            }
-            let min_clip_apca = 108.0
-            let min_clip_wcag = 21.0
-            let decoded_clips: u64 = 0u64
-            for cf in clip_files {
-                if !cf.name.ends_with(".png") { continue }
-                let cp = std.path.join(clips_dir, cf.name)
-                let cb = std.sys.Fs.read(cp) catch {
-                    std.sys.IoError { .. } => {
-                        all_ok = false
-                        std.sys.Stdio.eprintln("FAIL [shot_qc] cannot read clip PNG: $cp")
-                        continue
-                    }
-                }
-                let dec = try bs.visuals.decode_png_rgb(cb.view_of())
-                match dec {
-                    .Ok(img) => {
-                        let st = bs.visuals.compute_png_pixel_stats(img)
-                        if st.max_apca_abs_lc < min_clip_apca { min_clip_apca = st.max_apca_abs_lc }
-                        if st.max_wcag_ratio < min_clip_wcag { min_clip_wcag = st.max_wcag_ratio }
-                        decoded_clips += 1u64
-                    }
-                    .Err(err) => {
-                        all_ok = false
-                        std.sys.Stdio.eprintln("FAIL [shot_qc] failed to decode clip PNG $cp: ${err.message}")
-                    }
-                }
-                if have_tess {
-                    let ocr_res = run_tesseract_ocr("tesseract", cp, "ara+eng") catch {
-                        SubprocessError { message, .. } => {
-                            std.sys.Stdio.eprintln("FAIL [shot_qc ocr] $message")
-                            OcrSubprocessResult { image_path: cp.clone(), lang: "ara+eng", recognized_text: "", passed: false }
-                        }
-                    }
-                    if !ocr_res.passed {
-                        all_ok = false
-                        std.sys.Stdio.eprintln("FAIL [shot_qc ocr] tesseract returned empty text for $cp")
-                    }
-                }
-            }
-            let eff_apca = if decoded_clips > 0u64 { min_clip_apca } else { 0.0 }
-            let eff_wcag = if decoded_clips > 0u64 { min_clip_wcag } else { 1.0 }
             let frames = dump_episode_all_layouts(repo_root, entry, "f30") catch {
                 SubprocessError { message, .. } => {
                     all_ok = false
@@ -382,11 +343,83 @@ pub fn run_audit_workspace_with_opts(
                 all_ok = false
                 std.sys.Stdio.eprintln("FAIL [shot_qc] $entry --dump-all-layouts f30 --json returned 0 frames")
             }
+            let themes = load_episode_media_themes(ep_dir)
+            let theme_map = load_shot_theme_map(ep_dir)
+            let clips_dir = std.path.join(ep_dir, "clips")
+            let clip_files = std.sys.Fs.list(clips_dir) catch {
+                std.sys.IoError { .. } => {
+                    all_ok = false
+                    std.sys.Stdio.eprintln("FAIL [shot_qc] cannot list clips directory: $clips_dir")
+                    []
+                }
+            }
+            let clip_names: Vec<str> = []
+            for cf in clip_files { if cf.name.ends_with(".png") { clip_names.push(cf.name.clone()) } }
+            clip_names.sort()
+            let min_clip_apca = 108.0
+            let min_clip_wcag = 21.0
+            let min_clip_ocr = 100.0
+            let decoded_clips: u64 = 0u64
+            for ci in 0u64..clip_names.len() {
+                let cname = clip_names[ci]
+                let shot_id = strip_png_ext(cname)
+                let cp = std.path.join(clips_dir, cname)
+                let cb = std.sys.Fs.read(cp) catch {
+                    std.sys.IoError { .. } => {
+                        all_ok = false
+                        std.sys.Stdio.eprintln("FAIL [shot_qc] cannot read clip PNG: $cp")
+                        continue
+                    }
+                }
+                let dec = try bs.visuals.decode_png_rgb(cb.view_of())
+                match dec {
+                    .Ok(img) => {
+                        let lc = if find_layout_for_shot(shot_id, ci, frames) is .Some(lfr) {
+                            evaluate_layout_text_box_contrast(img, lfr, bs.rtl_qc.WCAG_AA_NORMAL, bs.rtl_qc.APCA_BODY_LC)
+                        } else {
+                            LocalTextContrastResult { worst_wcag: 1.0, worst_apca: 0.0, boxes_checked: 0u64, out_of_bounds: false, passed: false, detail: "missing layout" }
+                        }
+                        if lc.worst_apca < min_clip_apca { min_clip_apca = lc.worst_apca }
+                        if lc.worst_wcag < min_clip_wcag { min_clip_wcag = lc.worst_wcag }
+                        decoded_clips += 1u64
+                    }
+                    .Err(err) => {
+                        all_ok = false
+                        std.sys.Stdio.eprintln("FAIL [shot_qc] failed to decode clip PNG $cp: ${err.message}")
+                    }
+                }
+                if have_tess {
+                    let ocr_raw = run_tesseract_ocr("tesseract", cp, "ara+eng") catch {
+                        SubprocessError { message, .. } => {
+                            std.sys.Stdio.eprintln("FAIL [shot_qc ocr] $message")
+                            OcrSubprocessResult { image_path: cp.clone(), lang: "ara+eng", recognized_text: "", accuracy_pct: 0.0, passed: false }
+                        }
+                    }
+                    let (th_opt, _) = resolve_theme_for_shot(shot_id, themes, theme_map)
+                    let expected_ar = if th_opt is .Some(th) { th.context_ar } else { "" }
+                    let ocr_eval = if !expected_ar.trim().is_empty() {
+                        evaluate_ocr_against_expected(ocr_raw, expected_ar)
+                    } else {
+                        OcrSubprocessResult {
+                            image_path: ocr_raw.image_path, lang: ocr_raw.lang, recognized_text: ocr_raw.recognized_text,
+                            accuracy_pct: if ocr_raw.passed { 100.0 } else { 0.0 }, passed: ocr_raw.passed,
+                        }
+                    }
+                    if ocr_eval.accuracy_pct < min_clip_ocr { min_clip_ocr = ocr_eval.accuracy_pct }
+                    if !ocr_eval.passed {
+                        all_ok = false
+                        std.sys.Stdio.eprintln("FAIL [shot_qc ocr] accuracy=${ocr_eval.accuracy_pct}% (< 95%) for $cp")
+                    }
+                }
+            }
+            let eff_apca = if decoded_clips > 0u64 { min_clip_apca } else { 0.0 }
+            let eff_wcag = if decoded_clips > 0u64 { min_clip_wcag } else { 1.0 }
+            let eff_ocr = if have_tess { min_clip_ocr } else { 100.0 }
             for i in 0u64..frames.len() {
-                let ocr = evaluate_iso9241_ocr_legibility(frames[i], eff_apca, eff_wcag)
+                let ocr = bs.rtl_qc.evaluate_iso9241_ocr_legibility(frames[i], eff_wcag, eff_apca, eff_ocr)
                 if !ocr.passed {
                     all_ok = false
-                    for iss in ocr.issues {
+                    for iss in ocr.violations {
                         std.sys.Stdio.eprintln("FAIL [shot_qc shot ${i + 1u64}] $iss")
                     }
                 }

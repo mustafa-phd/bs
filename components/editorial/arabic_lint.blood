@@ -87,8 +87,19 @@ pub fn forbidden_arabic_letter_name(cp: u32) -> str {
 
 /// Lints a single line of text and appends any violations to `out`.
 pub fn lint_line(file: str, line_no: u64, line: str, rules: EditorialRules, mut out: Vec<EditorialViolation>) {
+    lint_line_parts(file, line_no, line, line, rules, mut out)
+}
+
+priv fn lint_line_parts(
+    file: str,
+    line_no: u64,
+    arabic_line: str,
+    raw_line: str,
+    rules: EditorialRules,
+    mut out: Vec<EditorialViolation>,
+) {
     let prof = bs.editorial_core.EditorialProfile {
-        check_persian_kaf_yeh: false,
+        check_persian_kaf_yeh: true,
         check_google_spelling: true,
         check_woocommerce: true,
         check_sensationalism: true,
@@ -96,7 +107,7 @@ pub fn lint_line(file: str, line_no: u64, line: str, rules: EditorialRules, mut 
         extra_sensational_phrases: rules.forbidden_sensationalist_phrases.clone(),
     }
     let core_hits: Vec<bs.editorial_core.EditorialMatch> = []
-    bs.editorial_core.scan_line(file, line_no, line, prof, mut core_hits)
+    bs.editorial_core.scan_line(file, line_no, arabic_line, prof, mut core_hits)
     for h in core_hits {
         let hint = if h.rule_id == "AR_BRAND_GOOGLE" {
             "always write '${rules.required_google_spelling}' for Google in Arabic copy"
@@ -117,7 +128,7 @@ pub fn lint_line(file: str, line_no: u64, line: str, rules: EditorialRules, mut 
 
     // 4. Tracking query parameters (case-insensitive ASCII) — deliverables only
     if !is_code_file {
-        let lower = std.text.ascii_lower_str(line)
+        let lower = std.text.ascii_lower_str(raw_line)
         for param in rules.forbidden_tracking_params {
             let lp = std.text.ascii_lower_str(param)
             if !lp.is_empty() && lower.contains(lp) {
@@ -134,7 +145,7 @@ pub fn lint_line(file: str, line_no: u64, line: str, rules: EditorialRules, mut 
 
         // 5. Internal repo path leaks — deliverables only
         for leaked in rules.forbidden_internal_paths {
-            if !leaked.is_empty() && line.contains(leaked) {
+            if !leaked.is_empty() && raw_line.contains(leaked) {
                 out.push(EditorialViolation {
                     file: file.clone(),
                     line: line_no,
@@ -145,6 +156,25 @@ pub fn lint_line(file: str, line_no: u64, line: str, rules: EditorialRules, mut 
                 })
             }
         }
+    }
+}
+
+/// Lints a WebVTT or TTML caption file by stripping inline markup and decoding entities per line
+/// before Arabic editorial checks, while preserving raw-line hygiene checks and 1-based line numbers.
+pub fn lint_caption_text(file: str, content: str, is_vtt: bool, rules: EditorialRules) -> EditorialReport {
+    let violations: Vec<EditorialViolation> = []
+    let line_no: u64 = 1u64
+    for line in content.lines() {
+        let decoded = bs.editorial_core.normalize_caption_line_for_editorial(line, is_vtt)
+        lint_line_parts(file, line_no, decoded, line, rules, mut violations)
+        line_no += 1u64
+    }
+    let score = compute_editorial_score(violations.len())
+    EditorialReport {
+        score,
+        passed: score == 100u64 && violations.is_empty(),
+        files_scanned: 1u64,
+        violations,
     }
 }
 
@@ -170,77 +200,6 @@ pub fn lint_text(file: str, content: str, rules: EditorialRules) -> EditorialRep
         files_scanned: 1u64,
         violations,
     }
-}
-
-priv fn hex_val(b: u8) -> i64 {
-    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i64() }
-    if b >= 65u8 && b <= 70u8 { return (b - 55u8).to_i64() }
-    if b >= 97u8 && b <= 102u8 { return (b - 87u8).to_i64() }
-    -1i64
-}
-
-priv fn parse_hex4(s: str, off: u64) -> i64 {
-    if off + 4u64 > s.len() { return -1i64 }
-    let h0 = hex_val(s.byte(off))
-    let h1 = hex_val(s.byte(off + 1u64))
-    let h2 = hex_val(s.byte(off + 2u64))
-    let h3 = hex_val(s.byte(off + 3u64))
-    if h0 < 0i64 || h1 < 0i64 || h2 < 0i64 || h3 < 0i64 { return -1i64 }
-    (h0 * 4096i64) + (h1 * 256i64) + (h2 * 16i64) + h3
-}
-
-/// Decodes JSON `\uXXXX` Unicode escapes (including UTF-16 surrogate pairs) and `\/` on a single line.
-pub fn decode_json_unicode_escapes(line: str) -> str {
-    if !line.contains("\\") {
-        return line.clone()
-    }
-    let n = line.len()
-    let buf = std.bytes.Bytes.with_capacity(n)
-    let i: u64 = 0u64
-    while i < n {
-        let b = line.byte(i)
-        if b == 92u8 && i + 1u64 < n {
-            let next = line.byte(i + 1u64)
-            if next == 92u8 {
-                buf.push_byte(92u8)
-                buf.push_byte(92u8)
-                i += 2u64
-            } else if next == 47u8 {
-                buf.push_byte(47u8)
-                i += 2u64
-            } else if next == 117u8 && i + 6u64 <= n {
-                let code = parse_hex4(line, i + 2u64)
-                if code >= 0i64 {
-                    let cp = code.to_u32()
-                    if cp >= 0xD800u32 && cp <= 0xDBFFu32 && i + 12u64 <= n
-                        && line.byte(i + 6u64) == 92u8 && line.byte(i + 7u64) == 117u8
-                    {
-                        let lo = parse_hex4(line, i + 8u64)
-                        if lo >= 0xDC00i64 && lo <= 0xDFFFi64 {
-                            let combined = 0x10000u32 + ((cp - 0xD800u32) << 10u32) + (lo.to_u32() - 0xDC00u32)
-                            bs.editorial_core.push_utf8_scalar(mut buf, combined)
-                            i += 12u64
-                            continue
-                        }
-                    }
-                    if cp < 0xD800u32 || cp > 0xDFFFu32 {
-                        bs.editorial_core.push_utf8_scalar(mut buf, cp)
-                    }
-                    i += 6u64
-                } else {
-                    buf.push_byte(b)
-                    i += 1u64
-                }
-            } else {
-                buf.push_byte(b)
-                i += 1u64
-            }
-        } else {
-            buf.push_byte(b)
-            i += 1u64
-        }
-    }
-    buf.to_str() catch { std.Malformed { .. } => line.clone() }
 }
 
 /// Lints a JSON document by validating JSON syntax with `std.json.format_pretty`
@@ -384,8 +343,13 @@ pub fn lint_episode_dir(episode_dir: str, rules: EditorialRules) -> EditorialRep
             }
         }
         scanned += 1u64
-        let rep = if std.text.ascii_lower_str(f).ends_with(".json") {
+        let lower_f = std.text.ascii_lower_str(f)
+        let rep = if lower_f.ends_with(".json") {
             lint_json_text(f, content, rules)
+        } else if lower_f.ends_with(".vtt") {
+            lint_caption_text(f, content, true, rules)
+        } else if lower_f.ends_with(".ttml") {
+            lint_caption_text(f, content, false, rules)
         } else {
             lint_text(f, content, rules)
         }

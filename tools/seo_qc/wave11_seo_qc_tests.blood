@@ -1,0 +1,167 @@
+/// Wave 11 negative regression tests for tools/seo_qc/* hardened validation gates.
+namespace bs.seo_qc
+
+priv fn w11_has_rule(issues: Vec<QcIssue>, rule_id: str) -> bool {
+    for i in issues {
+        if i.rule_id == rule_id { return true }
+    }
+    false
+}
+
+test "wave11 exact URL token equality and public copy internal filename checks" {
+    let issues: Vec<QcIssue> = []
+    let sources_sec = "- [CLM-1] Official Report — MLA: Org. \"Title.\" Site, 2025, https://example.org/doc. Accessed 30 Dec. 2026."
+    // Prefix-only URL in Studio block must NOT satisfy exact URL token equality
+    let studio_sec = "- [CLM-1] https://example.org/doc-other-page"
+    check_studio_paste_hygiene(studio_sec, sources_sec, mut issues)
+    assert w11_has_rule(issues, "SEO_STUDIO_SOURCES_DROPPED")
+
+    let pub_issues: Vec<QcIssue> = []
+    check_public_copy_filenames("انظر ملف episode.json للتفاصيل", "Clean English description", "Clean FB copy", mut pub_issues)
+    assert w11_has_rule(pub_issues, "SEO_PUBLIC_INTERNAL_FILENAME")
+}
+
+test "wave11 engagement checks catch invalid Shorts URL, out-of-bounds teaser timestamps, and A/B parity drift" {
+    let spec = bs.seo.sample_episode_spec("w11-eng")
+    let loc_json = std.json.encode_pretty(bs.seo.generate_localization_manifest(spec))
+    let meta_md = bs.seo.generate_metadata_seo(spec)
+    let bad_eng = bs.seo.generate_engagement_kit(spec)
+        .replace("https://www.youtube.com/@AlFarqadiAlIraqi", "https://www.youtube.com/watch?v=PLACEHOLDER")
+        .replace("00:00 - 00:45", "99:00 - 99:45")
+    let issues: Vec<QcIssue> = []
+    check_engagement_kit(bad_eng, loc_json, mut issues)
+    assert w11_has_rule(issues, "ENG_SHORTS_URL_INVALID")
+    assert w11_has_rule(issues, "ENG_TEASER_TIMESTAMP_BOUNDS")
+
+    let drifted_eng = bs.seo.generate_engagement_kit(spec)
+        .replace(spec.title_ar_ab, "عنوان بديل غير متطابق إطلاقاً")
+    let ab_issues: Vec<QcIssue> = []
+    check_engagement_metadata_ab_parity(drifted_eng, meta_md, mut ab_issues)
+    assert w11_has_rule(ab_issues, "ENG_AB_PARITY_DRIFT")
+}
+
+test "wave11 cadence checks enforce codec_tag, video_profile, video_level, pix_fmt, audio_bitrate, and container_flags" {
+    let spec = bs.seo.sample_episode_spec("w11-cad")
+    let cad = bs.seo.generate_analytics_cadence(spec)
+    let bad_yt = cad.clone()
+    bad_yt.export_profiles[0].video_level = "5.1"
+    bad_yt.export_profiles[0].audio_bitrate = "128k"
+    let yt_issues: Vec<QcIssue> = []
+    check_analytics_cadence(std.json.encode_pretty(bad_yt), mut yt_issues)
+    assert w11_has_rule(yt_issues, "CADENCE_YT_PROFILE")
+
+    let bad_fb = cad.clone()
+    bad_fb.export_profiles[1].codec_tag = "hvc1"
+    bad_fb.export_profiles[1].container_flags = ""
+    let fb_issues: Vec<QcIssue> = []
+    check_analytics_cadence(std.json.encode_pretty(bad_fb), mut fb_issues)
+    assert w11_has_rule(fb_issues, "CADENCE_FB_PROFILE")
+}
+
+test "wave11 verify_episode_thumbnails catches forbidden JPEG, unmanifested challenger, and unreadable upload JPEG" {
+    provide { std.sys.MemFs } {
+        let rules = bs.editorial.EditorialRules.defaults()
+        let ep = "repo/videos/ep-w11-thumb"
+        setup_clean_episode("repo", ep, "ep-w11-thumb")?
+        // Forbidden JPEG inside thumbnails/
+        std.sys.write_text("$ep/thumbnails/leak.jpg", "bad")?
+        // Unmanifested youtube_4k_challenger.png on disk
+        std.sys.write_text("$ep/thumbnails/youtube_4k_challenger.png", "unmanifested")?
+        // Non-regular directory at exports/youtube_upload.jpg must fail closed even though PNG <= 2MB
+        std.sys.Fs.make_dir_all("$ep/exports/youtube_upload.jpg")?
+
+        let issues = verify_episode_thumbnails(ep, rules)
+        assert w11_has_rule(issues, "THUMB_FORBIDDEN_JPEG")
+        assert w11_has_rule(issues, "THUMB_CHALLENGER_UNMANIFESTED")
+        assert w11_has_rule(issues, "THUMB_UPLOAD_JPEG_UNREADABLE")
+    }
+}
+
+test "wave11 load_chapter_specs_for_sync fails closed with SYNC_CHAPTER_UNREADABLE on non-regular chapter path" {
+    provide { std.sys.MemFs } {
+        let ep = "repo/videos/ep-w11-ch"
+        std.sys.Fs.make_dir_all("$ep/chapters/episode_facts.blood")?
+        let issues: Vec<QcIssue> = []
+        let _ = load_chapter_specs_for_sync(ep, mut issues)
+        assert w11_has_rule(issues, "SYNC_CHAPTER_UNREADABLE")
+    }
+}
+
+test "wave13 A/B parity catches challenger headline drift, subtitle drift, and deleted A/B title section" {
+    let spec = bs.seo.sample_episode_spec("w13-ab")
+    let loc_json = std.json.encode_pretty(bs.seo.generate_localization_manifest(spec))
+    let meta_md = bs.seo.generate_metadata_seo(spec)
+    let clean_eng = bs.seo.generate_engagement_kit(spec)
+
+    // Baseline passes parity cleanly
+    let clean_issues: Vec<QcIssue> = []
+    check_engagement_metadata_ab_parity(clean_eng, meta_md, mut clean_issues)
+    assert clean_issues.is_empty()
+
+    // 1. Challenger headline drift
+    let ch_head = bs.seo.resolve_challenger_headline_ar(spec)
+    let head_drift_eng = clean_eng.replace(ch_head, "عنوان تحدي مختلف تماماً")
+    let head_issues: Vec<QcIssue> = []
+    check_engagement_metadata_ab_parity(head_drift_eng, meta_md, mut head_issues)
+    assert w11_has_rule(head_issues, "ENG_AB_PARITY_DRIFT")
+
+    // 2. Challenger subtitle drift
+    let ch_sub = bs.seo.resolve_challenger_subtitle_ar(spec)
+    let sub_drift_eng = clean_eng.replace(ch_sub, "سطر فرعي مختلف تماماً")
+    let sub_issues: Vec<QcIssue> = []
+    check_engagement_metadata_ab_parity(sub_drift_eng, meta_md, mut sub_issues)
+    assert w11_has_rule(sub_issues, "ENG_AB_PARITY_DRIFT")
+
+    // 3. Deleted ## 48h Single-Variable A/B Title Test section fails closed in both checks
+    let title_hdr = "## ${bs.seo.AB_TITLE_TEST_SECTION}"
+    let thumb_hdr = "## ${bs.seo.AB_THUMB_SPEC_SECTION}"
+    let start_pos = clean_eng.find(title_hdr) catch { NotFound => 0u64 }
+    let end_pos = clean_eng.find(thumb_hdr) catch { NotFound => clean_eng.len() }
+    let missing_ab_eng = "${clean_eng[0u64..start_pos]}${clean_eng[end_pos..clean_eng.len()]}"
+
+    let kit_issues: Vec<QcIssue> = []
+    check_engagement_kit(missing_ab_eng, loc_json, mut kit_issues)
+    assert w11_has_rule(kit_issues, "ENG_MISSING_SECTION")
+
+    let parity_issues: Vec<QcIssue> = []
+    check_engagement_metadata_ab_parity(missing_ab_eng, meta_md, mut parity_issues)
+    assert w11_has_rule(parity_issues, "ENG_AB_PARITY_DRIFT")
+}
+
+test "wave13 teaser timestamps fail closed on malformed/missing-dash, accept H:MM:SS, and reject punctuation-only Shorts URL" {
+    let spec = bs.seo.sample_episode_spec("w13-teaser")
+    let loc_json = std.json.encode_pretty(bs.seo.generate_localization_manifest(spec))
+    let clean_eng = bs.seo.generate_engagement_kit(spec)
+
+    // 1. Malformed teaser timestamp fails closed
+    let bad_ts_eng = clean_eng.replace("- 00:00 - 00:45", "- ab:cd - 00:45")
+    let bad_ts_issues: Vec<QcIssue> = []
+    check_engagement_kit(bad_ts_eng, loc_json, mut bad_ts_issues)
+    assert w11_has_rule(bad_ts_issues, "ENG_TEASER_TIMESTAMP_BOUNDS")
+
+    // 2. Missing " - " separator in teaser bullet fails closed
+    let no_dash_eng = clean_eng.replace("- 00:00 - 00:45", "- 00:00..00:45")
+    let no_dash_issues: Vec<QcIssue> = []
+    check_engagement_kit(no_dash_eng, loc_json, mut no_dash_issues)
+    assert w11_has_rule(no_dash_issues, "ENG_TEASER_TIMESTAMP_BOUNDS")
+
+    // 3. Punctuation-only Shorts URL token emits ENG_SHORTS_URL_INVALID
+    let punct_url_eng = clean_eng.replace("https://www.youtube.com/@AlFarqadiAlIraqi", "https://...).")
+    let url_issues: Vec<QcIssue> = []
+    check_engagement_kit(punct_url_eng, loc_json, mut url_issues)
+    assert w11_has_rule(url_issues, "ENG_SHORTS_URL_INVALID")
+
+    // 4. Valid H:MM:SS timestamps (>= 60 min runtime) are accepted without ENG_TEASER_TIMESTAMP_BOUNDS
+    let long_spec = bs.seo.sample_episode_spec("w13-long")
+    let sec = bs.timing.NS_PER_SEC
+    long_spec.chapters = [
+        bs.seo.ChapterSpec { id: "ch-01", title_ar: "المحور الأول", title_en: "Ch 1", start_ns: 0u64, duration_ns: 3600u64 * sec, start_beat: 0u64, beats: 10u64 },
+        bs.seo.ChapterSpec { id: "ch-02", title_ar: "المحور الثاني", title_en: "Ch 2", start_ns: 3600u64 * sec, duration_ns: 300u64 * sec, start_beat: 10u64, beats: 10u64 },
+    ]
+    let long_loc = std.json.encode_pretty(bs.seo.generate_localization_manifest(long_spec))
+    let long_eng = bs.seo.generate_engagement_kit(long_spec)
+    assert long_eng.contains("1:00:00 - 1:00:45")
+    let long_issues: Vec<QcIssue> = []
+    check_engagement_kit(long_eng, long_loc, mut long_issues)
+    assert !w11_has_rule(long_issues, "ENG_TEASER_TIMESTAMP_BOUNDS")
+}

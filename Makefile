@@ -30,6 +30,8 @@ export BLOODSHOT_TRACE
 export BLOODSHOT_CACHE_DIR
 MAX_GB ?= 4
 PREVIEW_SIZE ?= 1280x720
+PREVIEW_VIDEO_SIZE ?= 640x360
+PREVIEW_VIDEO_FPS ?= 15
 PREVIEW_SCALE ?= 1
 PREVIEW_STILLS ?= f0,f30,f60
 PREVIEW_FROM ?= f0
@@ -121,28 +123,75 @@ build-release:
 	    $(BLOOD) $(DB_FLAGS) build --release --opt=$(BLOOD_BUILD_OPT) "$$entry" -o "$$out"; \
 	  fi
 
-preflight-bins:
+BLOOD_CORE_SRCS := $(shell find components standards tools -name '*.blood' 2>/dev/null) workspace.blood $(wildcard package.lock)
+PREFLIGHT_BIN_FILES := \
+	$(QC_BIN_DIR)/bs_preflight \
+	$(QC_BIN_DIR)/bs_standards_qc \
+	$(QC_BIN_DIR)/bs_lookdev \
+	$(QC_BIN_DIR)/bs_shot_qc \
+	$(QC_BIN_DIR)/bs_export \
+	$(QC_BIN_DIR)/bs_audio_master
+QC_BIN_FILES := \
+	$(QC_BIN_DIR)/bs_media \
+	$(QC_BIN_DIR)/bs_seo_qc \
+	$(QC_BIN_DIR)/bs_brand_qc \
+	$(QC_BIN_DIR)/bs_retention_qa
+
+$(QC_BIN_DIR)/bs_preflight: $(BLOOD_CORE_SRCS)
 	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
-	@$(BLOOD) $(DB_FLAGS) build --release bs.preflight.main -o "$(QC_BIN_DIR)/bs_preflight"
-	@$(BLOOD) $(DB_FLAGS) build --release bs.standards_qc.main -o "$(QC_BIN_DIR)/bs_standards_qc"
-	@$(BLOOD) $(DB_FLAGS) build --release bs.lookdev.main -o "$(QC_BIN_DIR)/bs_lookdev"
-	@$(BLOOD) $(DB_FLAGS) build --release bs.shot_qc.main -o "$(QC_BIN_DIR)/bs_shot_qc"
-	@$(BLOOD) $(DB_FLAGS) build --release bs.export.main -o "$(QC_BIN_DIR)/bs_export"
-	@$(BLOOD) $(DB_FLAGS) build --release bs.audio_master.main -o "$(QC_BIN_DIR)/bs_audio_master"
+	@$(BLOOD) $(DB_FLAGS) build --release bs.preflight.main -o "$@"
+
+$(QC_BIN_DIR)/bs_standards_qc: $(BLOOD_CORE_SRCS)
+	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
+	@$(BLOOD) $(DB_FLAGS) build --release bs.standards_qc.main -o "$@"
+
+$(QC_BIN_DIR)/bs_lookdev: $(BLOOD_CORE_SRCS)
+	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
+	@$(BLOOD) $(DB_FLAGS) build --release bs.lookdev.main -o "$@"
+
+$(QC_BIN_DIR)/bs_shot_qc: $(BLOOD_CORE_SRCS)
+	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
+	@$(BLOOD) $(DB_FLAGS) build --release bs.shot_qc.main -o "$@"
+
+$(QC_BIN_DIR)/bs_export: $(BLOOD_CORE_SRCS)
+	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
+	@$(BLOOD) $(DB_FLAGS) build --release bs.export.main -o "$@"
+
+$(QC_BIN_DIR)/bs_audio_master: $(BLOOD_CORE_SRCS)
+	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
+	@$(BLOOD) $(DB_FLAGS) build --release bs.audio_master.main -o "$@"
+
+$(QC_BIN_DIR)/bs_media: $(BLOOD_CORE_SRCS)
+	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
+	@$(BLOOD) $(DB_FLAGS) build --release bs.media.main -o "$@"
+
+$(QC_BIN_DIR)/bs_seo_qc: $(BLOOD_CORE_SRCS)
+	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
+	@$(BLOOD) $(DB_FLAGS) build --release bs.seo_qc.main -o "$@"
+
+$(QC_BIN_DIR)/bs_brand_qc: $(BLOOD_CORE_SRCS)
+	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
+	@$(BLOOD) $(DB_FLAGS) build --release bs.brand_qc.main -o "$@"
+
+$(QC_BIN_DIR)/bs_retention_qa: $(BLOOD_CORE_SRCS)
+	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
+	@$(BLOOD) $(DB_FLAGS) build --release bs.retention_qa.main -o "$@"
+
+preflight-bins: $(PREFLIGHT_BIN_FILES)
+	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
 	@for pkg in videos/*/package.blood; do \
 	  [ -f "$$pkg" ] || continue; \
+	  ep_dir=$$(dirname "$$pkg"); \
 	  ep_entry=$$(sed -n 's/^[[:space:]]*entry:[[:space:]]*"\([^"]*\)".*/\1/p' "$$pkg" | head -n1); \
 	  if [ -n "$$ep_entry" ]; then \
-	    ep_bin="ep_$$(printf '%s' "$$ep_entry" | tr '.-' '__')"; \
-	    $(BLOOD) $(DB_FLAGS) build --release "$$ep_entry" -o "$(QC_BIN_DIR)/$$ep_bin"; \
+	    ep_bin="$(QC_BIN_DIR)/ep_$$(printf '%s' "$$ep_entry" | tr '.-' '__')"; \
+	    if [ ! -f "$$ep_bin" ] || [ -n "$$(find "$$ep_dir" -name '*.blood' -newer "$$ep_bin" 2>/dev/null)" ]; then \
+	      $(BLOOD) $(DB_FLAGS) build --release "$$ep_entry" -o "$$ep_bin"; \
+	    fi; \
 	  fi; \
 	done
 
-qc-bins: preflight-bins
-	@$(BLOOD) $(DB_FLAGS) build --release bs.media.main -o "$(QC_BIN_DIR)/bs_media"
-	@$(BLOOD) $(DB_FLAGS) build --release bs.seo_qc.main -o "$(QC_BIN_DIR)/bs_seo_qc"
-	@$(BLOOD) $(DB_FLAGS) build --release bs.brand_qc.main -o "$(QC_BIN_DIR)/bs_brand_qc"
-	@$(BLOOD) $(DB_FLAGS) build --release bs.retention_qa.main -o "$(QC_BIN_DIR)/bs_retention_qa"
+qc-bins: preflight-bins $(QC_BIN_FILES)
 
 standards: preflight-bins
 	@mkdir -p "$(BLOOD_DB)"
@@ -163,6 +212,7 @@ standards: preflight-bins
 	@"$(QC_BIN_DIR)/bs_export" validate-profile youtube_8k60
 	@"$(QC_BIN_DIR)/bs_export" validate-profile facebook_1080p60
 	@"$(QC_BIN_DIR)/bs_export" validate-profile mobile_preview_720p
+	@"$(QC_BIN_DIR)/bs_export" validate-profile preview_360p15
 	@"$(QC_BIN_DIR)/bs_audio_master" validate-spec
 	@if [ "$${STRICT_ENV:-0}" = "1" ]; then \
 	  "$(QC_BIN_DIR)/bs_preflight" check-env --strict; \
@@ -235,7 +285,11 @@ preflight: standards test
 	  "$(QC_BIN_DIR)/bs_standards_qc" check-episode-pngs "$$ep_dir"; \
 	  "$(QC_BIN_DIR)/bs_shot_qc" episode-live "$$ep_dir" --strict-cicp; \
 	done
-	@"$(QC_BIN_DIR)/bs_shot_qc" audit-workspace .
+	@ocr_flags=(); \
+	  if [ "$${STRICT_MEDIA:-0}" = "1" ] || command -v tesseract >/dev/null 2>&1; then \
+	    ocr_flags+=(--require-ocr); \
+	  fi; \
+	  "$(QC_BIN_DIR)/bs_shot_qc" audit-workspace . "$${ocr_flags[@]}"
 	@if [ -n "$${FILM:-}" ]; then \
 	  "$(QC_BIN_DIR)/bs_preflight" preflight "$$FILM" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)"; \
 	fi
@@ -249,13 +303,13 @@ smoke: standards test
 	    --size "$(PREVIEW_SIZE)" --scale "$(PREVIEW_SCALE)" --at "$(PREVIEW_STILLS)" $(TARGETED_EXTRA_FLAGS); \
 	fi
 
-# Targeted shot/range preview clip: crisp 1280x720 HD over --from/--to (default f0..f60), optional --crop/--pick.
+# Targeted shot/range preview clip: 640x360@15fps over --from/--to (default f0..f60), optional --crop/--pick.
 preview: standards test
 	@mkdir -p "$(BLOODSHOT_CACHE_DIR)"
 	@if [ -n "$${FILM_BIN:-}" ]; then \
 	  BLOODSHOT_TRACE="$(BLOODSHOT_TRACE)" BLOODSHOT_SPP="$(BLOODSHOT_SPP)" \
 	  "$(QC_BIN_DIR)/bs_preflight" preview "$$FILM_BIN" "$${OUT_MP4:-target/preview.mp4}" \
-	    --size "$(PREVIEW_SIZE)" --scale "$(PREVIEW_SCALE)" --from "$(PREVIEW_FROM)" --to "$(PREVIEW_TO)" $(TARGETED_EXTRA_FLAGS); \
+	    --size "$(PREVIEW_VIDEO_SIZE)" --fps "$(PREVIEW_VIDEO_FPS)" --scale "$(PREVIEW_SCALE)" --from "$(PREVIEW_FROM)" --to "$(PREVIEW_TO)" $(TARGETED_EXTRA_FLAGS); \
 	fi
 
 # Native bloodshot project preview (1280x720 HD stills with --at/--crop/--set, no headless Chrome).
@@ -320,12 +374,51 @@ qc: qc-bins preflight
 	@if [ -n "$${VIDEO_PROBE_JSON:-}" ]; then \
 	  "$(QC_BIN_DIR)/bs_standards_qc" check-video-probe "$${VIDEO_PROBE_PLATFORM:-youtube}" "$$VIDEO_PROBE_JSON" $${VIDEO_PROBE_MP4:+--mp4 "$$VIDEO_PROBE_MP4"}; \
 	fi
-	@if [ -n "$${AUDIO_PROBE_JSON:-}" ] || [ -n "$${AUDIO_LOUDNESS_JSON:-}" ]; then \
-	  if [ -z "$${AUDIO_PROBE_JSON:-}" ] || [ -z "$${AUDIO_LOUDNESS_JSON:-}" ] || [ -z "$${AUDIO_PRE_AAC_TP:-}" ] || [ -z "$${AUDIO_SPEECH_SEP:-}" ]; then \
-	    echo "ERROR: audio QC hook requires AUDIO_PROBE_JSON, AUDIO_LOUDNESS_JSON, AUDIO_PRE_AAC_TP, and AUDIO_SPEECH_SEP (no fabricated defaults)" >&2; \
-	    exit 1; \
+	@if [ -n "$${AUDIO_PROBE_JSON:-}" ] || [ -n "$${AUDIO_LOUDNESS_JSON:-}" ] || [ -n "$${AUDIO_TELEMETRY_JSON:-}" ] || [ -n "$${AUDIO_DIALOGUE_EBUR128:-}" ] || [ -n "$${AUDIO_BG_EBUR128:-}" ]; then \
+	  audio_std="$${AUDIO_STANDARD:-}"; \
+	  audio_ebu="$${AUDIO_EBU_R128:-}"; \
+	  audio_resamp="$${AUDIO_RESAMPLER:-}"; \
+	  audio_prec="$${AUDIO_RESAMPLER_PRECISION:-}"; \
+	  audio_pre_tp="$${AUDIO_PRE_AAC_TP:-}"; \
+	  audio_sep="$${AUDIO_SPEECH_SEP:-}"; \
+	  if [ -n "$${AUDIO_TELEMETRY_JSON:-}" ]; then \
+	    if [ ! -f "$$AUDIO_TELEMETRY_JSON" ]; then \
+	      echo "ERROR [AUDIO_TELEMETRY_MISSING]: AUDIO_TELEMETRY_JSON not found: $$AUDIO_TELEMETRY_JSON" >&2; \
+	      exit 2; \
+	    fi; \
+	    telem_line=$$($(PYTHON) -c 'import json, sys; d = json.load(open(sys.argv[1], encoding="utf-8")); req = ("standard", "ebu_r128_compliant", "resampler", "resampler_precision", "pre_aac_true_peak_dbtp", "speech_separation_db"); missing = [k for k in req if k not in d or d[k] is None or d[k] == ""]; sys.exit("ERROR [AUDIO_TELEMETRY_FIELDS]: missing " + ",".join(missing)) if missing else None; ebu = "true" if d["ebu_r128_compliant"] is True else ("false" if d["ebu_r128_compliant"] is False else sys.exit("ERROR [AUDIO_TELEMETRY_FIELDS]: ebu_r128_compliant must be boolean")); print("\t".join([str(d["standard"]), ebu, str(d["resampler"]), str(d["resampler_precision"]), str(d["pre_aac_true_peak_dbtp"]), str(d["speech_separation_db"])]))' "$$AUDIO_TELEMETRY_JSON"); \
+	    IFS=$$'\t' read -r t_std t_ebu t_resamp t_prec t_pre_tp t_sep <<< "$$telem_line"; \
+	    audio_std="$${audio_std:-$$t_std}"; \
+	    audio_ebu="$${audio_ebu:-$$t_ebu}"; \
+	    audio_resamp="$${audio_resamp:-$$t_resamp}"; \
+	    audio_prec="$${audio_prec:-$$t_prec}"; \
+	    audio_pre_tp="$${audio_pre_tp:-$$t_pre_tp}"; \
+	    if [ -z "$${AUDIO_DIALOGUE_EBUR128:-}" ] && [ -z "$${AUDIO_BG_EBUR128:-}" ]; then \
+	      audio_sep="$${audio_sep:-$$t_sep}"; \
+	    fi; \
 	  fi; \
-	  "$(QC_BIN_DIR)/bs_standards_qc" check-audio-probe "$${AUDIO_PROBE_PLATFORM:-youtube}" --ffprobe "$$AUDIO_PROBE_JSON" --loudness "$$AUDIO_LOUDNESS_JSON" --speech-sep "$$AUDIO_SPEECH_SEP" --pre-aac-tp "$$AUDIO_PRE_AAC_TP" --standard "ITU-R BS.1770-6" --ebu-r128 true --resampler soxr --resampler-precision 28 $${AUDIO_LOUDNESS_MODE:+--loudness-mode "$$AUDIO_LOUDNESS_MODE"} $${AUDIO_STEM_WAV:+--stem-wav "$$AUDIO_STEM_WAV"}; \
+	  if [ -z "$${AUDIO_PROBE_JSON:-}" ] || [ -z "$${AUDIO_LOUDNESS_JSON:-}" ] || [ -z "$$audio_pre_tp" ] || [ -z "$$audio_std" ] || [ -z "$$audio_ebu" ] || [ -z "$$audio_resamp" ] || [ -z "$$audio_prec" ]; then \
+	    echo "ERROR [AUDIO_PROVENANCE]: audio QC hook requires AUDIO_PROBE_JSON, AUDIO_LOUDNESS_JSON, and measured provenance via AUDIO_TELEMETRY_JSON or explicit AUDIO_PRE_AAC_TP, AUDIO_STANDARD, AUDIO_EBU_R128, AUDIO_RESAMPLER, AUDIO_RESAMPLER_PRECISION (no hardcoded defaults)" >&2; \
+	    exit 2; \
+	  fi; \
+	  sep_flags=(); \
+	  if [ -n "$${AUDIO_DIALOGUE_EBUR128:-}" ] || [ -n "$${AUDIO_BG_EBUR128:-}" ]; then \
+	    if [ -n "$$audio_sep" ]; then \
+	      echo "ERROR [ARGS_CONFLICT_SEP]: AUDIO_SPEECH_SEP cannot be combined with AUDIO_DIALOGUE_EBUR128 or AUDIO_BG_EBUR128" >&2; \
+	      exit 2; \
+	    fi; \
+	    if [ -z "$${AUDIO_DIALOGUE_EBUR128:-}" ] || [ -z "$${AUDIO_BG_EBUR128:-}" ]; then \
+	      echo "ERROR [ARGS_PARTIAL_EBUR128]: AUDIO_DIALOGUE_EBUR128 and AUDIO_BG_EBUR128 must both be set" >&2; \
+	      exit 2; \
+	    fi; \
+	    sep_flags+=(--dialogue-ebur128 "$$AUDIO_DIALOGUE_EBUR128" --bg-ebur128 "$$AUDIO_BG_EBUR128"); \
+	  elif [ -n "$$audio_sep" ]; then \
+	    sep_flags+=(--speech-sep "$$audio_sep"); \
+	  else \
+	    echo "ERROR [AUDIO_SEP]: audio QC hook requires either AUDIO_DIALOGUE_EBUR128 + AUDIO_BG_EBUR128 or AUDIO_SPEECH_SEP / AUDIO_TELEMETRY_JSON" >&2; \
+	    exit 2; \
+	  fi; \
+	  "$(QC_BIN_DIR)/bs_standards_qc" check-audio-probe "$${AUDIO_PROBE_PLATFORM:-youtube}" --ffprobe "$$AUDIO_PROBE_JSON" --loudness "$$AUDIO_LOUDNESS_JSON" "$${sep_flags[@]}" --pre-aac-tp "$$audio_pre_tp" --standard "$$audio_std" --ebu-r128 "$$audio_ebu" --resampler "$$audio_resamp" --resampler-precision "$$audio_prec" $${AUDIO_LOUDNESS_MODE:+--loudness-mode "$$AUDIO_LOUDNESS_MODE"} $${AUDIO_STEM_WAV:+--stem-wav "$$AUDIO_STEM_WAV"}; \
 	fi
 	@if [ -n "$${PERCEPTUAL_JSON:-}" ]; then \
 	  "$(QC_BIN_DIR)/bs_standards_qc" check-perceptual "$$PERCEPTUAL_JSON"; \
