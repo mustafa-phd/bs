@@ -1,0 +1,166 @@
+/// Python file-size/line-count guardrails and line-scoped `Makefile` assignment
+/// verification helpers for `bs.pipeline`.
+namespace bs.pipeline
+
+priv struct MakefileAssign {
+    name: str
+    value: str
+}
+
+/// Checks a single `.py` source file for size ceiling (40 KB hard, 25 KB warn)
+/// and line-count ceiling (500 lines hard, 450 warn).
+pub fn audit_python_file(path: str, content: str, mut report: GuardrailReport) {
+    report.files_checked += 1u64
+    let size = content.len()
+    if size > FILE_SIZE_MAX_BYTES {
+        report.errors.push("$path exceeds 40 KB hard ceiling (${size} bytes)")
+    } else if size > FILE_SIZE_WARN_BYTES {
+        report.warnings.push("$path exceeds 25 KB warning threshold (${size} bytes)")
+    }
+    let line_count = count_lines(content)
+    if line_count > FILE_LINE_MAX_LIMIT {
+        report.errors.push("$path exceeds 500-line hard ceiling (${line_count} lines)")
+    } else if line_count > FILE_LINE_WARN_LIMIT {
+        report.warnings.push("$path exceeds 450-line warning threshold (${line_count} lines)")
+    }
+}
+
+/// Recursively collects `.py` files from already-listed directory entries.
+priv fn collect_python_files_entries(
+    dir: str,
+    entries: Vec<std.sys.DirEntry>,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } {
+    for e in entries {
+        if should_skip_scan_dir(e.name) {
+            continue
+        }
+        let full = std.path.join(dir, e.name)
+        if e.name.ends_with(".py") {
+            out.push(full)
+        } else {
+            let sub = std.sys.Fs.list(full) catch { std.sys.IoError { .. } => continue }
+            collect_python_files_entries(full, sub, mut out)
+        }
+    }
+}
+
+/// Recursively collects `.py` files under `dir`, skipping build/cache/venv directories.
+priv fn collect_python_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    collect_python_files_entries(dir, entries, mut out)
+}
+
+/// Audits all `.py` files under `repo_root` against file-size and line-count guardrails.
+priv fn audit_workspace_python_files(repo_root: str, mut report: GuardrailReport) needs { std.sys.Fs } {
+    let py_files: Vec<str> = []
+    collect_python_files(repo_root, mut py_files)
+    for f in py_files {
+        let text = std.sys.Fs.read_text(f) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => {
+                report.errors.push("unable to read $f during workspace guardrail audit")
+                continue
+            }
+        }
+        audit_python_file(f, text, mut report)
+    }
+}
+
+/// Parses a single `Makefile` variable assignment (`?=`, `:=`, `=`),
+/// ignoring recipe lines (leading tab) and `#` comments.
+priv fn parse_makefile_assignment(line: str) -> Option<MakefileAssign> {
+    if line.starts_with("\t") {
+        return .None
+    }
+    let trimmed = line.trim()
+    if trimmed.is_empty() || trimmed.starts_with("#") {
+        return .None
+    }
+    let clean = if (try trimmed.find("#")) is .Ok(hash_pos) {
+        trimmed[0..hash_pos].trim()
+    } else {
+        trimmed
+    }
+    if clean.is_empty() {
+        return .None
+    }
+    let eq = clean.find("=") catch { NotFound => return .None }
+    if eq == 0u64 {
+        return .None
+    }
+    if eq + 1u64 < clean.len() && clean.byte(eq + 1u64) == 61u8 {
+        return .None
+    }
+    let prev = clean.byte(eq - 1u64)
+    if prev == 33u8 {
+        return .None
+    }
+    let lhs_end = if prev == 63u8 || prev == 58u8 {
+        eq - 1u64
+    } else {
+        eq
+    }
+    if prev == 58u8 && lhs_end > 0u64 && clean.byte(lhs_end - 1u64) == 58u8 {
+        lhs_end -= 1u64
+    }
+    if lhs_end == 0u64 {
+        return .None
+    }
+    let raw_lhs = clean[0..lhs_end].trim()
+    let lhs = if raw_lhs.starts_with("export ") {
+        raw_lhs[7..raw_lhs.len()].trim()
+    } else {
+        raw_lhs
+    }
+    if lhs.is_empty() || lhs.contains(" ") || lhs.contains("\t") || lhs.contains(":") {
+        return .None
+    }
+    let rhs = clean[eq + 1u64..clean.len()].trim()
+    .Some(MakefileAssign { name: lhs.clone(), value: rhs.clone() })
+}
+
+/// Checks `Makefile` text line-by-line so comments and recipe echo strings
+/// cannot mask missing or drifted compiler/Bloodshot acceleration assignments.
+priv fn check_render_accel_makefile_text(mk: str, mut report: GuardrailReport) {
+    let has_blood_cpu_native = false
+    let has_blood_jobs = false
+    let has_release = false
+    let has_opt = false
+    let has_lto = false
+    let has_bloodshot_trace_auto = false
+
+    for line in mk.lines() {
+        let .Some(assign) = parse_makefile_assignment(line) else { continue }
+        if assign.name == "BLOOD_CPU" && assign.value.contains("native") {
+            has_blood_cpu_native = true
+        }
+        if assign.name == "BLOOD_JOBS" && !assign.value.is_empty() {
+            has_blood_jobs = true
+        }
+        if assign.name == "BLOODSHOT_TRACE" && assign.value.contains("auto") {
+            has_bloodshot_trace_auto = true
+        }
+        if assign.value.contains("--release") {
+            has_release = true
+        }
+        if assign.value.contains("--opt=") {
+            has_opt = true
+        }
+        if assign.value.contains("--lto=") {
+            has_lto = true
+        }
+    }
+
+    if !has_blood_cpu_native {
+        report.errors.push("Makefile must wire BLOOD_CPU=native for native AVX2/FMA codegen")
+    }
+    if !has_blood_jobs {
+        report.errors.push("Makefile must wire BLOOD_JOBS parallelism")
+    }
+    if !has_release || !has_opt || !has_lto {
+        report.errors.push("Makefile must wire blood build --release --opt=3 --lto=thin")
+    }
+    if !has_bloodshot_trace_auto {
+        report.errors.push("Makefile must wire BLOODSHOT_TRACE=auto")
+    }
+}

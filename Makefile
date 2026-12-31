@@ -8,7 +8,7 @@ BLOOD_VER ?= 0.0.28
 BLOOD_DB ?= $(CURDIR)/.blood-db
 QC_BIN_DIR ?= $(CURDIR)/target/qc-bin
 HOST_ARCH := $(shell uname -m 2>/dev/null)
-BLOOD_CPU ?= $(if $(filter x86_64,$(HOST_ARCH)),x86-64-v3,)
+BLOOD_CPU ?= $(if $(filter x86_64,$(HOST_ARCH)),native,)
 RUFF ?= ruff
 PYTEST ?= pytest
 PYTHON ?= python3
@@ -123,7 +123,7 @@ build-release:
 	    $(BLOOD) $(DB_FLAGS) build --release --opt=$(BLOOD_BUILD_OPT) "$$entry" -o "$$out"; \
 	  fi
 
-BLOOD_CORE_SRCS := $(shell find components standards tools -name '*.blood' 2>/dev/null) workspace.blood $(wildcard package.lock)
+BLOOD_CORE_SRCS := $(shell find components pipeline standards tools -name '*.blood' 2>/dev/null) workspace.blood $(wildcard package.lock)
 PREFLIGHT_BIN_FILES := \
 	$(QC_BIN_DIR)/bs_preflight \
 	$(QC_BIN_DIR)/bs_standards_qc \

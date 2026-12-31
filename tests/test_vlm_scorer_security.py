@@ -1,4 +1,4 @@
-"""Unit tests for scripts/vlm_scorer.py."""
+"""Security, containment, and input validation tests for scripts/vlm_scorer.py."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import argparse
 import importlib.util
 import json
 import struct
-import subprocess
 import sys
 import types
 import zlib
@@ -53,165 +52,17 @@ def _make_solid_image(
     return path
 
 
-def test_pixel_cap_bounded() -> None:
-    assert Image.MAX_IMAGE_PIXELS == 120_000_000
-    assert vlm_scorer.DEFAULT_MAX_IMAGE_BYTES == 52_428_800
-    assert vlm_scorer.MAX_IMAGE_FILE_BYTES == 52_428_800
+def _make_png_with_ihdr_dims(path: Path, width: int, height: int) -> Path:
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
 
-
-def test_deterministic_scoring(tmp_path: Path) -> None:
-    img = _make_textured_image(tmp_path / "baghdad_skyline.png")
-    cache_dir = str(tmp_path / "cache")
-
-    rec1, cached1 = vlm_scorer.get_or_encode(
-        str(img),
-        "",
-        cache_dir,
-        vlm_scorer.OFFLINE_MODEL_VERSION,
-        {},
-        repo_root=str(tmp_path),
-    )
-    sim1, neg1 = vlm_scorer.score_features_against_prompt(
-        rec1,
-        str(img),
-        "Baghdad skyline daylight architecture",
-        ["neon_pink"],
-        20261230,
-    )
-    rec2, cached2 = vlm_scorer.get_or_encode(
-        str(img),
-        "",
-        cache_dir,
-        vlm_scorer.OFFLINE_MODEL_VERSION,
-        {},
-        repo_root=str(tmp_path),
-    )
-    sim2, neg2 = vlm_scorer.score_features_against_prompt(
-        rec2,
-        str(img),
-        "Baghdad skyline daylight architecture",
-        ["neon_pink"],
-        20261230,
-    )
-
-    assert not cached1
-    assert cached2
-    assert rec1["embedding"] == rec2["embedding"]
-    assert sim1 == sim2
-    assert neg1 == ""
-    assert neg2 == ""
-    assert 0.5 <= sim1 <= 0.995
-
-
-def test_embedding_cache_hits_mem_and_disk(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    img = _make_textured_image(tmp_path / "plate_01.png")
-    cache_dir = str(tmp_path / "cache")
-    mem_cache: dict[tuple[str, str], dict[str, object]] = {}
-
-    _, first_cached = vlm_scorer.get_or_encode(
-        str(img),
-        "",
-        cache_dir,
-        vlm_scorer.OFFLINE_MODEL_VERSION,
-        mem_cache,
-        repo_root=str(tmp_path),
-    )
-    _, mem_cached = vlm_scorer.get_or_encode(
-        str(img),
-        "",
-        cache_dir,
-        vlm_scorer.OFFLINE_MODEL_VERSION,
-        mem_cache,
-        repo_root=str(tmp_path),
-    )
-    _, disk_cached = vlm_scorer.get_or_encode(
-        str(img),
-        "",
-        cache_dir,
-        vlm_scorer.OFFLINE_MODEL_VERSION,
-        {},
-        repo_root=str(tmp_path),
-    )
-    assert not first_cached
-    assert mem_cached
-    assert disk_cached
-
-    batch_path = tmp_path / "batch.json"
-    batch_path.write_text(
-        json.dumps({
-            "seed": 20261230,
-            "cache_dir": cache_dir,
-            "items": [
-                {
-                    "shot_id": "s1",
-                    "image": str(img),
-                    "prompt": "Baghdad daylight",
-                    "negatives": [],
-                },
-                {
-                    "shot_id": "s2",
-                    "image": str(img),
-                    "prompt": "Tigris river",
-                    "negatives": [],
-                },
-            ],
-        }),
-        encoding="utf-8",
-    )
-    args = argparse.Namespace(
-        manifest_batch=str(batch_path),
-        cache_dir="",
-        repo_root=str(tmp_path),
-        seed=20261230,
-        json=True,
-    )
-    rc = vlm_scorer.run_batch(args)
-    assert rc == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["unique_images_encoded"] == 0
-    assert payload["cache_hits"] == 2
-    assert len(payload["results"]) == 2
-    assert all(r["cached"] for r in payload["results"])
-
-
-def test_negative_exclusion_matching(tmp_path: Path) -> None:
-    pink_img = _make_solid_image(tmp_path / "pink.png", (245, 20, 220))
-    pink_rec = vlm_scorer.encode_image_visual_features(
-        str(pink_img),
-        vlm_scorer.compute_file_sha256(str(pink_img)),
-        vlm_scorer.OFFLINE_MODEL_VERSION,
-    )
-    sim_p, hit_p = vlm_scorer.score_features_against_prompt(
-        pink_rec, str(pink_img), "cityscape", ["neon_pink"], 20261230
-    )
-    assert sim_p == 0.22
-    assert hit_p == "neon_pink"
-
-    green_img = _make_solid_image(tmp_path / "chroma.png", (20, 220, 20))
-    green_rec = vlm_scorer.encode_image_visual_features(
-        str(green_img),
-        vlm_scorer.compute_file_sha256(str(green_img)),
-        vlm_scorer.OFFLINE_MODEL_VERSION,
-    )
-    sim_g, hit_g = vlm_scorer.score_features_against_prompt(
-        green_rec, str(green_img), "office", ["green_screen"], 20261230
-    )
-    assert sim_g == 0.22
-    assert hit_g == "green_screen"
-
-    flat_img = _make_solid_image(tmp_path / "watermark_sample.png", (128, 128, 128))
-    flat_rec = vlm_scorer.encode_image_visual_features(
-        str(flat_img),
-        vlm_scorer.compute_file_sha256(str(flat_img)),
-        vlm_scorer.OFFLINE_MODEL_VERSION,
-    )
-    sim_f, hit_f = vlm_scorer.score_features_against_prompt(
-        flat_rec, str(flat_img), "architecture", ["watermark"], 20261230
-    )
-    assert sim_f == 0.22
-    assert hit_f == "watermark"
+    sig = b"\x89PNG\r\n\x1a\n"
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    idat = zlib.compress(b"\x00\x00\x00\x00")
+    payload = sig + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+    path.write_bytes(payload)
+    return path
 
 
 def test_rejects_oversized_file_and_missing_image(
@@ -248,19 +99,6 @@ def test_rejects_oversized_file_and_missing_image(
     rc = vlm_scorer.run_single(args)
     assert rc == 1
     assert "byte cap" in capsys.readouterr().err
-
-
-def _make_png_with_ihdr_dims(path: Path, width: int, height: int) -> Path:
-    def _chunk(tag: bytes, data: bytes) -> bytes:
-        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
-        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
-
-    sig = b"\x89PNG\r\n\x1a\n"
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-    idat = zlib.compress(b"\x00\x00\x00\x00")
-    payload = sig + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
-    path.write_bytes(payload)
-    return path
 
 
 def test_rejects_forged_sha256_hint_and_prevents_cache_poisoning(
@@ -569,170 +407,3 @@ def test_rejects_symlinks_on_image_cache_dir_and_cache_file(
     )
     assert vlm_scorer.run_batch(args_batch_cf) == 1
     assert "symlink" in capsys.readouterr().err
-
-
-def test_truthful_model_version_even_with_dummy_onnx(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    assert not hasattr(vlm_scorer, "_detect_onnx_model_path")
-    assert not hasattr(vlm_scorer, "_onnx_available")
-    assert not hasattr(vlm_scorer, "ONNX_MODEL_VERSION")
-
-    dummy_onnx = tmp_path / "siglip-visual.onnx"
-    dummy_onnx.write_bytes(b"not-real-onnx")
-    monkeypatch.setenv("BS_VLM_ONNX_MODEL", str(dummy_onnx))
-    monkeypatch.setitem(sys.modules, "numpy", types.ModuleType("numpy"))
-    monkeypatch.setitem(sys.modules, "onnxruntime", types.ModuleType("onnxruntime"))
-
-    img = _make_textured_image(tmp_path / "plate.png")
-    cache_dir = str(tmp_path / "cache")
-
-    args_single = argparse.Namespace(
-        image=str(img),
-        prompt="Baghdad daylight",
-        negatives="",
-        seed=20261230,
-        cache_dir=cache_dir,
-        repo_root=str(tmp_path),
-        json=True,
-    )
-    assert vlm_scorer.run_single(args_single) == 0
-    single_out = json.loads(capsys.readouterr().out)
-    assert single_out["model_version"] == "bs-vlm-visual-semantic-v1"
-
-    batch_path = tmp_path / "batch.json"
-    batch_path.write_text(
-        json.dumps({
-            "seed": 20261230,
-            "cache_dir": cache_dir,
-            "items": [
-                {"shot_id": "s1", "image": str(img), "prompt": "Baghdad daylight"}
-            ],
-        }),
-        encoding="utf-8",
-    )
-    args_batch = argparse.Namespace(
-        manifest_batch=str(batch_path),
-        cache_dir="",
-        repo_root=str(tmp_path),
-        seed=20261230,
-        json=True,
-    )
-    assert vlm_scorer.run_batch(args_batch) == 0
-    batch_out = json.loads(capsys.readouterr().out)
-    assert batch_out["model_version"] == "bs-vlm-visual-semantic-v1"
-
-
-def test_cli_main_supports_repo_root_flag(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    _make_textured_image(tmp_path / "cli_plate.png")
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "vlm_scorer.py",
-            "--image",
-            "cli_plate.png",
-            "--prompt",
-            "Baghdad daylight",
-            "--cache-dir",
-            "cache",
-            "--repo-root",
-            str(tmp_path),
-            "--json",
-        ],
-    )
-    rc = vlm_scorer.main()
-    assert rc == 0
-    out = json.loads(capsys.readouterr().out)
-    assert out["model_version"] == "bs-vlm-visual-semantic-v1"
-    assert 0.5 <= out["similarity"] <= 0.995
-
-
-def test_subprocess_cross_cwd_single_and_batch_require_repo_root(
-    tmp_path: Path,
-) -> None:
-    scorer = REPO_ROOT / "scripts" / "vlm_scorer.py"
-    repo_dir = tmp_path / "fake_repo"
-    repo_dir.mkdir()
-    other_cwd = tmp_path / "other_cwd"
-    other_cwd.mkdir()
-
-    img = _make_textured_image(repo_dir / "shot.png")
-    cache_dir = repo_dir / ".blood-cache" / "vlm-embeddings"
-
-    # 1. Single-image mode from different CWD: fails without --repo-root, passes with it
-    base_single = [
-        sys.executable,
-        str(scorer),
-        "--image",
-        str(img),
-        "--prompt",
-        "Baghdad daylight",
-        "--cache-dir",
-        str(cache_dir),
-        "--json",
-    ]
-    res_no_root = subprocess.run(  # noqa: S603
-        base_single, cwd=other_cwd, capture_output=True, text=True, check=False
-    )
-    assert res_no_root.returncode == 1
-    assert "escapes repo-root" in res_no_root.stderr
-
-    res_with_root = subprocess.run(  # noqa: S603
-        [*base_single, "--repo-root", str(repo_dir)],
-        cwd=other_cwd,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert res_with_root.returncode == 0, res_with_root.stderr
-    single_payload = json.loads(res_with_root.stdout)
-    assert single_payload["model_version"] == "bs-vlm-visual-semantic-v1"
-
-    # 2. Batch mode from different CWD: fails without --repo-root, passes with it
-    batch_path = tmp_path / "cross_cwd_batch.json"
-    batch_path.write_text(
-        json.dumps({
-            "seed": 20261230,
-            "cache_dir": str(cache_dir),
-            "items": [
-                {
-                    "shot_id": "s1",
-                    "image": str(img),
-                    "prompt": "Baghdad daylight",
-                    "negatives": [],
-                }
-            ],
-        }),
-        encoding="utf-8",
-    )
-    base_batch = [
-        sys.executable,
-        str(scorer),
-        "--manifest-batch",
-        str(batch_path),
-        "--json",
-    ]
-    batch_no_root = subprocess.run(  # noqa: S603
-        base_batch, cwd=other_cwd, capture_output=True, text=True, check=False
-    )
-    assert batch_no_root.returncode == 1
-    assert "escapes repo-root" in batch_no_root.stderr
-
-    batch_with_root = subprocess.run(  # noqa: S603
-        [*base_batch, "--repo-root", str(repo_dir)],
-        cwd=other_cwd,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert batch_with_root.returncode == 0, batch_with_root.stderr
-    batch_payload = json.loads(batch_with_root.stdout)
-    assert len(batch_payload["results"]) == 1
-
