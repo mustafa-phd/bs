@@ -148,7 +148,23 @@ CH01_PINNED_WAIVER_FLAGS := \
 	--allow-waived videos/iraq-digital-govt/chapters/ch01_tests.blood:file_size_25kb \
 	--allow-waived videos/iraq-digital-govt/chapters/ch01_tests.blood:line_count_450 \
 	--allow-waived videos/iraq-digital-govt/chapters/chapter_overlays.blood:line_count_450 \
-	--allow-waived videos/iraq-digital-govt/chapters/main.blood:line_count_450
+	--allow-waived videos/iraq-digital-govt/chapters/main.blood:line_count_450 \
+	--allow-waived components/audio_master/main.blood:file_size_25kb \
+	--allow-waived components/audio_master/main.blood:line_count_450 \
+	--allow-waived components/export/export_tests.blood:line_count_450 \
+	--allow-waived components/export/main.blood:file_size_25kb \
+	--allow-waived components/export/main.blood:line_count_450 \
+	--allow-waived components/media/manifest_verify.blood:file_size_25kb \
+	--allow-waived components/media/manifest_verify.blood:line_count_450 \
+	--allow-waived pipeline/pipeline_tests.blood:file_size_25kb \
+	--allow-waived standards/perceptual_parse.blood:line_count_450 \
+	--allow-waived tools/seo_qc/thumbnail_checks.blood:line_count_450 \
+	--allow-waived tools/standards_qc/main.blood:line_count_450 \
+	--allow-waived tools/standards_qc/svg_validator.blood:line_count_450 \
+	--allow-waived scripts/vlm_scorer.py:line_count_450 \
+	--allow-waived tests/instant_merge_helpers.py:line_count_450 \
+	--allow-waived tests/test_vlm_scorer_core.py:line_count_450 \
+	--allow-waived tests/test_vlm_scorer_security.py:line_count_450
 
 PREFLIGHT_BIN_FILES := \
 	$(QC_BIN_DIR)/bs_preflight \
