@@ -161,31 +161,64 @@ test "Wave 18: strip-mp4-meta ensure_parent_dir creates missing nested output di
     }
 }
 
-test "export FFmpeg builders enforce protocol_whitelist, -- output delimiter, and shared media path guards" {
+test "export FFmpeg builders enforce per-input protocol_whitelist, zero -- tokens, and shared media path guards" {
     let pv = preview_360p15()
     let enc = build_ffmpeg_encode_cmd("ffmpeg", pv, "videos/ep01/in.y4m", "videos/ep01/audio/a.m4a", "videos/ep01/out.mp4")?
     assert(enc.args.contains("-protocol_whitelist") && enc.args.contains("file"))
     assert(!enc.args.contains("file,pipe"))
-    assert(enc.args[enc.args.len() - 2u64] == "--" && enc.args[enc.args.len() - 1u64] == "videos/ep01/out.mp4")
+    assert(!enc.args.contains("--"))
+    assert(enc.args[enc.args.len() - 1u64] == "videos/ep01/out.mp4")
+    bs.security.verify_ffmpeg_arg_invariants(enc.args)?
 
     let pipe_args = build_ffmpeg_encode_args(
         pv,
-        FfmpegEncodeInput { video_input: "pipe:0", input_format: "yuv4mpegpipe", output_path: "videos/ep01/out.mp4" },
+        FfmpegEncodeInput {
+            video_input: "pipe:0",
+            input_format: "yuv4mpegpipe",
+            audio_path: "videos/ep01/audio/a.m4a",
+            output_path: "videos/ep01/out.mp4",
+        },
     )?
     assert(pipe_args.contains("-protocol_whitelist") && pipe_args.contains("file,pipe"))
-    assert(pipe_args[pipe_args.len() - 2u64] == "--")
+    assert(!pipe_args.contains("--"))
+    assert(pipe_args[pipe_args.len() - 1u64] == "videos/ep01/out.mp4")
+    bs.security.verify_ffmpeg_arg_invariants(pipe_args)?
+
+    let pv_png = build_preview_png_encode_args(
+        pv,
+        FfmpegEncodeInput { video_input: "pipe:0", input_format: "yuv4mpegpipe", output_path: "videos/ep01/previews/s01.png" },
+    )?
+    assert(!pv_png.contains("--"))
+    bs.security.verify_ffmpeg_arg_invariants(pv_png)?
 
     let mez = build_mezzanine_bridge_cmd("ffmpeg", "videos/ep01/in.y4m", "videos/ep01/mez.mkv", MezzanineSpec.ffv1_16bit(), 60u64)?
     assert(mez.args.contains("-protocol_whitelist") && mez.args.contains("file"))
-    assert(mez.args[mez.args.len() - 2u64] == "--" && mez.args[mez.args.len() - 1u64] == "videos/ep01/mez.mkv")
+    assert(!mez.args.contains("--"))
+    assert(mez.args[mez.args.len() - 1u64] == "videos/ep01/mez.mkv")
+    bs.security.verify_ffmpeg_arg_invariants(mez.args)?
 
     let strip = build_strip_mp4_meta_cmd("ffmpeg", "videos/ep01/in.mp4", "videos/ep01/clean.mp4", true)?
     assert(strip.args.contains("-protocol_whitelist") && strip.args.contains("file"))
-    assert(strip.args[strip.args.len() - 2u64] == "--" && strip.args[strip.args.len() - 1u64] == "videos/ep01/clean.mp4")
+    assert(!strip.args.contains("--"))
+    assert(strip.args[strip.args.len() - 1u64] == "videos/ep01/clean.mp4")
+    bs.security.verify_ffmpeg_arg_invariants(strip.args)?
 
     let jpg = build_upload_jpeg_cmd_sized("ffmpeg", "videos/ep01/thumb.png", "videos/ep01/thumb.jpg", 3u64, 1920u64, 1080u64)?
     assert(jpg.contains("-protocol_whitelist") && jpg.contains("file"))
-    assert(jpg[jpg.len() - 2u64] == "--" && jpg[jpg.len() - 1u64] == "videos/ep01/thumb.jpg")
+    assert(!jpg.contains("--"))
+    assert(jpg[jpg.len() - 1u64] == "videos/ep01/thumb.jpg")
+    bs.security.verify_ffmpeg_arg_invariants(jpg[1u64..jpg.len()])?
+
+    let vmaf = build_vmaf_cmd(VmafCmdSpec {
+        ffmpeg_bin: "ffmpeg",
+        distorted_path: "videos/ep01/dist.mp4",
+        reference_path: "videos/ep01/ref.mp4",
+        log_json_path: "videos/ep01/vmaf.json",
+    })
+    bs.security.verify_ffmpeg_arg_invariants(vmaf.args)?
+
+    let xpsnr = build_xpsnr_cmd("ffmpeg", "videos/ep01/dist.mp4", "videos/ep01/ref.mp4")
+    bs.security.verify_ffmpeg_arg_invariants(xpsnr.args)?
 
     let rejected: Vec<(str, str)> = [
         ("-evil.mp4", "PATH_LEADING_DASH"),
@@ -201,6 +234,47 @@ test "export FFmpeg builders enforce protocol_whitelist, -- output delimiter, an
         assert((try { build_ffmpeg_encode_cmd("ffmpeg", pv, "videos/ep01/ok.y4m", "", bad)?; false } catch { e => e.code == want }))
         assert((try { build_mezzanine_bridge_cmd("ffmpeg", bad, "videos/ep01/ok.mkv", MezzanineSpec.ffv1_16bit(), 60u64)?; false } catch { e => e.code == want }))
         assert((try { build_upload_jpeg_cmd_sized("ffmpeg", bad, "videos/ep01/ok.jpg", 3u64, 1920u64, 1080u64)?; false } catch { e => e.code == want }))
+    }
+}
+
+test "real FFmpeg CLI parsing smoke test executes generated export commands when ffmpeg is on PATH" {
+    provide { std.sys.Host } {
+        let ver_cmd = std.sys.command("ffmpeg")
+        ver_cmd.args.push("-version")
+        let ver_res: Option<std.sys.Output> = try std.sys.Process.run(ver_cmd)
+        if ver_res.is_none() {
+            return
+        }
+        let out_dir = "target/bs_test_real_ffmpeg_smoke"
+        defer { cleanup_rel_dir(out_dir) }
+        std.sys.Fs.make_dir_all(out_dir)?
+
+        let src_png = "$out_dir/src.png"
+        let out_jpg = "$out_dir/out.jpg"
+        let out_png = "$out_dir/preview.png"
+        let png_bytes = bs.png.encode_rgb_png(16u64, 16u64, Vec.filled(16u64 * 16u64 * 3u64, 96u8))
+        std.sys.Fs.write(src_png, png_bytes)?
+
+        let jpg_cmd = build_upload_jpeg_cmd_sized("ffmpeg", src_png, out_jpg, 5u64, 1280u64, 720u64)?
+        bs.security.verify_ffmpeg_arg_invariants(jpg_cmd[1u64..jpg_cmd.len()])?
+        let jpg_res = execute_export_command(
+            ExportCommand { stage: "smoke_jpg", program: "ffmpeg", args: jpg_cmd[1u64..jpg_cmd.len()].to_vec() },
+            true,
+        )?
+        assert(jpg_res.executed && jpg_res.exit_ok)
+        assert(std.sys.Fs.stat(out_jpg)?.len > 0u64)
+
+        let png_args = build_preview_png_encode_args(
+            preview_360p15(),
+            FfmpegEncodeInput { video_input: src_png, output_path: out_png.clone() },
+        )?
+        bs.security.verify_ffmpeg_arg_invariants(png_args)?
+        let png_res = execute_export_command(
+            ExportCommand { stage: "smoke_png", program: "ffmpeg", args: png_args },
+            true,
+        )?
+        assert(png_res.executed && png_res.exit_ok)
+        assert(std.sys.Fs.stat(out_png)?.len > 0u64)
     }
 }
 
