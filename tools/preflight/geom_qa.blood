@@ -1,0 +1,144 @@
+/// Pre-render `.glb` scene exporter, geometry QA runner, contact sheet & flash-limit
+/// CLI subcommand handlers (`bs.preflight`).
+namespace bs.preflight
+
+/// Builds a studio `Scene3D` for pre-render `.glb` export and geometry QA, optionally tagged with `scene_id`.
+pub fn build_preflight_scene3d(scene_id: str) -> bs.scene.Scene3D {
+    let id = if scene_id.trim().is_empty() { "studio_preflight" } else { scene_id }
+    let desc = bs.engine_bridge.build_studio_film_descriptor(id, bs.params.FilmParams.defaults().controls)
+    let sc = desc.scene
+    sc.add_dynamic_mesh(
+        bs.scene.DynamicMesh3D.new("studio_flag", 25u64, 32u64, 1.0)
+            .at(bs.scene.Vec3.new(-3.0, 0.0, -4.0))
+            .subdivided(1u64),
+    )
+    sc.add_quad_mesh(
+        bs.scene.QuadMesh.box_quads("studio_pedestal", 1.0)
+            .at(bs.scene.Vec3.new(3.0, 0.0, -4.0))
+            .subdivided(1u64),
+    )
+    sc
+}
+
+/// Runs pre-render geometry QA on `scene` (bounds, AABB overlaps, floor clipping, ground contact,
+/// camera clipping, and `.glb` round-trip parse).
+pub fn run_preflight_geom_qa(scene_id: str, scene: bs.scene.Scene3D) -> bs.visuals.GlbQaReport {
+    bs.visuals.qa_scene3d(scene_id, scene, 0.0, bs.visuals.v3(0.0, 2.0, 6.0), 0.05)
+}
+
+/// Exports `scene` to a `.glb` file on disk after validating round-trip parse via `parse_glb_mesh`.
+pub fn export_preflight_glb_file(
+    scene_id: str,
+    scene: bs.scene.Scene3D,
+    out_path: str,
+) -> bs.visuals.GlbQaReport needs { std.sys.Fs } fails { std.sys.IoError } {
+    let report = run_preflight_geom_qa(scene_id, scene)
+    let bytes = bs.visuals.export_scene3d_to_glb_bytes(scene)
+    if (try std.path.parent(out_path)) is .Ok(parent) {
+        if !parent.is_empty() && parent != "." {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    std.sys.Fs.write(out_path, bytes)?
+    report
+}
+
+/// Runs `glb-export <out.glb> [scene_id]` CLI subcommand.
+pub fn handle_glb_export_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        std.sys.Stdio.eprintln("Usage: bs.preflight glb-export <out.glb> [scene_id]")
+        return 2u8
+    }
+    let out_path = args[1]
+    let scene_id = if args.len() > 2u64 { args[2] } else { "studio_preflight" }
+    let sc = build_preflight_scene3d(scene_id)
+    let rep = export_preflight_glb_file(scene_id, sc, out_path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("glb-export FAIL: unable to write $out_path")
+            return 1u8
+        }
+    }
+    bs.cli_runtime.write_line(std.json.encode(rep))
+    if rep.status == "CLEAN" && rep.roundtrip_ok { 0u8 } else { 1u8 }
+}
+
+/// Runs `geom-qa [scene_id]` CLI subcommand.
+pub fn handle_geom_qa_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let scene_id = if args.len() > 1u64 { args[1] } else { "studio_preflight" }
+    let sc = build_preflight_scene3d(scene_id)
+    let rep = run_preflight_geom_qa(scene_id, sc)
+    bs.cli_runtime.write_line(std.json.encode(rep))
+    if rep.status == "CLEAN" && rep.roundtrip_ok { 0u8 } else { 1u8 }
+}
+
+/// Runs `sheet <stills_dir> <out_png>` CLI subcommand backed by `bs.cli_guard.build_sheet_cmd`.
+pub fn handle_sheet_cmd(args: Vec<str>, bin: str) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    if args.len() < 3u64 {
+        std.sys.Stdio.eprintln("Usage: bs.preflight sheet <stills_dir> <out_png>")
+        return 2u8
+    }
+    let out = exec_command(bs.cli_guard.build_sheet_cmd(bin, args[1], args[2])) catch {
+        _ => {
+            std.sys.Stdio.eprintln("sheet FAIL: bloodshot sheet failed (ensure '$bin' is installed)")
+            return 1u8
+        }
+    }
+    bs.cli_runtime.write_line(out)
+    0u8
+}
+
+/// Runs `flash-limit <in_dir> <out_dir>` (frame filter) or `flash-limit --check <media>` (QA JSON).
+pub fn handle_flash_limit_cmd(args: Vec<str>, bin: str) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    if args.len() < 3u64 {
+        std.sys.Stdio.eprintln("Usage: bs.preflight flash-limit <in_dir> <out_dir> | flash-limit --check <media_path>")
+        return 2u8
+    }
+    if args[1] == "--check" {
+        let out = exec_command(bs.cli_guard.build_qa_json_cmd(bin, args[2])) catch {
+            _ => {
+                std.sys.Stdio.eprintln("flash-limit FAIL: bloodshot qa --json failed (ensure '$bin' is installed)")
+                return 1u8
+            }
+        }
+        let rep = bs.cli_guard.parse_qa_flash_report(out) catch {
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("flash-limit FAIL: invalid JSON from bloodshot qa --json")
+                return 1u8
+            }
+        }
+        bs.cli_runtime.write_line(std.json.encode(rep))
+        return if rep.passed && rep.pixel_flash_checked { 0u8 } else { 1u8 }
+    }
+    let cmd = bs.cli_guard.build_image_flash_limit_filter_cmd(bin, args[1], args[2]) catch {
+        e => {
+            std.sys.Stdio.eprintln("flash-limit BLOCKED: ${e.message}")
+            return 2u8
+        }
+    }
+    let out = exec_command(cmd) catch {
+        _ => {
+            std.sys.Stdio.eprintln("flash-limit FAIL: bloodshot image flash-limit failed (ensure '$bin' is installed)")
+            return 1u8
+        }
+    }
+    bs.cli_runtime.write_line(out)
+    0u8
+}
+
+test "geom-qa returns CLEAN on valid studio scene and FAIL on overlap, float, and floor clip" {
+    let clean_sc = build_preflight_scene3d("studio_clean")
+    let clean_rep = run_preflight_geom_qa("studio_clean", clean_sc)
+    assert(clean_rep.status == "CLEAN")
+    assert(clean_rep.roundtrip_ok)
+    assert(clean_rep.overlap_count == 0u64)
+    assert(clean_rep.clipping_count == 0u64)
+
+    let bad_sc = bs.scene.Scene3D.new("studio_bad")
+    bad_sc.add_quad_mesh(bs.scene.QuadMesh.box_quads("a", 1.0).at(bs.scene.Vec3.new(0.0, -0.3, -4.0)))
+    bad_sc.add_quad_mesh(bs.scene.QuadMesh.box_quads("b", 1.0).at(bs.scene.Vec3.new(0.1, 0.5, -4.0)))
+    let bad_rep = run_preflight_geom_qa("studio_bad", bad_sc)
+    assert(bad_rep.status == "FAIL")
+    assert(bad_rep.overlap_count >= 1u64)
+    assert(bad_rep.clipping_count >= 1u64)
+    assert(bad_rep.defects.len() >= 3u64)
+}
