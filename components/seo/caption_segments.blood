@@ -273,7 +273,7 @@ pub fn derive_caption_cues_from_script(spec: EpisodeSpec, script: ScriptSegments
                     } else {
                         "${seg.segment_id}_p${k + 1u64}"
                     }
-                    let w = std.num.max(1u64, visible_char_count(ta) + visible_char_count(te))
+                    let w = std.num.max(1u64, std.num.max(visible_char_count(ta), visible_char_count(te)))
                     ch_items.push(RawChapterCue {
                         cue_id: cid,
                         kind: "narration",
@@ -286,9 +286,11 @@ pub fn derive_caption_cues_from_script(spec: EpisodeSpec, script: ScriptSegments
             }
         }
 
-        // Compute gaps and distribute narration budget across chapter
+        // Reserve inter-chapter gap at end of every non-final chapter so chapter boundaries keep >= gap_ns
+        let end_gap_ns = if ch_idx + 1u64 < spec.chapters.len() { raw_gap_ns } else { 0u64 }
+        let ch_avail_ns = if ch.duration_ns > end_gap_ns { ch.duration_ns - end_gap_ns } else { ch.duration_ns }
         let item_count = ch_items.len()
-        let max_total_gap = ch.duration_ns / 10u64
+        let max_total_gap = ch_avail_ns / 10u64
         let gap_ns = if item_count > 1u64 {
             let desired = raw_gap_ns * (item_count - 1u64)
             if desired <= max_total_gap { raw_gap_ns } else { max_total_gap / (item_count - 1u64) }
@@ -300,20 +302,16 @@ pub fn derive_caption_cues_from_script(spec: EpisodeSpec, script: ScriptSegments
         let narr_weight_sum: u64 = 0u64
         let narr_count: u64 = 0u64
         for it in ch_items {
-            if it.fixed_ns > 0u64 {
-                fixed_sum += it.fixed_ns
-            } else {
-                narr_weight_sum += it.weight
-                narr_count += 1u64
-            }
+            if it.fixed_ns > 0u64 { fixed_sum += it.fixed_ns }
+            else { narr_weight_sum += it.weight; narr_count += 1u64 }
         }
-        let narr_budget = if ch.duration_ns > fixed_sum + total_gaps {
-            ch.duration_ns - fixed_sum - total_gaps
+        let narr_budget = if ch_avail_ns > fixed_sum + total_gaps {
+            ch_avail_ns - fixed_sum - total_gaps
         } else {
             narr_count * MIN_CUE_DURATION_NS
         }
 
-        // Allocate durations clamped to [1.0s, 7.0s] with zero overlaps inside chapter
+        // Allocate durations clamped to [1.0s, 7.0s], then rebalance slack for <= 17.0 CPS target
         let durs: Vec<u64> = []
         let used_narr: u64 = 0u64
         let seen_narr: u64 = 0u64
@@ -334,10 +332,30 @@ pub fn derive_caption_cues_from_script(spec: EpisodeSpec, script: ScriptSegments
                 durs.push(clamped)
             }
         }
+        // Rebalance: borrow slack from lower-CPS narration cues so dense cues stay <= 17.0 CPS (and <= 20.0 hard cap)
+        for target_cps in [17.0f64, 19.5] {
+            for i in 0u64..item_count {
+                if ch_items[i].fixed_ns > 0u64 { continue }
+                let need = std.num.clamp(((ch_items[i].weight.to_f64() / target_cps) * 1000000000.0).to_u64() + 1000000u64, MIN_CUE_DURATION_NS, MAX_CUE_DURATION_NS)
+                if durs[i] >= need { continue }
+                let deficit = need - durs[i]
+                for j in 0u64..item_count {
+                    if deficit == 0u64 { break }
+                    if j == i || ch_items[j].fixed_ns > 0u64 { continue }
+                    let floor_j = std.num.clamp(((ch_items[j].weight.to_f64() / target_cps) * 1000000000.0).to_u64() + 1000000u64, MIN_CUE_DURATION_NS, MAX_CUE_DURATION_NS)
+                    if durs[j] > floor_j {
+                        let take = std.num.min(deficit, durs[j] - floor_j)
+                        durs[j] -= take
+                        durs[i] += take
+                        deficit -= take
+                    }
+                }
+            }
+        }
 
-        // Emit non-overlapping cues strictly within [ch.start_ns, ch.start_ns + ch.duration_ns]
+        // Emit non-overlapping cues strictly within [ch.start_ns, ch.start_ns + ch_avail_ns]
         let cursor = ch.start_ns
-        let ch_end = ch.start_ns + ch.duration_ns
+        let ch_end = ch.start_ns + ch_avail_ns
         for idx in 0..item_count {
             let it = ch_items[idx]
             let d = durs[idx]
