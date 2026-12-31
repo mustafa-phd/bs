@@ -217,10 +217,19 @@ pub fn verify_media_manifest(
         }
     }
 
-    // Enforce plate reuse cap on multi-shot episodes (>= 10 plate shots)
+    // Enforce plate reuse cap and minimum unique plate count on multi-shot episodes (>= 10 plate shots)
     if plate_shot_total >= 10u64 {
         let max_allowed = ((plate_shot_total.to_f64() * MAX_PLATE_REUSE_PCT) / 100.0).to_u64()
         let effective_cap = if max_allowed == 0u64 { 1u64 } else { max_allowed }
+        let min_unique_plates = (plate_shot_total + effective_cap - 1u64) / effective_cap
+        if plate_usage.len() < min_unique_plates {
+            diags.push(PreflightDiagnostic {
+                code: "INSUFFICIENT_UNIQUE_PLATES",
+                asset_id: m.video_slug.clone(),
+                message: "only ${plate_usage.len()} unique plates cover $plate_shot_total plate shots (minimum $min_unique_plates required for ${MAX_PLATE_REUSE_PCT}% cap)",
+                remediation: "Run bs.media fetch-media to populate a diverse pool of at least $min_unique_plates compliant plates",
+            })
+        }
         for path_k in plate_usage.keys_view() {
             let cnt = plate_usage.lookup(path_k) ?? 0u64
             if cnt > effective_cap {
@@ -363,6 +372,20 @@ pub fn run_verify_provenance_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.s
             return 2u8
         }
     }
+    let media_manifest_opt: Option<MediaManifest> = match (try std.path.parent(manifest_path)) {
+        .Ok(ep_dir) => {
+            let mm_path = std.path.join(ep_dir, "media_manifest.json")
+            let mm_raw_opt: Option<str> = try std.sys.Fs.read_text(mm_path)
+            match mm_raw_opt {
+                .Some(mm_raw) => match (try std.json.decode<MediaManifest>(mm_raw)) {
+                    .Ok(mm) => .Some(mm)
+                    .Err(_) => .None
+                }
+                .None => .None
+            }
+        }
+        .Err(_) => .None
+    }
     let diags: Vec<PreflightDiagnostic> = []
     let rep = validate_asset_manifest(manifest)
     for d in rep.diagnostics { diags.push(d.clone()) }
@@ -377,6 +400,7 @@ pub fn run_verify_provenance_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.s
             remediation: "Restore missing asset at '$missing_path'",
         })
     }
+    for d in scan_disk_assets_for_provenance(root, manifest, media_manifest_opt) { diags.push(d.clone()) }
     write_line(std.json.encode(diags))
     if diags.is_empty() { 0u8 } else { 1u8 }
 }
@@ -388,30 +412,17 @@ pub fn run_verify_media_manifest_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, s
         return 2u8
     }
     let raw = std.sys.Fs.read_text(args[1]) catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => {
-            std.sys.Stdio.eprintln("FAIL: cannot read ${args[1]}")
-            return 1u8
-        }
+        std.sys.IoError { .. } | std.Malformed { .. } => { std.sys.Stdio.eprintln("FAIL: cannot read ${args[1]}"); return 1u8 }
     }
     let manifest = std.json.decode<MediaManifest>(raw) catch {
-        std.json.Bad { .. } => {
-            std.sys.Stdio.eprintln("FAIL: invalid MediaManifest JSON at ${args[1]}")
-            return 2u8
-        }
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("FAIL: invalid MediaManifest JSON at ${args[1]}"); return 2u8 }
     }
     let repo_root_flag = flag_value(args, "--repo-root")
     let repo_root = if repo_root_flag.is_empty() { "." } else { repo_root_flag }
     let allowlist_flag = flag_value(args, "--allowlist")
-    let allowlist_path = if allowlist_flag.is_empty() {
-        std.path.join(repo_root, DEFAULT_ALLOWLIST_PATH)
-    } else {
-        allowlist_flag
-    }
+    let allowlist_path = if allowlist_flag.is_empty() { std.path.join(repo_root, DEFAULT_ALLOWLIST_PATH) } else { allowlist_flag }
     let list = load_media_allowlist(allowlist_path) catch {
-        e => {
-            std.sys.Stdio.eprintln("FAIL: [${e.code}] ${e.message}")
-            return 1u8
-        }
+        e => { std.sys.Stdio.eprintln("FAIL: [${e.code}] ${e.message}"); return 1u8 }
     }
     let rep = verify_media_manifest(repo_root, manifest, list)
     if args.contains("--json") {

@@ -12,61 +12,6 @@ pub struct GuardedFetchResult {
     pub body: str
 }
 
-/// Poly Haven `/files/<slug>` JSON response structures.
-@derive(std.Json)
-priv struct PolyHavenFileEntry {
-    pub url: str = ""
-    pub size: u64 = 0u64
-}
-
-@derive(std.Json)
-priv struct PolyHavenFormatMap {
-    pub hdr: PolyHavenFileEntry = PolyHavenFileEntry {}
-}
-
-@derive(std.Json)
-priv struct PolyHavenFilesResp {
-    pub hdri: Map<str, PolyHavenFormatMap> = Map.new()
-}
-
-/// Splits raw `curl -D -` stdout into `(headers, body)` at the first blank line.
-pub fn split_http_headers_and_body(raw: str) -> (str, str) {
-    if (try raw.find("\r\n\r\n")) is .Ok(idx) {
-        return (raw[0..idx].clone(), raw[idx + 4u64..raw.len()].clone())
-    }
-    if (try raw.find("\n\n")) is .Ok(idx) {
-        return (raw[0..idx].clone(), raw[idx + 2u64..raw.len()].clone())
-    }
-    (raw.clone(), "")
-}
-
-/// Parses HTTP status code and optional `Location:` redirect header from raw HTTP response headers.
-pub fn parse_http_status_and_location(headers: str) -> (u64, Option<str>) {
-    let status: u64 = 0u64
-    let loc: Option<str> = .None
-    for raw_line in headers.lines() {
-        let line = raw_line.trim()
-        if line.starts_with("HTTP/") {
-            let parts = line.split(" ")
-            if parts.len() >= 2u64 {
-                let code = std.num.parse_u64(parts[1].trim()) catch {
-                    std.Malformed { .. } | std.Overflow { .. } => 0u64
-                }
-                status = code
-            }
-        } else {
-            let lower = std.text.ascii_lower_str(line)
-            if lower.starts_with("location:") {
-                let val = line[9..line.len()].trim()
-                if !val.is_empty() {
-                    loc = .Some(val.clone())
-                }
-            }
-        }
-    }
-    (status, loc)
-}
-
 /// Returns which optional keyed providers have API keys set in the environment (never hardcodes keys).
 pub fn active_optional_provider_keys() -> Vec<str> needs { std.sys.Env } {
     let active: Vec<str> = []
@@ -81,9 +26,9 @@ pub fn active_optional_provider_keys() -> Vec<str> needs { std.sys.Env } {
 }
 
 /// Builds a hardened `curl` invocation pinned to `pinned_ip` via `--resolve <host>:443:<ip>`
-/// (IPv6 bracketed), enforcing `--proto =https`, `--max-redirs 0`, and `--max-filesize`.
+/// (IPv6 bracketed), enforcing `--proto =https`, `--max-redirs 0`, `--max-filesize`, and `-K -`
+/// so sensitive URLs and `Authorization` headers are passed via stdin rather than argv.
 pub fn build_curl_base_cmd(
-    url: str,
     host: str,
     pinned_ip: str,
     max_bytes: u64,
@@ -107,11 +52,13 @@ pub fn build_curl_base_cmd(
     cmd.args.push("BloodshotMediaFetcher/1.0 (https://github.com/mustafa-phd/bs)")
     cmd.args.push("-D")
     cmd.args.push("-")
-    cmd.args.push(url.clone())
+    cmd.args.push("-K")
+    cmd.args.push("-")
     cmd
 }
 
 /// Executes a guarded HTTPS GET returning text, validating every redirect hop via `HostAllowlist`,
+/// stripping `Authorization` headers on cross-host redirects, passing URLs/headers via `curl -K -`,
 /// pinning resolved public DNS IPs via `curl --resolve`, and enforcing streaming `max_bytes`.
 pub fn guarded_http_get_text(
     raw_url: str,
@@ -120,26 +67,31 @@ pub fn guarded_http_get_text(
 ) -> GuardedFetchResult needs { std.sys.Process } fails { bs.security.SecurityError } {
     let hops: Vec<str> = [raw_url.clone()]
     let cur_url = raw_url.clone()
+    let initial_host = bs.security.extract_https_host(raw_url)?
     let max_iters = list.max_redirects + 2u64
-    let hdr_allowance = 65536u64
-    let stream_cap = if list.max_bytes > 0u64 { list.max_bytes + hdr_allowance } else { 0u64 }
+    let stream_cap = if list.max_bytes > 0u64 { list.max_bytes + MAX_HTTP_HEADER_BYTES } else { 0u64 }
     for _ in 0..max_iters {
         list.validate_redirect_chain(hops)?
         let host = bs.security.extract_https_host(cur_url)?
         let pinned_ip = resolve_and_pin_hop_ip(host, list)?
-        let cmd = build_curl_base_cmd(cur_url, host, pinned_ip, list.max_bytes, "45")
-        for hdr in extra_headers {
-            cmd.args.push("-H")
-            cmd.args.push(hdr.clone())
-        }
-        let raw_bytes = stream_command_stdout_capped(cmd, stream_cap)?
+        let hop_headers = filter_redirect_headers(extra_headers, initial_host, host)
+        let cmd = build_curl_base_cmd(host, pinned_ip, list.max_bytes, "45")
+        let cfg = format_curl_stdin_config(cur_url, hop_headers)?
+        let cfg_bytes = std.bytes.of_str(cfg)
+        let raw_bytes = stream_command_stdout_capped(cmd, cfg_bytes.view_of(), stream_cap)?
         let stdout_str = raw_bytes.to_str() catch {
             std.Malformed { .. } => fail bs.security.SecurityError {
                 code: "HTTP_UTF8_FAIL",
-                message: "non-UTF-8 response body from $cur_url",
+                message: "non-UTF-8 response body from ${redact_url_for_log(cur_url)}",
             }
         }
         let (hdrs, body) = split_http_headers_and_body(stdout_str)
+        if hdrs.len() > MAX_HTTP_HEADER_BYTES {
+            fail bs.security.SecurityError {
+                code: "HTTP_HEADER_CAP",
+                message: "HTTP response headers (${hdrs.len()} bytes) exceeded cap ($MAX_HTTP_HEADER_BYTES)",
+            }
+        }
         if list.max_bytes > 0u64 && body.len() > list.max_bytes {
             fail bs.security.SecurityError {
                 code: "HTTP_SIZE_CAP",
@@ -158,16 +110,17 @@ pub fn guarded_http_get_text(
         if status < 200u64 || status >= 300u64 {
             fail bs.security.SecurityError {
                 code: "HTTP_STATUS_FAIL",
-                message: "HTTP status $status for $cur_url",
+                message: "HTTP status $status for ${redact_url_for_log(cur_url)}",
             }
         }
         return GuardedFetchResult { final_url: cur_url, hops, body }
     }
-    fail bs.security.SecurityError { code: "REDIRECT_LIMIT", message: "redirect limit exceeded for $raw_url" }
+    fail bs.security.SecurityError { code: "REDIRECT_LIMIT", message: "redirect limit exceeded for ${redact_url_for_log(raw_url)}" }
 }
 
 /// Downloads a remote media file to `dest_path`, enforcing HTTPS-only, DNS IP pinning,
-/// streaming `max_bytes` cap (including chunked transfers), and hop-by-hop redirect validation.
+/// `curl -K -` stdin URL config, bounded 64 KiB header capture, streaming `max_bytes` cap,
+/// and hop-by-hop redirect validation.
 pub fn guarded_download_file(
     raw_url: str,
     list: bs.security.HostAllowlist,
@@ -177,7 +130,7 @@ pub fn guarded_download_file(
     let cur_url = raw_url.clone()
     let max_iters = list.max_redirects + 2u64
     let hdr_path = "${dest_path}.hdr"
-    defer { let _ = try std.sys.Fs.remove(hdr_path) }
+    defer { let _ = best_effort_remove_file(hdr_path) }
     for _ in 0..max_iters {
         list.validate_redirect_chain(hops)?
         let host = bs.security.extract_https_host(cur_url)?
@@ -200,17 +153,20 @@ pub fn guarded_download_file(
         cmd.args.push("BloodshotMediaFetcher/1.0 (https://github.com/mustafa-phd/bs)")
         cmd.args.push("-D")
         cmd.args.push(hdr_path.clone())
-        cmd.args.push(cur_url.clone())
-        let _ = stream_command_to_file_capped(cmd, dest_path, list.max_bytes)?
-        let hdr_text = std.sys.Fs.read_text(hdr_path) catch {
-            _ => fail bs.security.SecurityError {
-                code: "HTTP_DOWNLOAD_FAIL",
-                message: "missing HTTP response headers downloading $cur_url",
+        cmd.args.push("-K")
+        cmd.args.push("-")
+        let cfg = format_curl_stdin_config(cur_url, [])?
+        let cfg_bytes = std.bytes.of_str(cfg)
+        let _ = stream_command_to_file_capped(cmd, cfg_bytes.view_of(), dest_path, list.max_bytes)?
+        let hdr_text = read_capped_http_headers(hdr_path, MAX_HTTP_HEADER_BYTES) catch {
+            e => {
+                let _ = best_effort_remove_file(dest_path)
+                fail e
             }
         }
         let (status, loc_opt) = parse_http_status_and_location(hdr_text)
         if (status == 301u64 || status == 302u64 || status == 303u64 || status == 307u64 || status == 308u64) {
-            let _ = try std.sys.Fs.remove(dest_path)
+            let _ = best_effort_remove_file(dest_path)
             let .Some(next_url) = loc_opt else {
                 fail bs.security.SecurityError { code: "REDIRECT_NO_LOCATION", message: "redirect without Location header" }
             }
@@ -219,15 +175,15 @@ pub fn guarded_download_file(
             continue
         }
         if status < 200u64 || status >= 300u64 {
-            let _ = try std.sys.Fs.remove(dest_path)
+            let _ = best_effort_remove_file(dest_path)
             fail bs.security.SecurityError {
                 code: "HTTP_STATUS_FAIL",
-                message: "HTTP status $status downloading $cur_url",
+                message: "HTTP status $status downloading ${redact_url_for_log(cur_url)}",
             }
         }
         return hops
     }
-    fail bs.security.SecurityError { code: "REDIRECT_LIMIT", message: "redirect limit exceeded downloading $raw_url" }
+    fail bs.security.SecurityError { code: "REDIRECT_LIMIT", message: "redirect limit exceeded downloading ${redact_url_for_log(raw_url)}" }
 }
 
 pub fn strip_html_tags(raw: str) -> str {
@@ -248,60 +204,50 @@ pub fn strip_html_tags(raw: str) -> str {
     if trimmed.is_empty() { "Wikimedia Commons Contributor" } else { trimmed }
 }
 
-/// Queries Poly Haven `/files/<slug>` (keyless CC0) and returns an `environment_hdri` candidate.
-pub fn fetch_polyhaven_hdri_candidate(
-    slug: str,
-    list: bs.security.HostAllowlist,
-    tags: Vec<str>,
-) -> Option<MediaCandidate> needs { std.sys.Process, std.sys.Stdio } {
-    let url = "https://api.polyhaven.com/files/${slug}"
-    let fetched = guarded_http_get_text(url, list, []) catch {
-        bs.security.SecurityError { code, message } => {
-            std.sys.Stdio.eprintln("WARN: Poly Haven fetch failed ($slug): [$code] $message")
-            return .None
-        }
-    }
-    let resp = std.json.decode<PolyHavenFilesResp>(fetched.body) catch { std.json.Bad { .. } => return .None }
-    let .Some(fmt_map) = resp.hdri.lookup("2k") else { return .None }
-    let hdr_url = fmt_map.hdr.url
-    if hdr_url.is_empty() || (try list.validate_url(hdr_url)) is .Err(_) {
-        return .None
-    }
-    .Some(MediaCandidate {
-        candidate_id: "polyhaven_${slug}_2k",
-        provider: "poly_haven",
-        role: "environment_hdri",
-        source_url: hdr_url.clone(),
-        creator: "Poly Haven",
-        license: "CC0",
-        width: 2048u64,
-        height: 1024u64,
-        color_space: "Linear-sRGB",
-        pix_fmt: "rgbe",
-        color_range: "pc",
-        hdr_enabled: true,
-        sha256: "0000000000000000000000000000000000000000000000000000000000000000",
-        tags: tags.clone(),
-        sharpness_score: 0.95,
-        byte_size: fmt_map.hdr.size,
-        redirect_hops: [],
-    })
-}
-
-priv fn fetch_best_cluster_candidate(
+priv fn fetch_cluster_candidates(
     cluster: MotifQueryCluster,
     list: bs.security.HostAllowlist,
-) -> Option<MediaCandidate> needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
-    if fetch_pexels_search_candidate(cluster, list) is .Some(c) {
-        return .Some(c)
+    max_k: u64,
+) -> Vec<MediaCandidate> needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let out: Vec<MediaCandidate> = []
+    let seen = Set.new<str>()
+    if cluster.cluster_id == "nasa_orbital" {
+        for c in fetch_nasa_search_candidates(cluster, list, max_k) {
+            if out.len() >= max_k { break }
+            if !seen.contains(c.source_url) {
+                seen.insert(c.source_url.clone())
+                out.push(c.clone())
+            }
+        }
     }
-    if fetch_unsplash_search_candidate(cluster, list) is .Some(c) {
-        return .Some(c)
+    if out.len() < max_k {
+        if fetch_pexels_search_candidate(cluster, list) is .Some(c) && !seen.contains(c.source_url) {
+            seen.insert(c.source_url.clone())
+            out.push(c)
+        }
     }
-    if fetch_pixabay_search_candidate(cluster, list) is .Some(c) {
-        return .Some(c)
+    if out.len() < max_k {
+        if fetch_unsplash_search_candidate(cluster, list) is .Some(c) && !seen.contains(c.source_url) {
+            seen.insert(c.source_url.clone())
+            out.push(c)
+        }
     }
-    fetch_wikimedia_search_candidate(cluster, list)
+    if out.len() < max_k {
+        if fetch_pixabay_search_candidate(cluster, list) is .Some(c) && !seen.contains(c.source_url) {
+            seen.insert(c.source_url.clone())
+            out.push(c)
+        }
+    }
+    if out.len() < max_k {
+        for c in fetch_wikimedia_search_candidates(cluster, list, max_k) {
+            if out.len() >= max_k { break }
+            if !seen.contains(c.source_url) {
+                seen.insert(c.source_url.clone())
+                out.push(c.clone())
+            }
+        }
+    }
+    out
 }
 
 /// CLI handler for `bs.media fetch-media <shot_plan.json> [--out <media_manifest.json>] [--repo-root <dir>] [--allowlist <path>]`.
@@ -370,55 +316,65 @@ pub fn run_fetch_media_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env
         if cluster.role == "environment_hdri" {
             continue
         }
-        let .Some(cand) = fetch_best_cluster_candidate(cluster, list) else {
-            continue
-        }
-        if seen_urls.contains(cand.source_url) {
-            continue
-        }
-        seen_urls.insert(cand.source_url.clone())
-        let raw_tmp = "$tmp_dir/raw_${idx}.img"
-        let png_tmp = "$tmp_dir/norm_${idx}.png"
-        let hops = guarded_download_file(cand.source_url, list, raw_tmp) catch {
-            bs.security.SecurityError { code, message } => {
-                std.sys.Stdio.eprintln("WARN: download skipped (${cluster.cluster_id}): [$code] $message")
+        let target_k = target_candidates_for_cluster(cluster.shot_count)
+        let candidates = fetch_cluster_candidates(cluster, list, target_k)
+        let cached_for_cluster: u64 = 0u64
+        for cand in candidates {
+            if cached_for_cluster >= target_k {
+                break
+            }
+            if seen_urls.contains(cand.source_url) {
                 continue
             }
-        }
-        let meta = cand.clone()
-        meta.redirect_hops = hops
-        let cached = store_normalized_plate_with_policy(repo_root, raw_tmp, png_tmp, meta, admission_policy) catch {
-            bs.security.SecurityError { code, message } => {
-                std.sys.Stdio.eprintln("WARN: normalize skipped (${cluster.cluster_id}): [$code] $message")
-                continue
+            seen_urls.insert(cand.source_url.clone())
+            let raw_tmp = "$tmp_dir/raw_${idx}.img"
+            let png_tmp = "$tmp_dir/norm_${idx}.png"
+            let hops = guarded_download_file(cand.source_url, list, raw_tmp) catch {
+                bs.security.SecurityError { code, message } => {
+                    std.sys.Stdio.eprintln("WARN: download skipped (${cluster.cluster_id}): [$code] $message")
+                    continue
+                }
             }
-        }
-        if filter_candidate_with_allowlist(cached, list, cached.redirect_hops, cached.byte_size) is .None {
-            plate_pool.push(cached)
-            idx += 1u64
+            let meta = cand.clone()
+            meta.redirect_hops = hops
+            let cached = store_normalized_plate_with_policy(repo_root, raw_tmp, png_tmp, meta, admission_policy) catch {
+                bs.security.SecurityError { code, message } => {
+                    std.sys.Stdio.eprintln("WARN: normalize skipped (${cluster.cluster_id}): [$code] $message")
+                    continue
+                }
+            }
+            if filter_candidate_with_allowlist(cached, list, cached.redirect_hops, cached.byte_size) is .None {
+                plate_pool.push(cached)
+                cached_for_cluster += 1u64
+                idx += 1u64
+            }
         }
     }
 
-    // Fetch and cache a CC0 Poly Haven HDRI under assets/hdri/ and push into plate_pool
-    if fetch_polyhaven_hdri_candidate("urban_street_01", list, ["hdri", "environment", "urban", "skyline", "studio"]) is .Some(hdri_cand) {
-        let hdri_tmp = "$tmp_dir/env_0.hdr"
-        let hops = guarded_download_file(hdri_cand.source_url, list, hdri_tmp) catch {
-            bs.security.SecurityError { code, message } => {
-                std.sys.Stdio.eprintln("WARN: HDRI download skipped: [$code] $message")
-                []
-            }
-        }
-        if !hops.is_empty() {
-            let meta = hdri_cand.clone()
-            meta.redirect_hops = hops
-            let hdri_res = try store_cached_hdri(repo_root, hdri_tmp, meta, list.max_bytes)
-            match hdri_res {
-                .Ok(cached_hdri) => {
-                    if filter_candidate_with_allowlist(cached_hdri, list, cached_hdri.redirect_hops, cached_hdri.byte_size) is .None {
-                        plate_pool.push(cached_hdri)
-                    }
+    // Fetch and cache thematic CC0 Poly Haven HDRIs under assets/hdri/ and push into plate_pool
+    let hdri_idx: u64 = 0u64
+    for hspec in thematic_polyhaven_hdri_specs() {
+        if fetch_polyhaven_hdri_candidate(hspec.slug, list, hspec.tags) is .Some(hdri_cand) {
+            let hdri_tmp = "$tmp_dir/env_${hdri_idx}.hdr"
+            let hops = guarded_download_file(hdri_cand.source_url, list, hdri_tmp) catch {
+                bs.security.SecurityError { code, message } => {
+                    std.sys.Stdio.eprintln("WARN: HDRI download skipped (${hspec.slug}): [$code] $message")
+                    []
                 }
-                .Err(e) => std.sys.Stdio.eprintln("WARN: HDRI cache skipped: [${e.code}] ${e.message}")
+            }
+            if !hops.is_empty() {
+                let meta = hdri_cand.clone()
+                meta.redirect_hops = hops
+                let hdri_res = try store_cached_hdri(repo_root, hdri_tmp, meta, list.max_bytes)
+                match hdri_res {
+                    .Ok(cached_hdri) => {
+                        if filter_candidate_with_allowlist(cached_hdri, list, cached_hdri.redirect_hops, cached_hdri.byte_size) is .None {
+                            plate_pool.push(cached_hdri)
+                            hdri_idx += 1u64
+                        }
+                    }
+                    .Err(e) => std.sys.Stdio.eprintln("WARN: HDRI cache skipped (${hspec.slug}): [${e.code}] ${e.message}")
+                }
             }
         }
     }

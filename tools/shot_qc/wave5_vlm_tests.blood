@@ -1,0 +1,128 @@
+/// Wave 5 unit tests for local VLM scorer (`scripts/vlm_scorer.py`),
+/// `parse_verify_manifest_args --require-vlm`, SHA-256 embedding cache,
+/// negative exclusions, and fail-closed `vlm_unavailable` enforcement.
+namespace bs.shot_qc
+
+priv fn wave5_repo_root() -> str needs { std.sys.Fs } {
+    if (std.sys.Fs.exists("scripts/vlm_scorer.py") ?? false) { "." } else { "../.." }
+}
+
+priv fn make_textured_test_png(path: str, w: u64, h: u64, mode: str) needs { std.sys.Process } {
+    let script = "from PIL import Image\nimport sys\np, w, h, mode = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]\nim = Image.new('RGB', (w, h))\npx = im.load()\nfor y in range(h):\n    for x in range(w):\n        if mode == 'neon_pink':\n            px[x, y] = (240, 20, 220)\n        elif mode == 'flat':\n            px[x, y] = (120, 120, 120)\n        else:\n            r = int((x * 230) / max(1, w)) + (25 if ((x // 32 + y // 32) % 2 == 0) else 0)\n            g = int((y * 190) / max(1, h)) + (30 if ((x // 16) % 2 == 0) else 0)\n            b = int(((x + y) * 140) / max(1, w + h))\n            px[x, y] = (min(255, r), min(255, g), min(255, b))\nim.save(p, format='PNG')\n"
+    let cmd = std.sys.command("python3")
+    cmd.args.push("-c")
+    cmd.args.push(script)
+    cmd.args.push(path.clone())
+    cmd.args.push("$w")
+    cmd.args.push("$h")
+    cmd.args.push(mode.clone())
+    let _ = std.sys.Process.run(cmd) catch { _ => { assert(false); return } }
+}
+
+test "wave5 parse_verify_manifest_args parses --require-vlm in any position" {
+    let a1 = parse_verify_manifest_args(["verify-manifest", "videos/ep1", "--repo-root", ".", "--require-vlm"])?
+    assert(a1.episode_dir == "videos/ep1")
+    assert(a1.repo_root == ".")
+    assert(a1.require_vlm)
+
+    let a2 = parse_verify_manifest_args(["verify-manifest", "--require-vlm", "videos/ep1"])?
+    assert(a2.episode_dir == "videos/ep1")
+    assert(a2.repo_root == ".")
+    assert(a2.require_vlm)
+
+    let a3 = parse_verify_manifest_args(["verify-manifest", "videos/ep1"])?
+    assert(!a3.require_vlm)
+}
+
+test "wave5 scripts/vlm_scorer.py scores deterministically, caches embeddings by SHA-256, and enforces negative exclusions" {
+    provide { std.sys.Host } {
+        let root = wave5_repo_root()
+        let scorer = std.path.join(root, "scripts/vlm_scorer.py")
+        assert(std.sys.Fs.exists(scorer) ?? false)
+
+        let tmp = std.r#test.TempDir.with_prefix("bs_vlm_test_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let base = tmp.path()
+        let good_png = std.path.join(base, "baghdad_skyline.png")
+        let pink_png = std.path.join(base, "neon_pink_bad.png")
+        let budapest_png = std.path.join(base, "budapest_parliament.png")
+        make_textured_test_png(good_png, 1280u64, 720u64, "photo")
+        make_textured_test_png(pink_png, 1280u64, 720u64, "neon_pink")
+        make_textured_test_png(budapest_png, 1280u64, 720u64, "photo")
+
+        // Deterministic single-image scoring with --negatives
+        let s1 = run_external_vlm_scorer(scorer, good_png, "baghdad skyline sunset architecture", default_vlm_negative_terms(), LOCAL_SEMANTIC_SEED)?
+        let s2 = run_external_vlm_scorer(scorer, good_png, "baghdad skyline sunset architecture", default_vlm_negative_terms(), LOCAL_SEMANTIC_SEED)?
+        assert(s1.similarity == s2.similarity)
+        assert(s1.similarity >= LOCAL_SEMANTIC_THRESHOLD)
+        assert(s1.negative_hit.is_empty())
+        assert(!s1.model_version.is_empty())
+
+        // Visual negative exclusion (neon_pink) fails
+        let bad_pink = run_external_vlm_scorer(scorer, pink_png, "baghdad skyline", default_vlm_negative_terms(), LOCAL_SEMANTIC_SEED)?
+        assert(bad_pink.negative_hit == "neon_pink")
+        assert(bad_pink.similarity < LOCAL_SEMANTIC_THRESHOLD)
+
+        // Filename/metadata negative exclusion (budapest) fails
+        let bad_buda = run_external_vlm_scorer(scorer, budapest_png, "baghdad skyline", default_vlm_negative_terms(), LOCAL_SEMANTIC_SEED)?
+        assert(bad_buda.negative_hit == "budapest")
+        assert(bad_buda.similarity < LOCAL_SEMANTIC_THRESHOLD)
+    }
+}
+
+test "wave5 verify_episode_media_manifest_with_opts enforces --require-vlm fail-closed and caches unique plates" {
+    provide { std.sys.Host } {
+        let root = wave5_repo_root()
+        let scorer = std.path.join(root, "scripts/vlm_scorer.py")
+
+        let tmp = std.r#test.TempDir.with_prefix("bs_vlm_manifest_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.path()
+        let ep_dir = std.path.join(repo, "videos/ep1")
+        let plates_dir = std.path.join(repo, "assets/plates")
+        std.sys.Fs.make_dir_all(ep_dir)?
+        std.sys.Fs.make_dir_all(plates_dir)?
+
+        let plate_rel = "assets/plates/test_skyline.png"
+        let plate_abs = std.path.join(repo, plate_rel)
+        make_textured_test_png(plate_abs, 1280u64, 720u64, "photo")
+        let pbytes = std.sys.Fs.read(plate_abs)?
+        let psha = bs.security.sha256_bytes(pbytes.view_of())
+
+        std.sys.write_text(
+            std.path.join(ep_dir, "media_themes.json"),
+            "{\"s01\":{\"query\":\"Baghdad skyline sunset\",\"context_ar\":\"بغداد\",\"motif\":\"skyline\",\"accent\":\"GOLD\"},\"s02\":{\"query\":\"Baghdad urban architecture\",\"context_ar\":\"بغداد\",\"motif\":\"skyline\",\"accent\":\"GOLD\"}}"
+        )?
+        std.sys.write_text(
+            std.path.join(ep_dir, "media_manifest.json"),
+            "{\"schema_version\":\"1.0.0\",\"video_slug\":\"ep1\",\"mappings\":[{\"shot_id\":\"s01\",\"asset_path\":\"$plate_rel\",\"provider\":\"wikimedia_commons\",\"license\":\"CC0\",\"sha256\":\"$psha\",\"width\":1280,\"height\":720},{\"shot_id\":\"s02\",\"asset_path\":\"$plate_rel\",\"provider\":\"wikimedia_commons\",\"license\":\"CC0\",\"sha256\":\"$psha\",\"width\":1280,\"height\":720}]}"
+        )?
+
+        // 1. Fail-closed when --require-vlm is set and BS_VLM_SCORER_BIN is unset
+        let fail_unset = verify_episode_media_manifest_with_opts(ep_dir, repo, .None, true)
+        assert(!fail_unset.passed)
+        assert(!fail_unset.shot_failures.is_empty())
+        assert(fail_unset.errors[0].contains("vlm_unavailable"))
+
+        // 2. Fail-closed when --require-vlm is set and scorer binary is missing
+        let fail_missing = verify_episode_media_manifest_with_opts(ep_dir, repo, .Some("/nonexistent/vlm_scorer"), true)
+        assert(!fail_missing.passed)
+        assert(fail_missing.errors[0].contains("vlm_unavailable"))
+
+        // 3. Passes with scripts/vlm_scorer.py and writes embedding cache under .blood-cache/vlm-embeddings/
+        let ok_rep = verify_episode_media_manifest_with_opts(ep_dir, repo, .Some(scorer.clone()), true)
+        assert(ok_rep.passed)
+        assert(ok_rep.mappings_checked == 2u64)
+        assert(ok_rep.plates_verified == 2u64)
+        assert(ok_rep.plates_semantically_verified == 2u64)
+        assert(!ok_rep.model_version.is_empty())
+        assert(ok_rep.shot_failures.is_empty())
+        let cache_dir = std.path.join(repo, ".blood-cache/vlm-embeddings")
+        assert(std.sys.Fs.exists(cache_dir) ?? false)
+
+        // 4. Warm-cache second run also passes deterministically
+        let warm_rep = verify_episode_media_manifest_with_opts(ep_dir, repo, .Some(scorer), true)
+        assert(warm_rep.passed)
+        assert(warm_rep.plates_semantically_verified == 2u64)
+    }
+}

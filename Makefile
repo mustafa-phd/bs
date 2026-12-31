@@ -16,6 +16,7 @@ BLOOD_BUILD_FLAGS ?= --release --opt=$(BLOOD_BUILD_OPT) --lto=$(BLOOD_BUILD_LTO)
 BLOODSHOT_TRACE ?= auto
 BLOODSHOT_SPP ?= 32
 BLOODSHOT_CACHE_DIR ?= $(CURDIR)/.blood-cache/bloodshot
+BS_VLM_SCORER_BIN ?= $(CURDIR)/scripts/vlm_scorer.py
 export BLOOD_CPU
 export BLOOD_JOBS
 export BLOOD_THREADS
@@ -103,7 +104,7 @@ shot-gate-report:
 	@for ep in videos/*/episode.json; do \
 	  [ -f "$$ep" ] || continue; \
 	  ep_dir=$$(dirname "$$ep"); \
-	  $(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- generate-report "$$ep_dir" --write; \
+	  BS_VLM_SCORER_BIN="$(BS_VLM_SCORER_BIN)" $(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- generate-report "$$ep_dir" --write --require-vlm; \
 	done
 
 build-release:
@@ -160,7 +161,7 @@ standards: preflight-bins
 	      echo "ERROR: check-env --strict failed with warnings (STRICT_ENV=1)" >&2; \
 	      exit 1; \
 	    fi; \
-	    unexpected_warns=$$(printf '%s\n' "$$env_out" | grep '^GUARDRAIL WARN:' | grep -Ev '^GUARDRAIL WARN: (\./components/(audio_master|editorial|export|rtl_qc|seo)/|\./tools/retention_qa/|\./videos/iraq-digital-govt/|legacy waiver \(frozen ch01_render\.blood only\):)' || true); \
+	    unexpected_warns=$$(printf '%s\n' "$$env_out" | grep '^GUARDRAIL WARN:' | grep -Ev '^GUARDRAIL WARN: (\./components/(audio_master|editorial|export|rtl_qc|seo)/|\./tools/(retention_qa|seo_qc)/|\./videos/iraq-digital-govt/|legacy waiver \(frozen ch01_render\.blood only\):)' || true); \
 	    if [ -n "$$unexpected_warns" ]; then \
 	      echo "ERROR: check-env --strict failed on guardrail warnings:" >&2; \
 	      printf '%s\n' "$$unexpected_warns" >&2; \
@@ -269,6 +270,7 @@ qc: preflight qc-bins
 	  manifest_sha=$$(sha256sum "$$ep_dir/asset_manifest.json" | awk '{print $$1}'); \
 	  "$(QC_BIN_DIR)/bs_media" verify-render-guard "$$ep_dir/shot_gate_report.json" "$$manifest_sha"; \
 	  "$(QC_BIN_DIR)/bs_media" verify-media-manifest "$$ep_dir/media_manifest.json" --repo-root .; \
+	  BS_VLM_SCORER_BIN="$(BS_VLM_SCORER_BIN)" "$(QC_BIN_DIR)/bs_shot_qc" verify-manifest "$$ep_dir" --repo-root . --require-vlm; \
 	  "$(QC_BIN_DIR)/bs_media" validate-themes "$$ep_dir/media_themes.json"; \
 	  "$(QC_BIN_DIR)/bs_standards_qc" check-episode-mp4s "$$ep_dir"; \
 	  "$(QC_BIN_DIR)/bs_standards_qc" check-captions "$$ep_dir/captions"; \

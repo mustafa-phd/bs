@@ -29,6 +29,7 @@ pub struct MediaManifestMapping {
     pub sha256: str = ""
     pub width: u64 = 0u64
     pub height: u64 = 0u64
+    pub binding_api: str = ""
 }
 
 @derive(std.Json)
@@ -61,6 +62,9 @@ pub struct ManifestVerificationReport {
     pub mappings_checked: u64
     pub themes_matched: u64
     pub plates_verified: u64
+    pub model_version: str = ""
+    pub plates_semantically_verified: u64 = 0u64
+    pub shot_failures: Vec<str> = []
     pub passed: bool
     pub errors: Vec<str>
 }
@@ -212,19 +216,19 @@ pub fn extract_visual_features(img: bs.visuals.DecodedPng) -> VisualFeatureDescr
 /// Evaluates deterministic visual-semantic alignment between decoded PNG pixels and
 /// a matched `LocalThemeRecord` (palette, motif histogram, tonal richness, composition).
 /// Returns `(score_0_to_1, negative_hit)`.
-pub fn evaluate_theme_visual_alignment(
-    img: bs.visuals.DecodedPng,
-    stats: bs.visuals.PngPixelStats,
+pub fn evaluate_features_for_theme(
+    width: u64,
+    height: u64,
+    dyn_range: f64,
+    feat: VisualFeatureDescriptor,
     theme: LocalThemeRecord,
 ) -> (f64, str) {
-    if img.width < 1280u64 || img.height < 720u64 {
+    if width < 1280u64 || height < 720u64 {
         return (0.0, "low_res")
     }
-    let dyn_range = stats.max_luminance - stats.min_luminance
     if dyn_range < 0.15 {
         return (0.15, "flat_frame")
     }
-    let feat = extract_visual_features(img)
     if feat.sampled == 0u64 {
         return (0.0, "empty_frame")
     }
@@ -279,6 +283,21 @@ pub fn evaluate_theme_visual_alignment(
     let range_score = if dyn_range >= 0.65 { 1.0 } else { 0.72 + (dyn_range / 0.65) * 0.28 }
     let visual = hist_score * 0.30 + edge_score * 0.30 + comp_score * 0.20 + range_score * 0.20
     (visual, "")
+}
+
+pub fn evaluate_theme_visual_alignment(
+    img: bs.visuals.DecodedPng,
+    stats: bs.visuals.PngPixelStats,
+    theme: LocalThemeRecord,
+) -> (f64, str) {
+    let dyn_range = stats.max_luminance - stats.min_luminance
+    let feat = extract_visual_features(img)
+    evaluate_features_for_theme(img.width, img.height, dyn_range, feat, theme)
+}
+
+priv fn is_hdri_mapping(m: MediaManifestMapping) -> bool {
+    let p_lo = std.text.ascii_lower_str(m.asset_path)
+    m.binding_api == "Color2D.upload_env_hdr" || p_lo.ends_with(".hdr") || p_lo.ends_with(".exr")
 }
 
 /// Verifies all shot-to-plate mappings in `<episode_dir>/media_manifest.json` against
@@ -374,13 +393,22 @@ pub fn verify_episode_media_manifest(
                     continue
                 }
             }
-            let info = bs.png.inspect_png_color_chunks(pbytes.view_of())
-            if !info.valid_signature || !info.has_idat || info.width < 1280u64 || info.height < 720u64 {
-                errors.push("shot '${m.shot_id}' plate '$full_plate' invalid PNG or below 1280x720 (${info.width}x${info.height})")
-                continue
+            if is_hdri_mapping(m) {
+                if pbytes.is_empty() {
+                    errors.push("shot '${m.shot_id}' HDRI '$full_plate' is empty")
+                    continue
+                }
+                actual_sha = bs.security.sha256_bytes(pbytes.view_of())
+                actual_dim = "${m.width}x${m.height}"
+            } else {
+                let info = bs.png.inspect_png_color_chunks(pbytes.view_of())
+                if !info.valid_signature || !info.has_idat || info.width < 1280u64 || info.height < 720u64 {
+                    errors.push("shot '${m.shot_id}' plate '$full_plate' invalid PNG or below 1280x720 (${info.width}x${info.height})")
+                    continue
+                }
+                actual_sha = bs.security.sha256_bytes(pbytes.view_of())
+                actual_dim = "${info.width}x${info.height}"
             }
-            actual_sha = bs.security.sha256_bytes(pbytes.view_of())
-            actual_dim = "${info.width}x${info.height}"
             plate_sha_cache.insert(m.asset_path.clone(), actual_sha.clone())
             plate_dim_cache.insert(m.asset_path.clone(), actual_dim.clone())
         }
@@ -389,7 +417,7 @@ pub fn verify_episode_media_manifest(
             continue
         }
         let expected_dim = "${m.width}x${m.height}"
-        if m.width > 0u64 && m.height > 0u64 && actual_dim != expected_dim {
+        if !is_hdri_mapping(m) && m.width > 0u64 && m.height > 0u64 && actual_dim != expected_dim {
             errors.push("shot '${m.shot_id}' plate dimensions mismatch: manifest=$expected_dim, disk=$actual_dim")
             continue
         }
@@ -401,6 +429,9 @@ pub fn verify_episode_media_manifest(
         mappings_checked: doc.mappings.len(),
         themes_matched,
         plates_verified,
+        model_version: LOCAL_SEMANTIC_MODEL_VERSION,
+        plates_semantically_verified: 0u64,
+        shot_failures: [],
         passed: !doc.mappings.is_empty() && errors.is_empty(),
         errors,
     }

@@ -1,0 +1,215 @@
+/// HTTP header/config formatting, DNS IP pinning, and temp-dir helpers for `bs.media`.
+namespace bs.media
+
+/// Maximum allowed HTTP response header size (64 KiB) before failing closed.
+pub const MAX_HTTP_HEADER_BYTES: u64 = 65536u64
+
+/// Splits raw `curl -D -` stdout into `(headers, body)` at the first blank line.
+pub fn split_http_headers_and_body(raw: str) -> (str, str) {
+    if (try raw.find("\r\n\r\n")) is .Ok(idx) {
+        return (raw[0..idx].clone(), raw[idx + 4u64..raw.len()].clone())
+    }
+    if (try raw.find("\n\n")) is .Ok(idx) {
+        return (raw[0..idx].clone(), raw[idx + 2u64..raw.len()].clone())
+    }
+    (raw.clone(), "")
+}
+
+/// Parses HTTP status code and optional `Location:` redirect header from raw HTTP response headers.
+pub fn parse_http_status_and_location(headers: str) -> (u64, Option<str>) {
+    let status: u64 = 0u64
+    let loc: Option<str> = .None
+    for raw_line in headers.lines() {
+        let line = raw_line.trim()
+        if line.starts_with("HTTP/") {
+            let parts = line.split(" ")
+            if parts.len() >= 2u64 {
+                let code = std.num.parse_u64(parts[1].trim()) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => 0u64
+                }
+                status = code
+            }
+        } else {
+            let lower = std.text.ascii_lower_str(line)
+            if lower.starts_with("location:") {
+                let val = line[9..line.len()].trim()
+                if !val.is_empty() {
+                    loc = .Some(val.clone())
+                }
+            }
+        }
+    }
+    (status, loc)
+}
+
+/// Strips query parameters from a URL before including it in diagnostic/error messages
+/// so query-string API keys (e.g. Pixabay `?key=...`) are never logged.
+pub fn redact_url_for_log(raw_url: str) -> str {
+    match (try raw_url.find("?")) {
+        .Ok(idx) => raw_url[0..idx].clone()
+        .Err(_) => raw_url.clone()
+    }
+}
+
+/// Filters request headers on redirect hops, stripping `Authorization` headers whenever
+/// the redirect target host differs from the initial request host.
+pub fn filter_redirect_headers(headers: Vec<str>, initial_host: str, target_host: str) -> Vec<str> {
+    if std.text.ascii_lower_str(initial_host) == std.text.ascii_lower_str(target_host) {
+        return headers.clone()
+    }
+    let out: Vec<str> = []
+    for hdr in headers {
+        let lower = std.text.ascii_lower_str(hdr.trim())
+        if lower.starts_with("authorization:") || lower.starts_with("proxy-authorization:") {
+            continue
+        }
+        out.push(hdr.clone())
+    }
+    out
+}
+
+priv fn escape_curl_config_value(raw: str) -> str fails { bs.security.SecurityError } {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 8u64)
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            fail bs.security.SecurityError {
+                code: "HTTP_CONFIG_INVALID",
+                message: "control character rejected in curl stdin config",
+            }
+        }
+        if b == 34u8 || b == 92u8 {
+            out.push_byte(92u8)
+        }
+        out.push_byte(b)
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => fail bs.security.SecurityError {
+            code: "HTTP_CONFIG_INVALID",
+            message: "invalid UTF-8 in curl stdin config",
+        }
+    }
+}
+
+/// Formats a `curl -K -` stdin config containing `url` and optional `header` directives
+/// so API keys and authenticated URLs never appear in process `argv`.
+pub fn format_curl_stdin_config(url: str, headers: Vec<str>) -> str fails { bs.security.SecurityError } {
+    let out = std.bytes.Bytes.new()
+    let esc_url = escape_curl_config_value(url)?
+    out.push_str("url = \"")
+    out.push_str(esc_url)
+    out.push_str("\"\n")
+    for hdr in headers {
+        let esc_hdr = escape_curl_config_value(hdr)?
+        out.push_str("header = \"")
+        out.push_str(esc_hdr)
+        out.push_str("\"\n")
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => fail bs.security.SecurityError {
+            code: "HTTP_CONFIG_INVALID",
+            message: "invalid UTF-8 encoding curl stdin config",
+        }
+    }
+}
+
+/// Reads captured HTTP response headers from `hdr_path`, failing closed if file size exceeds `max_bytes`.
+pub fn read_capped_http_headers(hdr_path: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { bs.security.SecurityError } {
+    let st = std.sys.Fs.stat(hdr_path) catch {
+        std.sys.IoError { .. } => fail bs.security.SecurityError {
+            code: "HTTP_DOWNLOAD_FAIL",
+            message: "missing HTTP response headers file",
+        }
+    }
+    if max_bytes > 0u64 && st.len > max_bytes {
+        fail bs.security.SecurityError {
+            code: "HTTP_HEADER_CAP",
+            message: "HTTP response headers (${st.len} bytes) exceeded cap ($max_bytes)",
+        }
+    }
+    std.sys.Fs.read_text(hdr_path) catch {
+        _ => fail bs.security.SecurityError {
+            code: "HTTP_DOWNLOAD_FAIL",
+            message: "unable to read HTTP response headers",
+        }
+    }
+}
+
+/// Resolves a hostname to IPv4/IPv6 addresses via `getent ahosts` (with Python `socket.getaddrinfo` fallback).
+pub fn resolve_host_dns_ips(host: str) -> Vec<str> needs { std.sys.Process } fails { bs.security.SecurityError } {
+    let ips: Vec<str> = []
+    let seen = Set.new<str>()
+    let cmd = std.sys.command("getent")
+    cmd.args.push("ahosts")
+    cmd.args.push(host.clone())
+    let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if out_opt is .Some(out) {
+        for raw_line in out.stdout.lines() {
+            let line = raw_line.trim()
+            if line.is_empty() { continue }
+            let ip = line.split(" ")[0].trim()
+            if !ip.is_empty() && !seen.contains(ip) { seen.insert(ip.clone()); ips.push(ip) }
+        }
+    }
+    if ips.is_empty() {
+        let py = std.sys.command("python3")
+        py.args.push("-c")
+        py.args.push("import socket, sys; print('\\n'.join(dict.fromkeys(r[4][0] for r in socket.getaddrinfo(sys.argv[1], 443, type=socket.SOCK_STREAM))))")
+        py.args.push(host.clone())
+        let py_out = std.sys.Process.run(py) catch {
+            _ => fail bs.security.SecurityError { code: "DNS_RESOLVE_FAIL", message: "unable to resolve DNS for host: $host" }
+        }
+        for raw_line in py_out.stdout.lines() {
+            let ip = raw_line.trim()
+            if !ip.is_empty() && !seen.contains(ip) { seen.insert(ip.clone()); ips.push(ip) }
+        }
+    }
+    if ips.is_empty() {
+        fail bs.security.SecurityError { code: "DNS_NO_PUBLIC_IP", message: "DNS resolution returned no addresses for host: $host" }
+    }
+    ips
+}
+
+/// Resolves `host` via system DNS and validates every returned IPv4/IPv6 address against
+/// `list`, failing closed if any private/denied IP is present and returning a validated IP.
+pub fn resolve_and_pin_hop_ip(host: str, list: bs.security.HostAllowlist) -> str needs { std.sys.Process } fails { bs.security.SecurityError } {
+    list.resolve_and_validate_host(host) { h => try resolve_host_dns_ips(h) }?
+}
+
+/// Creates a unique private temporary directory via `mktemp -d`.
+pub fn create_fetch_temp_dir() -> str needs { std.sys.Process } fails { bs.security.SecurityError } {
+    let cmd = std.sys.command("mktemp")
+    cmd.args.push("-d")
+    cmd.args.push("/tmp/bs_media_fetch_XXXXXX")
+    let out = std.sys.Process.run(cmd) catch {
+        _ => fail bs.security.SecurityError { code: "TMPDIR_FAIL", message: "mktemp -d failed" }
+    }
+    let dir = out.stdout.trim()
+    if dir.is_empty() { fail bs.security.SecurityError { code: "TMPDIR_FAIL", message: "mktemp -d returned empty path" } }
+    dir
+}
+
+/// Loads the media domain allowlist from `path_override` (or `assets/image-source-domains.json` when empty).
+pub fn load_media_allowlist(path_override: str) -> bs.security.HostAllowlist needs { std.sys.Fs, std.sys.Random } fails { bs.security.SecurityError } {
+    let p = if path_override.trim().is_empty() { DEFAULT_ALLOWLIST_PATH } else { path_override.trim() }
+    bs.security.HostAllowlist.load_file(p)?
+}
+
+/// Builds an `ImageAdmissionPolicy` from `HostAllowlist` limits (`max_megapixels` and `max_bytes`).
+pub fn admission_policy_from_allowlist(list: bs.security.HostAllowlist) -> bs.security.ImageAdmissionPolicy {
+    let max_px = if list.max_megapixels > 0u64 {
+        list.max_megapixels * 1000000u64
+    } else {
+        bs.security.MAX_UNTRUSTED_PIXELS
+    }
+    let max_b = if list.max_bytes > 0u64 {
+        list.max_bytes
+    } else {
+        bs.security.DEFAULT_MAX_IMAGE_BYTES
+    }
+    bs.security.ImageAdmissionPolicy {
+        max_pixels: max_px,
+        max_bytes: max_b,
+        max_dimension: 16384u64,
+    }
+}
