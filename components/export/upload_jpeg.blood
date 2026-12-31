@@ -190,18 +190,29 @@ pub fn embed_srgb_icc_in_jpeg(data: [u8]) -> Vec<u8> fails { ExportError } {
     }
 }
 
-/// Executes `make-upload-jpeg`: runs FFmpeg to a staging path, embeds the canonical sRGB
-/// `APP2 ICC_PROFILE` after any leading `APP0` (stripping any existing ICC segments),
-/// verifies the tagged bytes via `verify_upload_jpeg_bytes`, writes to a temp sibling file,
-/// atomically renames onto `out_jpeg`, and reads back `out_jpeg` to verify persisted bytes
-/// (removing staging and temp files unconditionally).
-pub fn execute_make_upload_jpeg(
+/// Returns true when `(width, height)` is a valid 16:9 YouTube upload JPEG size
+/// (`1280x720` .. `3840x2160` with exact 16:9 aspect ratio `width * 9 == height * 16`).
+pub fn is_valid_upload_jpeg_dimensions(width: u64, height: u64) -> bool {
+    width >= 1280u64 && height >= 720u64 && width <= 3840u64 && width * 9u64 == height * 16u64
+}
+
+/// Executes `make-upload-jpeg` with adaptive qscale and 16:9 downscale selection via
+/// `build_upload_jpeg_cmd_sized` so the ICC-tagged output stays `<= 2,000,000` bytes.
+pub fn execute_make_upload_jpeg_sized(
     ffmpeg_bin: str,
     source_png: str,
     out_jpeg: str,
     qscale: u64,
+    width: u64,
+    height: u64,
 ) -> CommandExecResult needs { std.sys.Fs, std.sys.Process } fails { ExportError } {
     validate_upload_jpeg_output_path(out_jpeg)?
+    if !is_valid_upload_jpeg_dimensions(width, height) {
+        fail ExportError {
+            code: "UPLOAD_JPEG_DIM",
+            message: "upload JPEG dimensions must be 16:9 within 1280x720..3840x2160, got ${width}x${height}",
+        }
+    }
     let staging_jpeg = "${out_jpeg}.staging.jpg"
     let tmp_jpeg = "${out_jpeg}.tmp.jpg"
     defer {
@@ -209,19 +220,46 @@ pub fn execute_make_upload_jpeg(
         let _ = try std.sys.Fs.remove(tmp_jpeg)
     }
 
-    let cmd = build_upload_jpeg_cmd(ffmpeg_bin, source_png, staging_jpeg, qscale)?
-    let res = execute_export_command(
-        ExportCommand {
-            stage: "ffmpeg_upload_jpeg",
-            program: ffmpeg_bin.clone(),
-            args: cmd[1u64..cmd.len()].to_vec(),
-        },
-        true,
-    )?
-    let raw = std.sys.Fs.read(staging_jpeg) catch {
-        _ => fail ExportError { code: "READ", message: "unable to read staged JPEG $staging_jpeg" }
+    let cand_w: Vec<u64> = [width, 2560u64, 1920u64, 1280u64]
+    let cand_h: Vec<u64> = [height, 1440u64, 1080u64, 720u64]
+    let cand_q: Vec<u64> = [qscale, 5u64, 8u64, 12u64]
+    let tagged: Vec<u8> = []
+    let last_res: Option<CommandExecResult> = .None
+    let found_fit = false
+
+    for di in 0u64..cand_w.len() {
+        let cw = cand_w[di]
+        let ch = cand_h[di]
+        if di > 0u64 && cw >= width { continue }
+        for qi in 0u64..cand_q.len() {
+            let cq = cand_q[qi]
+            if qi > 0u64 && cq <= qscale { continue }
+            let cmd = build_upload_jpeg_cmd_sized(ffmpeg_bin, source_png, staging_jpeg, cq, cw, ch)?
+            let res = execute_export_command(
+                ExportCommand {
+                    stage: "ffmpeg_upload_jpeg",
+                    program: ffmpeg_bin.clone(),
+                    args: cmd[1u64..cmd.len()].to_vec(),
+                },
+                true,
+            )?
+            let raw = std.sys.Fs.read(staging_jpeg) catch {
+                _ => fail ExportError { code: "READ", message: "unable to read staged JPEG $staging_jpeg" }
+            }
+            let candidate = embed_srgb_icc_in_jpeg(raw.view_of())?
+            last_res = .Some(res)
+            if candidate.len() <= MAX_UPLOAD_JPEG_BYTES {
+                tagged = candidate
+                found_fit = true
+                break
+            }
+            tagged = candidate
+        }
+        if found_fit { break }
     }
-    let tagged = embed_srgb_icc_in_jpeg(raw.view_of())?
+    let .Some(res) = last_res else {
+        fail ExportError { code: "UPLOAD_JPEG_FAILED", message: "no upload JPEG candidate executed" }
+    }
     let _ = verify_upload_jpeg_bytes(out_jpeg, tagged.view_of())?
     std.sys.Fs.write(tmp_jpeg, tagged) catch {
         _ => fail ExportError { code: "WRITE", message: "unable to write temp ICC-tagged JPEG $tmp_jpeg" }
@@ -240,6 +278,16 @@ pub fn execute_make_upload_jpeg(
         }
     }
     res
+}
+
+/// Executes `make-upload-jpeg` starting at 3840x2160 with adaptive qscale and downscale fallback.
+pub fn execute_make_upload_jpeg(
+    ffmpeg_bin: str,
+    source_png: str,
+    out_jpeg: str,
+    qscale: u64,
+) -> CommandExecResult needs { std.sys.Fs, std.sys.Process } fails { ExportError } {
+    execute_make_upload_jpeg_sized(ffmpeg_bin, source_png, out_jpeg, qscale, 3840u64, 2160u64)?
 }
 
 priv fn jpeg_be_u16(data: [u8], off: u64) -> u64 {
@@ -280,6 +328,12 @@ pub fn verify_upload_jpeg_bytes(out_path: str, data: [u8]) -> u64 fails { Export
             message: "'$out_path' failed JPEG framing/APP11 validation: ${jpeg_info.error}",
         }
     }
+    if !is_valid_upload_jpeg_dimensions(jpeg_info.width, jpeg_info.height) {
+        fail ExportError {
+            code: "UPLOAD_JPEG_DIM",
+            message: "'$out_path' has invalid 16:9 YouTube dimensions ${jpeg_info.width}x${jpeg_info.height} (expected 16:9 between 1280x720 and 3840x2160)",
+        }
+    }
     if bs.security.has_c2pa_jumbf_marker(data) {
         fail ExportError { code: "UPLOAD_JPEG_C2PA", message: "'$out_path' contains forbidden C2PA JUMBF superbox" }
     }
@@ -290,4 +344,26 @@ pub fn verify_upload_jpeg_bytes(out_path: str, data: [u8]) -> u64 fails { Export
         }
     }
     data.len()
+}
+
+priv fn make_test_upload_jpg(w: u64, h: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([0xFFu8, 0xD8u8])
+    push_canonical_srgb_app2(mut out)
+    out.push_bytes([0xFFu8, 0xC0u8, 0x00u8, 0x0Bu8, 0x08u8])
+    out.push_u16_be(h.to_u16())
+    out.push_u16_be(w.to_u16())
+    out.push_bytes([0x01u8, 0x01u8, 0x11u8, 0x00u8, 0xFFu8, 0xD9u8])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "verify_upload_jpeg_bytes enforces 16:9 dimensions within 1280x720..3840x2160" {
+    let ok_1280 = make_test_upload_jpg(1280u64, 720u64)
+    assert (try verify_upload_jpeg_bytes("exports/youtube_upload.jpg", ok_1280.view_of())).is_ok()
+    let bad_square = make_test_upload_jpg(1080u64, 1080u64)
+    let err_sq = try verify_upload_jpeg_bytes("exports/youtube_upload.jpg", bad_square.view_of())
+    assert err_sq is .Err(ExportError { code: "UPLOAD_JPEG_DIM", .. })
+    let bad_small = make_test_upload_jpg(640u64, 360u64)
+    let err_sm = try verify_upload_jpeg_bytes("exports/youtube_upload.jpg", bad_small.view_of())
+    assert err_sm is .Err(ExportError { code: "UPLOAD_JPEG_DIM", .. })
 }

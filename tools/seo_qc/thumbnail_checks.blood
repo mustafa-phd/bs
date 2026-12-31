@@ -43,6 +43,39 @@ pub fn verify_episode_thumbnails(
             hint: "fix thumbnail layout, contrast (WCAG/APCA), or Arabic copy",
         })
     }
+    let thumbs_dir = std.path.join(episode_dir, "thumbnails")
+    let disk_entries_res: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(thumbs_dir)?)
+    } catch {
+        std.sys.IoError { .. } => {
+            add_issue(mut issues, "THUMB_DIR_UNREADABLE", "thumbnails/", QcDetail {
+                message: "unable to list thumbnails directory '$thumbs_dir'",
+                hint: "ensure thumbnails/ is a readable directory",
+            })
+            .None
+        }
+    }
+    if disk_entries_res is .Some(disk_entries) {
+        for de in disk_entries {
+            let lower = std.text.ascii_lower_str(de.name)
+            if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+                add_issue(mut issues, "THUMB_FORBIDDEN_JPEG", "thumbnails/${de.name}", QcDetail {
+                    message: "JPEG file '${de.name}' is forbidden inside thumbnails/",
+                    hint: "store only PNG masters and manifest.json inside thumbnails/; put upload JPEGs under exports/",
+                })
+            } else if lower == "youtube_4k_challenger.png" {
+                let manifested = for c in tm.platform_covers {
+                    if c.filename == "youtube_4k_challenger.png" { break true }
+                } else { false }
+                if !manifested {
+                    add_issue(mut issues, "THUMB_CHALLENGER_UNMANIFESTED", "thumbnails/youtube_4k_challenger.png", QcDetail {
+                        message: "thumbnails/youtube_4k_challenger.png exists on disk but is missing from thumbnails/manifest.json",
+                        hint: "rerun bs.seo_qc sync so youtube_4k_challenger.png is tracked and verified in thumbnails/manifest.json",
+                    })
+                }
+            }
+        }
+    }
     let yt_bytes_opt: Option<Vec<u8>> = .None
     let fb_bytes_opt: Option<Vec<u8>> = .None
     let ch_bytes_opt: Option<Vec<u8>> = .None
@@ -96,52 +129,62 @@ pub fn verify_episode_thumbnails(
             check_challenger_thumbnail(episode_dir, yt_b.view_of(), ch_b.view_of(), mut issues)
         }
         let upload_jpg_path = std.path.join(episode_dir, "exports/youtube_upload.jpg")
-        let upload_opt = read_optional_bytes(upload_jpg_path)
-        if upload_opt is .Some(jb) {
-            let jinfo = bs.seo.inspect_upload_jpeg_bytes(jb.view_of())
-            if !jinfo.valid_jpeg || jinfo.width == 0u64 || jinfo.height == 0u64 {
-                add_issue(mut issues, "THUMB_UPLOAD_JPEG_INVALID", "exports/youtube_upload.jpg", QcDetail {
-                    message: "exports/youtube_upload.jpg is not a valid JPEG image",
-                    hint: "regenerate sRGB JPEG derivative from thumbnails/youtube_4k.png",
-                })
-            } else {
-                if !bs.seo.is_valid_upload_jpeg_dimensions(jinfo.width, jinfo.height) {
-                    add_issue(mut issues, "THUMB_UPLOAD_JPEG_DIM", "exports/youtube_upload.jpg", QcDetail {
-                        message: "exports/youtube_upload.jpg has invalid 16:9 YouTube dimensions ${jinfo.width}x${jinfo.height} (expected 16:9 between 1280x720 and 3840x2160)",
-                        hint: "export exports/youtube_upload.jpg as a 16:9 derivative (e.g. 1280x720 or 3840x2160) from thumbnails/youtube_4k.png",
+        match read_bytes_typed_capped(upload_jpg_path, MAX_BYTES_READ_BYTES) {
+            .Ok(jb) => {
+                let jinfo = bs.seo.inspect_upload_jpeg_bytes(jb.view_of())
+                if !jinfo.valid_jpeg || jinfo.width == 0u64 || jinfo.height == 0u64 {
+                    add_issue(mut issues, "THUMB_UPLOAD_JPEG_INVALID", "exports/youtube_upload.jpg", QcDetail {
+                        message: "exports/youtube_upload.jpg is not a valid JPEG image",
+                        hint: "regenerate sRGB JPEG derivative from thumbnails/youtube_4k.png",
+                    })
+                } else {
+                    if !bs.seo.is_valid_upload_jpeg_dimensions(jinfo.width, jinfo.height) {
+                        add_issue(mut issues, "THUMB_UPLOAD_JPEG_DIM", "exports/youtube_upload.jpg", QcDetail {
+                            message: "exports/youtube_upload.jpg has invalid 16:9 YouTube dimensions ${jinfo.width}x${jinfo.height} (expected 16:9 between 1280x720 and 3840x2160)",
+                            hint: "export exports/youtube_upload.jpg as a 16:9 derivative (e.g. 1280x720 or 3840x2160) from thumbnails/youtube_4k.png",
+                        })
+                    }
+                    let parity_errs = bs.seo.verify_upload_jpeg_parity(yt_b.view_of(), jb.view_of())
+                    for pe in parity_errs {
+                        add_issue(mut issues, "THUMB_UPLOAD_JPEG_PARITY", "exports/youtube_upload.jpg", QcDetail {
+                            message: pe.clone(),
+                            hint: "re-export exports/youtube_upload.jpg directly from thumbnails/youtube_4k.png so visual content matches",
+                        })
+                    }
+                }
+                if jinfo.byte_size > bs.seo.UPLOAD_JPEG_MAX_BYTES {
+                    add_issue(mut issues, "THUMB_UPLOAD_JPEG_SIZE", "exports/youtube_upload.jpg", QcDetail {
+                        message: "exports/youtube_upload.jpg is ${jinfo.byte_size} bytes (> 2,000,000 byte YouTube limit)",
+                        hint: "re-encode exports/youtube_upload.jpg to <= 2,000,000 bytes",
                     })
                 }
-                let parity_errs = bs.seo.verify_upload_jpeg_parity(yt_b.view_of(), jb.view_of())
-                for pe in parity_errs {
-                    add_issue(mut issues, "THUMB_UPLOAD_JPEG_PARITY", "exports/youtube_upload.jpg", QcDetail {
-                        message: pe.clone(),
-                        hint: "re-export exports/youtube_upload.jpg directly from thumbnails/youtube_4k.png so visual content matches",
+                if jinfo.has_c2pa {
+                    add_issue(mut issues, "THUMB_UPLOAD_JPEG_C2PA", "exports/youtube_upload.jpg", QcDetail {
+                        message: "exports/youtube_upload.jpg contains forbidden C2PA JUMBF payload",
+                        hint: "strip C2PA metadata from exports/youtube_upload.jpg",
+                    })
+                }
+                if jinfo.valid_jpeg && (!jinfo.has_icc || !jinfo.icc_valid) {
+                    add_issue(mut issues, "THUMB_UPLOAD_JPEG_ICC", "exports/youtube_upload.jpg", QcDetail {
+                        message: "exports/youtube_upload.jpg is missing a valid embedded sRGB APP2 ICC_PROFILE",
+                        hint: "embed the canonical sRGB ICC profile in exports/youtube_upload.jpg without stripping color metadata",
                     })
                 }
             }
-            if jinfo.byte_size > bs.seo.UPLOAD_JPEG_MAX_BYTES {
-                add_issue(mut issues, "THUMB_UPLOAD_JPEG_SIZE", "exports/youtube_upload.jpg", QcDetail {
-                    message: "exports/youtube_upload.jpg is ${jinfo.byte_size} bytes (> 2,000,000 byte YouTube limit)",
-                    hint: "re-encode exports/youtube_upload.jpg to <= 2,000,000 bytes",
+            .Failed(reason) => {
+                add_issue(mut issues, "THUMB_UPLOAD_JPEG_UNREADABLE", "exports/youtube_upload.jpg", QcDetail {
+                    message: "exports/youtube_upload.jpg exists but could not be read: $reason",
+                    hint: "ensure exports/youtube_upload.jpg is a readable regular JPEG file <= 2,000,000 bytes",
                 })
             }
-            if jinfo.has_c2pa {
-                add_issue(mut issues, "THUMB_UPLOAD_JPEG_C2PA", "exports/youtube_upload.jpg", QcDetail {
-                    message: "exports/youtube_upload.jpg contains forbidden C2PA JUMBF payload",
-                    hint: "strip C2PA metadata from exports/youtube_upload.jpg",
-                })
+            .Missing => {
+                if yt_b.len() > bs.seo.UPLOAD_JPEG_MAX_BYTES {
+                    add_issue(mut issues, "THUMB_UPLOAD_JPEG_MISSING", "exports/youtube_upload.jpg", QcDetail {
+                        message: "thumbnails/youtube_4k.png is ${yt_b.len()} bytes (> 2,000,000) and exports/youtube_upload.jpg is missing",
+                        hint: "generate a <= 2,000,000-byte sRGB upload JPEG at exports/youtube_upload.jpg (outside thumbnails/)",
+                    })
+                }
             }
-            if jinfo.valid_jpeg && (!jinfo.has_icc || !jinfo.icc_valid) {
-                add_issue(mut issues, "THUMB_UPLOAD_JPEG_ICC", "exports/youtube_upload.jpg", QcDetail {
-                    message: "exports/youtube_upload.jpg is missing a valid embedded sRGB APP2 ICC_PROFILE",
-                    hint: "embed the canonical sRGB ICC profile in exports/youtube_upload.jpg without stripping color metadata",
-                })
-            }
-        } else if yt_b.len() > bs.seo.UPLOAD_JPEG_MAX_BYTES {
-            add_issue(mut issues, "THUMB_UPLOAD_JPEG_MISSING", "exports/youtube_upload.jpg", QcDetail {
-                message: "thumbnails/youtube_4k.png is ${yt_b.len()} bytes (> 2,000,000) and exports/youtube_upload.jpg is missing",
-                hint: "generate a <= 2,000,000-byte sRGB upload JPEG at exports/youtube_upload.jpg (outside thumbnails/)",
-            })
         }
     }
     issues
