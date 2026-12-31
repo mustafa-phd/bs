@@ -30,6 +30,15 @@ pub struct ExportProfileSpec {
 }
 
 @derive(std.Json)
+pub struct FacebookWindowKpis {
+    pub min_3s_view_rate_pct: f64 = 0.0
+    pub min_1m_retention_pct: f64 = 0.0
+    pub min_avg_watch_time_s: f64 = 0.0
+    pub min_shares_per_1k_views: f64 = 0.0
+    pub facebook_action_playbook: str = ""
+}
+
+@derive(std.Json)
 pub struct ReviewWindowSpec {
     pub window_id: str
     pub hours_after_publish: u64
@@ -38,6 +47,7 @@ pub struct ReviewWindowSpec {
     pub min_retention_30s_pct: f64
     pub min_apv_pct: f64
     pub action_playbook: str
+    pub facebook_kpis: FacebookWindowKpis = FacebookWindowKpis {}
 }
 
 @derive(std.Json)
@@ -192,6 +202,8 @@ pub fn generate_metadata_seo(spec: EpisodeSpec) -> str {
         let mla = s.mla_citation.trim()
         if mla.is_empty() {
             out.push("- [${s.claim_id}] ${s.source_title}: ${s.source_url}\n")
+        } else if bs.editorial.mla_contains_exact_url(mla, s.source_url) {
+            out.push("- [${s.claim_id}] ${s.source_title} — MLA: $mla\n")
         } else {
             out.push("- [${s.claim_id}] ${s.source_title}: ${s.source_url} — MLA: $mla\n")
         }
@@ -200,6 +212,8 @@ pub fn generate_metadata_seo(spec: EpisodeSpec) -> str {
     let raw_tags = std.text.join(spec.youtube_tags, ",")
     let quoted_tags = format_youtube_quoted_tags(spec.youtube_tags)
     let hashtags = std.text.join(format_episode_hashtags(spec.youtube_tags), " ")
+    let studio_block = build_youtube_studio_paste_block(spec, hashtags)
+    out.push("\n## YouTube Studio Paste Block\n$studio_block\n")
     out.push("\n## YouTube Tags (Raw)\n$raw_tags\n\n")
     out.push("## YouTube Tags (Studio Quoted)\n$quoted_tags\n\n")
     out.push("## Hashtags\n$hashtags\n\n")
@@ -281,6 +295,13 @@ pub fn generate_analytics_cadence(spec: EpisodeSpec) -> AnalyticsCadence {
                 min_retention_30s_pct: 65.0,
                 min_apv_pct: 45.0,
                 action_playbook: "Change at most one variable (thumbnail OR title) if CTR < 6.0%.",
+                facebook_kpis: FacebookWindowKpis {
+                    min_3s_view_rate_pct: 45.0,
+                    min_1m_retention_pct: 25.0,
+                    min_avg_watch_time_s: 60.0,
+                    min_shares_per_1k_views: 8.0,
+                    facebook_action_playbook: "Evaluate 3s hook retention and 1m hold on native 1080p60 Facebook upload; refresh first-comment YouTube CTA if shares < 8 per 1k views.",
+                },
             },
             ReviewWindowSpec {
                 window_id: "7d",
@@ -290,6 +311,13 @@ pub fn generate_analytics_cadence(spec: EpisodeSpec) -> AnalyticsCadence {
                 min_retention_30s_pct: 60.0,
                 min_apv_pct: 42.0,
                 action_playbook: "Evaluate browse/suggested retention and update pinned comment if needed.",
+                facebook_kpis: FacebookWindowKpis {
+                    min_3s_view_rate_pct: 40.0,
+                    min_1m_retention_pct: 22.0,
+                    min_avg_watch_time_s: 55.0,
+                    min_shares_per_1k_views: 6.0,
+                    facebook_action_playbook: "Review 7d Facebook Reels cross-traffic, shares per 1k views, and 1m retention to refine next episode pacing.",
+                },
             },
         ],
     }
@@ -302,26 +330,30 @@ pub fn render_analytics_cadence_json(spec: EpisodeSpec) -> str {
 }
 
 /// Derives synchronized Arabic (`ara`) and English (`eng`) SRT, WebVTT, and TTML 1.0 captions
-/// directly from `script_segments.json` when provided (falling back to `spec.lip_sync_cues`),
-/// and computes cue counts and SHA-256 checksums for `localization_manifest.json`.
-pub fn generate_captions_bundle(spec: EpisodeSpec, script_json_opt: Option<str>) -> GeneratedCaptionsBundle {
+/// directly from `script_segments.json` when provided (falling back to `spec.lip_sync_cues` ONLY
+/// when `script_json_opt` is `.None`). Fails closed with `SpecParseError` when `script_json_opt`
+/// is `.Some(...)` but empty, invalid JSON, or contains zero segments.
+pub fn try_generate_captions_bundle(
+    spec: EpisodeSpec,
+    script_json_opt: Option<str>,
+) -> GeneratedCaptionsBundle fails { SpecParseError } {
     let cues = match script_json_opt {
         .Some(raw) => {
             if raw.trim().is_empty() {
-                cues_from_lip_sync(spec)
-            } else {
-                let parsed = parse_script_segments(raw) catch {
-                    SpecParseError { .. } => return generate_captions_bundle(spec, .None)
-                }
-                if parsed.segments.is_empty() {
-                    cues_from_lip_sync(spec)
-                } else {
-                    derive_caption_cues_from_script(spec, parsed)
-                }
+                fail SpecParseError { message: "script_segments.json is empty" }
             }
+            let parsed = parse_script_segments(raw)?
+            if parsed.segments.is_empty() {
+                fail SpecParseError { message: "script_segments.json has no segments" }
+            }
+            derive_caption_cues_from_script(spec, parsed)
         }
         .None => cues_from_lip_sync(spec),
     }
+    build_captions_bundle_from_cues(cues)
+}
+
+priv fn build_captions_bundle_from_cues(cues: Vec<CaptionCue>) -> GeneratedCaptionsBundle {
     let ar_srt = render_srt_from_cues(cues, "ara")
     let en_srt = render_srt_from_cues(cues, "eng")
     let ar_vtt = render_vtt_from_cues(cues, "ara")
@@ -338,7 +370,7 @@ pub fn generate_captions_bundle(spec: EpisodeSpec, script_json_opt: Option<str>)
         CaptionTrackSpec { lang: "eng", format: "ttml", path: "captions/en.ttml", cue_count: n, sha256: bs.security.sha256_str(en_ttml) },
     ]
     GeneratedCaptionsBundle {
-        cues,
+        cues: cues.clone(),
         ar_srt,
         en_srt,
         ar_vtt,
@@ -346,6 +378,13 @@ pub fn generate_captions_bundle(spec: EpisodeSpec, script_json_opt: Option<str>)
         ar_ttml,
         en_ttml,
         tracks,
+    }
+}
+
+/// Backward-compatible wrapper around `try_generate_captions_bundle` for non-failing callers.
+pub fn generate_captions_bundle(spec: EpisodeSpec, script_json_opt: Option<str>) -> GeneratedCaptionsBundle {
+    try_generate_captions_bundle(spec, script_json_opt) catch {
+        SpecParseError { .. } => build_captions_bundle_from_cues(cues_from_lip_sync(spec))
     }
 }
 
