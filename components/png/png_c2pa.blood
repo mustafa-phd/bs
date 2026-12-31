@@ -215,16 +215,20 @@ priv fn find_nul(data: [u8], start: u64) -> Option<u64> {
 }
 
 /// Checks a PNG `zTXt` chunk payload (keyword + budgeted zlib text) for C2PA tokens.
-/// Returns `(has_c2pa, budget_exhausted)`.
+/// Fails closed `(true, true)` on missing NUL terminator, empty keyword, truncated header,
+/// unsupported compression method, malformed zlib, or budget exhaustion.
 pub fn ztxt_payload_has_c2pa_budgeted(payload: [u8], mut remaining: u64) -> (bool, bool) {
     let .Some(nul_pos) = find_nul(payload, 0u64) else {
-        return (false, false)
+        return (true, true)
+    }
+    if nul_pos == 0u64 {
+        return (true, true)
     }
     if range_has_c2pa_ascii(payload, 0u64, nul_pos) {
         return (true, false)
     }
     if nul_pos + 2u64 >= payload.len() || payload[nul_pos + 1u64] != 0u8 {
-        return (false, false)
+        return (true, true)
     }
     let zdata = payload[(nul_pos + 2u64)..payload.len()]
     let (inf_opt, exhausted) = inflate_metadata_budgeted(zdata, mut remaining)
@@ -232,11 +236,12 @@ pub fn ztxt_payload_has_c2pa_budgeted(payload: [u8], mut remaining: u64) -> (boo
         return (true, true)
     }
     let .Some(inflated) = inf_opt else { return (true, true) }
-    (range_has_c2pa_ascii(inflated.view_of(), 0u64, inflated.len()), false)
+    let v = inflated.view_of()
+    (range_has_c2pa_ascii(v, 0u64, v.len()) || has_c2pa_jumbf_structure(v), false)
 }
 
 /// Checks a PNG `zTXt` chunk payload (keyword + zlib-decompressed text) for C2PA tokens.
-/// Fails closed (`true`) when zlib inflate fails or exceeds the per-chunk budget.
+/// Fails closed (`true`) on malformed framing, zlib inflate failure, or exceeding the per-chunk budget.
 pub fn ztxt_payload_has_c2pa(payload: [u8]) -> bool {
     let budget = PNG_METADATA_CHUNK_INFLATE_CAP
     let (has, exhausted) = ztxt_payload_has_c2pa_budgeted(payload, mut budget)
@@ -245,55 +250,66 @@ pub fn ztxt_payload_has_c2pa(payload: [u8]) -> bool {
 
 /// Checks a PNG `iTXt` chunk payload (keyword, compression_flag, compression_method,
 /// language tag, translated keyword, and raw or zlib-compressed text) for C2PA tokens.
-/// Returns `(has_c2pa, budget_exhausted)`.
+/// Fails closed `(true, true)` on missing NUL terminators, empty keyword, truncated headers,
+/// unsupported compression flags/methods, malformed zlib, or budget exhaustion.
 pub fn itxt_payload_has_c2pa_budgeted(payload: [u8], mut remaining: u64) -> (bool, bool) {
     let .Some(kw_nul) = find_nul(payload, 0u64) else {
-        return (false, false)
+        return (true, true)
+    }
+    if kw_nul == 0u64 {
+        return (true, true)
     }
     if range_has_c2pa_ascii(payload, 0u64, kw_nul) {
         return (true, false)
     }
     // Need compression_flag + compression_method after keyword NUL
     if kw_nul + 3u64 > payload.len() {
-        return (false, false)
+        return (true, true)
     }
     let comp_flag = payload[kw_nul + 1u64]
     let comp_method = payload[kw_nul + 2u64]
+    if (comp_flag != 0u8 && comp_flag != 1u8) || comp_method != 0u8 {
+        return (true, true)
+    }
     let lang_start = kw_nul + 3u64
     let .Some(lang_nul) = find_nul(payload, lang_start) else {
-        return (false, false)
+        return (true, true)
     }
     if range_has_c2pa_ascii(payload, lang_start, lang_nul) {
         return (true, false)
     }
     let trans_start = lang_nul + 1u64
     if trans_start > payload.len() {
-        return (false, false)
+        return (true, true)
     }
     let .Some(trans_nul) = find_nul(payload, trans_start) else {
-        return (false, false)
+        return (true, true)
     }
     if range_has_c2pa_ascii(payload, trans_start, trans_nul) {
         return (true, false)
     }
     let text_start = trans_nul + 1u64
-    if text_start >= payload.len() {
-        return (false, false)
-    }
     if comp_flag == 0u8 {
-        return (range_has_c2pa_ascii(payload, text_start, payload.len()), false)
-    }
-    if comp_flag == 1u8 && comp_method == 0u8 {
-        let zdata = payload[text_start..payload.len()]
-        let (inf_opt, exhausted) = inflate_metadata_budgeted(zdata, mut remaining)
-        if exhausted {
-            return (true, true)
+        if text_start >= payload.len() {
+            return (false, false)
         }
-        let .Some(inflated) = inf_opt else { return (true, true) }
-        let v = inflated.view_of()
-        return (range_has_c2pa_ascii(v, 0u64, v.len()) || has_c2pa_jumbf_structure(v), false)
+        return (
+            range_has_c2pa_ascii(payload, text_start, payload.len())
+                || has_c2pa_jumbf_structure(payload[text_start..payload.len()]),
+            false,
+        )
     }
-    (false, false)
+    if text_start >= payload.len() {
+        return (true, true)
+    }
+    let zdata = payload[text_start..payload.len()]
+    let (inf_opt, exhausted) = inflate_metadata_budgeted(zdata, mut remaining)
+    if exhausted {
+        return (true, true)
+    }
+    let .Some(inflated) = inf_opt else { return (true, true) }
+    let v = inflated.view_of()
+    (range_has_c2pa_ascii(v, 0u64, v.len()) || has_c2pa_jumbf_structure(v), false)
 }
 
 /// Checks a PNG `iTXt` chunk payload (uncompressed or zlib-compressed) for C2PA tokens.

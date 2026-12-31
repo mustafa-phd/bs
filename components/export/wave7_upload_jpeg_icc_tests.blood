@@ -101,3 +101,112 @@ test "Wave 7: execute_make_upload_jpeg embeds sRGB ICC after APP0 JFIF, writes o
         assert(info.width == 3840u64 && info.height == 2160u64)
     }
 }
+
+priv fn w9_push_app2_icc(mut out: std.bytes.Bytes, seq: u8, cnt: u8, payload: [u8]) {
+    out.push_bytes([0xFFu8, 0xE2u8])
+    out.push_u16_be((2u64 + 14u64 + payload.len()).to_u16())
+    out.push_str("ICC_PROFILE")
+    out.push_bytes([0u8, seq, cnt])
+    out.push_bytes(payload)
+}
+
+test "Wave 9: embed_srgb_icc_in_jpeg is idempotent, strips multi-chunk ICC, preserves non-ICC APP2, and verify_upload_jpeg_bytes delegates strictly to bs.png" {
+    let icc = bs.png.srgb_icc_profile_bytes()
+
+    // 1. Idempotent re-embedding on JFIF JPEG produces byte-identical output with one APP2 ICC_PROFILE
+    let jfif = w7_make_raw_jfif_jpeg()
+    let once = embed_srgb_icc_in_jpeg(jfif.view_of())?
+    let twice = embed_srgb_icc_in_jpeg(once.view_of())?
+    assert(once == twice)
+    verify_upload_jpeg_bytes("videos/ep01/exports/idempotent.jpg", twice.view_of())?
+
+    // 2. Strips existing multi-chunk ICC_PROFILE segments while preserving leading APP0 and non-ICC APP2 (FPXR)
+    let multi_icc = std.bytes.Bytes.new()
+    multi_icc.push_bytes([0xFFu8, 0xD8u8])
+    multi_icc.push_bytes([
+        0xFFu8, 0xE0u8, 0x00u8, 0x10u8,
+        0x4Au8, 0x46u8, 0x49u8, 0x46u8, 0x00u8,
+        0x01u8, 0x01u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8,
+    ])
+    w9_push_app2_icc(mut multi_icc, 1u8, 2u8, icc[0u64..200u64])
+    // Non-ICC APP2 segment ("FPXR\0\0") must be preserved
+    multi_icc.push_bytes([0xFFu8, 0xE2u8, 0x00u8, 0x08u8, 0x46u8, 0x50u8, 0x58u8, 0x52u8, 0x00u8, 0x00u8])
+    w9_push_app2_icc(mut multi_icc, 2u8, 2u8, icc[200u64..icc.len()])
+    multi_icc.push_bytes([
+        0xFFu8, 0xC0u8, 0x00u8, 0x0Bu8, 0x08u8, 0x08u8, 0x70u8, 0x0Fu8, 0x00u8, 0x01u8, 0x01u8, 0x11u8, 0x00u8,
+        0xFFu8, 0xD9u8,
+    ])
+    let reembedded = embed_srgb_icc_in_jpeg(multi_icc.view_of())?
+    verify_upload_jpeg_bytes("videos/ep01/exports/reembedded.jpg", reembedded.view_of())?
+    // Confirm non-ICC FPXR APP2 bytes are still present after the canonical sRGB APP2
+    let fpxr_found = for i in 0u64..(reembedded.len() - 4u64) {
+        if reembedded[i] == 0x46u8 && reembedded[i + 1u64] == 0x50u8
+            && reembedded[i + 2u64] == 0x58u8 && reembedded[i + 3u64] == 0x52u8
+        {
+            break true
+        }
+    } else { false }
+    assert(fpxr_found)
+
+    // 3. verify_upload_jpeg_bytes rejects duplicate 1/1 ICC, truncated ICC, and seq=0 with UPLOAD_JPEG_NO_ICC
+    let dup_icc = std.bytes.Bytes.new()
+    dup_icc.push_bytes([0xFFu8, 0xD8u8])
+    w9_push_app2_icc(mut dup_icc, 1u8, 1u8, icc.view_of())
+    w9_push_app2_icc(mut dup_icc, 1u8, 1u8, icc.view_of())
+    dup_icc.push_bytes([
+        0xFFu8, 0xC0u8, 0x00u8, 0x0Bu8, 0x08u8, 0x02u8, 0xD0u8, 0x05u8, 0x00u8, 0x01u8, 0x01u8, 0x11u8, 0x00u8,
+        0xFFu8, 0xD9u8,
+    ])
+    let r_dup = try verify_upload_jpeg_bytes("videos/ep01/exports/dup.jpg", dup_icc.view_of())
+    assert(r_dup is .Err(e) && e.code == "UPLOAD_JPEG_NO_ICC")
+
+    let trunc_icc = std.bytes.Bytes.new()
+    trunc_icc.push_bytes([0xFFu8, 0xD8u8])
+    w9_push_app2_icc(mut trunc_icc, 1u8, 1u8, icc[0u64..64u64])
+    trunc_icc.push_bytes([
+        0xFFu8, 0xC0u8, 0x00u8, 0x0Bu8, 0x08u8, 0x02u8, 0xD0u8, 0x05u8, 0x00u8, 0x01u8, 0x01u8, 0x11u8, 0x00u8,
+        0xFFu8, 0xD9u8,
+    ])
+    let r_trunc = try verify_upload_jpeg_bytes("videos/ep01/exports/trunc.jpg", trunc_icc.view_of())
+    assert(r_trunc is .Err(e) && e.code == "UPLOAD_JPEG_NO_ICC")
+
+    // 4. verify_upload_jpeg_bytes accepts valid out-of-order multi-chunk (2/2 then 1/2) sRGB ICC
+    let ooo_icc = std.bytes.Bytes.new()
+    ooo_icc.push_bytes([0xFFu8, 0xD8u8])
+    w9_push_app2_icc(mut ooo_icc, 2u8, 2u8, icc[200u64..icc.len()])
+    w9_push_app2_icc(mut ooo_icc, 1u8, 2u8, icc[0u64..200u64])
+    ooo_icc.push_bytes([
+        0xFFu8, 0xC0u8, 0x00u8, 0x0Bu8, 0x08u8, 0x02u8, 0xD0u8, 0x05u8, 0x00u8, 0x01u8, 0x01u8, 0x11u8, 0x00u8,
+        0xFFu8, 0xD9u8,
+    ])
+    verify_upload_jpeg_bytes("videos/ep01/exports/ooo.jpg", ooo_icc.view_of())?
+
+    // 5. execute_make_upload_jpeg leaves no invalid out_jpeg or staging file on verification failure
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_w9_stage_fail_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let bad_fixture = tmp.join("bad_c2pa.jpg")?
+        let bad_jpg = std.bytes.Bytes.new()
+        bad_jpg.push_bytes([0xFFu8, 0xD8u8])
+        bad_jpg.push_bytes([0xFFu8, 0xC0u8, 0x00u8, 0x0Bu8, 0x08u8, 0x02u8, 0xD0u8, 0x05u8, 0x00u8, 0x01u8, 0x01u8, 0x11u8, 0x00u8])
+        bad_jpg.push_bytes([0xFFu8, 0xDAu8, 0x00u8, 0x08u8, 0x01u8, 0x01u8, 0x00u8, 0x00u8, 0x3Fu8, 0x00u8, 0x12u8])
+        // Post-SOS COM C2PA
+        bad_jpg.push_bytes([0xFFu8, 0xFEu8, 0x00u8, 0x06u8, 0x63u8, 0x32u8, 0x70u8, 0x61u8, 0xFFu8, 0xD9u8])
+        std.sys.Fs.write(bad_fixture, std.bytes.Bytes.into_vec(move bad_jpg))?
+
+        let mock_ffmpeg = tmp.join("mock_bad_ffmpeg.sh")?
+        let script = "#!/bin/sh\nset -e\nout=\"\"\nfor a in \"$$@\"; do out=\"$$a\"; done\ncp '${bad_fixture}' \"$$out\"\n"
+        std.sys.write_text(mock_ffmpeg, script)?
+        let _ = execute_export_command(
+            ExportCommand { stage: "chmod", program: "chmod", args: ["+x", mock_ffmpeg.clone()] },
+            true,
+        )?
+
+        let out_jpg = tmp.join("failed_upload.jpg")?
+        let res = try execute_make_upload_jpeg(mock_ffmpeg, tmp.join("src.png")?, out_jpg, 3u64)
+        assert(res is .Err(e) && e.code == "UPLOAD_JPEG_C2PA")
+        assert(!(std.sys.Fs.exists(out_jpg) ?? true))
+        assert(!(std.sys.Fs.exists("${out_jpg}.staging.jpg") ?? true))
+    }
+}
