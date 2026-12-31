@@ -1,0 +1,220 @@
+/// Episode-level lookdev gate auditing rendered PNG stills (per-clip text-box contrast)
+/// and MP4 clips (canonical `bloodshot qa <clip.mp4> --json` with pure-Blood WCAG 2.3.1 fallback).
+namespace bs.lookdev
+
+/// Inspects real rendered PNG stills and MP4 clips under `<episode_dir>/clips/`:
+/// - Every `.png` still is decoded to real RGB pixels and audited for per-clip text-box contrast
+///   from `<episode_dir>/layout.json` (with safe frame-level fallback + warning if `layout.json` is absent).
+/// - Every `.mp4` clip is audited via canonical `bloodshot qa <clip.mp4> --json`.
+/// - When `bloodshot` is absent from PATH, falls back to in-process pure-Blood 2x2 WCAG 2.3.1
+///   flash audit on decoded stills unless `require_bloodshot_cli` is true.
+pub fn audit_episode_clips_for_lookdev_with_opts(
+    episode_dir: str,
+    require_bloodshot_cli: bool,
+) -> EpisodeClipAudit needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let clips_dir = std.path.join(episode_dir, "clips")
+    let defects: Vec<str> = []
+    let warnings: Vec<str> = []
+    let clips_checked: u64 = 0u64
+    let clips_decoded: u64 = 0u64
+    let cicp_tagged: u64 = 0u64
+    let srgb_tagged: u64 = 0u64
+    let min_wcag = 21.0
+    let min_apca = 108.0
+
+    let entries = std.sys.Fs.list(clips_dir) catch {
+        std.sys.IoError { .. } => {
+            defects.push("missing or unreadable clips directory: $clips_dir")
+            return EpisodeClipAudit {
+                episode_dir: episode_dir.clone(),
+                clips_checked: 0u64,
+                clips_decoded: 0u64,
+                cicp_tagged: 0u64,
+                srgb_tagged: 0u64,
+                min_wcag_contrast: 0.0,
+                min_apca_abs_lc: 0.0,
+                max_flashes_per_sec: 0u64,
+                max_red_flashes_per_sec: 0u64,
+                pass_saturated_red: false,
+                pixel_flash_checked: false,
+                flash_backend: "none",
+                passed: false,
+                defects,
+                warnings,
+            }
+        }
+    }
+    let png_names: Vec<str> = []
+    let mp4_names: Vec<str> = []
+    for entry in entries {
+        if entry.name.ends_with(".png") {
+            png_names.push(entry.name.clone())
+        } else if entry.name.ends_with(".mp4") {
+            mp4_names.push(entry.name.clone())
+        }
+    }
+    png_names.sort()
+    mp4_names.sort()
+
+    let prev_frame_opt: Option<RgbFrame> = .None
+    let prev_name = ""
+    let decoded_frames: Vec<RgbFrame> = []
+    let missing_layout_warned = false
+
+    for name in png_names {
+        clips_checked += 1u64
+        let full_path = std.path.join(clips_dir, name)
+        let bytes = std.sys.Fs.read(full_path) catch {
+            std.sys.IoError { .. } => {
+                defects.push("unable to read PNG bytes: $full_path")
+                continue
+            }
+        }
+        let info = bs.png.inspect_png_color_chunks(bytes.view_of())
+        if !info.valid_signature {
+            defects.push("invalid PNG signature: $full_path")
+        }
+        if info.width < 1280u64 || info.height < 720u64 {
+            defects.push("undersized still ${info.width}x${info.height} (< 1280x720): $full_path")
+        }
+        if !info.has_idat || bytes.len() < 1000u64 {
+            defects.push("empty/corrupt PNG payload (${bytes.len()} B): $full_path")
+        }
+        if info.has_cicp { cicp_tagged += 1u64 }
+        if info.has_srgb || info.has_iccp { srgb_tagged += 1u64 }
+
+        let dec = bs.visuals.decode_png_rgb(bytes.view_of()) catch {
+            e => {
+                defects.push("PNG IDAT decode failed for $name: ${e.message}")
+                continue
+            }
+        }
+        clips_decoded += 1u64
+        let cur_frame = RgbFrame { width: dec.width, height: dec.height, pixels: dec.rgb }
+        if load_episode_text_boxes_for_clip(episode_dir, name, cur_frame.width, cur_frame.height) is .Some(tboxes) {
+            let results = evaluate_all_text_boxes(cur_frame, tboxes)
+            for r in results {
+                if r.wcag_ratio < min_wcag { min_wcag = r.wcag_ratio }
+                if r.apca_abs_lc < min_apca { min_apca = r.apca_abs_lc }
+                if !r.passed {
+                    defects.push("low local text-box contrast in $name [${r.label}]: wcag=${r.wcag_ratio}, apca_lc=${r.apca_abs_lc}")
+                }
+            }
+        } else {
+            if !missing_layout_warned {
+                warnings.push("missing or empty layout.json in $episode_dir; using frame-level contrast fallback (generate $episode_dir/layout.json for strict per-text-box QA)")
+                missing_layout_warned = true
+            }
+            let stats = bs.visuals.compute_png_pixel_stats(bs.visuals.DecodedPng {
+                width: cur_frame.width,
+                height: cur_frame.height,
+                bit_depth: dec.bit_depth,
+                color_type: dec.color_type,
+                rgb: cur_frame.pixels.clone(),
+            })
+            let frame_wcag = stats.max_wcag_ratio
+            let frame_apca = stats.max_apca_abs_lc
+            if frame_wcag < min_wcag { min_wcag = frame_wcag }
+            if frame_apca < min_apca { min_apca = frame_apca }
+            if frame_wcag < 4.5 || frame_apca < 60.0 {
+                defects.push("low decoded frame contrast in $name: wcag=$frame_wcag, apca_lc=$frame_apca")
+            }
+        }
+        if prev_frame_opt is .Some(pf) {
+            if pf.width == cur_frame.width && pf.height == cur_frame.height {
+                let delta = measure_frames(pf, cur_frame)
+                if delta.mean_delta_e <= 0.0 && delta.ssim >= 0.99999 {
+                    defects.push("duplicate identical frame pixels between $prev_name and $name")
+                }
+            }
+        }
+        decoded_frames.push(RgbFrame { width: cur_frame.width, height: cur_frame.height, pixels: cur_frame.pixels.clone() })
+        prev_frame_opt = .Some(cur_frame)
+        prev_name = name.clone()
+    }
+    if clips_checked == 0u64 {
+        defects.push("no rendered PNG stills found in $clips_dir")
+        min_wcag = 0.0
+        min_apca = 0.0
+    }
+
+    let bs_bin = std.sys.Env.var_non_empty("BLOODSHOT_BIN")
+        ?? (std.sys.Env.var_non_empty("BLOODSHOT") ?? "bloodshot")
+    let max_flashes: u64 = 0u64
+    let max_red_flashes: u64 = 0u64
+    let pass_sat_red = true
+    let pixel_flash_checked = false
+    let flash_backend = "none"
+    let used_fallback = false
+
+    if !mp4_names.is_empty() {
+        let cli_missing = false
+        for mp4 in mp4_names {
+            let mp4_path = std.path.join(clips_dir, mp4)
+            let (rep, err_msg, missing_bin) = run_lookdev_qa_flash(bs_bin, mp4_path)
+            if missing_bin {
+                cli_missing = true
+                if require_bloodshot_cli {
+                    defects.push("bloodshot binary '$bs_bin' unavailable for 'bloodshot qa --json' (--require-bloodshot-cli set)")
+                    pass_sat_red = false
+                    pixel_flash_checked = false
+                }
+                break
+            }
+            flash_backend = "bloodshot_qa_cli"
+            pixel_flash_checked = pixel_flash_checked || rep.pixel_flash_checked
+            if rep.flashes_per_sec > max_flashes { max_flashes = rep.flashes_per_sec }
+            if rep.red_flashes_per_sec > max_red_flashes { max_red_flashes = rep.red_flashes_per_sec }
+            if !rep.pass_saturated_red { pass_sat_red = false }
+            if !err_msg.is_empty() {
+                defects.push("$mp4: $err_msg")
+            }
+        }
+        if cli_missing && !require_bloodshot_cli {
+            used_fallback = true
+            warnings.push("optional bloodshot binary '$bs_bin' unavailable; ran pure-Blood WCAG 2.3.1 flash fallback (pass --require-bloodshot-cli or set STRICT_MEDIA=1 to require CLI)")
+        }
+    } else {
+        used_fallback = true
+    }
+
+    if used_fallback {
+        // Episode PNG stills under clips/ represent distinct multi-second shot keyframes (>= 1s apart);
+        // full-motion video cadence is audited via `bloodshot qa <clip.mp4> --json` when available.
+        let fb_flash = audit_frames_2x2_wcag_flash_safety(decoded_frames, 1u64)
+        flash_backend = "pure_blood_wcag_231"
+        max_flashes = fb_flash.max_flashes_in_any_second
+        max_red_flashes = fb_flash.max_red_flashes_in_any_second
+        pass_sat_red = fb_flash.pass_saturated_red
+        pixel_flash_checked = clips_decoded > 0u64
+        if !(fb_flash.pass_recommended && fb_flash.pass_wcag_231 && fb_flash.pass_saturated_red) {
+            defects.push("pure-Blood WCAG 2.3.1 flash audit FAILED (general=${fb_flash.max_flashes_in_any_second}/s, red=${fb_flash.max_red_flashes_in_any_second}/s, limit<=2)")
+        }
+    }
+
+    EpisodeClipAudit {
+        episode_dir: episode_dir.clone(),
+        clips_checked,
+        clips_decoded,
+        cicp_tagged,
+        srgb_tagged,
+        min_wcag_contrast: min_wcag,
+        min_apca_abs_lc: min_apca,
+        max_flashes_per_sec: max_flashes,
+        max_red_flashes_per_sec: max_red_flashes,
+        pass_saturated_red: pass_sat_red,
+        pixel_flash_checked,
+        flash_backend,
+        passed: defects.is_empty(),
+        defects,
+        warnings,
+    }
+}
+
+/// Inspects real rendered PNG stills and MP4 clips under `<episode_dir>/clips/` with default
+/// core-toolchain fallback when `bloodshot` is absent.
+pub fn audit_episode_clips_for_lookdev(
+    episode_dir: str,
+) -> EpisodeClipAudit needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    audit_episode_clips_for_lookdev_with_opts(episode_dir, false)
+}

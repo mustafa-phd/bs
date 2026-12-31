@@ -104,6 +104,18 @@ pub fn verify_episode_media_manifest_with_opts(
     external_vlm_bin: Option<str>,
     require_vlm: bool,
 ) -> ManifestVerificationReport needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    verify_episode_media_manifest_with_digests(episode_dir, repo_root, external_vlm_bin, require_vlm, .None)
+}
+
+/// Two-stage manifest verifier with optional ephemeral pre-verified plate digests
+/// forwarded from `bs.media verify-episode-bundle --write-plate-digests <path>`.
+pub fn verify_episode_media_manifest_with_digests(
+    episode_dir: str,
+    repo_root: str,
+    external_vlm_bin: Option<str>,
+    require_vlm: bool,
+    plate_digests_path: Option<str>,
+) -> ManifestVerificationReport needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
     let errors: Vec<str> = []
     let shot_failures: Vec<str> = []
     let manifest_path = std.path.join(episode_dir, "media_manifest.json")
@@ -142,6 +154,8 @@ pub fn verify_episode_media_manifest_with_opts(
     if doc.mappings.is_empty() {
         errors.push("media_manifest.json has 0 mappings in $manifest_path")
     }
+
+    let preverified_plates = load_preverified_plates(plate_digests_path, mut errors)
 
     let themes = load_episode_media_themes(episode_dir)
     let theme_ids: Map<str, LocalThemeRecord> = Map.new()
@@ -242,62 +256,78 @@ pub fn verify_episode_media_manifest_with_opts(
                 shot_failures.push(msg)
                 continue
             }
-            let pbytes = std.sys.Fs.read(full_plate) catch {
-                std.sys.IoError { .. } => {
-                    let msg = "shot '${m.shot_id}' plate missing or unreadable: $full_plate"
-                    errors.push(msg.clone())
-                    shot_failures.push(msg)
+            let reused_preverified = false
+            if preverified_plates.lookup(m.asset_path) is .Some(pv) {
+                let (reused, pv_sha, pv_dim, pv_err) = try_reuse_preverified_plate(pv, m.shot_id, full_plate, is_hdri, m.width, m.height, st.len, vlm_bin_str)
+                if !pv_err.is_empty() {
+                    errors.push(pv_err.clone())
+                    shot_failures.push(pv_err)
                     continue
+                }
+                if reused {
+                    actual_sha = pv_sha
+                    actual_dim = pv_dim
+                    reused_preverified = true
                 }
             }
-            if is_hdri {
-                if pbytes.is_empty() {
-                    let msg = "shot '${m.shot_id}' HDRI '$full_plate' is empty"
-                    errors.push(msg.clone())
-                    shot_failures.push(msg)
-                    continue
-                }
-                actual_sha = bs.security.sha256_bytes(pbytes.view_of())
-                actual_dim = "${m.width}x${m.height}"
-            } else {
-                let info = bs.png.inspect_png_color_chunks(pbytes.view_of())
-                if !info.valid_signature || !info.has_idat || info.width < 1280u64 || info.height < 720u64 {
-                    let msg = "shot '${m.shot_id}' plate '$full_plate' invalid PNG or below 1280x720 (${info.width}x${info.height})"
-                    errors.push(msg.clone())
-                    shot_failures.push(msg)
-                    continue
-                }
-                let adm_res = try bs.security.check_image_admission(
-                    info.width,
-                    info.height,
-                    pbytes.len(),
-                    bs.security.ImageAdmissionPolicy.studio_plate(),
-                )
-                if adm_res is .Err(bs.security.SecurityError { code, message }) {
-                    let msg = "shot '${m.shot_id}' plate '$full_plate' failed image admission ($code): $message"
-                    errors.push(msg.clone())
-                    shot_failures.push(msg)
-                    continue
-                }
-                actual_sha = bs.security.sha256_bytes(pbytes.view_of())
-                actual_dim = "${info.width}x${info.height}"
-                if vlm_bin_str.is_empty() || pbytes.len() <= 2000000u64 {
-                    let dec_res = try bs.visuals.decode_png_rgb(pbytes.view_of())
-                    if dec_res is .Ok(img) {
-                        let pstats = bs.visuals.compute_png_pixel_stats(img)
-                        let feat = extract_visual_features(img)
-                        let dyn_range = pstats.max_luminance - pstats.min_luminance
-                        plate_vis_cache.insert(m.asset_path.clone(), CachedPlateVisual {
-                            width: img.width,
-                            height: img.height,
-                            dyn_range,
-                            feat,
-                        })
-                    } else {
-                        let msg = "shot '${m.shot_id}' plate PNG decode failed: $full_plate"
+            if !reused_preverified {
+                let pbytes = std.sys.Fs.read(full_plate) catch {
+                    std.sys.IoError { .. } => {
+                        let msg = "shot '${m.shot_id}' plate missing or unreadable: $full_plate"
                         errors.push(msg.clone())
                         shot_failures.push(msg)
                         continue
+                    }
+                }
+                if is_hdri {
+                    if pbytes.is_empty() {
+                        let msg = "shot '${m.shot_id}' HDRI '$full_plate' is empty"
+                        errors.push(msg.clone())
+                        shot_failures.push(msg)
+                        continue
+                    }
+                    actual_sha = bs.security.sha256_bytes(pbytes.view_of())
+                    actual_dim = "${m.width}x${m.height}"
+                } else {
+                    let info = bs.png.inspect_png_color_chunks(pbytes.view_of())
+                    if !info.valid_signature || !info.has_idat || info.width < 1280u64 || info.height < 720u64 {
+                        let msg = "shot '${m.shot_id}' plate '$full_plate' invalid PNG or below 1280x720 (${info.width}x${info.height})"
+                        errors.push(msg.clone())
+                        shot_failures.push(msg)
+                        continue
+                    }
+                    let adm_res = try bs.security.check_image_admission(
+                        info.width,
+                        info.height,
+                        pbytes.len(),
+                        bs.security.ImageAdmissionPolicy.studio_plate(),
+                    )
+                    if adm_res is .Err(bs.security.SecurityError { code, message }) {
+                        let msg = "shot '${m.shot_id}' plate '$full_plate' failed image admission ($code): $message"
+                        errors.push(msg.clone())
+                        shot_failures.push(msg)
+                        continue
+                    }
+                    actual_sha = bs.security.sha256_bytes(pbytes.view_of())
+                    actual_dim = "${info.width}x${info.height}"
+                    if vlm_bin_str.is_empty() || pbytes.len() <= 2000000u64 {
+                        let dec_res = try bs.visuals.decode_png_rgb(pbytes.view_of())
+                        if dec_res is .Ok(img) {
+                            let pstats = bs.visuals.compute_png_pixel_stats(img)
+                            let feat = extract_visual_features(img)
+                            let dyn_range = pstats.max_luminance - pstats.min_luminance
+                            plate_vis_cache.insert(m.asset_path.clone(), CachedPlateVisual {
+                                width: img.width,
+                                height: img.height,
+                                dyn_range,
+                                feat,
+                            })
+                        } else {
+                            let msg = "shot '${m.shot_id}' plate PNG decode failed: $full_plate"
+                            errors.push(msg.clone())
+                            shot_failures.push(msg)
+                            continue
+                        }
                     }
                 }
             }
