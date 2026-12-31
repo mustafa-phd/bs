@@ -1,5 +1,5 @@
-/// Caption syntax helpers for `bs.standards_qc`: WebVTT inline span & entity validation,
-/// strict SRT/VTT timestamp delimiter checks, visible line character counting, and TTML root extraction.
+/// Caption syntax, cross-format parity, and per-chapter coverage helpers for `bs.standards_qc`.
+/// Delegates WebVTT span tag validation to `bs.editorial_core` and timestamp/XML parsing to `bs.seo`.
 namespace bs.standards_qc
 
 priv fn is_valid_vtt_entity_at(line: str, amp_pos: u64) -> bool {
@@ -8,30 +8,8 @@ priv fn is_valid_vtt_entity_at(line: str, amp_pos: u64) -> bool {
         || rest.starts_with("&lrm;") || rest.starts_with("&rlm;") || rest.starts_with("&nbsp;")
 }
 
-priv fn is_allowed_vtt_span_tag(tag_inner: str) -> bool {
-    let t = tag_inner.trim()
-    if t.is_empty() { return false }
-    if t.starts_with("/") {
-        let name = std.text.ascii_lower_str(t[1u64..t.len()].trim().clone())
-        return name == "i" || name == "b" || name == "u" || name == "c"
-            || name == "v" || name == "lang" || name == "ruby" || name == "rt"
-    }
-    if bs.seo.parse_caption_timestamp_ns(t, 46u8, true).is_some() {
-        return true
-    }
-    let end_idx = t.len()
-    for i in 0u64..t.len() {
-        let b = t.byte(i)
-        if b == 46u8 || b == 32u8 || b == 9u8 {
-            end_idx = i
-            break
-        }
-    }
-    let name = std.text.ascii_lower_str(t[0u64..end_idx].clone())
-    name == "i" || name == "b" || name == "u" || name == "c"
-        || name == "v" || name == "lang" || name == "ruby" || name == "rt"
-}
-
+/// Validates WebVTT cue body escaping, rejecting unescaped `&`, `<`, `>`, and disallowed
+/// or nested-`<` inline span tags via shared `bs.editorial_core.is_allowed_vtt_span_tag`.
 pub fn validate_vtt_cue_escaping(content: str, mut errors: Vec<str>) {
     let lines: Vec<str> = []
     for l in content.lines() { lines.push(l.clone()) }
@@ -41,13 +19,13 @@ pub fn validate_vtt_cue_escaping(content: str, mut errors: Vec<str>) {
     while idx < lines.len() {
         let line_no = idx + 1u64
         let trimmed = lines[idx].trim()
-        let is_cue_id = idx + 1u64 < lines.len() && lines[idx + 1u64].contains(" --> ")
+        let is_cue_id = idx + 1u64 < lines.len() && lines[idx + 1u64].contains("-->")
         idx += 1u64
         if in_header {
             if trimmed.is_empty() { in_header = false }
             continue
         }
-        if trimmed.is_empty() || is_cue_id || trimmed.contains(" --> ") { continue }
+        if trimmed.is_empty() || is_cue_id || trimmed.contains("-->") { continue }
         let i: u64 = 0u64
         let n = trimmed.len()
         while i < n {
@@ -72,7 +50,7 @@ pub fn validate_vtt_cue_escaping(content: str, mut errors: Vec<str>) {
                     }
                 }
                 let inner = trimmed[(i + 1u64)..close_gt].clone()
-                if !is_allowed_vtt_span_tag(inner) {
+                if !bs.editorial_core.is_allowed_vtt_span_tag(inner) {
                     if escape_errs < 20u64 {
                         errors.push("WebVTT cue line $line_no contains disallowed or unescaped '<$inner>' (use &lt;/&gt; or valid WebVTT span)")
                         escape_errs += 1u64
@@ -97,95 +75,158 @@ pub fn count_visible_line_chars(line: str) -> u64 {
     bs.seo.count_visible_caption_chars(line)
 }
 
-pub fn validate_cue_timestamp_lines(format: str, content: str, sep: u8, allow_short: bool, mut errors: Vec<str>) {
-    let ts_lines: u64 = 0u64
-    let bad_lines: u64 = 0u64
-    for raw_line in content.lines() {
-        let ln = raw_line.trim()
-        let arrow = ln.find(" --> ") catch { NotFound => continue }
-        ts_lines += 1u64
-        let lhs = ln[0u64..arrow].trim()
-        let rhs_all = ln[(arrow + 5u64)..ln.len()].trim()
-        let rhs = match (try rhs_all.find(" ")) {
-            .Ok(sp) => rhs_all[0u64..sp].trim(),
-            .Err(_) => rhs_all,
-        }
-        let lhs_ns = bs.seo.parse_caption_timestamp_ns(lhs, sep, allow_short)
-        let rhs_ns = bs.seo.parse_caption_timestamp_ns(rhs, sep, allow_short)
-        if lhs_ns is .Some(s_ns) && rhs_ns is .Some(e_ns) {
-            if e_ns <= s_ns && bad_lines < 10u64 {
-                errors.push("$format cue timestamp line '$ln' has end <= begin")
-                bad_lines += 1u64
-            }
-        } else if bad_lines < 10u64 {
-            errors.push("$format cue timestamp line '$ln' has invalid timestamp format or out-of-range numeric fields (mm/ss 0..59, ms 0..999)")
-            bad_lines += 1u64
-        }
-    }
-    if ts_lines == 0u64 {
-        errors.push("missing $format cue timestamps")
-    }
-}
-
-priv fn extract_tag_attr(tag: str, attr: str) -> Option<str> {
-    let needle = "$attr=\""
-    let start = tag.find(needle) catch { NotFound => return .None }
-    let val_start = start + needle.len()
-    let val_end = tag.find_from("\"", val_start) catch { NotFound => return .None }
-    .Some(tag[val_start..val_end].clone())
-}
-
-/// Validates TTML 1.0 `<p begin="..." end="...">` cue attributes for presence, numeric range
-/// (`mm/ss 0..59`, `ms 0..999`), and strict `end > begin` ordering.
-pub fn validate_ttml_cue_timestamps(content: str, mut errors: Vec<str>) {
-    let pos: u64 = 0u64
-    let cue_count: u64 = 0u64
-    let bad_cues: u64 = 0u64
-    while pos < content.len() {
-        let cand = content.find_from("<p", pos) catch { NotFound => break }
-        let after = cand + 2u64
-        if after >= content.len() { break }
-        let nb = content.byte(after)
-        if !(nb == 32u8 || nb == 9u8 || nb == 10u8 || nb == 13u8 || nb == 62u8) {
-            pos = after
-            continue
-        }
-        let tag_end = content.find_from(">", after) catch {
-            NotFound => {
-                if bad_cues < 10u64 {
-                    errors.push("ttml <p> element has unclosed opening tag")
-                    bad_cues += 1u64
-                }
-                break
-            }
-        }
-        cue_count += 1u64
-        let tag = content[cand..tag_end]
-        let b_opt = extract_tag_attr(tag, "begin")
-        let e_opt = extract_tag_attr(tag, "end")
-        if b_opt is .Some(b_raw) && e_opt is .Some(e_raw) {
-            let b_ns = bs.seo.parse_caption_timestamp_ns(b_raw, 46u8, true)
-            let e_ns = bs.seo.parse_caption_timestamp_ns(e_raw, 46u8, true)
-            if b_ns is .Some(s_ns) && e_ns is .Some(end_ns) {
-                if end_ns <= s_ns && bad_cues < 10u64 {
-                    errors.push("ttml <p> cue has end <= begin (begin='$b_raw', end='$e_raw')")
-                    bad_cues += 1u64
-                }
-            } else if bad_cues < 10u64 {
-                errors.push("ttml <p> cue has invalid begin='$b_raw' or end='$e_raw' timestamp (mm/ss 0..59, ms 0..999)")
-                bad_cues += 1u64
-            }
-        } else if bad_cues < 10u64 {
-            errors.push("ttml <p> cue missing required begin or end attribute")
-            bad_cues += 1u64
-        }
-        pos = tag_end + 1u64
-    }
-    if cue_count == 0u64 {
-        errors.push("missing TTML <p begin=... end=...> timed cues")
-    }
-}
-
 pub fn extract_ttml_root_open_tag(content: str) -> str {
     bs.seo.extract_ttml_root_tag(content)
+}
+
+/// Verifies cross-format cue count and start/end timing parity between two caption tracks of the same language.
+pub fn check_pair_cue_parity(
+    lang: str,
+    fmt_a: str,
+    cues_a: Vec<bs.seo.ParsedSrtCue>,
+    fmt_b: str,
+    cues_b: Vec<bs.seo.ParsedSrtCue>,
+    mut errors: Vec<str>,
+) {
+    if cues_a.len() != cues_b.len() {
+        errors.push("$lang cross-format parity mismatch: $fmt_a has ${cues_a.len()} cues vs $fmt_b ${cues_b.len()} cues")
+        return
+    }
+    let mismatches: u64 = 0u64
+    for i in 0u64..cues_a.len() {
+        let a = cues_a[i]
+        let b = cues_b[i]
+        if a.start_ns != b.start_ns || a.end_ns != b.end_ns {
+            if mismatches < 5u64 {
+                errors.push("$lang cue #${i + 1u64} timing mismatch between $fmt_a (${a.start_ns}..${a.end_ns}) and $fmt_b (${b.start_ns}..${b.end_ns})")
+                mismatches += 1u64
+            }
+        }
+    }
+}
+
+priv fn count_covered_words(expected_words: Vec<str>, actual_counts_in: Map<str, u64>) -> u64 {
+    let counts: Map<str, u64> = Map.new()
+    actual_counts_in.for_each { k, v => counts.insert(k.clone(), v) }
+    let covered: u64 = 0u64
+    for w in expected_words {
+        let rem = counts.lookup(w) ?? 0u64
+        if rem > 0u64 {
+            covered += 1u64
+            counts.insert(w.clone(), rem - 1u64)
+        }
+    }
+    covered
+}
+
+/// Enforces >= 98% narration word coverage overall and per chapter, plus 100% SDH cue preservation.
+/// Fails closed when `script.segments` is empty or contains zero narration words.
+pub fn check_script_coverage_and_sdh(
+    format: str,
+    lang: str,
+    cues: Vec<bs.seo.ParsedSrtCue>,
+    script: bs.seo.ScriptSegmentsDoc,
+    chapter_windows: Vec<(u64, u64, u64)>,
+    mut errors: Vec<str>,
+) {
+    if script.segments.is_empty() {
+        errors.push("$format ($lang): script_segments.json has empty segments list")
+        return
+    }
+    let expected_all: Vec<str> = []
+    let chapters: Vec<u64> = []
+    for seg in script.segments {
+        if seg.kind == "narration" {
+            let raw_seg = if lang == "ara" { seg.ar } else { seg.en }
+            for w in bs.seo.tokenize_caption_words(raw_seg) {
+                expected_all.push(w.clone())
+            }
+            if !chapters.contains(seg.chapter) {
+                chapters.push(seg.chapter)
+            }
+        }
+    }
+    if expected_all.is_empty() {
+        errors.push("$format ($lang): script_segments.json contains zero narration words")
+        return
+    }
+    let all_actual: Map<str, u64> = Map.new()
+    for c in cues {
+        for w in bs.seo.tokenize_caption_words(c.text) {
+            all_actual.insert(w.clone(), (all_actual.lookup(w) ?? 0u64) + 1u64)
+        }
+    }
+    let covered_all = count_covered_words(expected_all, all_actual)
+    let total_all = expected_all.len()
+    if covered_all * 100u64 < total_all * 98u64 {
+        let pct = (covered_all * 100u64) / total_all
+        errors.push("$format ($lang) script word coverage is $pct% ($covered_all/$total_all words; required >= 98%)")
+    }
+
+    // Per-chapter >= 98% narration word coverage when chapter time windows are available (or single chapter)
+    if chapters.len() > 1u64 && !chapter_windows.is_empty() {
+        for win in chapter_windows {
+            let (ch_num, ch_start, ch_end) = win
+            let exp_ch: Vec<str> = []
+            for seg in script.segments {
+                if seg.chapter == ch_num && seg.kind == "narration" {
+                    let raw_seg = if lang == "ara" { seg.ar } else { seg.en }
+                    for w in bs.seo.tokenize_caption_words(raw_seg) { exp_ch.push(w.clone()) }
+                }
+            }
+            if exp_ch.is_empty() { continue }
+            let ch_actual: Map<str, u64> = Map.new()
+            for c in cues {
+                if c.start_ns >= ch_start && c.start_ns < ch_end {
+                    for w in bs.seo.tokenize_caption_words(c.text) {
+                        ch_actual.insert(w.clone(), (ch_actual.lookup(w) ?? 0u64) + 1u64)
+                    }
+                }
+            }
+            let cov = count_covered_words(exp_ch, ch_actual)
+            let tot = exp_ch.len()
+            if cov * 100u64 < tot * 98u64 {
+                let pct = (cov * 100u64) / tot
+                errors.push("$format ($lang) chapter $ch_num word coverage is $pct% ($cov/$tot words; required >= 98%)")
+            }
+        }
+    }
+
+    for seg in script.segments {
+        if seg.kind == "sdh" {
+            let expected_sdh = if lang == "ara" { seg.ar.trim() } else { seg.en.trim() }
+            if !expected_sdh.is_empty() && !bs.seo.cues_contain_sdh(cues, expected_sdh) {
+                errors.push("$format ($lang) missing SDH cue '${seg.segment_id}' ('$expected_sdh')")
+            }
+        }
+    }
+}
+
+priv fn append_parse_errors(parse_errors: Vec<str>, mut errors: Vec<str>) {
+    let added: u64 = 0u64
+    for err in parse_errors {
+        if added < 20u64 {
+            errors.push(err.clone())
+            added += 1u64
+        }
+    }
+}
+
+priv fn filename_lang_hint(path: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(path)
+    let pos: u64 = 0u64
+    let last_slash: Option<u64> = .None
+    while pos < lower.len() {
+        let found = lower.find_from("/", pos) catch { NotFound => break }
+        last_slash = .Some(found)
+        pos = found + 1u64
+    }
+    let base = match last_slash { .Some(idx) => lower[(idx + 1u64)..lower.len()].clone(), .None => lower }
+    if base.starts_with("ar.") || base.starts_with("ar_") || base.starts_with("ara.") || base.starts_with("ara_") {
+        return .Some("ara")
+    }
+    if base.starts_with("en.") || base.starts_with("en_") || base.starts_with("eng.") || base.starts_with("eng_") {
+        return .Some("eng")
+    }
+    .None
 }

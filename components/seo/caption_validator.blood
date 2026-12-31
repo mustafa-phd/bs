@@ -18,7 +18,42 @@ pub fn has_balanced_bidi_isolates(line: str, require_wrapping: bool) -> bool {
     bs.rtl_qc.has_balanced_bidi_isolates(line, require_wrapping)
 }
 
-/// Validates WebVTT (`WEBVTT`, `Kind: captions`, `Language: ar|en`) header block or TTML root `<tt>` (`xml:lang`, `tts:direction`) attributes.
+priv fn has_valid_webvtt_first_line(trimmed_start: str) -> bool {
+    let first_line = ""
+    for ln in trimmed_start.lines() {
+        first_line = ln.trim_end().clone()
+        break
+    }
+    if !first_line.starts_with("WEBVTT") {
+        return false
+    }
+    if first_line.len() == 6u64 {
+        return true
+    }
+    let next_b = first_line.byte(6u64)
+    next_b == 32u8 || next_b == 9u8
+}
+
+priv fn ttml_header_has_direction(header_no_comments: str, expected_dir: str) -> bool {
+    let pos: u64 = 0u64
+    let n = header_no_comments.len()
+    while pos < n {
+        let lt = header_no_comments.find_from("<", pos) catch { NotFound => break }
+        let gt = header_no_comments.find_from(">", lt + 1u64) catch { NotFound => break }
+        let tag = header_no_comments[lt..(gt + 1u64)]
+        let is_tt = tag.starts_with("<tt ") || tag.starts_with("<tt\t") || tag.starts_with("<tt\n") || tag.starts_with("<tt\r")
+        let is_style = tag.starts_with("<style ") || tag.starts_with("<style\t") || tag.starts_with("<style\n") || tag.starts_with("<style\r")
+        if is_tt || is_style {
+            if extract_xml_attr(tag, "tts:direction") == .Some(expected_dir.clone()) {
+                return true
+            }
+        }
+        pos = gt + 1u64
+    }
+    false
+}
+
+/// Validates WebVTT (`WEBVTT`, `Kind: captions`, `Language: ar|en`) header block or TTML root `<tt>` (`xmlns`, `xml:lang`, `tts:direction`) attributes.
 pub fn validate_caption_format_header(
     file: str,
     format: str,
@@ -29,18 +64,22 @@ pub fn validate_caption_format_header(
     let lang = if lang_is_ar { "ar" } else { "en" }
     if format == "vtt" {
         let trimmed_start = raw.trim_start()
-        let has_webvtt = trimmed_start.starts_with("WEBVTT")
+        let has_webvtt = has_valid_webvtt_first_line(trimmed_start)
         let has_kind = false
         let has_lang = false
+        let line_idx: u64 = 0u64
         for raw_line in trimmed_start.lines() {
             let t = raw_line.trim()
             if t.is_empty() { break }
-            if t == "Kind: captions" {
-                has_kind = true
+            if line_idx > 0u64 {
+                if t == "Kind: captions" {
+                    has_kind = true
+                }
+                if t.starts_with("Language:") && t[9..t.len()].trim() == lang {
+                    has_lang = true
+                }
             }
-            if t.starts_with("Language:") && t[9..t.len()].trim() == lang {
-                has_lang = true
-            }
+            line_idx += 1u64
         }
         if !(has_webvtt && has_kind && has_lang) {
             issues.push(SyncDriftIssue {
@@ -52,22 +91,34 @@ pub fn validate_caption_format_header(
         }
     } else if format == "ttml" {
         let expected_dir = if lang == "ar" { "rtl" } else { "ltr" }
-        let root = extract_ttml_root_tag(raw)
+        let clean_xml = bs.security.strip_xml_comments(raw) catch {
+            bs.security.SecurityError { message, .. } => {
+                issues.push(SyncDriftIssue {
+                    rule_id: "SYNC_CAPTION_HEADER",
+                    file: file.clone(),
+                    message: "$file invalid TTML XML header: $message",
+                    hint: "close all XML comments and emit valid TTML 1.0 markup",
+                })
+                return
+            }
+        }
+        let root = extract_ttml_root_tag(clean_xml)
         let is_tt_root = root.starts_with("<tt ")
             || root.starts_with("<tt\t")
             || root.starts_with("<tt\n")
             || root.starts_with("<tt\r")
             || root.starts_with("<tt>")
-        let xml_lang = extract_ttml_xml_lang(raw)
-        let body_pos = raw.find("<body") catch { NotFound => raw.len() }
-        let header_region = raw[0..body_pos]
-        let has_dir = root.contains("tts:direction=\"$expected_dir\"") || header_region.contains("tts:direction=\"$expected_dir\"")
-        if !(is_tt_root && xml_lang == lang && has_dir) {
+        let has_xmlns = extract_xml_attr(root, "xmlns") == .Some("http://www.w3.org/ns/ttml")
+        let xml_lang = (extract_xml_attr(root, "xml:lang") ?? "").trim().clone()
+        let body_pos = clean_xml.find("<body") catch { NotFound => clean_xml.len() }
+        let header_region = clean_xml[0..body_pos]
+        let has_dir = ttml_header_has_direction(header_region, expected_dir)
+        if !(is_tt_root && has_xmlns && xml_lang == lang && has_dir) {
             issues.push(SyncDriftIssue {
                 rule_id: "SYNC_CAPTION_HEADER",
                 file: file.clone(),
-                message: "$file missing required TTML header attributes (xml:lang=\"$lang\", tts:direction=\"$expected_dir\")",
-                hint: "emit xml:lang and tts:direction attributes matching track language",
+                message: "$file missing required TTML header attributes (xmlns=\"http://www.w3.org/ns/ttml\", xml:lang=\"$lang\", tts:direction=\"$expected_dir\")",
+                hint: "emit TTML 1.0 xmlns, xml:lang, and tts:direction on <tt> or <style> before <body>",
             })
         }
     }
@@ -84,20 +135,10 @@ pub fn validate_caption_track_quality(
     min_gap_ns: u64,
     mut issues: Vec<SyncDriftIssue>,
 ) {
-    validate_cue_list_quality(
-        file,
-        format,
-        cues,
-        CueValidationConfig {
-            max_cps,
-            min_gap_ns,
-            is_arabic,
-            require_pure_arabic_isolates: true,
-            check_srt_seq: format == "srt",
-            check_dangling_punct: true,
-        },
-        mut issues,
-    )
+    let cfg = CueValidationConfig.standard(is_arabic)
+    cfg.max_cps = max_cps
+    cfg.min_gap_ns = min_gap_ns
+    validate_cue_list_quality(file, format, cues, cfg, mut issues)
 }
 
 /// Strips UAX #9 BiDi isolate & directional mark controls (U+2066..U+2069, U+200E, U+200F) for text matching.
