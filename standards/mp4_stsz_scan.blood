@@ -1,0 +1,85 @@
+/// ISO/IEC 14496-12 `stsz` (Sample Size Box) parser for both in-memory slices and
+/// bounded-RAM chunked file-descriptor streaming (`read_exact_at`).
+namespace bs.standards
+
+/// Parses an in-memory `stsz` box body into `(sample_count, total_sample_bytes)`.
+/// Handles both constant `sample_size > 0` and per-sample 32-bit tables (`sample_size == 0`).
+/// Returns `.None` on truncated payload or u64 overflow.
+pub fn parse_stsz_bytes(body: [u8]) -> Option<(u64, u64)> {
+    if body.len() < 12u64 { return .None }
+    let sample_size = mp4_be_u32(body, 4u64)
+    let sample_count = mp4_be_u32(body, 8u64)
+    if sample_size > 0u64 {
+        if sample_count > 0u64 && sample_size > std.u64.MAX / sample_count {
+            return .None
+        }
+        return .Some((sample_count, sample_size * sample_count))
+    }
+    if sample_count > (std.u64.MAX - 12u64) / 4u64 {
+        return .None
+    }
+    let needed = 12u64 + sample_count * 4u64
+    if body.len() < needed {
+        return .None
+    }
+    let total: u64 = 0u64
+    for i in 0u64..sample_count {
+        let entry = mp4_be_u32(body, 12u64 + i * 4u64)
+        if entry > std.u64.MAX - total {
+            return .None
+        }
+        total += entry
+    }
+    .Some((sample_count, total))
+}
+
+/// Streams an `stsz` box from `fd` in fixed 64 KiB chunks (16,384 4-byte entries per read)
+/// to compute `(sample_count, total_sample_bytes)` in bounded RAM.
+priv fn scan_fd_stsz_box(
+    fd: std.os.Fd,
+    body_start: u64,
+    body_len: u64,
+    mut rep: SharedMp4Boxes,
+) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    if body_len < 12u64 {
+        set_shared_mp4_error(mut rep, "truncated MP4 stsz box ($body_len B) at offset $body_start")
+        return .None
+    }
+    let hdr_opt = fd_read_exact_checked(fd, body_start, 12u64, mut rep, "stsz")
+    let .Some(hdr) = hdr_opt else { return .None }
+    let sample_size = mp4_be_u32(hdr.view_of(), 4u64)
+    let sample_count = mp4_be_u32(hdr.view_of(), 8u64)
+    if sample_size > 0u64 {
+        if sample_count > 0u64 && sample_size > std.u64.MAX / sample_count {
+            set_shared_mp4_error(mut rep, "MP4 stsz constant sample byte total overflow at offset $body_start")
+            return .None
+        }
+        return .Some((sample_count, sample_size * sample_count))
+    }
+    if sample_count > (std.u64.MAX - 12u64) / 4u64 || body_len < 12u64 + sample_count * 4u64 {
+        set_shared_mp4_error(mut rep, "truncated MP4 stsz sample table ($body_len B for $sample_count samples) at offset $body_start")
+        return .None
+    }
+    let total: u64 = 0u64
+    let table_off = body_start + 12u64
+    let remaining = sample_count
+    let chunk_entries: u64 = 16384u64
+    while remaining > 0u64 {
+        let batch = if remaining > chunk_entries { chunk_entries } else { remaining }
+        let batch_bytes = batch * 4u64
+        let buf_opt = fd_read_exact_checked(fd, table_off, batch_bytes, mut rep, "stsz table")
+        let .Some(buf) = buf_opt else { return .None }
+        let v = buf.view_of()
+        for i in 0u64..batch {
+            let entry = mp4_be_u32(v, i * 4u64)
+            if entry > std.u64.MAX - total {
+                set_shared_mp4_error(mut rep, "MP4 stsz sample size sum overflow at offset $table_off")
+                return .None
+            }
+            total += entry
+        }
+        table_off += batch_bytes
+        remaining -= batch
+    }
+    .Some((sample_count, total))
+}
