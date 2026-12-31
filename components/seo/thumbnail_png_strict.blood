@@ -38,25 +38,40 @@ priv fn push_strict_srgb_chunks(mut out: std.bytes.Bytes) {
     bs.png.push_png_chunk(mut out, "iCCP", iccp.view_of())
 }
 
-priv fn range_has_c2pa_ascii(data: [u8], start: u64, end: u64) -> bool {
-    if end < start + 4u64 { return false }
-    let lim = end - 3u64
-    for i in start..lim {
-        let b0 = data[i]
-        let b1 = data[i + 1u64]
-        let b2 = data[i + 2u64]
-        let b3 = data[i + 3u64]
-        let is_c2pa = (b0 == 99u8 || b0 == 67u8)
-            && b1 == 50u8
-            && (b2 == 112u8 || b2 == 80u8)
-            && (b3 == 97u8 || b3 == 65u8)
-        let is_jumb = (b0 == 106u8 || b0 == 74u8)
-            && (b1 == 117u8 || b1 == 85u8)
-            && (b2 == 109u8 || b2 == 77u8)
-            && (b3 == 98u8 || b3 == 66u8)
-        if is_c2pa || is_jumb { return true }
+priv fn is_valid_iccp_payload(payload: [u8]) -> bool {
+    let nul_opt: Option<u64> = for i in 0u64..payload.len() {
+        if payload[i] == 0u8 {
+            break .Some(i)
+        }
+    } else { .None }
+    let .Some(nul_pos) = nul_opt else { return false }
+    if nul_pos == 0u64 || nul_pos + 2u64 >= payload.len() || payload[nul_pos + 1u64] != 0u8 {
+        return false
     }
-    false
+    let zdata = payload[(nul_pos + 2u64)..payload.len()]
+    let inflated = std.compress.deflate.inflate_zlib(
+        zdata,
+        std.compress.deflate.Options {
+            max_out: PNG_INFLATE_MAX_OUT,
+            max_blocks: PNG_INFLATE_MAX_BLOCKS,
+        },
+    ) catch {
+        err => {
+            let _ = err
+            return false
+        }
+    }
+    if inflated.len() < 128u64 { return false }
+    let acsp_ok = inflated[36u64] == 97u8
+        && inflated[37u64] == 99u8
+        && inflated[38u64] == 115u8
+        && inflated[39u64] == 112u8
+    let rgb_ok = inflated[16u64] == 82u8
+        && inflated[17u64] == 71u8
+        && inflated[18u64] == 66u8
+        && inflated[19u64] == 32u8
+    let ver2_ok = inflated[8u64] == 2u8
+    acsp_ok && rgb_ok && ver2_ok
 }
 
 /// Encodes an RGB buffer as a strict W3C PNG Third Edition §11.3.3.5 PNG (`cICP` + `iCCP`, no `sRGB`).
@@ -69,7 +84,7 @@ pub fn encode_strict_rgb_png(w: u64, h: u64, rgb: Vec<u8>) -> Vec<u8> {
 
 /// Rewrites PNG color chunks to W3C PNG Third Edition §11.3.3.5 conformance:
 /// emits `cICP` (`1/13/0/1`) + zlib-compressed sRGB `iCCP` immediately after `IHDR`,
-/// strips any conflicting `sRGB`, `gAMA`, `cHRM`, and C2PA chunks, and recomputes chunk CRCs.
+/// strips any conflicting `sRGB`, `gAMA`, `cHRM`, and raw/compressed C2PA chunks, and recomputes CRCs.
 pub fn normalize_thumbnail_png_chunks(data: [u8]) -> Vec<u8> fails { bs.png.PngError } {
     if data.len() < 33u64 {
         fail bs.png.PngError { code: "PNG_TOO_SHORT", message: "PNG buffer shorter than 33 bytes" }
@@ -103,21 +118,19 @@ pub fn normalize_thumbnail_png_chunks(data: [u8]) -> Vec<u8> fails { bs.png.PngE
         let is_text = bs.png.tag_eq(data, tpos, 116u8, 69u8, 88u8, 116u8)
             || bs.png.tag_eq(data, tpos, 105u8, 84u8, 88u8, 116u8)
             || bs.png.tag_eq(data, tpos, 122u8, 84u8, 88u8, 116u8)
+        let tag = data[tpos..dpos]
+        let payload = data[dpos..(dpos + clen)]
 
         if is_ihdr {
             saw_ihdr = true
-            let tag = data[tpos..dpos]
-            let payload = data[dpos..(dpos + clen)]
             out.push_u32_be(clen.to_u32())
             out.push_bytes(tag)
             out.push_bytes(payload)
             out.push_u32_be(bs.png.png_crc32_parts(tag, payload))
             push_strict_srgb_chunks(mut out)
-        } else if is_color || is_c2pa || (is_text && range_has_c2pa_ascii(data, dpos, dpos + clen)) {
+        } else if is_color || is_c2pa || (is_text && png_text_chunk_has_c2pa(tag, payload)) {
             let _ = clen
         } else {
-            let tag = data[tpos..dpos]
-            let payload = data[dpos..(dpos + clen)]
             out.push_u32_be(clen.to_u32())
             out.push_bytes(tag)
             out.push_bytes(payload)
@@ -142,8 +155,8 @@ pub fn normalize_thumbnail_png_chunks(data: [u8]) -> Vec<u8> fails { bs.png.PngE
 /// Strictly verifies a thumbnail PNG against W3C PNG Third Edition:
 /// - Valid signature, exact IHDR dimensions, 8-bit RGB/RGBA, compression=0, filter=0, interlace=0
 /// - Valid IEEE 802.3 CRC-32 on every chunk
-/// - `cICP` (1/13/0/1) and `iCCP` present, and NO conflicting `sRGB` chunk (§11.3.3.5)
-/// - `IDAT` and 0-length `IEND` present, zero C2PA payloads
+/// - `cICP` (1/13/0/1) and valid sRGB v2 `iCCP` present before `IDAT`, and NO conflicting `sRGB` chunk (§11.3.3.5)
+/// - `IDAT` and 0-length `IEND` present, zero raw or compressed C2PA/JUMBF payloads
 pub fn verify_thumbnail_png_strict(
     data: [u8],
     expected_w: u64,
@@ -155,14 +168,17 @@ pub fn verify_thumbnail_png_strict(
         errors.push("THUMB_PNG_INVALID: '$filename' is not a valid PNG file")
         return errors
     }
+    let meta = bs.png.inspect_png_metadata(data)
     let has_ihdr = false
     let has_cicp = false
     let cicp_valid = false
     let has_iccp = false
+    let iccp_valid = false
     let has_srgb = false
     let has_idat = false
+    let color_before_idat = true
     let has_iend = false
-    let has_c2pa = false
+    let has_c2pa = meta.has_c2pa
     let pos: u64 = 8u64
 
     while pos + 12u64 <= data.len() {
@@ -208,6 +224,7 @@ pub fn verify_thumbnail_png_strict(
             }
         } else if bs.png.tag_eq(data, tpos, 99u8, 73u8, 67u8, 80u8) {
             has_cicp = true
+            if has_idat { color_before_idat = false }
             if clen == 4u64 && data[dpos] == 1u8 && data[dpos + 1u64] == 13u8
                 && data[dpos + 2u64] == 0u8 && data[dpos + 3u64] == 1u8
             {
@@ -215,8 +232,13 @@ pub fn verify_thumbnail_png_strict(
             }
         } else if bs.png.tag_eq(data, tpos, 105u8, 67u8, 67u8, 80u8) && clen > 2u64 {
             has_iccp = true
+            if has_idat { color_before_idat = false }
+            if is_valid_iccp_payload(data[dpos..crc_pos]) {
+                iccp_valid = true
+            }
         } else if bs.png.tag_eq(data, tpos, 115u8, 82u8, 71u8, 66u8) {
             has_srgb = true
+            if has_idat { color_before_idat = false }
         } else if bs.png.tag_eq(data, tpos, 73u8, 68u8, 65u8, 84u8) && clen > 0u64 {
             has_idat = true
         } else if bs.png.tag_eq(data, tpos, 73u8, 69u8, 78u8, 68u8) {
@@ -233,7 +255,7 @@ pub fn verify_thumbnail_png_strict(
             || bs.png.tag_eq(data, tpos, 105u8, 84u8, 88u8, 116u8)
             || bs.png.tag_eq(data, tpos, 122u8, 84u8, 88u8, 116u8)
         {
-            if range_has_c2pa_ascii(data, dpos, crc_pos) {
+            if png_text_chunk_has_c2pa(data[tpos..dpos], data[dpos..crc_pos]) {
                 has_c2pa = true
             }
         }
@@ -242,7 +264,14 @@ pub fn verify_thumbnail_png_strict(
 
     if !has_ihdr { errors.push("THUMB_PNG_NO_IHDR: '$filename' missing IHDR chunk") }
     if !has_cicp || !cicp_valid { errors.push("THUMB_PNG_CICP: '$filename' missing valid W3C PNG cICP chunk (1/13/0/1 sRGB)") }
-    if !has_iccp { errors.push("THUMB_PNG_ICCP: '$filename' missing embedded sRGB iCCP chunk") }
+    if !has_iccp {
+        errors.push("THUMB_PNG_ICCP: '$filename' missing embedded sRGB iCCP chunk")
+    } else if !iccp_valid || !meta.iccp_valid || !meta.iccp_is_rgb || meta.iccp_major_version != 2u8 {
+        errors.push("THUMB_PNG_ICCP_CORRUPT: '$filename' iCCP chunk has invalid zlib stream or non-sRGB-v2 ICC header")
+    }
+    if !color_before_idat || !meta.color_before_idat {
+        errors.push("THUMB_PNG_COLOR_ORDER: '$filename' has color chunk (cICP/iCCP/sRGB) after IDAT")
+    }
     if has_iccp && has_srgb {
         errors.push("THUMB_PNG_CONFLICTING_SRGB: '$filename' contains both iCCP and sRGB chunks (forbidden by W3C PNG Third Edition §11.3.3.5)")
     } else if has_srgb {
@@ -258,23 +287,69 @@ priv fn jpeg_be_u16(data: [u8], off: u64) -> u64 {
     data[off].to_u64() * 256u64 + data[off + 1u64].to_u64()
 }
 
-/// Inspects a YouTube upload JPEG derivative for SOI, SOF0/SOF2 dimensions, byte size, and C2PA.
+priv fn is_jpeg_sof_marker(marker: u8) -> bool {
+    marker >= 192u8 && marker <= 207u8
+        && marker != 196u8
+        && marker != 200u8
+        && marker != 204u8
+}
+
+priv fn is_jpeg_standalone_marker(marker: u8) -> bool {
+    marker == 1u8 || (marker >= 208u8 && marker <= 215u8)
+}
+
+/// Fail-closed ITU-T T.81 upload JPEG inspector:
+/// - Skips repeated `0xFF` fill bytes (§B.1.1.2) and standalone length-less markers (`TEM`, `RST0..RST7`)
+/// - Parses dimensions from all `SOF0..SOF15` markers (`0xC0..0xCF` excluding `0xC4`, `0xC8`, `0xCC`)
+/// - Scans `APP11` AND calls `bs.security.has_c2pa_jumbf_marker` for C2PA/JUMBF detection
+/// - Fails closed (`valid_jpeg = false`) on non-`0xFF` framing, truncated headers/lengths, or OOB segments
 pub fn inspect_upload_jpeg_bytes(data: [u8]) -> UploadJpegInfo {
     let rep = UploadJpegInfo { byte_size: data.len() }
+    if bs.security.has_c2pa_jumbf_marker(data) {
+        rep.has_c2pa = true
+    }
     if data.len() < 4u64 || data[0] != 255u8 || data[1] != 216u8 {
         return rep
     }
-    rep.valid_jpeg = true
     let off: u64 = 2u64
-    while off + 4u64 <= data.len() {
-        if data[off] != 255u8 { break }
-        let marker = data[off + 1u64]
-        if marker == 217u8 || marker == 218u8 { break }
-        let seg_len = jpeg_be_u16(data, off + 2u64)
-        if seg_len < 2u64 || off + 2u64 + seg_len > data.len() { break }
-        let body = off + 4u64
-        let body_end = off + 2u64 + seg_len
-        if (marker == 192u8 || marker == 194u8) && seg_len >= 7u64 {
+    let saw_end = false
+    while off < data.len() {
+        if data[off] != 255u8 {
+            return rep
+        }
+        // Skip repeated 0xFF fill bytes per ITU-T T.81 §B.1.1.2
+        while off < data.len() && data[off] == 255u8 {
+            off += 1u64
+        }
+        if off >= data.len() {
+            return rep
+        }
+        let marker = data[off]
+        off += 1u64
+        if marker == 0u8 {
+            return rep
+        }
+        if marker == 217u8 || marker == 218u8 {
+            // EOI (0xD9) or SOS (0xDA)
+            saw_end = true
+            break
+        }
+        if is_jpeg_standalone_marker(marker) {
+            continue
+        }
+        if off + 2u64 > data.len() {
+            return rep
+        }
+        let seg_len = jpeg_be_u16(data, off)
+        if seg_len < 2u64 || off + seg_len > data.len() {
+            return rep
+        }
+        let body = off + 2u64
+        let body_end = off + seg_len
+        if is_jpeg_sof_marker(marker) {
+            if seg_len < 7u64 {
+                return rep
+            }
             rep.height = jpeg_be_u16(data, body + 1u64)
             rep.width = jpeg_be_u16(data, body + 3u64)
         }
@@ -282,6 +357,9 @@ pub fn inspect_upload_jpeg_bytes(data: [u8]) -> UploadJpegInfo {
             rep.has_c2pa = true
         }
         off = body_end
+    }
+    if saw_end {
+        rep.valid_jpeg = true
     }
     rep
 }

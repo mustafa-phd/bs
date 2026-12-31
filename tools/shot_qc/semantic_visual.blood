@@ -1,0 +1,407 @@
+/// Real deterministic visual-semantic verification and `media_manifest.json`
+/// shot-to-plate coverage verifier for `bs.shot_qc`.
+namespace bs.shot_qc
+
+/// Deterministic pixel-level visual descriptor extracted from a decoded RGB PNG.
+@derive(std.Json)
+pub struct VisualFeatureDescriptor {
+    pub sampled: u64
+    pub non_empty_lum_bins: u64
+    pub mean_edge: f64
+    pub center_edge: f64
+    pub dark_ratio: f64
+    pub bright_ratio: f64
+    pub warm_ratio: f64
+    pub cool_ratio: f64
+    pub neutral_ratio: f64
+    pub green_ratio: f64
+    pub blue_ratio: f64
+    pub neon_pink_ratio: f64
+}
+
+/// Entry inside `<episode_dir>/media_manifest.json`.
+@derive(std.Json)
+pub struct MediaManifestMapping {
+    pub shot_id: str
+    pub asset_path: str
+    pub provider: str = ""
+    pub license: str = ""
+    pub sha256: str = ""
+    pub width: u64 = 0u64
+    pub height: u64 = 0u64
+}
+
+@derive(std.Json)
+priv struct MediaManifestDoc {
+    pub schema_version: str = ""
+    pub video_slug: str = ""
+    pub mappings: Vec<MediaManifestMapping> = []
+}
+
+/// Entry inside `<episode_dir>/shot_plan.json`.
+@derive(std.Json)
+pub struct ShotPlanEntry {
+    pub shot_id: str
+    pub prompt: str = ""
+    pub required_tags: Vec<str> = []
+    pub negative_tags: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct ShotPlanDoc {
+    pub schema_version: str = ""
+    pub video_slug: str = ""
+    pub shots: Vec<ShotPlanEntry> = []
+}
+
+/// Aggregated result of verifying all `media_manifest.json` shot-to-plate mappings.
+@derive(std.Json)
+pub struct ManifestVerificationReport {
+    pub episode_dir: str
+    pub mappings_checked: u64
+    pub themes_matched: u64
+    pub plates_verified: u64
+    pub passed: bool
+    pub errors: Vec<str>
+}
+
+priv fn max3_f64(a: f64, b: f64, c: f64) -> f64 {
+    let m = if a > b { a } else { b }
+    if m > c { m } else { c }
+}
+
+priv fn min3_f64(a: f64, b: f64, c: f64) -> f64 {
+    let m = if a < b { a } else { b }
+    if m < c { m } else { c }
+}
+
+/// Extracts deterministic 8-bin luminance histogram, spatial edge energy, and
+/// chromaticity ratios on a 64x36 grid from decoded RGB pixels.
+pub fn extract_visual_features(img: bs.visuals.DecodedPng) -> VisualFeatureDescriptor {
+    let step_x = if img.width >= 64u64 { img.width / 64u64 } else { 1u64 }
+    let step_y = if img.height >= 36u64 { img.height / 36u64 } else { 1u64 }
+    let bins: Vec<u64> = Vec.filled(8u64, 0u64)
+    let edge_sum = 0.0
+    let center_edge_sum = 0.0
+    let center_cnt = 0u64
+    let cnt = 0u64
+    let dark_cnt = 0u64
+    let bright_cnt = 0u64
+    let warm_cnt = 0u64
+    let cool_cnt = 0u64
+    let neutral_cnt = 0u64
+    let green_cnt = 0u64
+    let blue_cnt = 0u64
+    let neon_pink_cnt = 0u64
+
+    let cx0 = (img.width * 20u64) / 100u64
+    let cx1 = (img.width * 80u64) / 100u64
+    let cy0 = (img.height * 20u64) / 100u64
+    let cy1 = (img.height * 80u64) / 100u64
+
+    let y = 0u64
+    while y + step_y < img.height {
+        let x = 0u64
+        while x + step_x < img.width {
+            let idx = (y * img.width + x) * 3u64
+            let rx = (y * img.width + (x + step_x)) * 3u64
+            let dy_idx = ((y + step_y) * img.width + x) * 3u64
+            let r0 = img.rgb[idx].to_i64()
+            let g0 = img.rgb[idx + 1u64].to_i64()
+            let b0 = img.rgb[idx + 2u64].to_i64()
+            if r0 > 220i64 && b0 > 180i64 && g0 < 70i64 {
+                neon_pink_cnt += 1u64
+            }
+            if g0 > r0 + 25i64 && g0 > b0 + 25i64 {
+                green_cnt += 1u64
+            }
+            if b0 > r0 + 25i64 && b0 > g0 + 15i64 {
+                blue_cnt += 1u64
+            }
+
+            let rf = r0.to_f64() / 255.0
+            let gf = g0.to_f64() / 255.0
+            let bf = b0.to_f64() / 255.0
+            let lum = 0.2126 * rf + 0.7152 * gf + 0.0722 * bf
+            if lum < 0.20 { dark_cnt += 1u64 }
+            if lum > 0.80 { bright_cnt += 1u64 }
+            let bi_f = lum * 8.0
+            let bi: u64 = if bi_f >= 7.0 { 7u64 } else if bi_f < 0.0 { 0u64 } else { bi_f.to_u64() }
+            bins[bi] = bins[bi] + 1u64
+
+            let cmax = max3_f64(rf, gf, bf)
+            let cmin = min3_f64(rf, gf, bf)
+            let delta = cmax - cmin
+            let sat = if cmax > 0.0001 { delta / cmax } else { 0.0 }
+            if sat < 0.15 {
+                neutral_cnt += 1u64
+            } else {
+                let hue_deg = if delta <= 0.0001 {
+                    0.0
+                } else if cmax == rf {
+                    60.0 * ((gf - bf) / delta)
+                } else if cmax == gf {
+                    60.0 * (((bf - rf) / delta) + 2.0)
+                } else {
+                    60.0 * (((rf - gf) / delta) + 4.0)
+                }
+                let h = if hue_deg < 0.0 { hue_deg + 360.0 } else { hue_deg }
+                if h <= 55.0 || h >= 305.0 {
+                    warm_cnt += 1u64
+                } else if h >= 160.0 && h <= 270.0 {
+                    cool_cnt += 1u64
+                }
+            }
+
+            let r1 = img.rgb[rx].to_i64()
+            let g1 = img.rgb[rx + 1u64].to_i64()
+            let b1 = img.rgb[rx + 2u64].to_i64()
+            let r2 = img.rgb[dy_idx].to_i64()
+            let g2 = img.rgb[dy_idx + 1u64].to_i64()
+            let b2 = img.rgb[dy_idx + 2u64].to_i64()
+            let gx = (if r0 > r1 { r0 - r1 } else { r1 - r0 })
+                + (if g0 > g1 { g0 - g1 } else { g1 - g0 })
+                + (if b0 > b1 { b0 - b1 } else { b1 - b0 })
+            let gy = (if r0 > r2 { r0 - r2 } else { r2 - r0 })
+                + (if g0 > g2 { g0 - g2 } else { g2 - g0 })
+                + (if b0 > b2 { b0 - b2 } else { b2 - b0 })
+            let e = (gx + gy).to_f64() / (6.0 * 255.0)
+            edge_sum += e
+            if x >= cx0 && x <= cx1 && y >= cy0 && y <= cy1 {
+                center_edge_sum += e
+                center_cnt += 1u64
+            }
+            cnt += 1u64
+            x += step_x
+        }
+        y += step_y
+    }
+
+    if cnt == 0u64 {
+        return VisualFeatureDescriptor {
+            sampled: 0u64, non_empty_lum_bins: 0u64, mean_edge: 0.0, center_edge: 0.0,
+            dark_ratio: 0.0, bright_ratio: 0.0, warm_ratio: 0.0, cool_ratio: 0.0,
+            neutral_ratio: 0.0, green_ratio: 0.0, blue_ratio: 0.0, neon_pink_ratio: 0.0,
+        }
+    }
+
+    let min_bin = (cnt.to_f64() * 0.02).to_u64()
+    let non_empty = 0u64
+    for b in bins {
+        if b > min_bin {
+            non_empty += 1u64
+        }
+    }
+    let fcnt = cnt.to_f64()
+    VisualFeatureDescriptor {
+        sampled: cnt,
+        non_empty_lum_bins: non_empty,
+        mean_edge: edge_sum / fcnt,
+        center_edge: if center_cnt > 0u64 { center_edge_sum / center_cnt.to_f64() } else { 0.0 },
+        dark_ratio: dark_cnt.to_f64() / fcnt,
+        bright_ratio: bright_cnt.to_f64() / fcnt,
+        warm_ratio: warm_cnt.to_f64() / fcnt,
+        cool_ratio: cool_cnt.to_f64() / fcnt,
+        neutral_ratio: neutral_cnt.to_f64() / fcnt,
+        green_ratio: green_cnt.to_f64() / fcnt,
+        blue_ratio: blue_cnt.to_f64() / fcnt,
+        neon_pink_ratio: neon_pink_cnt.to_f64() / fcnt,
+    }
+}
+
+/// Evaluates deterministic visual-semantic alignment between decoded PNG pixels and
+/// a matched `LocalThemeRecord` (palette, motif histogram, tonal richness, composition).
+/// Returns `(score_0_to_1, negative_hit)`.
+pub fn evaluate_theme_visual_alignment(
+    img: bs.visuals.DecodedPng,
+    stats: bs.visuals.PngPixelStats,
+    theme: LocalThemeRecord,
+) -> (f64, str) {
+    if img.width < 1280u64 || img.height < 720u64 {
+        return (0.0, "low_res")
+    }
+    let dyn_range = stats.max_luminance - stats.min_luminance
+    if dyn_range < 0.15 {
+        return (0.15, "flat_frame")
+    }
+    let feat = extract_visual_features(img)
+    if feat.sampled == 0u64 {
+        return (0.0, "empty_frame")
+    }
+    if feat.neon_pink_ratio > 0.10 {
+        return (0.10, "neon_pink")
+    }
+    if feat.mean_edge < 0.015 {
+        return (0.20, "low_detail_blank")
+    }
+    if feat.non_empty_lum_bins < 4u64 {
+        return (0.25, "uniform_palette")
+    }
+    if feat.green_ratio > 0.25 {
+        return (0.20, "palette_mismatch_green")
+    }
+
+    let motif = std.text.ascii_lower_str(theme.motif)
+    let query_l = std.text.ascii_lower_str(theme.query)
+    let is_law = motif == "law" || query_l.contains("courthouse") || query_l.contains("courtroom") || query_l.contains("gavel")
+    let is_servers = motif == "servers" || motif == "network" || query_l.contains("server") || query_l.contains("datacenter")
+
+    if is_law {
+        // Courthouse / courtroom / legislation: warm marble/wood/neutral palette;
+        // reject predominantly blue/cyan/water scenes (e.g. reservoir dam paired with courthouse).
+        if feat.blue_ratio > 0.20 || feat.cool_ratio > 0.45 {
+            return (0.18, "palette_mismatch_law_cool")
+        }
+        if feat.warm_ratio + feat.neutral_ratio < 0.45 {
+            return (0.28, "palette_mismatch_law_warmth")
+        }
+    } else if is_servers {
+        // Data center / server infrastructure: cool/dark technical palette;
+        // reject overwhelmingly warm/bright non-technical scenes.
+        if feat.cool_ratio + feat.neutral_ratio < 0.35 || feat.bright_ratio > 0.60 {
+            return (0.22, "palette_mismatch_servers")
+        }
+    } else {
+        // Institutional / skyline / industrial / finance / heritage motifs:
+        // reject overwhelmingly cyan/blue monochromatic or blown-out frames.
+        if feat.blue_ratio > 0.65 || feat.bright_ratio > 0.80 {
+            return (0.25, "palette_mismatch_motif")
+        }
+    }
+
+    let hist_score = if feat.non_empty_lum_bins >= 6u64 {
+        1.0
+    } else {
+        0.75 + (feat.non_empty_lum_bins.to_f64() - 4.0) * 0.125
+    }
+    let edge_score = if feat.mean_edge >= 0.05 { 1.0 } else { 0.72 + (feat.mean_edge / 0.05) * 0.28 }
+    let comp_score = if feat.center_edge >= 0.03 { 1.0 } else { 0.75 + (feat.center_edge / 0.03) * 0.25 }
+    let range_score = if dyn_range >= 0.65 { 1.0 } else { 0.72 + (dyn_range / 0.65) * 0.28 }
+    let visual = hist_score * 0.30 + edge_score * 0.30 + comp_score * 0.20 + range_score * 0.20
+    (visual, "")
+}
+
+/// Verifies all shot-to-plate mappings in `<episode_dir>/media_manifest.json` against
+/// `media_themes.json`, `shot_plan.json` (if present), and on-disk plate files under `repo_root`.
+pub fn verify_episode_media_manifest(
+    episode_dir: str,
+    repo_root: str,
+) -> ManifestVerificationReport needs { std.sys.Fs } {
+    let errors: Vec<str> = []
+    let manifest_path = std.path.join(episode_dir, "media_manifest.json")
+    let raw = std.sys.Fs.read_text(manifest_path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            errors.push("missing or unreadable media_manifest.json at $manifest_path")
+            return ManifestVerificationReport {
+                episode_dir: episode_dir.clone(),
+                mappings_checked: 0u64,
+                themes_matched: 0u64,
+                plates_verified: 0u64,
+                passed: false,
+                errors,
+            }
+        }
+    }
+    let doc = std.json.decode<MediaManifestDoc>(raw) catch {
+        std.json.Bad { .. } => {
+            errors.push("invalid JSON in $manifest_path")
+            return ManifestVerificationReport {
+                episode_dir: episode_dir.clone(),
+                mappings_checked: 0u64,
+                themes_matched: 0u64,
+                plates_verified: 0u64,
+                passed: false,
+                errors,
+            }
+        }
+    }
+    if doc.mappings.is_empty() {
+        errors.push("media_manifest.json has 0 mappings in $manifest_path")
+    }
+
+    let themes = load_episode_media_themes(episode_dir)
+    let theme_ids: Map<str, LocalThemeRecord> = Map.new()
+    for t in themes {
+        theme_ids.insert(t.theme_id.clone(), t.clone())
+    }
+
+    let plan_path = std.path.join(episode_dir, "shot_plan.json")
+    let plan_ids: Map<str, bool> = Map.new()
+    let has_plan = false
+    if (std.sys.Fs.exists(plan_path) ?? false) {
+        let plan_opt: Option<str> = try std.sys.Fs.read_text(plan_path)
+        if plan_opt is .Some(plan_raw) {
+            if (try std.json.decode<ShotPlanDoc>(plan_raw)) is .Ok(pdoc) {
+                has_plan = !pdoc.shots.is_empty()
+                for sp in pdoc.shots {
+                    plan_ids.insert(sp.shot_id.clone(), true)
+                }
+            }
+        }
+    }
+
+    // Cache plate SHA-256 and PNG header checks by asset_path to avoid re-hashing 40MB plates repeatedly
+    let plate_sha_cache: Map<str, str> = Map.new()
+    let plate_dim_cache: Map<str, str> = Map.new()
+
+    let themes_matched = 0u64
+    let plates_verified = 0u64
+    for m in doc.mappings {
+        if theme_ids.lookup(m.shot_id) is .Some(th) {
+            themes_matched += 1u64
+            let neg = find_negative_term_in_text("${th.theme_id} ${th.query} ${th.context_ar}")
+            if !neg.is_empty() {
+                errors.push("shot '${m.shot_id}' theme contains negative term '$neg'")
+            }
+        } else {
+            errors.push("shot '${m.shot_id}' in media_manifest.json has no exact entry in media_themes.json")
+        }
+        if has_plan && !plan_ids.contains(m.shot_id) {
+            errors.push("shot '${m.shot_id}' in media_manifest.json is missing from shot_plan.json")
+        }
+
+        let full_plate = std.path.join(repo_root, m.asset_path)
+        let cached_sha = plate_sha_cache.lookup(m.asset_path)
+        let actual_sha = ""
+        let actual_dim = ""
+        if cached_sha is .Some(s) {
+            actual_sha = s
+            actual_dim = plate_dim_cache.lookup(m.asset_path) ?? ""
+        } else {
+            let pbytes = std.sys.Fs.read(full_plate) catch {
+                std.sys.IoError { .. } => {
+                    errors.push("shot '${m.shot_id}' plate missing or unreadable: $full_plate")
+                    continue
+                }
+            }
+            let info = bs.png.inspect_png_color_chunks(pbytes.view_of())
+            if !info.valid_signature || !info.has_idat || info.width < 1280u64 || info.height < 720u64 {
+                errors.push("shot '${m.shot_id}' plate '$full_plate' invalid PNG or below 1280x720 (${info.width}x${info.height})")
+                continue
+            }
+            actual_sha = bs.security.sha256_bytes(pbytes.view_of())
+            actual_dim = "${info.width}x${info.height}"
+            plate_sha_cache.insert(m.asset_path.clone(), actual_sha.clone())
+            plate_dim_cache.insert(m.asset_path.clone(), actual_dim.clone())
+        }
+        if m.sha256.len() != 64u64 || actual_sha != m.sha256 {
+            errors.push("shot '${m.shot_id}' plate SHA-256 mismatch for '${m.asset_path}': manifest=${m.sha256}, disk=$actual_sha")
+            continue
+        }
+        let expected_dim = "${m.width}x${m.height}"
+        if m.width > 0u64 && m.height > 0u64 && actual_dim != expected_dim {
+            errors.push("shot '${m.shot_id}' plate dimensions mismatch: manifest=$expected_dim, disk=$actual_dim")
+            continue
+        }
+        plates_verified += 1u64
+    }
+
+    ManifestVerificationReport {
+        episode_dir: episode_dir.clone(),
+        mappings_checked: doc.mappings.len(),
+        themes_matched,
+        plates_verified,
+        passed: !doc.mappings.is_empty() && errors.is_empty(),
+        errors,
+    }
+}

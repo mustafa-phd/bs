@@ -80,13 +80,23 @@ pub fn active_optional_provider_keys() -> Vec<str> needs { std.sys.Env } {
     active
 }
 
-priv fn build_curl_base_cmd(url: str, max_bytes: u64, timeout_s: str) -> std.sys.Command {
+/// Builds a hardened `curl` invocation pinned to `pinned_ip` via `--resolve <host>:443:<ip>`
+/// (IPv6 bracketed), enforcing `--proto =https`, `--max-redirs 0`, and `--max-filesize`.
+pub fn build_curl_base_cmd(
+    url: str,
+    host: str,
+    pinned_ip: str,
+    max_bytes: u64,
+    timeout_s: str,
+) -> std.sys.Command {
     let cmd = std.sys.command("curl")
     cmd.args.push("-sS")
     cmd.args.push("--proto")
     cmd.args.push("=https")
     cmd.args.push("--max-redirs")
     cmd.args.push("0")
+    cmd.args.push("--resolve")
+    cmd.args.push(bs.security.format_curl_resolve_arg(host, pinned_ip))
     cmd.args.push("--max-filesize")
     cmd.args.push("${max_bytes}")
     cmd.args.push("--connect-timeout")
@@ -101,7 +111,8 @@ priv fn build_curl_base_cmd(url: str, max_bytes: u64, timeout_s: str) -> std.sys
     cmd
 }
 
-/// Executes a guarded HTTPS GET returning text, validating every redirect hop via `HostAllowlist`.
+/// Executes a guarded HTTPS GET returning text, validating every redirect hop via `HostAllowlist`,
+/// pinning resolved public DNS IPs via `curl --resolve`, and enforcing streaming `max_bytes`.
 pub fn guarded_http_get_text(
     raw_url: str,
     list: bs.security.HostAllowlist,
@@ -110,20 +121,31 @@ pub fn guarded_http_get_text(
     let hops: Vec<str> = [raw_url.clone()]
     let cur_url = raw_url.clone()
     let max_iters = list.max_redirects + 2u64
+    let hdr_allowance = 65536u64
+    let stream_cap = if list.max_bytes > 0u64 { list.max_bytes + hdr_allowance } else { 0u64 }
     for _ in 0..max_iters {
         list.validate_redirect_chain(hops)?
-        let cmd = build_curl_base_cmd(cur_url, list.max_bytes, "45")
+        let host = bs.security.extract_https_host(cur_url)?
+        let pinned_ip = resolve_and_pin_hop_ip(host, list)?
+        let cmd = build_curl_base_cmd(cur_url, host, pinned_ip, list.max_bytes, "45")
         for hdr in extra_headers {
             cmd.args.push("-H")
             cmd.args.push(hdr.clone())
         }
-        let out = std.sys.Process.run(cmd) catch {
-            _ => fail bs.security.SecurityError {
-                code: "HTTP_FETCH_FAIL",
-                message: "curl failed fetching $cur_url",
+        let raw_bytes = stream_command_stdout_capped(cmd, stream_cap)?
+        let stdout_str = raw_bytes.to_str() catch {
+            std.Malformed { .. } => fail bs.security.SecurityError {
+                code: "HTTP_UTF8_FAIL",
+                message: "non-UTF-8 response body from $cur_url",
             }
         }
-        let (hdrs, body) = split_http_headers_and_body(out.stdout)
+        let (hdrs, body) = split_http_headers_and_body(stdout_str)
+        if list.max_bytes > 0u64 && body.len() > list.max_bytes {
+            fail bs.security.SecurityError {
+                code: "HTTP_SIZE_CAP",
+                message: "response body size ${body.len()} exceeds max_bytes (${list.max_bytes})",
+            }
+        }
         let (status, loc_opt) = parse_http_status_and_location(hdrs)
         if (status == 301u64 || status == 302u64 || status == 303u64 || status == 307u64 || status == 308u64) {
             let .Some(next_url) = loc_opt else {
@@ -144,29 +166,51 @@ pub fn guarded_http_get_text(
     fail bs.security.SecurityError { code: "REDIRECT_LIMIT", message: "redirect limit exceeded for $raw_url" }
 }
 
-/// Downloads a remote media file to `dest_path`, enforcing HTTPS-only, `max_bytes`,
-/// and hop-by-hop `HostAllowlist.validate_redirect_chain`. Returns the verified hop chain.
+/// Downloads a remote media file to `dest_path`, enforcing HTTPS-only, DNS IP pinning,
+/// streaming `max_bytes` cap (including chunked transfers), and hop-by-hop redirect validation.
 pub fn guarded_download_file(
     raw_url: str,
     list: bs.security.HostAllowlist,
     dest_path: str,
-) -> Vec<str> needs { std.sys.Process } fails { bs.security.SecurityError } {
+) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { bs.security.SecurityError } {
     let hops: Vec<str> = [raw_url.clone()]
     let cur_url = raw_url.clone()
     let max_iters = list.max_redirects + 2u64
+    let hdr_path = "${dest_path}.hdr"
+    defer { let _ = try std.sys.Fs.remove(hdr_path) }
     for _ in 0..max_iters {
         list.validate_redirect_chain(hops)?
-        let cmd = build_curl_base_cmd(cur_url, list.max_bytes, "120")
-        cmd.args.push("-o")
-        cmd.args.push(dest_path.clone())
-        let out = std.sys.Process.run(cmd) catch {
+        let host = bs.security.extract_https_host(cur_url)?
+        let pinned_ip = resolve_and_pin_hop_ip(host, list)?
+        let cmd = std.sys.command("curl")
+        cmd.args.push("-sS")
+        cmd.args.push("--proto")
+        cmd.args.push("=https")
+        cmd.args.push("--max-redirs")
+        cmd.args.push("0")
+        cmd.args.push("--resolve")
+        cmd.args.push(bs.security.format_curl_resolve_arg(host, pinned_ip))
+        cmd.args.push("--max-filesize")
+        cmd.args.push("${list.max_bytes}")
+        cmd.args.push("--connect-timeout")
+        cmd.args.push("15")
+        cmd.args.push("--max-time")
+        cmd.args.push("120")
+        cmd.args.push("-A")
+        cmd.args.push("BloodshotMediaFetcher/1.0 (https://github.com/mustafa-phd/bs)")
+        cmd.args.push("-D")
+        cmd.args.push(hdr_path.clone())
+        cmd.args.push(cur_url.clone())
+        let _ = stream_command_to_file_capped(cmd, dest_path, list.max_bytes)?
+        let hdr_text = std.sys.Fs.read_text(hdr_path) catch {
             _ => fail bs.security.SecurityError {
                 code: "HTTP_DOWNLOAD_FAIL",
-                message: "curl download failed for $cur_url",
+                message: "missing HTTP response headers downloading $cur_url",
             }
         }
-        let (status, loc_opt) = parse_http_status_and_location(out.stdout)
+        let (status, loc_opt) = parse_http_status_and_location(hdr_text)
         if (status == 301u64 || status == 302u64 || status == 303u64 || status == 307u64 || status == 308u64) {
+            let _ = try std.sys.Fs.remove(dest_path)
             let .Some(next_url) = loc_opt else {
                 fail bs.security.SecurityError { code: "REDIRECT_NO_LOCATION", message: "redirect without Location header" }
             }
@@ -175,6 +219,7 @@ pub fn guarded_download_file(
             continue
         }
         if status < 200u64 || status >= 300u64 {
+            let _ = try std.sys.Fs.remove(dest_path)
             fail bs.security.SecurityError {
                 code: "HTTP_STATUS_FAIL",
                 message: "HTTP status $status downloading $cur_url",
@@ -293,13 +338,24 @@ pub fn run_fetch_media_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env
         }
     }
 
-    let tmp_dir = "/tmp/bs_media_fetch_tmp"
-    std.sys.Fs.make_dir_all(tmp_dir) catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("FAIL: cannot create temp directory $tmp_dir")
+    let validated_out = if !out_flag.is_empty() {
+        validate_manifest_out_path(repo_root, out_flag) catch {
+            e => {
+                std.sys.Stdio.eprintln("FAIL: [${e.code}] ${e.message}")
+                return 1u8
+            }
+        }
+    } else {
+        ""
+    }
+    let tmp_dir = create_fetch_temp_dir() catch {
+        e => {
+            std.sys.Stdio.eprintln("FAIL: [${e.code}] ${e.message}")
             return 1u8
         }
     }
+    defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
+    let admission_policy = admission_policy_from_allowlist(list)
     let keyed_providers = active_optional_provider_keys()
     if !keyed_providers.is_empty() {
         std.sys.Stdio.eprintln("INFO: optional keyed providers enabled via env: ${std.text.join(keyed_providers, ", ")}")
@@ -331,7 +387,7 @@ pub fn run_fetch_media_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env
         }
         let meta = cand.clone()
         meta.redirect_hops = hops
-        let cached = store_normalized_plate(repo_root, raw_tmp, png_tmp, meta, list.max_bytes) catch {
+        let cached = store_normalized_plate_with_policy(repo_root, raw_tmp, png_tmp, meta, admission_policy) catch {
             bs.security.SecurityError { code, message } => {
                 std.sys.Stdio.eprintln("WARN: normalize skipped (${cluster.cluster_id}): [$code] $message")
                 continue
@@ -374,14 +430,14 @@ pub fn run_fetch_media_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env
 
     let manifest = build_media_manifest(plan, plate_pool)
     let encoded = std.json.encode(manifest)
-    if !out_flag.is_empty() {
-        std.sys.write_text(out_flag, "$encoded\n") catch {
+    if !validated_out.is_empty() {
+        std.sys.write_text(validated_out, "$encoded\n") catch {
             std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("FAIL: cannot write $out_flag")
+                std.sys.Stdio.eprintln("FAIL: cannot write $validated_out")
                 return 1u8
             }
         }
-        write_line("Wrote media manifest (${manifest.mappings.len()} shots, res=${manifest.resolution_compliance_pct}%, prov=${manifest.provenance_coverage_pct}%) to $out_flag")
+        write_line("Wrote media manifest (${manifest.mappings.len()} shots, res=${manifest.resolution_compliance_pct}%, prov=${manifest.provenance_coverage_pct}%) to $validated_out")
     } else {
         write_line(encoded)
     }

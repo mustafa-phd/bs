@@ -1,0 +1,249 @@
+/// CLI subcommand handlers for `check-video-probe` and `check-audio-probe` in `bs.standards_qc`.
+namespace bs.standards_qc
+
+priv fn write_cli_line(msg: str) needs { std.sys.Stdio } {
+    let line = "$msg\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line)) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout write failed")
+    }
+}
+
+/// Runs `bs.standards_qc check-video-probe <youtube|facebook|mobile_preview> <ffprobe_json_or_file> [--mp4 <file.mp4>]`.
+/// Fails closed on unknown/incomplete flags, unmeasured GOP/CABAC, or missing container telemetry.
+pub fn run_check_video_probe(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 3u64 {
+        std.sys.Stdio.eprintln("Usage: bs.standards_qc check-video-probe <youtube|facebook|mobile_preview> <ffprobe_json_or_file> [--mp4 <file.mp4>]")
+        return 2u8
+    }
+    let platform = args[1]
+    let mp4_path = ""
+    let i: u64 = 3u64
+    while i < args.len() {
+        if args[i] == "--mp4" && i + 1u64 < args.len() {
+            mp4_path = args[i + 1u64].clone()
+            i += 1u64
+        } else {
+            std.sys.Stdio.eprintln("unknown or incomplete flag: ${args[i]}")
+            return 2u8
+        }
+        i += 1u64
+    }
+    let probe_txt = if args[2].trim().starts_with("{") {
+        args[2].clone()
+    } else {
+        std.sys.Fs.read_text(args[2]) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("FAIL: cannot read ${args[2]}")
+                return 1u8
+            }
+        }
+    }
+    let spec = parse_ffprobe_video_spec(probe_txt, platform) catch {
+        e => {
+            std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
+            return 1u8
+        }
+    }
+    let q1 = eval_gate_q1(spec)
+    if !mp4_path.is_empty() {
+        let (boxes, _) = inspect_mp4_file(mp4_path) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("FAIL: cannot read $mp4_path")
+                return 1u8
+            }
+        }
+        let q2 = eval_gate_q2(spec, boxes)
+        let q3 = eval_gate_q3(boxes)
+        let results: Vec<GateResult> = [q1.clone(), q2.clone(), q3.clone()]
+        write_cli_line(std.json.encode(results))
+        if q1.passed && q2.passed && q3.passed && !boxes.has_c2pa_jumbf { 0u8 } else { 1u8 }
+    } else {
+        let (moov_ok, elst_count) = parse_explicit_container_metrics(probe_txt) catch {
+            e => {
+                std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
+                return 1u8
+            }
+        }
+        write_cli_line(std.json.encode(q1))
+        if q1.passed && moov_ok && elst_count == 0u64 { 0u8 } else { 1u8 }
+    }
+}
+
+/// Runs `bs.standards_qc check-audio-probe <youtube|facebook|mla> --ffprobe <file_or_json> --loudness <file_or_text> --speech-sep <db> --standard <str> --ebu-r128 <true|false> --resampler <str> --resampler-precision <u64> [--loudness-mode input|pass2] [--pre-aac-tp <dbtp>] [--stem-wav <path.wav>] [--adm-present]`.
+pub fn run_check_audio_probe(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 4u64 {
+        std.sys.Stdio.eprintln("Usage: bs.standards_qc check-audio-probe <youtube|facebook|mla> --ffprobe <file_or_json> --loudness <file_or_text> --speech-sep <db> --standard <str> --ebu-r128 <true|false> --resampler <str> --resampler-precision <u64> [--loudness-mode input|pass2] [--pre-aac-tp <dbtp>] [--stem-wav <path.wav>] [--adm-present]")
+        return 2u8
+    }
+    let platform = args[1]
+    let ffprobe_arg = ""
+    let loudness_arg = ""
+    let sep_arg = ""
+    let standard_arg = ""
+    let ebu_arg = ""
+    let resampler_arg = ""
+    let prec_arg = ""
+    let mode_arg = "input"
+    let pre_aac_arg = ""
+    let stem_wav_path = ""
+    let has_adm = false
+
+    let i: u64 = 2u64
+    while i < args.len() {
+        if args[i] == "--ffprobe" && i + 1u64 < args.len() {
+            ffprobe_arg = args[i + 1u64].clone()
+            i += 1u64
+        } else if args[i] == "--loudness" && i + 1u64 < args.len() {
+            loudness_arg = args[i + 1u64].clone()
+            i += 1u64
+        } else if args[i] == "--speech-sep" && i + 1u64 < args.len() {
+            sep_arg = args[i + 1u64].clone()
+            i += 1u64
+        } else if args[i] == "--standard" && i + 1u64 < args.len() {
+            standard_arg = args[i + 1u64].clone()
+            i += 1u64
+        } else if args[i] == "--ebu-r128" && i + 1u64 < args.len() {
+            ebu_arg = args[i + 1u64].clone()
+            i += 1u64
+        } else if args[i] == "--resampler" && i + 1u64 < args.len() {
+            resampler_arg = args[i + 1u64].clone()
+            i += 1u64
+        } else if args[i] == "--resampler-precision" && i + 1u64 < args.len() {
+            prec_arg = args[i + 1u64].clone()
+            i += 1u64
+        } else if args[i] == "--loudness-mode" && i + 1u64 < args.len() {
+            mode_arg = args[i + 1u64].clone()
+            i += 1u64
+        } else if args[i] == "--pre-aac-tp" && i + 1u64 < args.len() {
+            pre_aac_arg = args[i + 1u64].clone()
+            i += 1u64
+        } else if args[i] == "--stem-wav" && i + 1u64 < args.len() {
+            stem_wav_path = args[i + 1u64].clone()
+            i += 1u64
+        } else if args[i] == "--adm-present" {
+            has_adm = true
+        } else {
+            std.sys.Stdio.eprintln("unknown or incomplete flag: ${args[i]}")
+            return 2u8
+        }
+        i += 1u64
+    }
+
+    if ffprobe_arg.is_empty()
+        || loudness_arg.is_empty()
+        || sep_arg.is_empty()
+        || standard_arg.is_empty()
+        || ebu_arg.is_empty()
+        || resampler_arg.is_empty()
+        || prec_arg.is_empty()
+    {
+        std.sys.Stdio.eprintln("FAIL: --ffprobe, --loudness, --speech-sep, --standard, --ebu-r128, --resampler, and --resampler-precision are all required")
+        return 2u8
+    }
+
+    let mode = if mode_arg == "input" {
+        LoudnessMode.InputAudit
+    } else if mode_arg == "pass2" {
+        LoudnessMode.Pass2Output
+    } else {
+        std.sys.Stdio.eprintln("FAIL: invalid --loudness-mode '$mode_arg' (expected input or pass2)")
+        return 2u8
+    }
+    let ebu_ok = if ebu_arg == "true" {
+        true
+    } else if ebu_arg == "false" {
+        false
+    } else {
+        std.sys.Stdio.eprintln("FAIL: invalid --ebu-r128 '$ebu_arg' (expected true or false)")
+        return 2u8
+    }
+    let prec_val = std.num.parse_u64(prec_arg) catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            std.sys.Stdio.eprintln("FAIL: invalid --resampler-precision '$prec_arg'")
+            return 2u8
+        }
+    }
+    let sep_db = std.num.parse_f64(sep_arg) catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("FAIL: invalid --speech-sep '$sep_arg'")
+            return 2u8
+        }
+    }
+    let pre_aac_opt: Option<f64> = if !pre_aac_arg.is_empty() {
+        let v = std.num.parse_f64(pre_aac_arg) catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("FAIL: invalid --pre-aac-tp '$pre_aac_arg'")
+                return 2u8
+            }
+        }
+        .Some(v)
+    } else {
+        .None
+    }
+
+    let probe_txt = if ffprobe_arg.trim().starts_with("{") {
+        ffprobe_arg
+    } else {
+        std.sys.Fs.read_text(ffprobe_arg) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("FAIL: cannot read $ffprobe_arg")
+                return 1u8
+            }
+        }
+    }
+    let loud_txt = if is_inline_loudness_text(loudness_arg) {
+        loudness_arg
+    } else {
+        std.sys.Fs.read_text(loudness_arg) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("FAIL: cannot read $loudness_arg")
+                return 1u8
+            }
+        }
+    }
+    let stem_opt: Option<WavStemInfo> = if !stem_wav_path.is_empty() {
+        let raw_wav = std.sys.Fs.read(stem_wav_path) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("FAIL: cannot read stem WAV $stem_wav_path")
+                return 1u8
+            }
+        }
+        let info = inspect_wav_stem_bytes(raw_wav) catch {
+            e => {
+                std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
+                return 1u8
+            }
+        }
+        .Some(info)
+    } else {
+        .None
+    }
+
+    let provenance = MasteringProvenance {
+        standard: standard_arg,
+        ebu_r128_compliant: ebu_ok,
+        resampler: resampler_arg,
+        resampler_precision: prec_val,
+    }
+    let inp = parse_ffprobe_audio_qc(
+        probe_txt,
+        loud_txt,
+        mode,
+        provenance,
+        platform,
+        sep_db,
+        pre_aac_opt,
+        stem_opt,
+        has_adm,
+    ) catch {
+        e => {
+            std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
+            return 1u8
+        }
+    }
+    let q7 = eval_gate_q7(inp)
+    let q8 = eval_gate_q8(inp)
+    let results: Vec<GateResult> = [q7.clone(), q8.clone()]
+    write_cli_line(std.json.encode(results))
+    if q7.passed && q8.passed { 0u8 } else { 1u8 }
+}

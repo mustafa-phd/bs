@@ -11,6 +11,12 @@
 - Variant B (AR Challenger): وزارة الاقتصاد الرقمي بالعراق: صفر نقد لو رسوم تطبيقات؟
 - Variant B (EN Challenger): Iraq Digital Economy Ministry: Zero Cash or App Fees?
 
+## 48h Challenger Thumbnail A/B Spec
+- Rule: Deploy Challenger Variant B ONLY at 48h if CTR < 6.0% (`analytics_cadence.json`), keeping title fixed (single-variable rule).
+- Variant B Headline (AR): صفر نقد أم رسوم جديدة؟
+- Variant B Subtitle (AR): تدقيق بيانات التجارة الإلكترونية بالعراق
+- Typography & Safety: Kufam >= 24pt minimum, WCAG 2.2 AA >= 4.5, APCA Lc >= 75, 10% safe margins, zero channel logo.
+
 ## Iraqi-Dialect Pinned Comment
 شنو أكثر معاملة حكومية تعبتكم بالورق والمراجعات؟ وتتوقعون تطبيق «عراق باس» يخلصكم منها فعلاً، لو تبقى القصة رسوم تطبيقات وتوصيل؟ اكتبولنا بالتعليقات حتى نختار معاملة وحدة ونختبرها عملياً من الموبايل بحلقة المتابعة الجاية!
 
@@ -30,10 +36,15 @@ Question: بحلقة المتابعة الجاية نريد نختبر معام�
 
 ## Info-Card Timestamps
 - 02:00 [ch-02] الأهداف
-- 03:35 [ch-03] السحابة الوطنية
-- 04:30 [ch-04] الحسابات
 - 07:07 [ch-05] موازنة 2025
-- 09:37 [ch-06] ولادة الوزارة
+- 16:41 [ch-08] هيكل الوزارة
+- 22:54 [ch-11] صراع الصلاحيات
+- 27:11 [ch-14] الاختبارات الثلاثة
+
+## Shorts & Reels Teaser Hooks (9:16)
+- 00:00 - 00:45 [ch-01] (9:16) المقدمة: معاينة سريعة بالأرقام والوثائق الرسمية — شاهد الحلقة الكاملة: https://www.youtube.com/@AlFarqadiAlIraqi
+- 16:41 - 17:26 [ch-08] (9:16) هيكل الوزارة: معاينة سريعة بالأرقام والوثائق الرسمية — شاهد الحلقة الكاملة: https://www.youtube.com/@AlFarqadiAlIraqi
+- 27:11 - 27:56 [ch-14] (9:16) الاختبارات الثلاثة: معاينة سريعة بالأرقام والوثائق الرسمية — شاهد الحلقة الكاملة: https://www.youtube.com/@AlFarqadiAlIraqi
 
 ## Facebook First Comment
 للمشاهدة الكاملة بدقة 8K60 مع جميع المصادر الموثقة على يوتيوب: https://www.youtube.com/@AlFarqadiAlIraqi

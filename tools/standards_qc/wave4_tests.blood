@@ -1,0 +1,232 @@
+/// Wave 4 hardening unit tests for `bs.standards_qc`:
+/// - Video probe fail-closed GOP/CABAC & Facebook 8-12 Mbps Constrained VBR
+/// - Audio probe real provenance, AAC headroom (-1.1 dBTP fail), 5% ABR tolerance, real WAV stem Q8
+/// - JPEG ITU-T T.81 parser hardening (0xFF fill bytes, standalone markers, SOF1/SOF2, JUMBF, truncation)
+/// - MP4 waiver SHA-256 pinning, raw measured preservation, and fail-closed directory audits
+namespace bs.standards_qc
+
+priv fn make_w4_c2pa_jumbf() -> Vec<u8> {
+    let manifest_uuid: Vec<u8> = [
+        0x63u8, 0x32u8, 0x70u8, 0x61u8, 0x00u8, 0x11u8, 0x00u8, 0x10u8,
+        0x80u8, 0x00u8, 0x00u8, 0xaau8, 0x00u8, 0x38u8, 0x9bu8, 0x71u8,
+    ]
+    let jumd = std.bytes.Bytes.new()
+    jumd.push_bytes(manifest_uuid.view_of())
+    jumd.push_byte(0x03u8)
+    jumd.push_str("c2pa")
+    jumd.push_byte(0u8)
+    let jumd_len = (8u64 + jumd.len()).to_u32()
+
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(8u32 + jumd_len)
+    out.push_str("jumb")
+    out.push_u32_be(jumd_len)
+    out.push_str("jumd")
+    out.push_bytes(jumd.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "Wave 4: video probe fails closed on unmeasured GOP/H.264 CABAC and accepts Facebook 8-12 Mbps VBR" {
+    // Omitted GOP fails closed
+    let no_gop = "{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"hevc\",\"codec_tag_string\":\"hvc1\",\"profile\":\"Main\",\"level\":186,\"width\":7680,\"height\":4320,\"r_frame_rate\":\"60/1\",\"pix_fmt\":\"yuv420p\",\"color_range\":\"tv\",\"color_primaries\":\"bt709\",\"color_transfer\":\"bt709\",\"color_space\":\"bt709\",\"bit_rate\":\"60000000\"}]}"
+    let res_no_gop = try parse_ffprobe_video_spec(no_gop, "youtube")
+    assert(res_no_gop.is_err())
+
+    // H.264 without CABAC telemetry fails closed
+    let h264_no_cabac = "{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"h264\",\"codec_tag_string\":\"avc1\",\"profile\":\"High\",\"level\":42,\"width\":1920,\"height\":1080,\"r_frame_rate\":\"60/1\",\"pix_fmt\":\"yuv420p\",\"color_range\":\"tv\",\"color_primaries\":\"bt709\",\"color_transfer\":\"bt709\",\"color_space\":\"bt709\",\"bit_rate\":\"8500000\",\"gop_frames\":120,\"closed_gop\":true}]}"
+    let res_no_cabac = try parse_ffprobe_video_spec(h264_no_cabac, "facebook")
+    assert(res_no_cabac.is_err())
+
+    // Facebook 8.5 Mbps Constrained VBR with CABAC + 2s closed GOP passes Q1; 7.5 Mbps fails
+    let fb_ok = "{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"h264\",\"codec_tag_string\":\"avc1\",\"profile\":\"High\",\"level\":42,\"width\":1920,\"height\":1080,\"r_frame_rate\":\"60/1\",\"pix_fmt\":\"yuv420p\",\"color_range\":\"tv\",\"color_primaries\":\"bt709\",\"color_transfer\":\"bt709\",\"color_space\":\"bt709\",\"bit_rate\":\"8500000\",\"gop_frames\":120,\"closed_gop\":true,\"cabac_enabled\":true}]}"
+    let spec_ok = parse_ffprobe_video_spec(fb_ok, "facebook")?
+    assert(eval_gate_q1(spec_ok).passed)
+
+    let spec_low = spec_ok.clone()
+    spec_low.bit_rate_bps = 7500000u64
+    assert(!eval_gate_q1(spec_low).passed)
+}
+
+test "Wave 4: audio QC enforces -1.5 dBTP AAC headroom, 5% ABR tolerance, and real WAV stem Q8" {
+    let prov = MasteringProvenance {
+        standard: "ITU-R BS.1770-6",
+        ebu_r128_compliant: true,
+        resampler: "soxr",
+        resampler_precision: 28u64,
+    }
+    let valid_stem = WavStemInfo {
+        audio_format: 1u64,
+        channels: 2u64,
+        sample_rate_hz: 48000u64,
+        bits_per_sample: 24u64,
+        data_bytes: 288000u64,
+        has_adm_chunk: false,
+    }
+    // 378 kbps YouTube AAC-LC ABR (within 5% of 384 kbps -> floor 364 kbps) passes Q7
+    let probe_378k = "{\"streams\":[{\"codec_type\":\"audio\",\"codec_name\":\"aac\",\"profile\":\"LC\",\"sample_rate\":\"48000\",\"channels\":2,\"bit_rate\":\"378000\"}]}"
+    let loud_ok = "{\"input_i\":\"-14.0\",\"input_tp\":\"-1.6\"}"
+    let aq_ok = parse_ffprobe_audio_qc(
+        probe_378k,
+        loud_ok,
+        LoudnessMode.InputAudit,
+        prov,
+        "youtube",
+        22.0,
+        .None,
+        .Some(valid_stem),
+        false,
+    )?
+    assert(eval_gate_q7(aq_ok).passed && eval_gate_q8(aq_ok).passed)
+
+    // -1.1 dBTP without pre-AAC headroom <= -1.5 fails Q7 (no hardcoded -1.5 default!)
+    let loud_hot = "{\"input_i\":\"-14.0\",\"input_tp\":\"-1.1\"}"
+    let aq_hot = parse_ffprobe_audio_qc(
+        probe_378k,
+        loud_hot,
+        LoudnessMode.InputAudit,
+        prov,
+        "youtube",
+        22.0,
+        .None,
+        .Some(valid_stem),
+        false,
+    )?
+    assert(!eval_gate_q7(aq_hot).passed)
+
+    // Omitted stem WAV fails Q8 closed (stem_codec = MISSING)
+    let aq_no_stem = parse_ffprobe_audio_qc(
+        probe_378k,
+        loud_ok,
+        LoudnessMode.InputAudit,
+        prov,
+        "youtube",
+        22.0,
+        .None,
+        .None,
+        false,
+    )?
+    assert(!eval_gate_q8(aq_no_stem).passed)
+
+    // 16-bit 44.1 kHz stem WAV fails Q8
+    let bad_stem = WavStemInfo {
+        audio_format: 1u64,
+        channels: 2u64,
+        sample_rate_hz: 44100u64,
+        bits_per_sample: 16u64,
+        data_bytes: 176400u64,
+        has_adm_chunk: false,
+    }
+    let aq_bad_stem = parse_ffprobe_audio_qc(
+        probe_378k,
+        loud_ok,
+        LoudnessMode.InputAudit,
+        prov,
+        "youtube",
+        22.0,
+        .None,
+        .Some(bad_stem),
+        false,
+    )?
+    assert(!eval_gate_q8(aq_bad_stem).passed)
+
+    // WAV with ADM chunk fails Q8 even if --adm-present was false
+    let adm_stem = WavStemInfo {
+        audio_format: 1u64,
+        channels: 2u64,
+        sample_rate_hz: 48000u64,
+        bits_per_sample: 24u64,
+        data_bytes: 288000u64,
+        has_adm_chunk: true,
+    }
+    let aq_adm_stem = parse_ffprobe_audio_qc(
+        probe_378k,
+        loud_ok,
+        LoudnessMode.InputAudit,
+        prov,
+        "youtube",
+        22.0,
+        .None,
+        .Some(adm_stem),
+        false,
+    )?
+    assert(!eval_gate_q8(aq_adm_stem).passed)
+}
+
+test "Wave 4: JPEG inspector handles 0xFF fill bytes, standalone markers, SOF2, JUMBF, and rejects truncation" {
+    // Valid progressive JPEG (SOF2 = 0xC2) with 0xFF fill bytes and standalone TEM (0x01)
+    let jpg = std.bytes.Bytes.new()
+    jpg.push_bytes([0xFFu8, 0xD8u8]) // SOI
+    jpg.push_bytes([0xFFu8, 0xFFu8, 0x01u8]) // fill + TEM (standalone)
+    jpg.push_bytes([0xFFu8, 0xFFu8, 0xC2u8]) // fill + SOF2
+    jpg.push_u16_be(8u16)
+    jpg.push_byte(8u8)
+    jpg.push_u16_be(1080u16)
+    jpg.push_u16_be(1920u16)
+    jpg.push_byte(3u8)
+    jpg.push_bytes([0xFFu8, 0xD9u8]) // EOI
+    let rep_ok = inspect_jpeg_bytes(jpg.view_of())
+    assert(rep_ok.valid_jpeg && rep_ok.width == 1920u64 && rep_ok.height == 1080u64 && !rep_ok.has_c2pa)
+
+    // APP11 containing real C2PA JUMBF superbox must be flagged
+    let jpg_c2pa = std.bytes.Bytes.new()
+    jpg_c2pa.push_bytes([0xFFu8, 0xD8u8])
+    let jumb = make_w4_c2pa_jumbf()
+    jpg_c2pa.push_bytes([0xFFu8, 0xEBu8]) // APP11
+    jpg_c2pa.push_u16_be((2u64 + jumb.len()).to_u16())
+    jpg_c2pa.push_bytes(jumb.view_of())
+    jpg_c2pa.push_bytes([0xFFu8, 0xC0u8])
+    jpg_c2pa.push_u16_be(8u16)
+    jpg_c2pa.push_byte(8u8)
+    jpg_c2pa.push_u16_be(720u16)
+    jpg_c2pa.push_u16_be(1280u16)
+    jpg_c2pa.push_byte(3u8)
+    jpg_c2pa.push_bytes([0xFFu8, 0xD9u8])
+    let rep_c2pa = inspect_jpeg_bytes(jpg_c2pa.view_of())
+    assert(rep_c2pa.valid_jpeg && rep_c2pa.has_c2pa)
+
+    // Truncated segment length must fail closed (valid_jpeg == false)
+    let jpg_trunc = std.bytes.Bytes.new()
+    jpg_trunc.push_bytes([0xFFu8, 0xD8u8, 0xFFu8, 0xE1u8, 0x00u8, 0x20u8, 0x41u8, 0x42u8])
+    let rep_trunc = inspect_jpeg_bytes(jpg_trunc.view_of())
+    assert(!rep_trunc.valid_jpeg)
+}
+
+test "Wave 4: MP4 waiver rejects same-name/same-size tampered file via SHA-256 pinning" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_w4_mp4_waiver_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let clips_dir = tmp.join("clips")?
+        std.sys.Fs.make_dir_all(clips_dir)?
+        let p = std.path.join(clips_dir, "ch01_s02_no_law.mp4")
+
+        // Create a non-compliant MP4 with exact size 2597171 bytes but different SHA-256
+        let mp4 = std.bytes.Bytes.new()
+        mp4.push_u32_be(12u32)
+        mp4.push_str("ftyp")
+        mp4.push_str("isom")
+        // Put mdat before moov (fails Q3) with exact padding to 2597171 bytes
+        let mdat_payload: u64 = 2597171u64 - 12u64 - 8u64 - 8u64
+        mp4.push_u32_be((8u64 + mdat_payload).to_u32())
+        mp4.push_str("mdat")
+        let zeros = Vec.filled(mdat_payload, 0u8)
+        mp4.push_bytes(zeros.view_of())
+        mp4.push_u32_be(8u32)
+        mp4.push_str("moov")
+        std.sys.Fs.write(p, std.bytes.Bytes.into_vec(move mp4))?
+
+        let rep = audit_episode_mp4s(tmp.path())
+        assert(rep.files_checked == 1u64)
+        assert(!rep.passed && rep.failed_count == 1u64)
+        assert(!rep.entries[0].waived)
+    }
+}
+
+test "Wave 4: directory audits fail closed on non-existent directories" {
+    provide { std.sys.Host } {
+        let missing = "/tmp/bs_nonexistent_wave4_audit_dir_99999"
+        assert(!audit_episode_pngs(missing).passed)
+        assert(!audit_episode_mp4s(missing).passed)
+        assert(!audit_captions_dir(missing).passed)
+        assert(!audit_svg_path(missing).passed)
+    }
+}

@@ -104,19 +104,22 @@ priv fn find_layout_for_shot(
 
 /// Pure testable core for `generate_episode_shot_gate_report`: scores each `clips/*.png`
 /// against live `asset_manifest.json` SHA-256, `media_themes.json` semantic verification,
-/// C2PA JUMBF scanning, and `bs.rtl_qc.validate_layout_frame` on `layouts`.
+/// real decoded-pixel safe-margin/timestamp-zone framing checks, C2PA JUMBF scanning,
+/// and `bs.rtl_qc.validate_layout_frame` on `layouts`.
 /// Fails closed if `layouts` is missing for a shot, `media_themes.json` is missing,
-/// `asset_manifest.json` is missing, or any check fails.
-pub fn generate_episode_shot_gate_report_with_layouts(
+/// `asset_manifest.json` is missing, `require_vlm` is set without a working VLM, or any check fails.
+pub fn generate_episode_shot_gate_report_with_opts(
     episode_dir: str,
     layouts: Vec<bs.rtl_qc.DumpLayoutFrame>,
     external_vlm_bin: Option<str>,
+    require_vlm: bool,
 ) -> DiskShotGateReport needs { std.sys.Fs, std.sys.Process } {
     let slug = basename_of(episode_dir)
     let sha_opt = compute_manifest_sha256(episode_dir)
     let manifest_valid = sha_opt is .Some(h) && h.len() == 64u64
     let sha = sha_opt ?? "missing_asset_manifest"
     let themes = load_episode_media_themes(episode_dir)
+    let theme_map = load_shot_theme_map(episode_dir)
     let clips_dir = std.path.join(episode_dir, "clips")
     let entries = std.sys.Fs.list(clips_dir) catch { std.sys.IoError { .. } => [] }
     let png_names: Vec<str> = []
@@ -158,8 +161,31 @@ pub fn generate_episode_shot_gate_report_with_layouts(
                 max_wcag_ratio: 1.0, max_apca_abs_lc: 0.0,
             }
         }
+        let framing = if img_opt is .Some(img) {
+            evaluate_png_pixel_framing(img)
+        } else {
+            PixelFramingResult {
+                sampled_border: 0u64, sampled_ts: 0u64,
+                border_bright_ratio: 1.0, border_edge_ratio: 1.0,
+                ts_bright_ratio: 1.0, ts_edge_ratio: 1.0,
+                pixel_safe10_ok: false, pixel_ts_clear_ok: false, passed: false,
+            }
+        }
 
-        let sem = evaluate_shot_semantic_local(shot_id, full, img_opt, stats, themes, external_vlm_bin)
+        let sem = if !require_vlm && theme_map.is_empty() {
+            evaluate_shot_semantic_local(shot_id, full, img_opt, stats, themes, external_vlm_bin)
+        } else {
+            evaluate_shot_semantic_local_with_opts(
+                shot_id,
+                full,
+                img_opt,
+                stats,
+                themes,
+                theme_map,
+                external_vlm_bin,
+                require_vlm,
+            )
+        }
         if !sem.model_version.is_empty() {
             report_model_ver = sem.model_version.clone()
         }
@@ -181,10 +207,11 @@ pub fn generate_episode_shot_gate_report_with_layouts(
             layout_viols = viols.len()
             smpte2046 = !has_layout_rule(viols, "SMPTE_ST_2046_1_ACTION_SAFE")
                 && !has_layout_rule(viols, "SMPTE_ST_2046_1_TITLE_SAFE")
-            ebu_r95 = !has_layout_rule(viols, "EBU_R95_SAFE_AREA")
-            safe10 = !has_layout_rule(viols, "SAFE_MARGIN_10PCT")
-            ts_clear = !has_layout_rule(viols, "YOUTUBE_TIMESTAMP_ZONE")
-            safe_ok = decoded_ok && stats.sampled_pixels > 0u64 && viols.is_empty()
+                && framing.pixel_safe10_ok
+            ebu_r95 = !has_layout_rule(viols, "EBU_R95_SAFE_AREA") && framing.pixel_safe10_ok
+            safe10 = !has_layout_rule(viols, "SAFE_MARGIN_10PCT") && framing.pixel_safe10_ok
+            ts_clear = !has_layout_rule(viols, "YOUTUBE_TIMESTAMP_ZONE") && framing.pixel_ts_clear_ok
+            safe_ok = decoded_ok && stats.sampled_pixels > 0u64 && framing.passed && viols.is_empty()
         }
 
         let prov_ok = raw.len() >= 1000u64 && info.valid_signature && !has_c2pa && manifest_valid
@@ -222,9 +249,9 @@ pub fn generate_episode_shot_gate_report_with_layouts(
                 points: if safe_ok { 15u64 } else { 0u64 },
                 max_points: 15u64,
                 passed: safe_ok,
-                measured: "mean_lum=${stats.mean_luminance} smpte2046=$smpte2046 ebu_r95=$ebu_r95 safe10=$safe10 ts_clear=$ts_clear violations=$layout_viols",
+                measured: "mean_lum=${stats.mean_luminance} border_intr=${framing.border_bright_ratio} ts_intr=${framing.ts_bright_ratio} smpte2046=$smpte2046 ebu_r95=$ebu_r95 safe10=$safe10 ts_clear=$ts_clear violations=$layout_viols",
                 target: "within 10% safe margins, SMPTE ST 2046-1 (93%/90%), EBU R95, clear of timestamp zone",
-                remediation: if safe_ok { "" } else { "Fix layout safe-zone/RTL violations reported by validate_layout_frame" },
+                remediation: if safe_ok { "" } else { "Fix layout/pixel safe-zone intrusions in 10% border or bottom-right timestamp zone" },
             },
             DiskShotCategoryScore {
                 category: "license_provenance",
@@ -268,10 +295,22 @@ pub fn generate_episode_shot_gate_report_with_layouts(
     }
 }
 
+/// Backward-compatible wrapper calling `generate_episode_shot_gate_report_with_opts` with `require_vlm: false`.
+pub fn generate_episode_shot_gate_report_with_layouts(
+    episode_dir: str,
+    layouts: Vec<bs.rtl_qc.DumpLayoutFrame>,
+    external_vlm_bin: Option<str>,
+) -> DiskShotGateReport needs { std.sys.Fs, std.sys.Process } {
+    generate_episode_shot_gate_report_with_opts(episode_dir, layouts, external_vlm_bin, false)
+}
+
 /// Generates a `shot_gate_report.json` payload directly from actual `clips/*.png` files on disk,
 /// live `--dump-all-layouts f30 --json` geometry validation, real C2PA JUMBF scanning,
 /// live `asset_manifest.json` SHA-256, and deterministic local semantic verification.
-pub fn generate_episode_shot_gate_report(episode_dir: str) -> DiskShotGateReport needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+pub fn generate_episode_shot_gate_report_cli(
+    episode_dir: str,
+    require_vlm: bool,
+) -> DiskShotGateReport needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let repo_root = if (std.sys.Fs.exists("workspace.blood") ?? false) { "." } else { "../.." }
     let layouts: Vec<bs.rtl_qc.DumpLayoutFrame> = if discover_episode_entry(episode_dir) is .Some(entry) {
         dump_episode_all_layouts(repo_root, entry, "f30") catch { SubprocessError { .. } => [] }
@@ -279,7 +318,15 @@ pub fn generate_episode_shot_gate_report(episode_dir: str) -> DiskShotGateReport
         []
     }
     let ext_vlm = std.sys.Env.var("BS_VLM_SCORER_BIN")
-    generate_episode_shot_gate_report_with_layouts(episode_dir, layouts, ext_vlm)
+    if require_vlm {
+        generate_episode_shot_gate_report_with_opts(episode_dir, layouts, ext_vlm, true)
+    } else {
+        generate_episode_shot_gate_report_with_layouts(episode_dir, layouts, ext_vlm)
+    }
+}
+
+pub fn generate_episode_shot_gate_report(episode_dir: str) -> DiskShotGateReport needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    generate_episode_shot_gate_report_cli(episode_dir, false)
 }
 
 /// Audits that `<episode_dir>/shot_gate_report.json` exists, matches the live SHA-256 of
@@ -288,7 +335,7 @@ pub fn verify_shot_gate_report_matches_clips(episode_dir: str) -> Vec<str> needs
     let errs: Vec<str> = []
     let rep_path = std.path.join(episode_dir, "shot_gate_report.json")
     if !(std.sys.Fs.exists(rep_path) ?? false) {
-        errs.push("missing required $rep_path (run bs.shot_qc.main -- generate-report --write $episode_dir)")
+        errs.push("missing required $rep_path (run: blood run bs.shot_qc.main -- generate-report --write $episode_dir)")
         return errs
     }
     let raw = std.sys.Fs.read_text(rep_path) catch {
@@ -312,7 +359,12 @@ pub fn verify_shot_gate_report_matches_clips(episode_dir: str) -> Vec<str> needs
         }
     }
     let clips_dir = std.path.join(episode_dir, "clips")
-    let entries = std.sys.Fs.list(clips_dir) catch { std.sys.IoError { .. } => [] }
+    let entries = std.sys.Fs.list(clips_dir) catch {
+        std.sys.IoError { .. } => {
+            errs.push("unable to list clips directory: $clips_dir")
+            return errs
+        }
+    }
     let disk_ids: Vec<str> = []
     for e in entries {
         if e.name.ends_with(".png") {
