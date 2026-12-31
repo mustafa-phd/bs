@@ -1,0 +1,101 @@
+/// FFmpeg audio mastering command builders for `bs.audio_master`:
+/// 3-stem sidechain ducking mix and two-pass ITU-R BS.1770-6 / EBU R128 `loudnorm` + `soxr`.
+namespace bs.audio_master
+
+/// Converts a dBFS threshold (e.g. `-28.0`) to a linear amplitude in FFmpeg
+/// `sidechaincompress` valid range `[0.000976563, 1.0]`.
+pub fn sidechain_threshold_linear(db: f64) -> f64 {
+    let lin = std.f64.pow(10.0, db / 20.0)
+    if lin < 0.000976563 {
+        0.000976563
+    } else if lin > 1.0 {
+        1.0
+    } else {
+        lin
+    }
+}
+
+/// Builds FFmpeg sidechain-ducking mix command keeping background >= 20 dB under dialogue
+/// and bouncing an unmastered 48 kHz 24-bit `pcm_s24le` stereo WAV.
+/// When `paths.sfx_wav` is non-empty, wires all 3 stems (`dialogue`, `music`, `sfx`) into `amix=inputs=3`.
+pub fn build_ducking_mix_cmd(
+    ffmpeg_bin: str,
+    paths: DuckMixPaths,
+    duck: DuckingConfig,
+) -> AudioCommand {
+    let args: Vec<str> = [
+        "-y",
+        "-i",
+        paths.dialogue_wav.clone(),
+        "-i",
+        paths.music_wav.clone(),
+    ]
+    let thresh = sidechain_threshold_linear(duck.dialogue_threshold_db)
+    let filter = if !paths.sfx_wav.is_empty() {
+        args.push("-i")
+        args.push(paths.sfx_wav.clone())
+        "[0:a]asplit=3[dlg_m][dlg_s][dlg_mix];[1:a]volume=${duck.music_idle_db}dB[bed];[bed][dlg_m]sidechaincompress=threshold=$thresh:ratio=${duck.ratio}:attack=${duck.attack_ms}:release=${duck.release_ms}:makeup=1[ducked_music];[2:a]volume=${duck.sfx_idle_db}dB[sfx_bed];[sfx_bed][dlg_s]sidechaincompress=threshold=$thresh:ratio=${duck.ratio}:attack=${duck.attack_ms}:release=${duck.release_ms}:makeup=1[ducked_sfx];[dlg_mix][ducked_music][ducked_sfx]amix=inputs=3:duration=longest:normalize=0[out]"
+    } else {
+        "[0:a]asplit=2[dlg_m][dlg_mix];[1:a]volume=${duck.music_idle_db}dB[bed];[bed][dlg_m]sidechaincompress=threshold=$thresh:ratio=${duck.ratio}:attack=${duck.attack_ms}:release=${duck.release_ms}:makeup=1[ducked];[dlg_mix][ducked]amix=inputs=2:duration=longest:normalize=0[out]"
+    }
+    args.push("-filter_complex")
+    args.push(filter)
+    args.push("-map")
+    args.push("[out]")
+    args.push("-c:a")
+    args.push("pcm_s24le")
+    args.push("-ar")
+    args.push("48000")
+    args.push("-ac")
+    args.push("2")
+    args.push(paths.out_mix_wav.clone())
+    AudioCommand {
+        stage: "ffmpeg_ducking_mix",
+        program: ffmpeg_bin.clone(),
+        args,
+    }
+}
+
+/// Builds FFmpeg pass-1 ITU-R BS.1770-6 / EBU R128 `loudnorm` measurement command (`TP=-1.5` AAC headroom).
+pub fn build_loudnorm_pass1_cmd(
+    ffmpeg_bin: str,
+    input_wav: str,
+    spec: AudioMasterSpec,
+) -> AudioCommand {
+    let filt = "loudnorm=I=${spec.target_lufs}:TP=${spec.aac_headroom_dbtp}:LRA=11:print_format=json"
+    AudioCommand {
+        stage: "ffmpeg_loudnorm_pass1",
+        program: ffmpeg_bin.clone(),
+        args: ["-hide_banner", "-i", input_wav.clone(), "-af", filt, "-f", "null", "-"],
+    }
+}
+
+/// Builds FFmpeg pass-2 linear ITU-R BS.1770-6 / EBU R128 `loudnorm` mastering command
+/// chained with `aresample=48000:resampler=soxr:precision=28` to 24-bit 48 kHz WAV.
+pub fn build_loudnorm_pass2_cmd(
+    ffmpeg_bin: str,
+    input_wav: str,
+    out_master_wav: str,
+    spec: AudioMasterSpec,
+    m: LoudnormMeasurement,
+) -> AudioCommand {
+    let filt = "loudnorm=I=${spec.target_lufs}:TP=${spec.aac_headroom_dbtp}:LRA=11:measured_I=${m.input_i}:measured_TP=${m.input_tp}:measured_LRA=${m.input_lra}:measured_thresh=${m.input_thresh}:offset=${m.target_offset}:linear=true:print_format=json,aresample=${spec.sample_rate_hz}:resampler=${spec.resampler}:precision=${spec.resampler_precision}"
+    AudioCommand {
+        stage: "ffmpeg_loudnorm_pass2",
+        program: ffmpeg_bin.clone(),
+        args: [
+            "-y",
+            "-i",
+            input_wav.clone(),
+            "-af",
+            filt,
+            "-c:a",
+            "pcm_s24le",
+            "-ar",
+            "${spec.sample_rate_hz}",
+            "-ac",
+            "${spec.channels}",
+            out_master_wav.clone(),
+        ],
+    }
+}
