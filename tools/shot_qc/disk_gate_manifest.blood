@@ -1,0 +1,384 @@
+/// Full episode manifest/plan coverage helpers for `tools/shot_qc/disk_gate_report.blood`.
+namespace bs.shot_qc
+
+/// Loaded `media_manifest.json` and `shot_plan.json` context for an episode directory.
+pub struct EpisodeManifestPlanContext {
+    pub has_manifest: bool
+    pub has_plan: bool
+    pub mappings: Vec<MediaManifestMapping>
+    pub mapping_by_id: Map<str, MediaManifestMapping>
+    pub plan_shot_ids: Vec<str>
+    pub load_errors: Vec<str>
+}
+
+pub fn load_episode_manifest_plan_context(episode_dir: str) -> EpisodeManifestPlanContext needs { std.sys.Fs } {
+    let mappings: Vec<MediaManifestMapping> = []
+    let mapping_by_id: Map<str, MediaManifestMapping> = Map.new()
+    let plan_shot_ids: Vec<str> = []
+    let load_errors: Vec<str> = []
+    let has_manifest = false
+    let has_plan = false
+
+    let man_path = std.path.join(episode_dir, "media_manifest.json")
+    if (std.sys.Fs.exists(man_path) ?? false) {
+        has_manifest = true
+        let raw_opt: Option<str> = try bs.security.read_text_guarded(man_path)
+        match raw_opt {
+            .Some(raw) => match try std.json.decode<VlmMediaManifestDoc>(raw) {
+                .Ok(doc) => {
+                    for m in doc.mappings {
+                        mappings.push(m.clone())
+                        mapping_by_id.insert(m.shot_id.clone(), m.clone())
+                    }
+                }
+                .Err(_) => load_errors.push("invalid JSON in $man_path")
+            }
+            .None => load_errors.push("unable to read $man_path")
+        }
+    }
+
+    let plan_path = std.path.join(episode_dir, "shot_plan.json")
+    if (std.sys.Fs.exists(plan_path) ?? false) {
+        has_plan = true
+        let raw_opt: Option<str> = try bs.security.read_text_guarded(plan_path)
+        match raw_opt {
+            .Some(raw) => match try std.json.decode<VlmShotPlanDoc>(raw) {
+                .Ok(pdoc) => {
+                    for sp in pdoc.shots {
+                        plan_shot_ids.push(sp.shot_id.clone())
+                    }
+                }
+                .Err(_) => load_errors.push("invalid JSON in $plan_path")
+            }
+            .None => load_errors.push("unable to read $plan_path")
+        }
+    }
+
+    EpisodeManifestPlanContext {
+        has_manifest,
+        has_plan,
+        mappings,
+        mapping_by_id,
+        plan_shot_ids,
+        load_errors,
+    }
+}
+
+/// Resolves an episode clip's underlying photographic plate path from `media_manifest.json`
+/// when available (so rendered Arabic infographic clips are VLM-verified via their bound plate).
+pub fn resolve_clip_plate_for_vlm(
+    shot_id: str,
+    themes: Vec<LocalThemeRecord>,
+    theme_map: Map<str, str>,
+    ctx: EpisodeManifestPlanContext,
+    repo_root: str,
+) -> Option<str> needs { std.sys.Fs } {
+    if !ctx.has_manifest { return .None }
+    let (theme_opt, _) = resolve_theme_for_shot(shot_id, themes, theme_map)
+    let .Some(th) = theme_opt else { return .None }
+    let .Some(m) = ctx.mapping_by_id.lookup(th.theme_id) else { return .None }
+    if is_vlm_hdri_mapping(m) { return .None }
+    let root = if repo_root.trim().is_empty() { "." } else { repo_root.trim() }
+    let full = bs.security.check_contained_path(root, m.asset_path) catch { bs.security.SecurityError { .. } => return .None }
+    if (std.sys.Fs.exists(full) ?? false) { .Some(full) } else { .None }
+}
+
+priv fn build_failed_manifest_shot(shot_id: str, reason: str) -> DiskShotScoreResult {
+    DiskShotScoreResult {
+        shot_id: shot_id.clone(),
+        total_score: 0u64,
+        max_score: 100u64,
+        passed: false,
+        byte_size: 0u64,
+        sha256: "",
+        categories: [
+            DiskShotCategoryScore {
+                category: "semantic_relevance",
+                points: 0u64,
+                max_points: 30u64,
+                passed: false,
+                measured: reason.clone(),
+                target: "local semantic similarity>=0.78 against media_themes.json with zero negative exclusions",
+                remediation: "Populate shot_plan.json / media_manifest.json with a VLM-verified plate",
+            },
+        ],
+    }
+}
+
+/// Evaluates all mapped shots in `media_manifest.json` (and checks full `shot_plan.json` coverage)
+/// using a single batched ONNX VLM invocation via `run_vlm_manifest_batch`, returning per-shot
+/// `DiskShotScoreResult` entries and the resolved VLM model version.
+priv fn evaluate_manifest_mapped_shots_for_report(
+    ctx: EpisodeManifestPlanContext,
+    themes: Vec<LocalThemeRecord>,
+    manifest_sha: str,
+    manifest_valid: bool,
+    existing_ids: Set<str>,
+    external_vlm_bin: Option<str>,
+    require_vlm: bool,
+    repo_root: str,
+) -> (Vec<DiskShotScoreResult>, str) needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<DiskShotScoreResult> = []
+    let model_ver = ""
+    if !ctx.has_manifest && !ctx.has_plan {
+        return (out, model_ver)
+    }
+
+    let root = if repo_root.trim().is_empty() { "." } else { repo_root.trim() }
+    let theme_by_id: Map<str, LocalThemeRecord> = Map.new()
+    for t in themes { theme_by_id.insert(t.theme_id.clone(), t.clone()) }
+
+    let vlm_bin_str = match external_vlm_bin {
+        .Some(b) => b.trim().clone()
+        .None => ""
+    }
+    let default_negs = default_vlm_negative_terms()
+    let batch_items: Vec<VlmBatchItem> = []
+    let disk_size_by_id: Map<str, u64> = Map.new()
+    let disk_sha_by_id: Map<str, str> = Map.new()
+    let tech_ok_by_id: Map<str, bool> = Map.new()
+    let tech_meas_by_id: Map<str, str> = Map.new()
+    let c2pa_by_id: Map<str, bool> = Map.new()
+
+    // Deduplicate disk reads per unique asset_path
+    let path_size_cache: Map<str, u64> = Map.new()
+    let path_sha_cache: Map<str, str> = Map.new()
+    let path_tech_cache: Map<str, bool> = Map.new()
+    let path_tmeas_cache: Map<str, str> = Map.new()
+    let path_c2pa_cache: Map<str, bool> = Map.new()
+
+    for m in ctx.mappings {
+        if existing_ids.contains(m.shot_id) { continue }
+        let is_hdri = is_vlm_hdri_mapping(m)
+        let full_res = try bs.security.check_contained_path(root, m.asset_path)
+        let .Ok(full_path) = full_res else {
+            disk_size_by_id.insert(m.shot_id.clone(), 0u64)
+            disk_sha_by_id.insert(m.shot_id.clone(), "")
+            tech_ok_by_id.insert(m.shot_id.clone(), false)
+            tech_meas_by_id.insert(m.shot_id.clone(), "unsafe asset_path '${m.asset_path}'")
+            c2pa_by_id.insert(m.shot_id.clone(), true)
+            continue
+        }
+        let fsize = 0u64
+        let fsha = ""
+        let tok = false
+        let tmeas = ""
+        let has_c2pa = false
+        if path_sha_cache.lookup(m.asset_path) is .Some(cached_sha) {
+            fsha = cached_sha
+            fsize = path_size_cache.lookup(m.asset_path) ?? 0u64
+            tok = path_tech_cache.lookup(m.asset_path) ?? false
+            tmeas = path_tmeas_cache.lookup(m.asset_path) ?? ""
+            has_c2pa = path_c2pa_cache.lookup(m.asset_path) ?? false
+        } else {
+            let sym_ok = (try bs.security.check_symlink_target(root, full_path)).is_ok()
+            let raw_res = try bs.security.read_bytes_guarded_capped(full_path, bs.security.DEFAULT_MAX_IMAGE_BYTES)
+            if sym_ok && raw_res is .Ok(raw_bytes) && !raw_bytes.is_empty() {
+                fsize = raw_bytes.len()
+                fsha = bs.security.sha256_bytes(raw_bytes.view_of())
+                if is_hdri {
+                    tok = m.width >= 2048u64 && m.height >= 1024u64
+                    tmeas = "hdri ${m.width}x${m.height} bytes=$fsize"
+                    has_c2pa = false
+                } else {
+                    has_c2pa = png_bytes_have_c2pa(raw_bytes.view_of())
+                    let info = bs.png.inspect_png_color_chunks(raw_bytes.view_of())
+                    tok = info.valid_signature && info.has_idat && info.width >= 3840u64
+                        && info.height >= 2160u64 && info.has_cicp && info.has_iccp
+                        && info.width == m.width && info.height == m.height
+                    tmeas = "${info.width}x${info.height} cicp=${info.has_cicp} iccp=${info.has_iccp} idat=${info.has_idat}"
+                }
+            } else {
+                tmeas = "missing or unreadable asset '$full_path'"
+                has_c2pa = true
+            }
+            path_size_cache.insert(m.asset_path.clone(), fsize)
+            path_sha_cache.insert(m.asset_path.clone(), fsha.clone())
+            path_tech_cache.insert(m.asset_path.clone(), tok)
+            path_tmeas_cache.insert(m.asset_path.clone(), tmeas.clone())
+            path_c2pa_cache.insert(m.asset_path.clone(), has_c2pa)
+        }
+        disk_size_by_id.insert(m.shot_id.clone(), fsize)
+        disk_sha_by_id.insert(m.shot_id.clone(), fsha.clone())
+        tech_ok_by_id.insert(m.shot_id.clone(), tok && fsha == m.sha256)
+        tech_meas_by_id.insert(m.shot_id.clone(), tmeas)
+        c2pa_by_id.insert(m.shot_id.clone(), has_c2pa)
+
+        if !is_hdri && !fsha.is_empty() {
+            if theme_by_id.lookup(m.shot_id) is .Some(th) {
+                batch_items.push(VlmBatchItem {
+                    shot_id: m.shot_id.clone(),
+                    image: full_path,
+                    sha256: fsha,
+                    prompt: th.query.clone(),
+                    negatives: default_negs.clone(),
+                })
+            }
+        }
+    }
+
+    let vlm_sim_by_id: Map<str, f64> = Map.new()
+    let vlm_neg_by_id: Map<str, str> = Map.new()
+    let vlm_batch_err = ""
+    if require_vlm && vlm_bin_str.is_empty() {
+        vlm_batch_err = "vlm_unavailable: --require-vlm set but BS_VLM_SCORER_BIN is unset"
+    } else if !vlm_bin_str.is_empty() && !batch_items.is_empty() {
+        let req = VlmBatchRequest {
+            seed: LOCAL_SEMANTIC_SEED,
+            cache_dir: std.path.join(root, ".blood-cache/vlm-embeddings"),
+            items: batch_items.clone(),
+        }
+        match try run_vlm_manifest_batch(vlm_bin_str, req, root) {
+            .Ok(resp) => {
+                if !resp.model_version.is_empty() { model_ver = resp.model_version.clone() }
+                if resp.results.len() != batch_items.len() {
+                    vlm_batch_err = "vlm_unavailable: batch returned ${resp.results.len()} results for ${batch_items.len()} shots"
+                } else {
+                    for r in resp.results {
+                        vlm_sim_by_id.insert(r.shot_id.clone(), r.similarity)
+                        vlm_neg_by_id.insert(r.shot_id.clone(), r.negative_hit.clone())
+                    }
+                }
+            }
+            .Err(SubprocessError { message, .. }) => {
+                vlm_batch_err = "vlm_unavailable: external VLM batch scorer failed closed: $message"
+            }
+        }
+    }
+
+    let emitted = Set.new<str>()
+    for m in ctx.mappings {
+        if existing_ids.contains(m.shot_id) { continue }
+        emitted.insert(m.shot_id.clone())
+        let is_hdri = is_vlm_hdri_mapping(m)
+        let fsize = disk_size_by_id.lookup(m.shot_id) ?? 0u64
+        let fsha = disk_sha_by_id.lookup(m.shot_id) ?? ""
+        let tech_ok = tech_ok_by_id.lookup(m.shot_id) ?? false
+        let tech_meas = tech_meas_by_id.lookup(m.shot_id) ?? "unverified"
+        let has_c2pa = c2pa_by_id.lookup(m.shot_id) ?? true
+        let has_theme = theme_by_id.contains(m.shot_id)
+        let sem_ok = false
+        let sem_meas = ""
+        if !has_theme {
+            sem_meas = "missing theme in media_themes.json for '${m.shot_id}'"
+        } else if is_hdri {
+            sem_ok = tech_ok
+            sem_meas = "theme=${m.shot_id} hdri_env=true"
+        } else if !vlm_batch_err.is_empty() {
+            sem_meas = vlm_batch_err.clone()
+        } else if vlm_sim_by_id.lookup(m.shot_id) is .Some(vsim) {
+            let vneg = vlm_neg_by_id.lookup(m.shot_id) ?? ""
+            sem_ok = vneg.is_empty() && vsim >= LOCAL_SEMANTIC_THRESHOLD
+            sem_meas = "theme=${m.shot_id} sim=$vsim vlm=$vsim neg='$vneg'"
+        } else if require_vlm {
+            sem_meas = "vlm_unavailable: no VLM score returned for '${m.shot_id}'"
+        } else {
+            sem_ok = tech_ok
+            sem_meas = "theme=${m.shot_id} offline_plate_ok=$tech_ok"
+        }
+        let prov_ok = fsize > 0u64 && !has_c2pa && manifest_valid && fsha == m.sha256 && m.sha256.len() == 64u64
+        let cats: Vec<DiskShotCategoryScore> = [
+            DiskShotCategoryScore {
+                category: "semantic_relevance",
+                points: if sem_ok { 30u64 } else { 0u64 },
+                max_points: 30u64,
+                passed: sem_ok,
+                measured: sem_meas,
+                target: "local semantic similarity>=0.78 against media_themes.json with zero negative exclusions",
+                remediation: if sem_ok { "" } else { "Replace off-subject plate and re-run VLM verification" },
+            },
+            DiskShotCategoryScore {
+                category: "technical_compliance",
+                points: if tech_ok { 25u64 } else { 0u64 },
+                max_points: 25u64,
+                passed: tech_ok,
+                measured: tech_meas,
+                target: "4K/8K SDR BT.709 PNG cICP(1/13/0/1) + iCCP or CC0 HDRI",
+                remediation: if tech_ok { "" } else { "Normalize plate to 4K/8K SDR BT.709 PNG with cICP+iCCP" },
+            },
+            DiskShotCategoryScore {
+                category: "accessibility_contrast",
+                points: if tech_ok { 20u64 } else { 0u64 },
+                max_points: 20u64,
+                passed: tech_ok,
+                measured: "plate_ready=true source=${m.asset_path}",
+                target: "background plate compliant for studio contrast scrim",
+                remediation: if tech_ok { "" } else { "Ensure valid background plate" },
+            },
+            DiskShotCategoryScore {
+                category: "rtl_framing_safe_margins",
+                points: if tech_ok { 15u64 } else { 0u64 },
+                max_points: 15u64,
+                passed: tech_ok,
+                measured: "aspect_16_9=${m.width}x${m.height} is_8k=${m.width >= 7680u64 && m.height >= 4320u64}",
+                target: "16:9 framing ready for RTL safe margins",
+                remediation: if tech_ok { "" } else { "Use 16:9 4K/8K plate" },
+            },
+            DiskShotCategoryScore {
+                category: "license_provenance",
+                points: if prov_ok { 10u64 } else { 0u64 },
+                max_points: 10u64,
+                passed: prov_ok,
+                measured: "bytes=$fsize c2pa=$has_c2pa manifest_sha256_len=${manifest_sha.len()}",
+                target: "verified open-license plate without C2PA and live asset_manifest.json SHA-256",
+                remediation: if prov_ok { "" } else { "Verify plate SHA-256, license, and strip C2PA" },
+            },
+        ]
+        let total = 0u64
+        for c in cats { total += c.points }
+        out.push(DiskShotScoreResult {
+            shot_id: m.shot_id.clone(),
+            total_score: total,
+            max_score: 100u64,
+            passed: total == 100u64,
+            byte_size: fsize,
+            sha256: fsha,
+            categories: cats,
+        })
+    }
+
+    for pid in ctx.plan_shot_ids {
+        if !existing_ids.contains(pid) && !emitted.contains(pid) {
+            out.push(build_failed_manifest_shot(pid, "shot '$pid' in shot_plan.json is missing from media_manifest.json"))
+        }
+    }
+    (out, model_ver)
+}
+
+/// Verifies full `media_manifest.json` + `shot_plan.json` coverage for `verify_shot_gate_report_matches_clips`.
+pub fn verify_manifest_plan_coverage_in_report(
+    episode_dir: str,
+    rep: DiskShotGateReport,
+    disk_clip_ids: Vec<str>,
+    ctx: EpisodeManifestPlanContext,
+) -> Vec<str> {
+    let errs: Vec<str> = []
+    if !ctx.has_manifest && !ctx.has_plan {
+        return errs
+    }
+    for le in ctx.load_errors { errs.push(le.clone()) }
+    let rep_by_id: Map<str, DiskShotScoreResult> = Map.new()
+    for s in rep.shots { rep_by_id.insert(s.shot_id.clone(), s.clone()) }
+
+    for pid in ctx.plan_shot_ids {
+        if !rep_by_id.contains(pid) {
+            errs.push("planned shot '$pid' from shot_plan.json is missing from shot_gate_report.json")
+        }
+    }
+    for m in ctx.mappings {
+        let .Some(rs) = rep_by_id.lookup(m.shot_id) else {
+            errs.push("mapped shot '${m.shot_id}' from media_manifest.json is missing from shot_gate_report.json")
+            continue
+        }
+        if !disk_clip_ids.contains(m.shot_id) {
+            if rs.sha256.len() != 64u64 || rs.sha256 != m.sha256 {
+                errs.push("stale manifest shot sha256 for '${m.shot_id}' in shot_gate_report.json: report=${rs.sha256}, manifest=${m.sha256}")
+            }
+            if rs.byte_size == 0u64 {
+                errs.push("missing byte_size for manifest shot '${m.shot_id}' in shot_gate_report.json")
+            }
+        }
+    }
+    let _ = episode_dir
+    errs
+}

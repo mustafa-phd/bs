@@ -98,6 +98,12 @@ setup:
 	  echo "=== Fetching locked Blood packages from package.lock ==="; \
 	  $(BLOOD) pkg fetch; \
 	fi
+	@echo "=== Checking local ONNX SigLIP VLM scorer dependencies & pinned weights ==="
+	@if ! $(PYTHON) -c "import onnxruntime, numpy, tokenizers" >/dev/null 2>&1; then \
+	  echo "Installing Python ONNX VLM dependencies (onnxruntime, numpy, tokenizers)..."; \
+	  $(PYTHON) -m pip install --quiet onnxruntime numpy tokenizers; \
+	fi
+	@$(PYTHON) scripts/vlm_onnx_backend.py --setup
 	@echo "=== Checking optional media/shader tools ==="
 	@for tool in $(BLOODSHOT) glslc ffmpeg ffprobe check-jsonschema; do \
 	  if command -v $$tool >/dev/null 2>&1; then \

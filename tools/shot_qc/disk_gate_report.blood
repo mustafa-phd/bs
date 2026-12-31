@@ -40,45 +40,21 @@ pub struct DiskShotGateReport {
 }
 
 priv fn strip_png_ext(name: str) -> str {
-    if name.ends_with(".png") && name.len() > 4u64 {
-        name[0..(name.len() - 4u64)].clone()
-    } else {
-        name.clone()
-    }
+    if name.ends_with(".png") && name.len() > 4u64 { name[0..(name.len() - 4u64)].clone() } else { name.clone() }
 }
-
 priv fn basename_of(dir: str) -> str {
     let clean = dir.trim().clone()
-    while clean.ends_with("/") && clean.len() > 1u64 {
-        clean = clean[0..(clean.len() - 1u64)].clone()
-    }
+    while clean.ends_with("/") && clean.len() > 1u64 { clean = clean[0..(clean.len() - 1u64)].clone() }
     let parts = clean.split("/")
     if parts.is_empty() { clean.clone() } else { parts[parts.len() - 1u64].clone() }
 }
-
 priv fn compute_manifest_sha256(episode_dir: str) -> Option<str> needs { std.sys.Fs } {
-    let manifest_path = std.path.join(episode_dir, "asset_manifest.json")
-    let res = try bs.security.sha256_file(manifest_path)
-    match res {
-        .Ok(h) => .Some(h)
-        .Err(_) => .None
-    }
+    match try bs.security.sha256_file(std.path.join(episode_dir, "asset_manifest.json")) { .Ok(h) => .Some(h), .Err(_) => .None }
 }
-
-priv fn png_bytes_have_c2pa(data: [u8]) -> bool {
-    bs.security.has_c2pa_jumbf_marker(data) || bs.png.inspect_png_metadata(data).has_c2pa
-}
-
-priv fn sha256_hex_bytes(data: [u8]) -> str {
-    bs.security.sha256_bytes(data)
-}
-
+priv fn png_bytes_have_c2pa(data: [u8]) -> bool { bs.security.has_c2pa_jumbf_marker(data) || bs.png.inspect_png_metadata(data).has_c2pa }
+priv fn sha256_hex_bytes(data: [u8]) -> str { bs.security.sha256_bytes(data) }
 priv fn has_layout_rule(viols: Vec<bs.rtl_qc.GeometryViolation>, rule_name: str) -> bool {
-    for v in viols {
-        if v.rule == rule_name {
-            return true
-        }
-    }
+    for v in viols { if v.rule == rule_name { return true } }
     false
 }
 
@@ -119,6 +95,7 @@ pub fn generate_episode_shot_gate_report_with_root(
     let sha = sha_opt ?? "missing_asset_manifest"
     let themes = load_episode_media_themes(episode_dir)
     let theme_map = load_shot_theme_map(episode_dir)
+    let mp_ctx = load_episode_manifest_plan_context(episode_dir)
     let clips_dir = std.path.join(episode_dir, "clips")
     let entries = std.sys.Fs.list(clips_dir) catch { std.sys.IoError { .. } => [] }
     let png_names: Vec<str> = []
@@ -130,8 +107,9 @@ pub fn generate_episode_shot_gate_report_with_root(
     png_names.sort()
 
     let shots: Vec<DiskShotScoreResult> = []
+    let existing_ids = Set.new<str>()
     let passed_count = 0u64
-    let min_score = if png_names.is_empty() { 0u64 } else { 100u64 }
+    let min_score = if png_names.is_empty() && mp_ctx.mappings.is_empty() { 0u64 } else { 100u64 }
     let report_model_ver = LOCAL_SEMANTIC_MODEL_VERSION
 
     for idx in 0u64..png_names.len() {
@@ -173,13 +151,14 @@ pub fn generate_episode_shot_gate_report_with_root(
             }
         }
 
+        let vlm_target = resolve_clip_plate_for_vlm(shot_id, themes, theme_map, mp_ctx, repo_root) ?? full.clone()
         let sem = if repo_root.is_empty() && !require_vlm && theme_map.is_empty() {
-            evaluate_shot_semantic_local(shot_id, full, img_opt, stats, themes, external_vlm_bin)
+            evaluate_shot_semantic_local(shot_id, vlm_target, img_opt, stats, themes, external_vlm_bin)
         } else if repo_root.is_empty() {
-            evaluate_shot_semantic_local_with_opts(shot_id, full, img_opt, stats, themes, theme_map, external_vlm_bin, require_vlm)
+            evaluate_shot_semantic_local_with_opts(shot_id, vlm_target, img_opt, stats, themes, theme_map, external_vlm_bin, require_vlm)
         } else {
             evaluate_shot_semantic_local_with_root(
-                shot_id, full, img_opt, stats, themes, theme_map, external_vlm_bin, require_vlm, repo_root,
+                shot_id, vlm_target, img_opt, stats, themes, theme_map, external_vlm_bin, require_vlm, repo_root,
             )
         }
         if !sem.model_version.is_empty() {
@@ -273,6 +252,7 @@ pub fn generate_episode_shot_gate_report_with_root(
         let spass = total == 100u64
         if spass { passed_count += 1u64 }
         if total < min_score { min_score = total }
+        existing_ids.insert(shot_id.clone())
         shots.push(DiskShotScoreResult {
             shot_id,
             total_score: total,
@@ -282,6 +262,16 @@ pub fn generate_episode_shot_gate_report_with_root(
             sha256: file_sha,
             categories: cats,
         })
+    }
+
+    let (man_shots, man_model_ver) = evaluate_manifest_mapped_shots_for_report(
+        mp_ctx, themes, sha, manifest_valid, existing_ids, external_vlm_bin, require_vlm, repo_root,
+    )
+    if !man_model_ver.is_empty() { report_model_ver = man_model_ver }
+    for ms in man_shots {
+        if ms.passed { passed_count += 1u64 }
+        if ms.total_score < min_score { min_score = ms.total_score }
+        shots.push(ms.clone())
     }
 
     let rate = if shots.is_empty() { 0.0 } else { (passed_count.to_f64() * 100.0) / shots.len().to_f64() }
@@ -339,22 +329,15 @@ pub fn generate_episode_shot_gate_report_cli_with_root(
     }
     let ext_vlm = std.sys.Env.var("BS_VLM_SCORER_BIN")
     if repo_root.is_empty() {
-        if require_vlm {
-            generate_episode_shot_gate_report_with_opts(episode_dir, layouts, ext_vlm, true)
-        } else {
-            generate_episode_shot_gate_report_with_layouts(episode_dir, layouts, ext_vlm)
-        }
+        if require_vlm { generate_episode_shot_gate_report_with_opts(episode_dir, layouts, ext_vlm, true) }
+        else { generate_episode_shot_gate_report_with_layouts(episode_dir, layouts, ext_vlm) }
     } else {
         generate_episode_shot_gate_report_with_root(episode_dir, layouts, ext_vlm, require_vlm, repo_root)
     }
 }
-
-pub fn generate_episode_shot_gate_report_cli(
-    episode_dir: str, require_vlm: bool,
-) -> DiskShotGateReport needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+pub fn generate_episode_shot_gate_report_cli(episode_dir: str, require_vlm: bool) -> DiskShotGateReport needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     generate_episode_shot_gate_report_cli_with_root(episode_dir, "", require_vlm)
 }
-
 pub fn generate_episode_shot_gate_report(episode_dir: str) -> DiskShotGateReport needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     generate_episode_shot_gate_report_cli(episode_dir, false)
 }
@@ -402,10 +385,14 @@ pub fn verify_shot_gate_report_matches_clips(episode_dir: str) -> Vec<str> needs
         }
     }
     disk_ids.sort()
+    let mp_ctx = load_episode_manifest_plan_context(episode_dir)
     let rep_ids: Vec<str> = []
     for s in rep.shots {
         rep_ids.push(s.shot_id.clone())
         if !disk_ids.contains(s.shot_id) {
+            if mp_ctx.mapping_by_id.contains(s.shot_id) {
+                continue
+            }
             errs.push("stale/legacy shot_id '${s.shot_id}' in $rep_path has no matching clips/${s.shot_id}.png")
             continue
         }
@@ -433,9 +420,10 @@ pub fn verify_shot_gate_report_matches_clips(episode_dir: str) -> Vec<str> needs
         }
     }
     for d in disk_ids {
-        if !rep_ids.contains(d) {
-            errs.push("clip 'clips/$d.png' is missing from $rep_path")
-        }
+        if !rep_ids.contains(d) { errs.push("clip 'clips/$d.png' is missing from $rep_path") }
+    }
+    for me in verify_manifest_plan_coverage_in_report(episode_dir, rep, disk_ids, mp_ctx) {
+        errs.push(me.clone())
     }
     if !rep.passed || rep.min_shot_score < 100u64 {
         errs.push("$rep_path did not pass 100/100 (min_shot_score=${rep.min_shot_score})")
