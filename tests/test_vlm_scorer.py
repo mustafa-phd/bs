@@ -6,6 +6,7 @@ import argparse
 import importlib.util
 import json
 import struct
+import subprocess
 import sys
 import types
 import zlib
@@ -651,3 +652,87 @@ def test_cli_main_supports_repo_root_flag(
     out = json.loads(capsys.readouterr().out)
     assert out["model_version"] == "bs-vlm-visual-semantic-v1"
     assert 0.5 <= out["similarity"] <= 0.995
+
+
+def test_subprocess_cross_cwd_single_and_batch_require_repo_root(
+    tmp_path: Path,
+) -> None:
+    scorer = REPO_ROOT / "scripts" / "vlm_scorer.py"
+    repo_dir = tmp_path / "fake_repo"
+    repo_dir.mkdir()
+    other_cwd = tmp_path / "other_cwd"
+    other_cwd.mkdir()
+
+    img = _make_textured_image(repo_dir / "shot.png")
+    cache_dir = repo_dir / ".blood-cache" / "vlm-embeddings"
+
+    # 1. Single-image mode from different CWD: fails without --repo-root, passes with it
+    base_single = [
+        sys.executable,
+        str(scorer),
+        "--image",
+        str(img),
+        "--prompt",
+        "Baghdad daylight",
+        "--cache-dir",
+        str(cache_dir),
+        "--json",
+    ]
+    res_no_root = subprocess.run(  # noqa: S603
+        base_single, cwd=other_cwd, capture_output=True, text=True, check=False
+    )
+    assert res_no_root.returncode == 1
+    assert "escapes repo-root" in res_no_root.stderr
+
+    res_with_root = subprocess.run(  # noqa: S603
+        [*base_single, "--repo-root", str(repo_dir)],
+        cwd=other_cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_with_root.returncode == 0, res_with_root.stderr
+    single_payload = json.loads(res_with_root.stdout)
+    assert single_payload["model_version"] == "bs-vlm-visual-semantic-v1"
+
+    # 2. Batch mode from different CWD: fails without --repo-root, passes with it
+    batch_path = tmp_path / "cross_cwd_batch.json"
+    batch_path.write_text(
+        json.dumps({
+            "seed": 20261230,
+            "cache_dir": str(cache_dir),
+            "items": [
+                {
+                    "shot_id": "s1",
+                    "image": str(img),
+                    "prompt": "Baghdad daylight",
+                    "negatives": [],
+                }
+            ],
+        }),
+        encoding="utf-8",
+    )
+    base_batch = [
+        sys.executable,
+        str(scorer),
+        "--manifest-batch",
+        str(batch_path),
+        "--json",
+    ]
+    batch_no_root = subprocess.run(  # noqa: S603
+        base_batch, cwd=other_cwd, capture_output=True, text=True, check=False
+    )
+    assert batch_no_root.returncode == 1
+    assert "escapes repo-root" in batch_no_root.stderr
+
+    batch_with_root = subprocess.run(  # noqa: S603
+        [*base_batch, "--repo-root", str(repo_dir)],
+        cwd=other_cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert batch_with_root.returncode == 0, batch_with_root.stderr
+    batch_payload = json.loads(batch_with_root.stdout)
+    assert len(batch_payload["results"]) == 1
+

@@ -1,0 +1,191 @@
+/// Wave 11 fail-closed QC, local text-box contrast, Arabic OCR accuracy, --repo-root,
+/// plate-digests hardening, bloodshot qa, and shot_plan.json unit tests.
+namespace bs.shot_qc
+
+test "wave11 local text-box contrast fails low-contrast text box even when frame has high global contrast" {
+    // 160x90 image: bright white/black contrast in bottom-left corner, but uniform gray inside title box
+    let w = 160u64
+    let h = 90u64
+    let rgb = Vec.filled(w * h * 3u64, 120u8)
+    // Put a high-contrast white/black patch OUTSIDE the text box (bottom-left)
+    for y in 70u64..85u64 {
+        for x in 5u64..20u64 {
+            let idx = (y * w + x) * 3u64
+            rgb[idx] = if (x + y) % 2u64 == 0u64 { 255u8 } else { 0u8 }
+            rgb[idx + 1u64] = rgb[idx]
+            rgb[idx + 2u64] = rgb[idx]
+        }
+    }
+    let img = bs.visuals.DecodedPng { width: w, height: h, bit_depth: 8u8, color_type: 2u8, rgb }
+    let gstats = bs.visuals.compute_png_pixel_stats(img)
+    // Whole-frame contrast is huge (>= 15:1), proving whole-frame stats would have falsely passed!
+    assert gstats.max_wcag_ratio >= 15.0
+
+    let frame = bs.rtl_qc.DumpLayoutFrame {
+        frame: 30u64,
+        frame_w: 160.0,
+        frame_h: 90.0,
+        rtl: true,
+        elements: [
+            bs.rtl_qc.DumpLayoutElement {
+                id: "s01_title", role: "title",
+                x: 40.0, y: 10.0, w: 80.0, h: 20.0,
+                font_size_pt: 24.0, font_weight: 700u16, bold: true, line_count: 1u64, framed: false,
+            },
+        ],
+    }
+    let res = evaluate_layout_text_box_contrast(img, frame, 7.0, 75.0)
+    assert !res.passed
+    assert res.worst_wcag < 2.0
+    assert res.boxes_checked == 1u64
+
+    // Out-of-bounds text box must fail closed
+    let oob_frame = bs.rtl_qc.DumpLayoutFrame {
+        frame: 30u64, frame_w: 160.0, frame_h: 90.0, rtl: true,
+        elements: [
+            bs.rtl_qc.DumpLayoutElement {
+                id: "oob_title", role: "title",
+                x: 150.0, y: 10.0, w: 40.0, h: 20.0,
+                font_size_pt: 24.0, font_weight: 700u16, bold: true, line_count: 1u64, framed: false,
+            },
+        ],
+    }
+    let oob_res = evaluate_layout_text_box_contrast(img, oob_frame, 7.0, 75.0)
+    assert !oob_res.passed && oob_res.out_of_bounds
+}
+
+test "wave11 Arabic OCR accuracy scorer passes diacritic-normalized match and fails gibberish or partial text" {
+    let expected = "الحكومة الإلكترونية في العراق"
+    // Exact Arabic match with diacritics & Alef/Teh-Marbuta variations -> 100%
+    let good_raw = OcrSubprocessResult {
+        image_path: "shot.png", lang: "ara+eng",
+        recognized_text: "الْحُكُومَةُ الالكترونية في العراق 2026",
+        passed: true,
+    }
+    let good_eval = evaluate_ocr_against_expected(good_raw, expected)
+    assert good_eval.passed
+    assert good_eval.accuracy_pct >= 95.0
+
+    // Non-empty gibberish -> fails (< 95%)
+    let gib_raw = OcrSubprocessResult {
+        image_path: "shot.png", lang: "ara+eng",
+        recognized_text: "### xyz 999 gibberish ???",
+        passed: true,
+    }
+    let gib_eval = evaluate_ocr_against_expected(gib_raw, expected)
+    assert !gib_eval.passed
+    assert gib_eval.accuracy_pct < 10.0
+
+    // Partial garbled Arabic -> fails (< 95%)
+    let partial_raw = OcrSubprocessResult {
+        image_path: "shot.png", lang: "ara+eng",
+        recognized_text: "الحكوم",
+        passed: true,
+    }
+    let partial_eval = evaluate_ocr_against_expected(partial_raw, expected)
+    assert !partial_eval.passed
+    assert partial_eval.accuracy_pct < 95.0
+}
+
+test "wave11 bloodshot qa arg parser handles any flag order and evaluate_qa_report enforces red-flash and audio" {
+    let qa1 = parse_bloodshot_qa_args(["bloodshot", "qa", "--audio", "--strict-peak", "out.mp4"])?
+    assert qa1.media_path == "out.mp4" && qa1.audio && qa1.strict_peak
+    let qa2 = parse_bloodshot_qa_args(["bloodshot", "qa", "out.mp4", "--audio"])?
+    assert qa2.media_path == "out.mp4" && qa2.audio && !qa2.strict_peak
+    assert (try parse_bloodshot_qa_args(["bloodshot", "qa", "--audio"])).is_err()
+    assert (try parse_bloodshot_qa_args(["bloodshot", "qa", "--bogus", "out.mp4"])).is_err()
+
+    let clean = QaReport {
+        video_ok: true, audio_lufs: -14.0, audio_true_peak_dbtp: -1.5,
+        flashes_per_sec: 1.0, saturated_red_flashes: 0u64, speech_bg_separation_db: 22.0,
+    }
+    let (ok_v, _) = evaluate_qa_report(clean, bs.cli_guard.QaOptions { audio: true, strict_peak: false })
+    assert ok_v
+
+    // Non-zero saturated_red_flashes must fail even when video_ok and flashes_per_sec are clean
+    let red_bad = QaReport {
+        video_ok: true, audio_lufs: -14.0, audio_true_peak_dbtp: -1.5,
+        flashes_per_sec: 1.0, saturated_red_flashes: 2u64, speech_bg_separation_db: 22.0,
+    }
+    let (red_ok, red_reasons) = evaluate_qa_report(red_bad, bs.cli_guard.QaOptions { audio: false, strict_peak: false })
+    assert !red_ok && !red_reasons.is_empty()
+
+    // Bad audio LUFS/peak/separation must fail when --audio is set
+    let audio_bad = QaReport {
+        video_ok: true, audio_lufs: -10.0, audio_true_peak_dbtp: 0.2,
+        flashes_per_sec: 0.0, saturated_red_flashes: 0u64, speech_bg_separation_db: 12.0,
+    }
+    let (aud_ok, aud_reasons) = evaluate_qa_report(audio_bad, bs.cli_guard.QaOptions { audio: true, strict_peak: false })
+    assert !aud_ok && aud_reasons.len() == 3u64
+}
+
+test "wave11 plate-digests rejects wrong schema_version, mismatched repo_root, mtime drift, and is_hdri mismatch" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("bad_schema.json", "{\"schema_version\":\"2.0.0\",\"repo_root\":\".\",\"entries\":[]}")?
+        let errs1: Vec<str> = []
+        let m1 = load_preverified_plates(.Some("bad_schema.json"), ".", mut errs1)
+        assert m1.is_empty() && !errs1.is_empty()
+
+        std.sys.write_text("bad_root.json", "{\"schema_version\":\"1.0.0\",\"repo_root\":\"/other/repo\",\"entries\":[]}")?
+        let errs2: Vec<str> = []
+        let m2 = load_preverified_plates(.Some("bad_root.json"), "/expected/repo", mut errs2)
+        assert m2.is_empty() && !errs2.is_empty()
+
+        let pv = PreverifiedPlateEntry {
+            rel_path: "assets/plates/p.png",
+            sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            width: 3840u64, height: 2160u64, byte_size: 3000000u64, is_hdri: false, mtime_ns: 123456789i64,
+        }
+        // Matching size + mtime + is_hdri -> reuses
+        let (ok_r, sha_r, _, err_r) = try_reuse_preverified_plate(pv, "s01", "p.png", false, 3840u64, 2160u64, 3000000u64, 123456789i64, "vlm")
+        assert ok_r && sha_r == pv.sha256 && err_r.is_empty()
+        // Different mtime -> refuses reuse
+        let (mt_r, _, _, _) = try_reuse_preverified_plate(pv, "s01", "p.png", false, 3840u64, 2160u64, 3000000u64, 999999999i64, "vlm")
+        assert !mt_r
+        // Mismatched is_hdri -> refuses reuse
+        let (hd_r, _, _, _) = try_reuse_preverified_plate(pv, "s01", "p.png", true, 3840u64, 2160u64, 3000000u64, 123456789i64, "vlm")
+        assert !hd_r
+    }
+}
+
+test "wave11 manifest_vlm_gate fails closed on malformed or empty shot_plan.json and forwards --repo-root" {
+    let spec_batch = build_vlm_manifest_batch_spec("scripts/vlm_scorer.py", "/tmp/b.json", "/repo/root")
+    assert spec_batch.args.contains("--repo-root") && spec_batch.args.contains("/repo/root")
+    let spec_single = build_external_vlm_scorer_spec("scripts/vlm_scorer.py", "a.png", "prompt", ["neg"], 42u64, "/repo/root")
+    assert spec_single.args.contains("--repo-root") && spec_single.args.contains("/repo/root")
+
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("r/videos/ep")?
+            std.sys.Fs.make_dir_all("r/assets/plates")?
+            let rgb = Vec.filled(160u64 * 90u64 * 3u64, 40u8)
+            let png = bs.png.encode_rgb_png(160u64, 90u64, rgb)
+            let sha = bs.security.sha256_bytes(png.view_of())
+            std.sys.Fs.write("r/assets/plates/p1.png", png)?
+            std.sys.write_text("r/videos/ep/media_themes.json", "{\"s01\":{\"query\":\"q\",\"context_ar\":\"نص\",\"motif\":\"m\",\"accent\":\"GOLD\"}}")?
+            std.sys.write_text("r/videos/ep/media_manifest.json", "{\"schema_version\":\"1.0.0\",\"video_slug\":\"ep\",\"mappings\":[{\"shot_id\":\"s01\",\"asset_path\":\"assets/plates/p1.png\",\"sha256\":\"$sha\",\"width\":160,\"height\":90}]}")?
+            // Corrupt shot_plan.json -> must fail closed
+            std.sys.write_text("r/videos/ep/shot_plan.json", "{not valid json")?
+            let rep_bad = verify_episode_media_manifest_with_opts("r/videos/ep", "r", .None, false)
+            assert !rep_bad.passed
+            let has_plan_err = for e in rep_bad.errors {
+                if e.contains("shot_plan.json") { break true }
+            } else { false }
+            assert has_plan_err
+        }
+    }
+}
+
+test "wave11 audit_episode_live fails closed on unreadable non-UTF8 editorial file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("ep_bad_ed/clips")?
+        // Write invalid UTF-8 bytes to metadata_seo.md (exists, so read_text fails with Malformed)
+        std.sys.Fs.write("ep_bad_ed/metadata_seo.md", [0xFFu8, 0xFEu8, 0xFDu8])?
+        let rep = audit_episode_live("ep_bad_ed", false)
+        assert !rep.passed
+        let found = for d in rep.defects {
+            if d.contains("unreadable editorial file") { break true }
+        } else { false }
+        assert found
+    }
+}

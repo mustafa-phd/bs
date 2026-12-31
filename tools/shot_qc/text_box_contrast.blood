@@ -1,0 +1,198 @@
+/// Local text-box pixel contrast evaluation and Arabic OCR accuracy scoring for `bs.shot_qc`.
+namespace bs.shot_qc
+
+/// Result of measuring worst-case local WCAG 2.2 + APCA contrast across all text boxes in a layout frame.
+@derive(std.Json)
+pub struct LocalTextContrastResult {
+    pub worst_wcag: f64
+    pub worst_apca: f64
+    pub boxes_checked: u64
+    pub out_of_bounds: bool
+    pub passed: bool
+    pub detail: str
+}
+
+/// Evaluates local pixel contrast inside every text-role bounding box of `frame` mapped onto `img`.
+/// Fails closed if any text box has non-positive dimensions or extends outside the PNG bounds.
+pub fn evaluate_layout_text_box_contrast(
+    img: bs.visuals.DecodedPng,
+    frame: bs.rtl_qc.DumpLayoutFrame,
+    min_wcag: f64,
+    min_apca: f64,
+) -> LocalTextContrastResult {
+    if img.width == 0u64 || img.height == 0u64 || frame.frame_w <= 0.0 || frame.frame_h <= 0.0 {
+        return LocalTextContrastResult {
+            worst_wcag: 1.0,
+            worst_apca: 0.0,
+            boxes_checked: 0u64,
+            out_of_bounds: true,
+            passed: false,
+            detail: "invalid image or layout dimensions (${img.width}x${img.height}, layout=${frame.frame_w}x${frame.frame_h})",
+        }
+    }
+    let sx = img.width.to_f64() / frame.frame_w
+    let sy = img.height.to_f64() / frame.frame_h
+    let worst_wcag = 21.0
+    let worst_apca = 108.0
+    let boxes_checked: u64 = 0u64
+    let worst_id = ""
+    for el in frame.elements {
+        if !is_text_role(el.role) { continue }
+        if el.x < 0.0 || el.y < 0.0 || el.w <= 0.0 || el.h <= 0.0 {
+            return LocalTextContrastResult {
+                worst_wcag: 1.0,
+                worst_apca: 0.0,
+                boxes_checked,
+                out_of_bounds: true,
+                passed: false,
+                detail: "text box '${el.id}' has negative/zero coordinates",
+            }
+        }
+        let px = (el.x * sx).to_u64()
+        let py = (el.y * sy).to_u64()
+        let pw = (el.w * sx).to_u64()
+        let ph = (el.h * sy).to_u64()
+        if pw == 0u64 || ph == 0u64 || px + pw > img.width || py + ph > img.height {
+            return LocalTextContrastResult {
+                worst_wcag: 1.0,
+                worst_apca: 0.0,
+                boxes_checked,
+                out_of_bounds: true,
+                passed: false,
+                detail: "text box '${el.id}' (${px},${py},${pw}x${ph}) out of PNG bounds (${img.width}x${img.height})",
+            }
+        }
+        let (wcag, apca) = bs.visuals.compute_local_region_contrast(img, px, py, pw, ph)
+        boxes_checked += 1u64
+        if wcag < worst_wcag || (wcag == worst_wcag && apca < worst_apca) {
+            worst_wcag = wcag
+            worst_apca = apca
+            worst_id = el.id.clone()
+        }
+    }
+    if boxes_checked == 0u64 {
+        let (wcag, apca) = bs.visuals.compute_local_region_contrast(img, 0u64, 0u64, img.width, img.height)
+        let ok = wcag >= min_wcag && apca >= min_apca
+        return LocalTextContrastResult {
+            worst_wcag: wcag,
+            worst_apca: apca,
+            boxes_checked: 0u64,
+            out_of_bounds: false,
+            passed: ok,
+            detail: "wcag=$wcag apca_lc=$apca boxes=0",
+        }
+    }
+    let ok = worst_wcag >= min_wcag && worst_apca >= min_apca
+    LocalTextContrastResult {
+        worst_wcag,
+        worst_apca,
+        boxes_checked,
+        out_of_bounds: false,
+        passed: ok,
+        detail: "wcag=$worst_wcag apca_lc=$worst_apca boxes=$boxes_checked worst_box=$worst_id",
+    }
+}
+
+priv fn is_arabic_diacritic_or_tatweel(cp: u32) -> bool {
+    (cp >= 0x064Bu32 && cp <= 0x065Fu32) || cp == 0x0670u32 || cp == 0x0640u32
+}
+
+priv fn normalize_arabic_codepoint(cp: u32) -> u32 {
+    if cp == 0x0623u32 || cp == 0x0625u32 || cp == 0x0622u32 || cp == 0x0671u32 {
+        return 0x0627u32
+    }
+    if cp == 0x0629u32 { return 0x0647u32 }
+    if cp == 0x0649u32 { return 0x064Au32 }
+    if cp >= 0x41u32 && cp <= 0x5Au32 { return cp + 32u32 }
+    cp
+}
+
+priv fn is_word_codepoint(cp: u32) -> bool {
+    (cp >= 0x0621u32 && cp <= 0x063Au32)
+        || (cp >= 0x0641u32 && cp <= 0x064Au32)
+        || (cp >= 0x0660u32 && cp <= 0x0669u32)
+        || (cp >= 0x30u32 && cp <= 0x39u32)
+        || (cp >= 0x61u32 && cp <= 0x7Au32)
+}
+
+/// Extracts normalized Arabic/Latin word tokens (stripping diacritics, tatweel, and punctuation,
+/// and normalizing Alef, Teh Marbuta, and Alef Maksura variants).
+pub fn normalize_arabic_ocr_tokens(raw: str) -> Vec<Vec<u32>> {
+    let tokens: Vec<Vec<u32>> = []
+    let cur: Vec<u32> = []
+    for ch in raw.chars() {
+        let cp: u32 = ch
+        if is_arabic_diacritic_or_tatweel(cp) { continue }
+        let ncp = normalize_arabic_codepoint(cp)
+        if is_word_codepoint(ncp) {
+            cur.push(ncp)
+        } else if !cur.is_empty() {
+            tokens.push(std.mem.take(mut cur))
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur)
+    }
+    tokens
+}
+
+priv fn edit_distance_u32(a: Vec<u32>, b: Vec<u32>) -> u64 {
+    let n = a.len()
+    let m = b.len()
+    if n == 0u64 { return m }
+    if m == 0u64 { return n }
+    let prev = Vec.filled(m + 1u64, 0u64)
+    let curr = Vec.filled(m + 1u64, 0u64)
+    for j in 0u64..(m + 1u64) { prev[j] = j }
+    for i in 1u64..(n + 1u64) {
+        curr[0] = i
+        for j in 1u64..(m + 1u64) {
+            let cost = if a[i - 1u64] == b[j - 1u64] { 0u64 } else { 1u64 }
+            let del = prev[j] + 1u64
+            let ins = curr[j - 1u64] + 1u64
+            let sub = prev[j - 1u64] + cost
+            let best = if del < ins { del } else { ins }
+            curr[j] = if sub < best { sub } else { best }
+        }
+        for j in 0u64..(m + 1u64) { prev[j] = curr[j] }
+    }
+    prev[m]
+}
+
+/// Computes Arabic/Latin OCR accuracy percentage `[0.0, 100.0]` of `recognized` against `expected`.
+/// Fails closed (`0.0`) if `recognized` or `expected` normalizes to zero tokens.
+pub fn compute_ocr_accuracy_pct(recognized: str, expected: str) -> f64 {
+    let rec_toks = normalize_arabic_ocr_tokens(recognized)
+    let exp_toks = normalize_arabic_ocr_tokens(expected)
+    if rec_toks.is_empty() || exp_toks.is_empty() {
+        return 0.0
+    }
+    let sim_sum = 0.0
+    for et in exp_toks {
+        let best_sim = 0.0
+        for rt in rec_toks {
+            let dist = edit_distance_u32(et, rt)
+            let denom = if et.len() >= rt.len() { et.len() } else { rt.len() }
+            let sim = if denom == 0u64 { 0.0 } else {
+                let d_f = dist.to_f64() / denom.to_f64()
+                if d_f >= 1.0 { 0.0 } else { 1.0 - d_f }
+            }
+            if sim > best_sim { best_sim = sim }
+        }
+        sim_sum += best_sim
+    }
+    (sim_sum / exp_toks.len().to_f64()) * 100.0
+}
+
+/// Evaluates an `OcrSubprocessResult` against expected Arabic/English text using the 95% ISO 9241 floor.
+pub fn evaluate_ocr_against_expected(res: OcrSubprocessResult, expected_text: str) -> OcrSubprocessResult {
+    let acc = compute_ocr_accuracy_pct(res.recognized_text, expected_text)
+    let ok = !res.recognized_text.trim().is_empty() && acc >= OCR_MIN_LEGIBILITY_PCT
+    OcrSubprocessResult {
+        image_path: res.image_path.clone(),
+        lang: res.lang.clone(),
+        recognized_text: res.recognized_text.clone(),
+        accuracy_pct: acc,
+        passed: ok,
+    }
+}
