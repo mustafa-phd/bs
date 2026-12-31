@@ -1,0 +1,142 @@
+/// Wave 13 regression tests for `bs.png`:
+/// - ISO 15076-1 sRGB ICC validation (min 132B, XYZ PCS, non-overlapping tag offsets, mandatory matrix/TRC tags)
+/// - ISO/IEC 18477-3 & 19566-5 JPEG XT APP11 `(TBox, En)` composite grouping and 8B box header enforcement
+namespace bs.png
+
+priv fn w13_push_app11_box_segment(
+    mut out: std.bytes.Bytes,
+    en: u16,
+    z: u32,
+    lbox: u32,
+    tbox: str,
+    payload: [u8],
+) {
+    let seg_len = (2u64 + 8u64 + 8u64 + payload.len()).to_u16()
+    out.push_bytes([0xFFu8, 0xEBu8])
+    out.push_u16_be(seg_len)
+    out.push_str("JP")
+    out.push_u16_be(en)
+    out.push_u32_be(z)
+    out.push_u32_be(lbox)
+    out.push_str(tbox)
+    out.push_bytes(payload)
+}
+
+priv fn w13_push_sof0_eoi(mut out: std.bytes.Bytes) {
+    out.push_bytes([
+        0xFFu8, 0xC0u8, 0x00u8, 0x0Bu8, 8u8, 0x02u8, 0xD0u8, 0x05u8, 0x00u8, 1u8, 1u8, 0x11u8, 0u8,
+        0xFFu8, 0xD9u8,
+    ])
+}
+
+priv fn w13_rename_tag(icc: [u8], target: str) -> Vec<u8> {
+    let mut_icc = icc.to_vec()
+    let tag_count = read_u32_be(mut_icc.view_of(), 128u64)
+    let tb = std.bytes.of_str(target)
+    for i in 0u64..tag_count {
+        let entry_off = 132u64 + i * 12u64
+        if tag_eq(mut_icc.view_of(), entry_off, tb[0], tb[1], tb[2], tb[3]) {
+            // Replace with benign non-required tag signature "xxxx"
+            mut_icc[entry_off] = 120u8
+            mut_icc[entry_off + 1u64] = 120u8
+            mut_icc[entry_off + 2u64] = 120u8
+            mut_icc[entry_off + 3u64] = 120u8
+        }
+    }
+    mut_icc
+}
+
+test "Wave 13: is_valid_srgb_icc_profile_named enforces >= 132B, XYZ PCS, non-overlapping offsets, and mandatory tags" {
+    let canon = srgb_icc_profile_bytes()
+    assert is_valid_srgb_icc_profile(canon.view_of())
+    assert is_valid_srgb_icc_profile_named(canon.view_of(), "sRGB")
+
+    // 1. 128-byte header-only buffer must be rejected even when named "sRGB"
+    let hdr128 = Vec.filled(128u64, 0u8)
+    hdr128[3u64] = 128u8
+    hdr128[8u64] = 2u8
+    hdr128[16u64] = 82u8; hdr128[17u64] = 71u8; hdr128[18u64] = 66u8; hdr128[19u64] = 32u8
+    hdr128[20u64] = 88u8; hdr128[21u64] = 89u8; hdr128[22u64] = 90u8; hdr128[23u64] = 32u8
+    hdr128[36u64] = 97u8; hdr128[37u64] = 99u8; hdr128[38u64] = 115u8; hdr128[39u64] = 112u8
+    assert !is_valid_srgb_icc_profile(hdr128.view_of())
+    assert !is_valid_srgb_icc_profile_named(hdr128.view_of(), "sRGB")
+
+    // 2. Non-'XYZ ' PCS at bytes 20..24 (e.g. 'Lab ') must be rejected
+    let bad_pcs = canon.clone()
+    bad_pcs[20u64] = 76u8; bad_pcs[21u64] = 97u8; bad_pcs[22u64] = 98u8; bad_pcs[23u64] = 32u8
+    assert !is_valid_srgb_icc_profile_named(bad_pcs.view_of(), "sRGB")
+
+    // 3. Tag offset overlapping header or tag table (t_off < 132 + tag_count * 12 = 252) must be rejected
+    let overlap = canon.clone()
+    // First tag ('desc') entry offset field is at 132 + 4 = 136..140; set to 240 (< 252)
+    overlap[136u64] = 0u8; overlap[137u64] = 0u8; overlap[138u64] = 0u8; overlap[139u64] = 240u8
+    assert !is_valid_srgb_icc_profile_named(overlap.view_of(), "sRGB")
+
+    // 4. Missing any mandatory sRGB matrix or TRC tag must be rejected
+    let required_tags: Vec<str> = ["desc", "wtpt", "rXYZ", "gXYZ", "bXYZ", "rTRC", "gTRC", "bTRC"]
+    for tag in required_tags {
+        let missing = w13_rename_tag(canon.view_of(), tag)
+        assert !is_valid_srgb_icc_profile(missing.view_of())
+        assert !is_valid_srgb_icc_profile_named(missing.view_of(), "sRGB")
+    }
+}
+
+test "Wave 13: inspect_jpeg_bytes keys APP11 by (TBox, En), requires 8B box header, and catches split C2PA" {
+    // 1. Truncated APP11 JP segment with < 8 bytes of box header after CI+En+Z fails closed
+    let trunc = std.bytes.Bytes.new()
+    trunc.push_bytes([0xFFu8, 0xD8u8])
+    trunc.push_bytes([0xFFu8, 0xEBu8, 0x00u8, 0x0Eu8]) // seg_len = 14 (12B body < 16B)
+    trunc.push_str("JP")
+    trunc.push_u16_be(1u16)
+    trunc.push_u32_be(1u32)
+    trunc.push_u32_be(12u32) // LBox only, missing TBox
+    w13_push_sof0_eoi(mut trunc)
+    let r_trunc = inspect_jpeg_bytes(trunc.view_of())
+    assert !r_trunc.valid_jpeg && !r_trunc.error.is_empty()
+
+    // 2. Two distinct APP11 box types ('boxA' and 'boxB') sharing En = 1 with Z = 1..2 succeed cleanly
+    let multi_clean = std.bytes.Bytes.new()
+    multi_clean.push_bytes([0xFFu8, 0xD8u8])
+    w13_push_app11_box_segment(mut multi_clean, 1u16, 1u32, 16u32, "boxA", std.bytes.of_str("AAAA").view_of())
+    w13_push_app11_box_segment(mut multi_clean, 1u16, 1u32, 16u32, "boxB", std.bytes.of_str("BBBB").view_of())
+    w13_push_app11_box_segment(mut multi_clean, 1u16, 2u32, 16u32, "boxA", std.bytes.of_str("aaaa").view_of())
+    w13_push_app11_box_segment(mut multi_clean, 1u16, 2u32, 16u32, "boxB", std.bytes.of_str("bbbb").view_of())
+    w13_push_sof0_eoi(mut multi_clean)
+    let r_clean = inspect_jpeg_bytes(multi_clean.view_of())
+    assert r_clean.valid_jpeg && !r_clean.has_c2pa && r_clean.error.is_empty()
+
+    // 3. Split C2PA JUMBF superbox in second box stream ('jumb') sharing En = 1 with benign 'boxA'
+    let jumd = std.bytes.Bytes.new()
+    jumd.push_u32_be(30u32)
+    jumd.push_str("jumd")
+    jumd.push_bytes([
+        0x63u8, 0x32u8, 0x70u8, 0x61u8, 0x00u8, 0x11u8, 0x00u8, 0x10u8,
+        0x80u8, 0x00u8, 0x00u8, 0xaau8, 0x00u8, 0x38u8, 0x9bu8, 0x71u8,
+    ])
+    jumd.push_byte(0x03u8)
+    jumd.push_str("c2pa")
+    jumd.push_byte(0u8)
+    let jv = jumd.view_of()
+    let jumb_lbox = (8u64 + jv.len()).to_u32()
+
+    let multi_c2pa = std.bytes.Bytes.new()
+    multi_c2pa.push_bytes([0xFFu8, 0xD8u8])
+    w13_push_app11_box_segment(mut multi_c2pa, 1u16, 1u32, 16u32, "boxA", std.bytes.of_str("safe").view_of())
+    w13_push_app11_box_segment(mut multi_c2pa, 1u16, 1u32, jumb_lbox, "jumb", jv[0u64..15u64])
+    w13_push_app11_box_segment(mut multi_c2pa, 1u16, 2u32, 16u32, "boxA", std.bytes.of_str("data").view_of())
+    w13_push_app11_box_segment(mut multi_c2pa, 1u16, 2u32, jumb_lbox, "jumb", jv[15u64..jv.len()])
+    w13_push_sof0_eoi(mut multi_c2pa)
+    let r_c2pa = inspect_jpeg_bytes(multi_c2pa.view_of())
+    assert r_c2pa.valid_jpeg && r_c2pa.has_c2pa && r_c2pa.error.is_empty()
+
+    // 4. Split ASCII C2PA in first box stream ('boxA') sharing En = 1 with benign 'boxB'
+    let multi_ascii = std.bytes.Bytes.new()
+    multi_ascii.push_bytes([0xFFu8, 0xD8u8])
+    w13_push_app11_box_segment(mut multi_ascii, 1u16, 1u32, 13u32, "boxA", std.bytes.of_str(" c2").view_of())
+    w13_push_app11_box_segment(mut multi_ascii, 1u16, 1u32, 16u32, "boxB", std.bytes.of_str("ok11").view_of())
+    w13_push_app11_box_segment(mut multi_ascii, 1u16, 2u32, 13u32, "boxA", std.bytes.of_str("pa").view_of())
+    w13_push_app11_box_segment(mut multi_ascii, 1u16, 2u32, 16u32, "boxB", std.bytes.of_str("ok22").view_of())
+    w13_push_sof0_eoi(mut multi_ascii)
+    let r_ascii = inspect_jpeg_bytes(multi_ascii.view_of())
+    assert r_ascii.valid_jpeg && r_ascii.has_c2pa && r_ascii.error.is_empty()
+}
