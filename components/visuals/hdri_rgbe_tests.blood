@@ -93,3 +93,101 @@ test "sample_plate_rgb_bilinear converts sRGB plate pixels to linear RGB" {
     assert tl.x > 0.99 && tl.y < 0.01 && tl.z < 0.01
     assert br.x > 0.99 && br.y > 0.99 && br.z > 0.99
 }
+
+test "decode_radiance_hdr rejects 16384x16384 pixel bomb and >50 MiB input before allocation" {
+    let bomb = std.bytes.of_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 16384 +X 16384\n")
+    let res_full = try decode_radiance_hdr(bomb.view_of())
+    assert res_full is .Err(e) && e.code == "HDRI_PIXEL_CAP"
+
+    let res_ds = try decode_radiance_hdr_downsampled(bomb.view_of(), 256u64, 128u64)
+    assert res_ds is .Err(e) && e.code == "HDRI_PIXEL_CAP"
+
+    let oversized = Vec.filled(HDRI_MAX_INPUT_BYTES + 1u64, 0u8)
+    let res_bytes = try decode_radiance_hdr(oversized.view_of())
+    assert res_bytes is .Err(e) && e.code == "HDRI_TOO_LARGE_BYTES"
+}
+
+test "decode_radiance_hdr rejects old-style RLE zero-length and shift-overflow packets with HDRI_BAD_OLD_RLE" {
+    // 8+ consecutive 0x01 0x01 0x01 0x00 packets after an initial pixel must fail closed
+    let raw: Vec<u8> = []
+    push_ascii(mut raw, "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 4\n")
+    // Initial valid pixel
+    raw.push(128u8)
+    raw.push(64u8)
+    raw.push(32u8)
+    raw.push(128u8)
+    // Eight consecutive zero-length old-style RLE packets
+    for _ in 0u64..8u64 {
+        raw.push(1u8)
+        raw.push(1u8)
+        raw.push(1u8)
+        raw.push(0u8)
+    }
+    let res_zero = try decode_radiance_hdr(raw.view_of())
+    assert res_zero is .Err(e) && e.code == "HDRI_BAD_OLD_RLE"
+
+    // Old-style RLE run exceeding remaining scanline width must also fail closed
+    let over: Vec<u8> = []
+    push_ascii(mut over, "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 4\n")
+    over.push(100u8)
+    over.push(100u8)
+    over.push(100u8)
+    over.push(128u8)
+    over.push(1u8)
+    over.push(1u8)
+    over.push(1u8)
+    over.push(10u8)
+    let res_over = try decode_radiance_hdr(over.view_of())
+    assert res_over is .Err(e) && e.code == "HDRI_BAD_OLD_RLE"
+
+    // Valid old-style RLE repeat (1 pixel + repeat 3 = 4 pixels) still succeeds
+    let good: Vec<u8> = []
+    push_ascii(mut good, "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 4\n")
+    good.push(120u8)
+    good.push(80u8)
+    good.push(40u8)
+    good.push(128u8)
+    good.push(1u8)
+    good.push(1u8)
+    good.push(1u8)
+    good.push(3u8)
+    let ok = decode_radiance_hdr(good.view_of())?
+    assert ok.is_valid()
+    assert ok.width == 4u64 && ok.height == 1u64
+}
+
+priv fn make_test_hdr(orient: str, w: u64, h: u64) -> Vec<u8> {
+    let raw: Vec<u8> = []
+    push_ascii(mut raw, "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n$orient\n")
+    for y in 0u64..h {
+        for x in 0u64..w {
+            raw.push(((x * 37u64 + y * 19u64 + 17u64) % 240u64 + 10u64).to_u8())
+            raw.push(((x * 13u64 + y * 53u64 + 29u64) % 240u64 + 10u64).to_u8())
+            raw.push(((x * 61u64 + y * 11u64 + 41u64) % 240u64 + 10u64).to_u8())
+            raw.push((127u64 + ((x + y) % 3u64)).to_u8())
+        }
+    }
+    raw
+}
+
+priv fn assert_env_close(a: HdriEnvMap, b: HdriEnvMap) {
+    assert a.width == b.width && a.height == b.height
+    assert a.pixels.len() == b.pixels.len()
+    for i in 0u64..a.pixels.len() {
+        let diff = a.pixels[i] - b.pixels[i]
+        assert diff > -1e-9 && diff < 1e-9
+    }
+}
+
+test "decode_radiance_hdr_downsampled matches full decode plus downsample_hdri_env across orientations" {
+    let orients: Vec<str> = ["-Y 5 +X 7", "+Y 5 +X 7", "-Y 5 -X 7", "+Y 5 -X 7"]
+    for orient in orients {
+        let raw = make_test_hdr(orient, 7u64, 5u64)
+        let full = decode_radiance_hdr(raw.view_of())?
+        let expected = downsample_hdri_env(full, 4u64, 3u64)
+        let streamed = decode_radiance_hdr_downsampled(raw.view_of(), 4u64, 3u64)?
+        assert streamed.is_valid()
+        assert_env_close(streamed, expected)
+    }
+}
+

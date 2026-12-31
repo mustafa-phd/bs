@@ -1,0 +1,127 @@
+/// Unit tests for security-guarded media loading in `media_binding.blood`:
+/// workspace containment, symlink escape rejection, and pre-read `Fs.stat()` byte cap.
+namespace bs.iraq_digital_govt
+
+priv fn minimal_valid_hdr_bytes() -> Vec<u8> {
+    let raw: Vec<u8> = []
+    for b in std.bytes.of_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 2\n") {
+        raw.push(b)
+    }
+    for _ in 0u64..4u64 {
+        raw.push(160u8)
+        raw.push(140u8)
+        raw.push(120u8)
+        raw.push(128u8)
+    }
+    raw
+}
+
+test "media_binding rejects symlink escapes, traversal paths, non-regular files, and oversized files before Fs.read" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "bs_mb_guard_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let base = tmp.path()
+        let ws = std.path.join(base, "workspace")
+        let outside = std.path.join(base, "outside")
+        std.sys.Fs.make_dir_all(std.path.join(ws, "assets/hdri"))?
+        std.sys.Fs.make_dir_all(std.path.join(ws, "assets/plates"))?
+        std.sys.Fs.make_dir_all(outside)?
+
+        // Valid in-workspace studio HDRI loads cleanly
+        let ok_hdr_rel = "assets/hdri/ok.hdr"
+        let ok_hdr_abs = std.path.join(ws, ok_hdr_rel)
+        std.sys.Fs.write(ok_hdr_abs, minimal_valid_hdr_bytes())?
+        let ok_resolver = bs.visuals.MediaResolver {
+            video_slug: "test-ep",
+            mappings: [bs.visuals.ResolvedShotMapping {
+                shot_id: "hdri",
+                asset_path: ok_hdr_rel.clone(),
+                bloodshot_interface: "Color2D.upload_env_hdr",
+            }],
+            existing_paths: [ok_hdr_rel.clone()],
+            default_hdri_path: ok_hdr_rel.clone(),
+        }
+        let (loaded_rel, loaded_env) = load_resolved_studio_hdri_with_resolver(ok_resolver, ws)?
+        assert loaded_rel == ok_hdr_rel
+        assert loaded_env.is_valid()
+
+        // Symlink inside workspace pointing outside workspace must fail closed with SYMLINK_ESCAPE
+        let outside_hdr = std.path.join(outside, "escape.hdr")
+        std.sys.Fs.write(outside_hdr, minimal_valid_hdr_bytes())?
+        let escape_rel = "assets/hdri/escape.hdr"
+        let escape_abs = std.path.join(ws, escape_rel)
+        std.sys.Fs.symlink(outside_hdr, escape_abs)?
+        let escape_resolver = bs.visuals.MediaResolver {
+            video_slug: "test-ep",
+            mappings: [bs.visuals.ResolvedShotMapping {
+                shot_id: "hdri",
+                asset_path: escape_rel.clone(),
+                bloodshot_interface: "Color2D.upload_env_hdr",
+            }],
+            existing_paths: [escape_rel.clone()],
+            default_hdri_path: escape_rel.clone(),
+        }
+        let res_sym = try load_resolved_studio_hdri_with_resolver(escape_resolver, ws)
+        assert res_sym is .Err(e) && e.code == "SYMLINK_ESCAPE"
+
+        // Traversal path rejected
+        let trav_rel = "../outside/escape.hdr"
+        let trav_resolver = bs.visuals.MediaResolver {
+            video_slug: "test-ep",
+            mappings: [bs.visuals.ResolvedShotMapping {
+                shot_id: "hdri",
+                asset_path: trav_rel.clone(),
+                bloodshot_interface: "Color2D.upload_env_hdr",
+            }],
+            existing_paths: [trav_rel.clone()],
+            default_hdri_path: trav_rel.clone(),
+        }
+        let res_trav = try load_resolved_studio_hdri_with_resolver(trav_resolver, ws)
+        assert res_trav.is_err()
+
+        // Directory path rejected as non-regular file
+        let dir_rel = "assets/hdri"
+        let dir_resolver = bs.visuals.MediaResolver {
+            video_slug: "test-ep",
+            mappings: [bs.visuals.ResolvedShotMapping {
+                shot_id: "hdri",
+                asset_path: dir_rel.clone(),
+                bloodshot_interface: "Color2D.upload_env_hdr",
+            }],
+            existing_paths: [dir_rel.clone()],
+            default_hdri_path: dir_rel.clone(),
+        }
+        let res_dir = try load_resolved_studio_hdri_with_resolver(dir_resolver, ws)
+        assert res_dir is .Err(e) && e.code == "MEDIA_NOT_REGULAR_FILE"
+
+        // Oversized file (> bs.security.DEFAULT_MAX_IMAGE_BYTES) fails closed before Fs.read
+        let big_rel = "assets/plates/oversized.png"
+        let big_abs = std.path.join(ws, big_rel)
+        let oversized_bytes = Vec.filled(bs.security.DEFAULT_MAX_IMAGE_BYTES + 1u64, 0u8)
+        std.sys.Fs.write(big_abs, oversized_bytes)?
+        let big_plate_resolver = bs.visuals.MediaResolver {
+            video_slug: "test-ep",
+            mappings: [bs.visuals.ResolvedShotMapping {
+                shot_id: "s01",
+                asset_path: big_rel.clone(),
+                bloodshot_interface: "Tex2D",
+                width: 3840u64,
+                height: 2160u64,
+            }],
+            existing_paths: [big_rel.clone(), ok_hdr_rel.clone()],
+            default_hdri_path: ok_hdr_rel.clone(),
+        }
+        let res_big = try load_resolved_plate_rgb_with_resolver(big_plate_resolver, ws, "s01", "s01", 32u64, 18u64)
+        assert res_big is .Err(e) && e.code == "MEDIA_TOO_LARGE_BYTES"
+
+        // push_unique_existing excludes symlink escapes, traversal paths, and oversized files
+        let existing: Vec<str> = []
+        push_unique_existing(ws, ok_hdr_rel, mut existing)
+        push_unique_existing(ws, escape_rel, mut existing)
+        push_unique_existing(ws, trav_rel, mut existing)
+        push_unique_existing(ws, big_rel, mut existing)
+        assert existing.len() == 1u64
+        assert existing[0] == ok_hdr_rel
+    }
+}
