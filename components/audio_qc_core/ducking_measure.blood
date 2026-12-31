@@ -12,27 +12,119 @@ pub struct SpeechSeparationReport {
     pub speech_separation_db: f64
 }
 
-/// Parses frame-level momentary loudness (`M: <float>`) values from FFmpeg `ebur128=framelog=verbose`
-/// stderr lines (e.g. `[Parsed_ebur128_0 @ 0x...] t: 0.400 TARGET:-23 LUFS M: -15.2 S: -16.0 ...`).
-pub fn parse_ebur128_momentary_frames(stderr_text: str) -> Vec<f64> {
-    let out: Vec<f64> = []
+/// Parsed frame from FFmpeg `ebur128=framelog=verbose` stderr (`t:` timestamp in seconds and
+/// `M:` momentary loudness in LUFS, where `.None` represents `-inf` / `0.0` linear power).
+@derive(Copy, std.Json)
+pub struct Ebur128Frame {
+    pub timestamp_s: f64
+    pub momentary_lufs: Option<f64>
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+priv fn find_token_pos(line: str, token: str) -> Option<u64> {
+    let start: u64 = 0u64
+    while start < line.len() {
+        let pos = line.find_from(token, start) catch { NotFound { .. } => return .None }
+        if pos == 0u64 || is_ws(line.byte(pos - 1u64)) {
+            return .Some(pos)
+        }
+        start = pos + 1u64
+    }
+    .None
+}
+
+priv fn next_ws_token(line: str, start: u64) -> Option<str> {
+    let i = start
+    while i < line.len() && is_ws(line.byte(i)) {
+        i += 1u64
+    }
+    if i >= line.len() {
+        return .None
+    }
+    let j = i
+    while j < line.len() && !is_ws(line.byte(j)) {
+        j += 1u64
+    }
+    .Some(line[i..j].clone())
+}
+
+priv fn is_ebur128_frame_candidate(line: str) -> bool {
+    let has_t = find_token_pos(line, "t:").is_some()
+    let has_m = find_token_pos(line, "M:").is_some()
+    if line.contains("[Parsed_ebur128") {
+        return has_t || has_m || line.contains("TARGET:")
+    }
+    (has_t && has_m) || line.starts_with("t: ") || line.starts_with("t:\t")
+}
+
+/// Parses frame-level timestamps (`t: <sec>`) and momentary loudness (`M: <float|-inf>`) values
+/// from FFmpeg `ebur128=framelog=verbose` stderr lines. Fails closed if any `ebur128` frame line
+/// is missing `t:`/`M:` or contains an unparseable/non-finite value.
+pub fn parse_ebur128_momentary_frames(stderr_text: str) -> Vec<Ebur128Frame> fails { AudioQcError } {
+    let out: Vec<Ebur128Frame> = []
     for raw_line in stderr_text.lines() {
         let line = raw_line.trim()
-        if !line.contains("t:") || !line.contains("M:") {
+        if !is_ebur128_frame_candidate(line) {
             continue
         }
-        let m_pos = line.find("M:") catch { NotFound { .. } => continue }
-        let tail = line[(m_pos + 2u64)..line.len()].trim()
-        if tail.starts_with("-inf") || tail.starts_with("-INF") {
-            out.push(-70.0)
-            continue
-        }
-        if parse_first_f64_after(line, m_pos + 2u64) is .Some(v) {
-            if std.f64.is_finite(v) {
-                let clamped = if v < -70.0 { -70.0 } else { v }
-                out.push(clamped)
+        let .Some(t_pos) = find_token_pos(line, "t:") else {
+            fail AudioQcError {
+                code: "DUCK_PARSE",
+                message: "ebur128 frame line missing 't:' timestamp: $line",
             }
         }
+        let .Some(t_tok) = next_ws_token(line, t_pos + 2u64) else {
+            fail AudioQcError {
+                code: "DUCK_PARSE",
+                message: "ebur128 frame line missing timestamp value after 't:': $line",
+            }
+        }
+        let t_val = std.num.parse_f64(t_tok) catch {
+            std.Malformed { .. } => fail AudioQcError {
+                code: "DUCK_PARSE",
+                message: "ebur128 frame line has unparseable timestamp '$t_tok': $line",
+            }
+        }
+        if !std.f64.is_finite(t_val) || t_val < 0.0 {
+            fail AudioQcError {
+                code: "DUCK_PARSE",
+                message: "ebur128 frame line has invalid timestamp '$t_tok': $line",
+            }
+        }
+        let .Some(m_pos) = find_token_pos(line, "M:") else {
+            fail AudioQcError {
+                code: "DUCK_PARSE",
+                message: "ebur128 frame line missing 'M:' momentary loudness: $line",
+            }
+        }
+        let .Some(m_tok) = next_ws_token(line, m_pos + 2u64) else {
+            fail AudioQcError {
+                code: "DUCK_PARSE",
+                message: "ebur128 frame line missing momentary loudness value after 'M:': $line",
+            }
+        }
+        let m_lower = std.text.ascii_lower_str(m_tok)
+        let m_opt: Option<f64> = if m_lower == "-inf" {
+            .None
+        } else {
+            let v = std.num.parse_f64(m_tok) catch {
+                std.Malformed { .. } => fail AudioQcError {
+                    code: "DUCK_PARSE",
+                    message: "ebur128 frame line has unparseable momentary loudness '$m_tok': $line",
+                }
+            }
+            if !std.f64.is_finite(v) {
+                fail AudioQcError {
+                    code: "DUCK_PARSE",
+                    message: "ebur128 frame line has non-finite momentary loudness '$m_tok': $line",
+                }
+            }
+            .Some(v)
+        }
+        out.push(Ebur128Frame { timestamp_s: t_val, momentary_lufs: m_opt })
     }
     out
 }
@@ -40,8 +132,10 @@ pub fn parse_ebur128_momentary_frames(stderr_text: str) -> Vec<f64> {
 /// Measures active-speech dialogue-to-background separation (dB) from aligned FFmpeg `ebur128`
 /// momentary loudness logs of the dialogue bus and the ducked background bus.
 /// Selects all frames where dialogue momentary loudness `>= speech_threshold_lufs` (e.g. `-36.0`)
-/// and computes `mean_active_dialogue_lufs - mean_active_background_lufs`.
-/// Fails closed if either log has no valid frames, if no active speech frames exist, or on non-finite values.
+/// and computes mean dialogue and background loudness in linear power via
+/// `10 * log10(mean(10^(L/10)))` with `-inf` contributing `0.0` power.
+/// Fails closed on parse errors, mismatched frame counts, misaligned `t:` timestamps,
+/// empty active speech windows, or non-finite values.
 pub fn measure_speech_separation_ebur128(
     dialogue_ebur128_stderr: str,
     background_ebur128_stderr: str,
@@ -53,25 +147,41 @@ pub fn measure_speech_separation_ebur128(
             message: "speech_threshold_lufs must be finite",
         }
     }
-    let dlg_frames = parse_ebur128_momentary_frames(dialogue_ebur128_stderr)
-    let bg_frames = parse_ebur128_momentary_frames(background_ebur128_stderr)
+    let dlg_frames = parse_ebur128_momentary_frames(dialogue_ebur128_stderr)?
+    let bg_frames = parse_ebur128_momentary_frames(background_ebur128_stderr)?
     if dlg_frames.is_empty() || bg_frames.is_empty() {
         fail AudioQcError {
             code: "DUCK_PARSE",
             message: "unable to parse FFmpeg ebur128 momentary loudness frames (dialogue=${dlg_frames.len()}, background=${bg_frames.len()})",
         }
     }
-    let n = if dlg_frames.len() < bg_frames.len() { dlg_frames.len() } else { bg_frames.len() }
+    if dlg_frames.len() != bg_frames.len() {
+        fail AudioQcError {
+            code: "DUCK_FRAME_MISMATCH",
+            message: "dialogue (${dlg_frames.len()}) and background (${bg_frames.len()}) ebur128 logs have mismatched frame counts",
+        }
+    }
     let active: u64 = 0u64
-    let dlg_sum = 0.0
-    let bg_sum = 0.0
-    for i in 0u64..n {
-        let d = dlg_frames[i]
-        let b = bg_frames[i]
-        if d >= speech_threshold_lufs {
-            active += 1u64
-            dlg_sum += d
-            bg_sum += b
+    let dlg_power_sum = 0.0
+    let bg_power_sum = 0.0
+    for i in 0u64..dlg_frames.len() {
+        let df = dlg_frames[i]
+        let bf = bg_frames[i]
+        let dt = std.f64.abs(df.timestamp_s - bf.timestamp_s)
+        if !std.f64.is_finite(dt) || dt > 0.02 {
+            fail AudioQcError {
+                code: "DUCK_TIMESTAMP_MISMATCH",
+                message: "ebur128 timestamp mismatch at frame $i: dialogue t=${df.timestamp_s}s vs background t=${bf.timestamp_s}s",
+            }
+        }
+        if df.momentary_lufs is .Some(d) {
+            if d >= speech_threshold_lufs {
+                active += 1u64
+                dlg_power_sum += std.f64.pow(10.0, d / 10.0)
+                if bf.momentary_lufs is .Some(b) {
+                    bg_power_sum += std.f64.pow(10.0, b / 10.0)
+                }
+            }
         }
     }
     if active == 0u64 {
@@ -80,8 +190,10 @@ pub fn measure_speech_separation_ebur128(
             message: "no active speech frames found at or above ${speech_threshold_lufs} LUFS in dialogue ebur128 log",
         }
     }
-    let mean_dlg = dlg_sum / active.to_f64()
-    let mean_bg = bg_sum / active.to_f64()
+    let mean_dlg_power = dlg_power_sum / active.to_f64()
+    let mean_bg_power = bg_power_sum / active.to_f64()
+    let mean_dlg = 10.0 * std.f64.log10(mean_dlg_power)
+    let mean_bg = if mean_bg_power == 0.0 { -70.0 } else { 10.0 * std.f64.log10(mean_bg_power) }
     let sep = mean_dlg - mean_bg
     if !std.f64.is_finite(mean_dlg) || !std.f64.is_finite(mean_bg) || !std.f64.is_finite(sep) {
         fail AudioQcError {

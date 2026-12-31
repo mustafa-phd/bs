@@ -374,12 +374,51 @@ qc: qc-bins preflight
 	@if [ -n "$${VIDEO_PROBE_JSON:-}" ]; then \
 	  "$(QC_BIN_DIR)/bs_standards_qc" check-video-probe "$${VIDEO_PROBE_PLATFORM:-youtube}" "$$VIDEO_PROBE_JSON" $${VIDEO_PROBE_MP4:+--mp4 "$$VIDEO_PROBE_MP4"}; \
 	fi
-	@if [ -n "$${AUDIO_PROBE_JSON:-}" ] || [ -n "$${AUDIO_LOUDNESS_JSON:-}" ]; then \
-	  if [ -z "$${AUDIO_PROBE_JSON:-}" ] || [ -z "$${AUDIO_LOUDNESS_JSON:-}" ] || [ -z "$${AUDIO_PRE_AAC_TP:-}" ] || [ -z "$${AUDIO_SPEECH_SEP:-}" ]; then \
-	    echo "ERROR: audio QC hook requires AUDIO_PROBE_JSON, AUDIO_LOUDNESS_JSON, AUDIO_PRE_AAC_TP, and AUDIO_SPEECH_SEP (no fabricated defaults)" >&2; \
-	    exit 1; \
+	@if [ -n "$${AUDIO_PROBE_JSON:-}" ] || [ -n "$${AUDIO_LOUDNESS_JSON:-}" ] || [ -n "$${AUDIO_TELEMETRY_JSON:-}" ] || [ -n "$${AUDIO_DIALOGUE_EBUR128:-}" ] || [ -n "$${AUDIO_BG_EBUR128:-}" ]; then \
+	  audio_std="$${AUDIO_STANDARD:-}"; \
+	  audio_ebu="$${AUDIO_EBU_R128:-}"; \
+	  audio_resamp="$${AUDIO_RESAMPLER:-}"; \
+	  audio_prec="$${AUDIO_RESAMPLER_PRECISION:-}"; \
+	  audio_pre_tp="$${AUDIO_PRE_AAC_TP:-}"; \
+	  audio_sep="$${AUDIO_SPEECH_SEP:-}"; \
+	  if [ -n "$${AUDIO_TELEMETRY_JSON:-}" ]; then \
+	    if [ ! -f "$$AUDIO_TELEMETRY_JSON" ]; then \
+	      echo "ERROR [AUDIO_TELEMETRY_MISSING]: AUDIO_TELEMETRY_JSON not found: $$AUDIO_TELEMETRY_JSON" >&2; \
+	      exit 2; \
+	    fi; \
+	    telem_line=$$($(PYTHON) -c 'import json, sys; d = json.load(open(sys.argv[1], encoding="utf-8")); req = ("standard", "ebu_r128_compliant", "resampler", "resampler_precision", "pre_aac_true_peak_dbtp", "speech_separation_db"); missing = [k for k in req if k not in d or d[k] is None or d[k] == ""]; sys.exit("ERROR [AUDIO_TELEMETRY_FIELDS]: missing " + ",".join(missing)) if missing else None; ebu = "true" if d["ebu_r128_compliant"] is True else ("false" if d["ebu_r128_compliant"] is False else sys.exit("ERROR [AUDIO_TELEMETRY_FIELDS]: ebu_r128_compliant must be boolean")); print("\t".join([str(d["standard"]), ebu, str(d["resampler"]), str(d["resampler_precision"]), str(d["pre_aac_true_peak_dbtp"]), str(d["speech_separation_db"])]))' "$$AUDIO_TELEMETRY_JSON"); \
+	    IFS=$$'\t' read -r t_std t_ebu t_resamp t_prec t_pre_tp t_sep <<< "$$telem_line"; \
+	    audio_std="$${audio_std:-$$t_std}"; \
+	    audio_ebu="$${audio_ebu:-$$t_ebu}"; \
+	    audio_resamp="$${audio_resamp:-$$t_resamp}"; \
+	    audio_prec="$${audio_prec:-$$t_prec}"; \
+	    audio_pre_tp="$${audio_pre_tp:-$$t_pre_tp}"; \
+	    if [ -z "$${AUDIO_DIALOGUE_EBUR128:-}" ] && [ -z "$${AUDIO_BG_EBUR128:-}" ]; then \
+	      audio_sep="$${audio_sep:-$$t_sep}"; \
+	    fi; \
 	  fi; \
-	  "$(QC_BIN_DIR)/bs_standards_qc" check-audio-probe "$${AUDIO_PROBE_PLATFORM:-youtube}" --ffprobe "$$AUDIO_PROBE_JSON" --loudness "$$AUDIO_LOUDNESS_JSON" --speech-sep "$$AUDIO_SPEECH_SEP" --pre-aac-tp "$$AUDIO_PRE_AAC_TP" --standard "ITU-R BS.1770-6" --ebu-r128 true --resampler soxr --resampler-precision 28 $${AUDIO_LOUDNESS_MODE:+--loudness-mode "$$AUDIO_LOUDNESS_MODE"} $${AUDIO_STEM_WAV:+--stem-wav "$$AUDIO_STEM_WAV"}; \
+	  if [ -z "$${AUDIO_PROBE_JSON:-}" ] || [ -z "$${AUDIO_LOUDNESS_JSON:-}" ] || [ -z "$$audio_pre_tp" ] || [ -z "$$audio_std" ] || [ -z "$$audio_ebu" ] || [ -z "$$audio_resamp" ] || [ -z "$$audio_prec" ]; then \
+	    echo "ERROR [AUDIO_PROVENANCE]: audio QC hook requires AUDIO_PROBE_JSON, AUDIO_LOUDNESS_JSON, and measured provenance via AUDIO_TELEMETRY_JSON or explicit AUDIO_PRE_AAC_TP, AUDIO_STANDARD, AUDIO_EBU_R128, AUDIO_RESAMPLER, AUDIO_RESAMPLER_PRECISION (no hardcoded defaults)" >&2; \
+	    exit 2; \
+	  fi; \
+	  sep_flags=(); \
+	  if [ -n "$${AUDIO_DIALOGUE_EBUR128:-}" ] || [ -n "$${AUDIO_BG_EBUR128:-}" ]; then \
+	    if [ -n "$$audio_sep" ]; then \
+	      echo "ERROR [ARGS_CONFLICT_SEP]: AUDIO_SPEECH_SEP cannot be combined with AUDIO_DIALOGUE_EBUR128 or AUDIO_BG_EBUR128" >&2; \
+	      exit 2; \
+	    fi; \
+	    if [ -z "$${AUDIO_DIALOGUE_EBUR128:-}" ] || [ -z "$${AUDIO_BG_EBUR128:-}" ]; then \
+	      echo "ERROR [ARGS_PARTIAL_EBUR128]: AUDIO_DIALOGUE_EBUR128 and AUDIO_BG_EBUR128 must both be set" >&2; \
+	      exit 2; \
+	    fi; \
+	    sep_flags+=(--dialogue-ebur128 "$$AUDIO_DIALOGUE_EBUR128" --bg-ebur128 "$$AUDIO_BG_EBUR128"); \
+	  elif [ -n "$$audio_sep" ]; then \
+	    sep_flags+=(--speech-sep "$$audio_sep"); \
+	  else \
+	    echo "ERROR [AUDIO_SEP]: audio QC hook requires either AUDIO_DIALOGUE_EBUR128 + AUDIO_BG_EBUR128 or AUDIO_SPEECH_SEP / AUDIO_TELEMETRY_JSON" >&2; \
+	    exit 2; \
+	  fi; \
+	  "$(QC_BIN_DIR)/bs_standards_qc" check-audio-probe "$${AUDIO_PROBE_PLATFORM:-youtube}" --ffprobe "$$AUDIO_PROBE_JSON" --loudness "$$AUDIO_LOUDNESS_JSON" "$${sep_flags[@]}" --pre-aac-tp "$$audio_pre_tp" --standard "$$audio_std" --ebu-r128 "$$audio_ebu" --resampler "$$audio_resamp" --resampler-precision "$$audio_prec" $${AUDIO_LOUDNESS_MODE:+--loudness-mode "$$AUDIO_LOUDNESS_MODE"} $${AUDIO_STEM_WAV:+--stem-wav "$$AUDIO_STEM_WAV"}; \
 	fi
 	@if [ -n "$${PERCEPTUAL_JSON:-}" ]; then \
 	  "$(QC_BIN_DIR)/bs_standards_qc" check-perceptual "$$PERCEPTUAL_JSON"; \
