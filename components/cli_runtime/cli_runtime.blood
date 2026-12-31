@@ -1,0 +1,158 @@
+/// Canonical Tier-0 CLI runtime helpers (`bs.cli_runtime`):
+/// `write_line`, `flag_value`, `resolve_binary`, `probe_binary`, `is_binary_available`,
+/// `ToolSpec`, `ToolStatus`, `ToolchainReport`, `check_local_toolchain`, and `MeasureReport`.
+namespace bs.cli_runtime
+
+/// Writes `msg` followed by a newline to stdout, reporting write errors to stderr.
+pub fn write_line(msg: str) needs { std.sys.Stdio } {
+    let line = "$msg\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line)) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout write failed")
+    }
+}
+
+/// Extracts the value immediately following `flag` in `args` (or `""` if absent).
+pub fn flag_value(args: Vec<str>, flag: str) -> str {
+    let i: u64 = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == flag {
+            return args[i + 1u64].clone()
+        }
+        i += 1u64
+    }
+    ""
+}
+
+/// Resolves an external binary path from `primary_env`, then `secondary_env`, else `fallback`.
+pub fn resolve_binary(primary_env: str, secondary_env: str, fallback: str) -> str needs { std.sys.Env } {
+    if !primary_env.is_empty() {
+        let p = std.sys.Env.var(primary_env) ?? ""
+        if !p.trim().is_empty() {
+            return p.trim()
+        }
+    }
+    if !secondary_env.is_empty() {
+        let s = std.sys.Env.var(secondary_env) ?? ""
+        if !s.trim().is_empty() {
+            return s.trim()
+        }
+    }
+    fallback.clone()
+}
+
+/// Probes PATH (or direct executable path) for `bin_name` and returns its resolved path, or `""`.
+pub fn probe_binary(bin_name: str) -> str needs { std.sys.Process } {
+    if bin_name.trim().is_empty() {
+        return ""
+    }
+    let cmd = std.sys.command("sh")
+    cmd.args.push("-c")
+    cmd.args.push("if [ -x \"$1\" ]; then printf '%s' \"$1\"; else command -v \"$1\" 2>/dev/null || true; fi")
+    cmd.args.push("--")
+    cmd.args.push(bin_name.clone())
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => return ""
+    }
+    let text = std.bytes.to_str(out.stdout) catch { std.Malformed { .. } => return "" }
+    text.trim()
+}
+
+/// Returns `true` when `bin_name` is executable on disk or resolvable on `PATH`.
+pub fn is_binary_available(bin_name: str) -> bool needs { std.sys.Process } {
+    !probe_binary(bin_name).is_empty()
+}
+
+/// Specification for a single local tool binary probed by `check_local_toolchain`.
+@derive(Eq, std.Json)
+pub struct ToolSpec {
+    pub name: str
+    pub required_for_core: bool = false
+    pub hint: str = ""
+}
+
+/// Readiness status for a single local toolchain binary.
+@derive(Eq, std.Json)
+pub struct ToolStatus {
+    pub name: str
+    pub required_for_core: bool
+    pub available: bool
+    pub resolved_path: str
+    pub hint: str
+}
+
+/// Aggregated local toolchain diagnostic report.
+@derive(Eq, std.Json)
+pub struct ToolchainReport {
+    pub ready: bool
+    pub core_ready: bool
+    pub full_media_ready: bool
+    pub tools: Vec<ToolStatus>
+    pub missing: Vec<str>
+}
+
+/// Probes each binary in `specs` and returns a unified `ToolchainReport`.
+pub fn check_local_toolchain(specs: Vec<ToolSpec>) -> ToolchainReport needs { std.sys.Process } {
+    let tools: Vec<ToolStatus> = []
+    let missing: Vec<str> = []
+    let all_ready = true
+    let core_ready = true
+    for sp in specs {
+        let path = probe_binary(sp.name)
+        let ok = !path.is_empty()
+        if !ok {
+            all_ready = false
+            missing.push(sp.name.clone())
+            if sp.required_for_core {
+                core_ready = false
+            }
+        }
+        tools.push(ToolStatus {
+            name: sp.name.clone(),
+            required_for_core: sp.required_for_core,
+            available: ok,
+            resolved_path: path,
+            hint: sp.hint.clone(),
+        })
+    }
+    ToolchainReport {
+        ready: all_ready,
+        core_ready,
+        full_media_ready: all_ready,
+        tools,
+        missing,
+    }
+}
+
+/// Canonical SSIM / DeltaE frame comparison report shared across `bs.lookdev` and `bs.shot_qc`.
+@derive(Copy, std.Json)
+pub struct MeasureReport {
+    pub ssim: f64
+    pub delta_e: f64
+    pub mean_delta_e: f64 = 0.0
+    pub max_delta_e: f64 = 0.0
+    pub clipped_pixels: u64 = 0u64
+    pub total_pixels: u64 = 0u64
+    pub pass: bool = false
+}
+
+test "flag_value, resolve_binary, and check_local_toolchain behave deterministically" {
+    let args: Vec<str> = ["cmd", "--episode", "videos/ep01", "--at", "f0,f30"]
+    assert(flag_value(args, "--episode") == "videos/ep01")
+    assert(flag_value(args, "--at") == "f0,f30")
+    assert(flag_value(args, "--missing") == "")
+
+    provide { std.sys.Host } {
+        let resolved = resolve_binary("__BS_NONEXISTENT_ENV_1__", "__BS_NONEXISTENT_ENV_2__", "ffmpeg")
+        assert(resolved == "ffmpeg")
+
+        let rep = check_local_toolchain([
+            ToolSpec { name: "sh", required_for_core: true, hint: "POSIX shell" },
+            ToolSpec { name: "__bs_missing_bin_xyz__", required_for_core: false, hint: "install tool" },
+        ])
+        assert(rep.core_ready)
+        assert(!rep.ready)
+        assert(!rep.full_media_ready)
+        assert(rep.missing.len() == 1u64)
+        assert(rep.tools.len() == 2u64)
+    }
+}

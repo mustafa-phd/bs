@@ -44,7 +44,7 @@ FROZEN_FLAG := $(if $(wildcard package.lock),--frozen,)
 DB_FLAGS := --db $(BLOOD_DB) $(FROZEN_FLAG)
 TARGETED_EXTRA_FLAGS := $(if $(PREVIEW_CROP),--crop $(PREVIEW_CROP),) $(if $(PREVIEW_PICK),--pick $(PREVIEW_PICK),) $(if $(PREVIEW_PARAMS_JSON),--params-json $(PREVIEW_PARAMS_JSON),) $(if $(PREVIEW_SET),--set $(PREVIEW_SET),)
 
-.PHONY: help setup pkg-fetch shot-gate-report build-release preflight-bins qc-bins standards py-check py-test check test preflight smoke preview project-preview tune qc cache-prune bench profile
+.PHONY: help setup pkg-fetch shot-gate-report build-release preflight-bins qc-bins standards py-check py-test check test preflight glb-export geom-qa sheet flash-limit smoke preview project-preview tune qc cache-prune bench profile
 
 help:
 	@echo "Local quality gate targets for mustafa-phd/bs:"
@@ -55,7 +55,11 @@ help:
 	@echo "  make standards      Validate standards/contract.v1.json schema, standards-check, and standards_qc contract"
 	@echo "  make check          Run blood check and blood lint across the unified workspace using BLOOD_DB"
 	@echo "  make test           Run make check and blood test across the unified workspace using BLOOD_DB"
-	@echo "  make preflight      Run standards, test, workspace guardrails, lookdev CPU preflight, and optional FILM preflight ($(PREVIEW_FROM)..$(PREVIEW_TO))"
+	@echo "  make glb-export     Export studio/episode Scene3D to .glb (OUT_GLB=target/scene.glb, SCENE_ID optional)"
+	@echo "  make geom-qa        Run pre-render .glb geometry QA (bounds, overlap, clipping, ground contact) across episodes"
+	@echo "  make sheet          Build contact sheet via bloodshot sheet (STILLS_DIR, OUT_SHEET; fails closed when STRICT_MEDIA=1 or missing bloodshot)"
+	@echo "  make flash-limit    Run WCAG 2.2 SC 2.3.1 flash-limit check/filter via bloodshot (MEDIA or IN_DIR+OUT_DIR)"
+	@echo "  make preflight      Run standards, test, geom-qa, workspace guardrails, lookdev CPU preflight, and optional FILM preflight ($(PREVIEW_FROM)..$(PREVIEW_TO))"
 	@echo "  make smoke          Fast smoke check (standards + test + check-env + optional $(PREVIEW_SIZE) stills via FILM_BIN)"
 	@echo "  make preview        Targeted $(PREVIEW_SIZE) HD clip preview (--from $(PREVIEW_FROM) --to $(PREVIEW_TO) via FILM_BIN)"
 	@echo "  make project-preview Native bloodshot project preview (--size $(PREVIEW_SIZE) --stills/--at/--crop/--set, no headless Chrome)"
@@ -268,7 +272,49 @@ check: py-check
 test: check py-test
 	@$(BLOOD) $(DB_FLAGS) test
 
-preflight: standards test
+glb-export: preflight-bins
+	@mkdir -p target
+	@"$(QC_BIN_DIR)/bs_preflight" glb-export "$${OUT_GLB:-target/studio_preflight.glb}" "$${SCENE_ID:-studio_preflight}"
+
+geom-qa: preflight-bins
+	@"$(QC_BIN_DIR)/bs_preflight" geom-qa "$${SCENE_ID:-studio_preflight}"
+	@for ep in videos/*/episode.json; do \
+	  [ -f "$$ep" ] || continue; \
+	  ep_dir=$$(dirname "$$ep"); \
+	  ep_slug=$$(basename "$$ep_dir"); \
+	  "$(QC_BIN_DIR)/bs_preflight" geom-qa "$$ep_slug"; \
+	done
+
+sheet: preflight-bins
+	@if [ -z "$${STILLS_DIR:-}" ]; then \
+	  echo "ERROR: STILLS_DIR is required (e.g. make sheet STILLS_DIR=target/smoke-stills OUT_SHEET=target/sheet.png)" >&2; \
+	  exit 2; \
+	fi
+	@if [ "$${STRICT_MEDIA:-0}" = "1" ] && ! command -v "$(BLOODSHOT)" >/dev/null 2>&1; then \
+	  echo "ERROR: bloodshot binary not found in PATH (STRICT_MEDIA=1)" >&2; \
+	  exit 1; \
+	fi
+	@"$(QC_BIN_DIR)/bs_preflight" sheet "$$STILLS_DIR" "$${OUT_SHEET:-$$STILLS_DIR/sheet.png}"
+
+flash-limit: preflight-bins
+	@if [ "$${STRICT_MEDIA:-0}" = "1" ] && ! command -v "$(BLOODSHOT)" >/dev/null 2>&1; then \
+	  echo "ERROR: bloodshot binary not found in PATH (STRICT_MEDIA=1)" >&2; \
+	  exit 1; \
+	fi
+	@if [ -n "$${IN_DIR:-}" ] || [ -n "$${OUT_DIR:-}" ]; then \
+	  if [ -z "$${IN_DIR:-}" ] || [ -z "$${OUT_DIR:-}" ]; then \
+	    echo "ERROR: both IN_DIR and OUT_DIR are required for frame-filtering flash-limit" >&2; \
+	    exit 2; \
+	  fi; \
+	  "$(QC_BIN_DIR)/bs_preflight" flash-limit "$$IN_DIR" "$$OUT_DIR"; \
+	elif [ -n "$${MEDIA:-}" ]; then \
+	  "$(QC_BIN_DIR)/bs_preflight" flash-limit --check "$$MEDIA"; \
+	else \
+	  echo "ERROR: set MEDIA=<path> for flash-limit QA check or IN_DIR=<dir> OUT_DIR=<dir> for flash-limit filter" >&2; \
+	  exit 2; \
+	fi
+
+preflight: standards test geom-qa
 	@"$(QC_BIN_DIR)/bs_lookdev" preflight --at "$(PREVIEW_STILLS)"
 	@for ep in videos/*/episode.json; do \
 	  [ -f "$$ep" ] || continue; \

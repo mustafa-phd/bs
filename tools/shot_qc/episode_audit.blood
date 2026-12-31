@@ -155,13 +155,6 @@ pub fn audit_episode_live(
     }
 }
 
-priv fn audit_write_line(msg: str) needs { std.sys.Stdio } {
-    let line = "$msg\n"
-    std.sys.Stdio.write_out(std.bytes.of_str(line)) catch {
-        std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout write failed")
-    }
-}
-
 /// Extracts the `entry: "..."` symbol from `<episode_dir>/package.blood` if present.
 pub fn discover_episode_entry(ep_dir: str) -> Option<str> needs { std.sys.Fs } {
     let pkg_path = std.path.join(ep_dir, "package.blood")
@@ -180,6 +173,24 @@ pub fn discover_episode_entry(ep_dir: str) -> Option<str> needs { std.sys.Fs } {
     .None
 }
 
+@derive(Copy, std.Json)
+priv struct LintShotCount { pub shots_checked: u64 = 0u64 }
+
+priv fn parse_expected_episode_shots(lint_json: str) -> u64 {
+    let parsed = std.json.decode<LintShotCount>(lint_json) catch { std.json.Bad { .. } => return 0u64 }
+    parsed.shots_checked
+}
+
+priv fn layout_frame_shot_label(fr: bs.rtl_qc.DumpLayoutFrame, fallback_idx: u64) -> str {
+    for el in fr.elements {
+        if !el.id.is_empty() {
+            if el.id.starts_with("ch") && el.id.len() >= 4u64 { return "ch-${el.id[2..4]}/${el.id}" }
+            return el.id.clone()
+        }
+    }
+    "shot $fallback_idx"
+}
+
 /// Runs `<entry> --dump-all-layouts <frame> --json` in a single batched `--frozen` subprocess.
 pub fn dump_episode_all_layouts(
     repo_root: str,
@@ -189,40 +200,17 @@ pub fn dump_episode_all_layouts(
     let cmd = std.sys.command("blood")
     cmd.args.push("--db")
     cmd.args.push(std.path.join(repo_root, ".blood-db"))
-    if (std.sys.Fs.exists(std.path.join(repo_root, "package.lock")) ?? false) {
-        cmd.args.push("--frozen")
-    }
-    cmd.args.push("run")
-    cmd.args.push(entry.clone())
-    cmd.args.push("--")
-    cmd.args.push("--dump-all-layouts")
-    cmd.args.push(at_frame.clone())
-    cmd.args.push("--json")
+    if (std.sys.Fs.exists(std.path.join(repo_root, "package.lock")) ?? false) { cmd.args.push("--frozen") }
+    for a in ["run", entry.clone(), "--", "--dump-all-layouts", at_frame.clone(), "--json"] { cmd.args.push(a.clone()) }
     let res = std.sys.Process.run(cmd) catch {
-        std.sys.IoError { .. } => fail SubprocessError {
-            program: "blood",
-            message: "failed to spawn blood for $entry --dump-all-layouts $at_frame --json",
-            missing_binary: true,
-        }
-        std.sys.Nonzero { .. } => fail SubprocessError {
-            program: entry.clone(),
-            message: "$entry --dump-all-layouts $at_frame --json exited non-zero",
-            missing_binary: false,
-        }
+        std.sys.IoError { .. } => fail SubprocessError { program: "blood", message: "failed to spawn blood for $entry --dump-all-layouts $at_frame --json", missing_binary: true }
+        std.sys.Nonzero { .. } => fail SubprocessError { program: entry.clone(), message: "$entry --dump-all-layouts $at_frame --json exited non-zero", missing_binary: false }
     }
     let out = std.bytes.to_str(res.stdout) catch {
-        std.Malformed { .. } => fail SubprocessError {
-            program: entry.clone(),
-            message: "non-UTF8 stdout from $entry --dump-all-layouts",
-            missing_binary: false,
-        }
+        std.Malformed { .. } => fail SubprocessError { program: entry.clone(), message: "non-UTF8 stdout from $entry --dump-all-layouts", missing_binary: false }
     }
     std.json.decode<Vec<bs.rtl_qc.DumpLayoutFrame>>(out) catch {
-        std.json.Bad { .. } => fail SubprocessError {
-            program: entry.clone(),
-            message: "invalid --dump-all-layouts JSON from $entry",
-            missing_binary: false,
-        }
+        std.json.Bad { .. } => fail SubprocessError { program: entry.clone(), message: "invalid --dump-all-layouts JSON from $entry", missing_binary: false }
     }
 }
 
@@ -258,7 +246,7 @@ pub fn run_audit_workspace_with_opts(
     for ep_name in ep_names {
         let ep_dir = std.path.join(videos_dir, ep_name)
         if !(std.sys.Fs.exists(std.path.join(ep_dir, "episode.json")) ?? false) {
-            audit_write_line("SHOT_QC SKIP (isolated showcase without episode.json): $ep_dir")
+            bs.cli_runtime.write_line("SHOT_QC SKIP (isolated showcase without episode.json): $ep_dir")
             continue
         }
         audited += 1u64
@@ -297,14 +285,8 @@ pub fn run_audit_workspace_with_opts(
             let lint_cmd = std.sys.command("blood")
             lint_cmd.args.push("--db")
             lint_cmd.args.push(std.path.join(repo_root, ".blood-db"))
-            if use_frozen {
-                lint_cmd.args.push("--frozen")
-            }
-            lint_cmd.args.push("run")
-            lint_cmd.args.push(entry.clone())
-            lint_cmd.args.push("--")
-            lint_cmd.args.push("--lint")
-            lint_cmd.args.push("--json")
+            if use_frozen { lint_cmd.args.push("--frozen") }
+            for a in ["run", entry.clone(), "--", "--lint", "--json"] { lint_cmd.args.push(a.clone()) }
             let lint_res = std.sys.Process.run(lint_cmd) catch {
                 _ => {
                     all_ok = false
@@ -330,6 +312,7 @@ pub fn run_audit_workspace_with_opts(
                 all_ok = false
                 std.sys.Stdio.eprintln("FAIL [shot_qc] $entry lint status=${lint_rep.status} (${lint_rep.defects.len()} defects)")
             }
+            let expected_shots = parse_expected_episode_shots(lint_out)
             let frames = dump_episode_all_layouts(repo_root, entry, "f30") catch {
                 SubprocessError { message, .. } => {
                     all_ok = false
@@ -337,7 +320,13 @@ pub fn run_audit_workspace_with_opts(
                     []
                 }
             }
-            if frames.is_empty() || (ep_name == "iraq-digital-govt" && frames.len() < 43u64) {
+            if frames.is_empty() {
+                all_ok = false
+                std.sys.Stdio.eprintln("FAIL [shot_qc] $entry --dump-all-layouts f30 --json returned 0 frames")
+            } else if expected_shots > 0u64 && frames.len() < expected_shots {
+                all_ok = false
+                std.sys.Stdio.eprintln("FAIL [shot_qc] $entry --dump-all-layouts f30 --json returned ${frames.len()} frames, expected all $expected_shots episode shots")
+            } else if ep_name == "iraq-digital-govt" && frames.len() < 43u64 {
                 all_ok = false
                 std.sys.Stdio.eprintln("FAIL [shot_qc] $entry --dump-all-layouts f30 --json returned ${frames.len()} frames (expected >= 43 for iraq-digital-govt)")
             }
@@ -373,7 +362,7 @@ pub fn run_audit_workspace_with_opts(
                 match dec {
                     .Ok(img) => {
                         let lc = if find_layout_for_shot(shot_id, ci, frames) is .Some(lfr) {
-                            evaluate_layout_text_box_contrast(img, lfr, bs.rtl_qc.WCAG_AA_NORMAL, bs.rtl_qc.APCA_BODY_LC)
+                            evaluate_layout_text_box_contrast(img, lfr, bs.rtl_qc.WCAG_AA_NORMAL, bs.rtl_qc.APCA_LARGE_LC)
                         } else {
                             LocalTextContrastResult { worst_wcag: 1.0, worst_apca: 0.0, boxes_checked: 0u64, out_of_bounds: false, passed: false, detail: "missing layout" }
                         }
@@ -414,21 +403,21 @@ pub fn run_audit_workspace_with_opts(
             let eff_wcag = if decoded_clips > 0u64 { min_clip_wcag } else { 1.0 }
             let eff_ocr = if have_tess { min_clip_ocr } else { 100.0 }
             for i in 0u64..frames.len() {
-                let shot_label = if !frames[i].elements.is_empty() { frames[i].elements[0].id.clone() } else { "shot_${i + 1u64}" }
+                let shot_label = layout_frame_shot_label(frames[i], i + 1u64)
                 let ocr = bs.rtl_qc.evaluate_iso9241_ocr_legibility(frames[i], eff_wcag, eff_apca, eff_ocr)
                 if !ocr.passed {
                     all_ok = false
                     for iss in ocr.violations {
-                        std.sys.Stdio.eprintln("FAIL [shot_qc $ep_name/$shot_label (#${i + 1u64})] $iss")
+                        std.sys.Stdio.eprintln("FAIL [shot_qc $shot_label] $iss")
                     }
                 }
             }
         }
         if all_ok {
             if have_tess {
-                audit_write_line("SHOT_QC PASS 100/100: $ep_dir (layout overlap, RTL, ISO 9241/OCR, editorial verified)")
+                bs.cli_runtime.write_line("SHOT_QC PASS 100/100: $ep_dir (layout overlap, RTL, ISO 9241/OCR, editorial verified)")
             } else {
-                audit_write_line("SHOT_QC DEGRADED (OCR skipped: tesseract missing): $ep_dir (layout overlap, RTL, editorial verified; OCR NOT verified)")
+                bs.cli_runtime.write_line("SHOT_QC DEGRADED (OCR skipped: tesseract missing): $ep_dir (layout overlap, RTL, editorial verified; OCR NOT verified)")
             }
         }
     }

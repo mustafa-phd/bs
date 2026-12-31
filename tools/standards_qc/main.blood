@@ -13,17 +13,22 @@
 ///   gate <bundle.json> [--gate Q1..Q10] [--json] [--repo <root>]
 namespace bs.standards_qc
 
-priv fn write_line(msg: str) needs { std.sys.Stdio } {
-    let line = "$msg\n"
-    std.sys.Stdio.write_out(std.bytes.of_str(line)) catch {
-        std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout write failed")
-    }
-}
+priv const MIN_EMBLEM_JPEG_DIM: u64 = 256u64
 
+priv fn validate_positional_args(sub: str, args: Vec<str>, min_a: u64, max_a: u64, usage: str) -> bool needs { std.sys.Stdio } {
+    if reject_unknown_flags(sub, args, 1u64) is .Err(msg) {
+        std.sys.Stdio.eprintln("FAIL: $msg")
+        return false
+    }
+    if args.len() < min_a || args.len() > max_a {
+        std.sys.Stdio.eprintln("Usage: $usage")
+        return false
+    }
+    true
+}
 /// Runs `check-png <file.png> [role]` with a pre-read `std.sys.Fs.stat()` byte-size cap.
 pub fn run_check_png_with_cap(args: Vec<str>, max_bytes: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    if args.len() < 2 {
-        std.sys.Stdio.eprintln("Usage: bs.standards_qc check-png <file.png> [role]")
+    if !validate_positional_args("check-png", args, 2u64, 3u64, "bs.standards_qc check-png <file.png> [role]") {
         return 2u8
     }
     let role = if args.len() > 2 { args[2] } else { "thumb_4k" }
@@ -49,7 +54,7 @@ pub fn run_check_png_with_cap(args: Vec<str>, max_bytes: u64) -> u8 needs { std.
     }
     let png = inspect_png_bytes(raw)
     let q5 = eval_gate_q5(png, role)
-    write_line(std.json.encode(q5))
+    bs.cli_runtime.write_line(std.json.encode(q5))
     if q5.passed && !png.has_c2pa { 0u8 } else { 1u8 }
 }
 
@@ -75,10 +80,11 @@ priv fn is_emblem_jpeg_path(path: str) -> bool {
     lower.starts_with("assets/emblems/") || lower.contains("/assets/emblems/")
 }
 
+priv fn is_valid_emblem_jpeg_dimensions(w: u64, h: u64) -> bool { w >= MIN_EMBLEM_JPEG_DIM && w == h }
+
 /// Runs `check-jpeg <file.jpg>` with a pre-read `std.sys.Fs.stat()` byte-size cap.
 pub fn run_check_jpeg_with_cap(args: Vec<str>, max_bytes: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    if args.len() < 2 {
-        std.sys.Stdio.eprintln("Usage: bs.standards_qc check-jpeg <file.jpg>")
+    if !validate_positional_args("check-jpeg", args, 2u64, 2u64, "bs.standards_qc check-jpeg <file.jpg>") {
         return 2u8
     }
     let st = std.sys.Fs.stat(args[1]) catch {
@@ -102,12 +108,14 @@ pub fn run_check_jpeg_with_cap(args: Vec<str>, max_bytes: u64) -> u8 needs { std
         }
     }
     let jpg = inspect_jpeg_bytes(raw)
-    write_line(std.json.encode(jpg))
+    bs.cli_runtime.write_line(std.json.encode(jpg))
     let legacy_ok = is_pinned_legacy_product_jpeg(args[1], raw.len())
     let icc_ok = (jpg.has_icc && jpg.icc_valid) || legacy_ok
-    let dims_ok = bs.seo.is_valid_upload_jpeg_dimensions(jpg.width, jpg.height)
-        || legacy_ok
-        || is_emblem_jpeg_path(args[1])
+    let dims_ok = if is_emblem_jpeg_path(args[1]) {
+        is_valid_emblem_jpeg_dimensions(jpg.width, jpg.height)
+    } else {
+        bs.seo.is_valid_upload_jpeg_dimensions(jpg.width, jpg.height) || legacy_ok
+    }
     if jpg.valid_jpeg && jpg.byte_size <= max_bytes && !jpg.has_c2pa && icc_ok && dims_ok { 0u8 } else { 1u8 }
 }
 
@@ -143,39 +151,45 @@ pub fn reject_unknown_flags(subcommand: str, args: Vec<str>, start_idx: u64) -> 
     .Ok(())
 }
 
+fn run_check_contract(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if !validate_positional_args("check-contract", args, 1u64, 2u64, "bs.standards_qc check-contract [repo_root]") {
+        return 2u8
+    }
+    let root = if args.len() > 1 { args[1] } else { "." }
+    let ver = read_standards_contract_version(root)
+    if ver != "1.0.0" {
+        std.sys.Stdio.eprintln("FAIL: standards/contract.v1.json version='$ver' (expected 1.0.0)")
+        return 1u8
+    }
+    bs.cli_runtime.write_line("CLEAN: standards/contract.v1.json verified (version $ver)")
+    0u8
+}
+
+fn run_check_mp4(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if !validate_positional_args("check-mp4", args, 2u64, 2u64, "bs.standards_qc check-mp4 <file.mp4>") {
+        return 2u8
+    }
+    let (boxes, _) = inspect_mp4_file(args[1]) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("FAIL: cannot read ${args[1]}")
+            return 1u8
+        }
+    }
+    let q3 = eval_gate_q3(boxes)
+    bs.cli_runtime.write_line(std.json.encode(boxes))
+    if q3.passed && !boxes.has_c2pa_jumbf && !boxes.scan_error { 0u8 } else { 1u8 }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
         if args.is_empty() {
-            write_line("Usage: bs.standards_qc <check-contract|check-mp4|check-video-probe|check-audio-probe|check-png|check-episode-pngs|check-episode-mp4s|check-captions|check-svg|check-perceptual|check-jpeg|gate> [args...]")
+            bs.cli_runtime.write_line("Usage: bs.standards_qc <check-contract|check-mp4|check-video-probe|check-audio-probe|check-png|check-episode-pngs|check-episode-mp4s|check-captions|check-svg|check-perceptual|check-jpeg|gate> [args...]")
             return 0u8
         }
         match args[0] {
-            "check-contract" => {
-                let root = if args.len() > 1 { args[1] } else { "." }
-                let ver = read_standards_contract_version(root)
-                if ver != "1.0.0" {
-                    std.sys.Stdio.eprintln("FAIL: standards/contract.v1.json version='$ver' (expected 1.0.0)")
-                    return 1u8
-                }
-                write_line("CLEAN: standards/contract.v1.json verified (version $ver)")
-                0u8
-            }
-            "check-mp4" => {
-                if args.len() < 2 {
-                    std.sys.Stdio.eprintln("Usage: bs.standards_qc check-mp4 <file.mp4>")
-                    return 2u8
-                }
-                let (boxes, _) = inspect_mp4_file(args[1]) catch {
-                    std.sys.IoError { .. } => {
-                        std.sys.Stdio.eprintln("FAIL: cannot read ${args[1]}")
-                        return 1u8
-                    }
-                }
-                let q3 = eval_gate_q3(boxes)
-                write_line(std.json.encode(boxes))
-                if q3.passed && !boxes.has_c2pa_jumbf && !boxes.scan_error { 0u8 } else { 1u8 }
-            }
+            "check-contract" => run_check_contract(args)
+            "check-mp4" => run_check_mp4(args)
             "check-video-probe" => run_check_video_probe(args)
             "check-audio-probe" => run_check_audio_probe(args)
             "check-png" => run_check_png(args)
@@ -186,7 +200,7 @@ pub fn main() -> u8 {
                 }
                 let root = if args.len() > 1 { args[1] } else { "videos" }
                 let rep = audit_episode_pngs(root)
-                write_line(std.json.encode(rep))
+                bs.cli_runtime.write_line(std.json.encode(rep))
                 if rep.passed { 0u8 } else { 1u8 }
             }
             "check-episode-mp4s" => {
@@ -198,7 +212,7 @@ pub fn main() -> u8 {
                     }
                 }
                 let rep = audit_episode_mp4s_opts(root, allow_empty)
-                write_line(std.json.encode(rep))
+                bs.cli_runtime.write_line(std.json.encode(rep))
                 if rep.passed { 0u8 } else { 1u8 }
             }
             "check-captions" => {
@@ -208,7 +222,7 @@ pub fn main() -> u8 {
                 }
                 let dir = if args.len() > 1 { args[1] } else { "videos/iraq-digital-govt/captions" }
                 let rep = audit_captions_dir(dir)
-                write_line(std.json.encode(rep))
+                bs.cli_runtime.write_line(std.json.encode(rep))
                 if rep.passed { 0u8 } else { 1u8 }
             }
             "check-svg" => {
@@ -218,7 +232,7 @@ pub fn main() -> u8 {
                 }
                 let target = if args.len() > 1 { args[1] } else { "assets/brand" }
                 let rep = audit_svg_path(target)
-                write_line(std.json.encode(rep))
+                bs.cli_runtime.write_line(std.json.encode(rep))
                 if rep.passed { 0u8 } else { 1u8 }
             }
             "check-perceptual" => run_check_perceptual(args)
@@ -236,6 +250,10 @@ pub fn main() -> u8 {
 pub fn run_gate_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
     if args.len() < 2u64 {
         std.sys.Stdio.eprintln("Usage: bs.standards_qc gate <bundle.json> [--gate Q1..Q10|PERCEPTUAL] [--json] [--repo <root>] [--perceptual <json_or_path>] [--vmaf-json <file> --xpsnr-log <file>] [--ssimulacra2-out <file> --ocr-legibility <pct>] [--dialogue-ebur128 <file> --bg-ebur128 <file>]")
+        return 2u8
+    }
+    if args[1].starts_with("--") {
+        std.sys.Stdio.eprintln("FAIL: unexpected flag '${args[1]}' before <bundle.json>")
         return 2u8
     }
     let raw = bs.security.read_text_guarded(args[1]) catch {
@@ -409,9 +427,9 @@ pub fn run_gate_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
         run_qc_gates(bundle, gate_filter, cver)
     }
     if as_json {
-        write_line(std.json.encode(rep))
+        bs.cli_runtime.write_line(std.json.encode(rep))
     } else {
-        write_line(format_report_text(rep))
+        bs.cli_runtime.write_line(format_report_text(rep))
     }
     if rep.passed { 0u8 } else { 1u8 }
 }

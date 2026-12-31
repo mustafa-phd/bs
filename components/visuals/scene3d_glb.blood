@@ -1,0 +1,136 @@
+/// Shared `bs.scene.Scene3D` -> `GlbScene` conversion, `.glb` export, and pre-render
+/// geometry QA (AABB overlaps, floor clipping, ground-plane float contact, camera clipping,
+/// and GLB 2.0 round-trip parse) across all episodes (`bs.visuals`, pure / no `Fs`).
+namespace bs.visuals
+
+/// Deterministic procedural mask and weathering sample evaluated in world space.
+@derive(Copy, std.Json)
+pub struct ProceduralMaskSample {
+    pub roughness_delta: f64
+    pub ao_factor: f64
+    pub mottle_factor: f64
+    pub metallic_delta: f64
+}
+
+/// Evaluates deterministic UV-free `Weathering` + procedural `MaterialMasks3D` variation
+/// at world-space coordinates `(x_m, y_m, z_m)` without external texture files.
+pub fn eval_procedural_material_masks(
+    mat: bs.scene.Material3D,
+    x_m: f64,
+    y_m: f64,
+    z_m: f64,
+) -> ProceduralMaskSample {
+    let sc = if mat.weather.scale > 0.05 { mat.weather.scale } else { 1.0 }
+    let tri = if mat.triplanar_scale > 0.05 { mat.triplanar_scale } else { 1.0 }
+    let px = x_m * sc * tri
+    let py = y_m * sc * tri
+    let pz = z_m * sc * tri
+    let wave_a = std.f64.sin(px * 3.7 + py * 2.3 + pz * 1.9)
+    let wave_b = std.f64.cos(px * 5.1 - py * 4.1 + pz * 2.9)
+    let mask_rough_boost = if mat.masks.roughness_map.starts_with("procedural://") { 0.06 } else { 0.0 }
+    let mask_metal_boost = if mat.masks.metallic_map.starts_with("procedural://") { 0.04 * wave_b } else { 0.0 }
+    let rough_delta = (mat.weather.roughness_breakup * 0.5 + mask_rough_boost) * wave_a
+    let ao_strength = std.num.clamp(mat.weather.ao_strength + mat.masks.ao_strength * 0.25, 0.0, 0.9)
+    let ao_factor = std.num.clamp(1.0 - ao_strength * (0.5 + 0.5 * wave_b), 0.15, 1.0)
+    let mottle_factor = std.num.clamp(1.0 + mat.weather.mottle * 0.35 * wave_a, 0.65, 1.35)
+    ProceduralMaskSample {
+        roughness_delta: rough_delta,
+        ao_factor,
+        mottle_factor,
+        metallic_delta: mask_metal_boost,
+    }
+}
+
+/// Builds a unit-height (`y in [0, 1]`, centered X/Z `[-0.5, 0.5]`) closed box `GlbMesh` (12 tris).
+pub fn make_unit_box_glb_mesh(name: str) -> GlbMesh {
+    let v_x: Vec<f64> = [-0.5, 0.5, 0.5, -0.5, -0.5, 0.5, 0.5, -0.5]
+    let v_y: Vec<f64> = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]
+    let v_z: Vec<f64> = [-0.5, -0.5, 0.5, 0.5, -0.5, -0.5, 0.5, 0.5]
+    let n_x: Vec<f64> = [-0.577, 0.577, 0.577, -0.577, -0.577, 0.577, 0.577, -0.577]
+    let n_y: Vec<f64> = [-0.577, -0.577, -0.577, -0.577, 0.577, 0.577, 0.577, 0.577]
+    let n_z: Vec<f64> = [-0.577, -0.577, 0.577, 0.577, -0.577, -0.577, 0.577, 0.577]
+    let tri_i0: Vec<u64> = [0u64, 0u64, 4u64, 4u64, 0u64, 0u64, 2u64, 2u64, 1u64, 1u64, 3u64, 3u64]
+    let tri_i1: Vec<u64> = [2u64, 3u64, 5u64, 6u64, 1u64, 5u64, 3u64, 7u64, 2u64, 6u64, 0u64, 4u64]
+    let tri_i2: Vec<u64> = [1u64, 2u64, 6u64, 7u64, 5u64, 4u64, 7u64, 6u64, 6u64, 5u64, 4u64, 7u64]
+    let bvh: Vec<GlbBvhNode> = [GlbBvhNode {
+        min_x: -0.5, min_y: 0.0, min_z: -0.5,
+        max_x: 0.5, max_y: 1.0, max_z: 0.5,
+        left: 0u64, right: 0u64, count: 12u64,
+    }]
+    GlbMesh {
+        name: name.clone(),
+        v_x, v_y, v_z,
+        n_x, n_y, n_z,
+        tri_i0, tri_i1, tri_i2,
+        bvh,
+        min_x: -0.5, min_y: 0.0, min_z: -0.5,
+        max_x: 0.5, max_y: 1.0, max_z: 0.5,
+    }
+}
+
+/// Converts a `bs.scene.Scene3D` (`meshes`, `dynamic_meshes`, `quad_meshes`) into a `GlbScene`
+/// with non-overlapping deterministic placement for meshes without explicit coordinates.
+pub fn scene3d_to_glb_scene(scene: bs.scene.Scene3D) -> GlbScene {
+    let meshes: Vec<GlbMesh> = []
+    let instances: Vec<GlbInstance> = []
+    let slot = 0u64
+    for m in scene.meshes {
+        let gm = make_unit_box_glb_mesh(m.name)
+        let scale = if m.scale_m > 0.05 { m.scale_m } else { 1.0 }
+        let x_off = slot.to_f64() * (scale + 1.5)
+        let idx = meshes.len()
+        let inst = make_glb_instance(idx, gm, v3(x_off, 0.0, -4.0), scale, 0.0, 104u64)
+        meshes.push(gm)
+        instances.push(inst)
+        slot += 1u64
+    }
+    for dm in scene.dynamic_meshes {
+        let gm = make_unit_box_glb_mesh(dm.name)
+        let scale = if dm.scale_m > 0.05 { dm.scale_m } else { 1.0 }
+        let idx = meshes.len()
+        let pos = v3(dm.pos.x, dm.pos.y, dm.pos.z)
+        let inst = make_glb_instance(idx, gm, pos, scale, 0.0, 104u64)
+        meshes.push(gm)
+        instances.push(inst)
+    }
+    for qm in scene.quad_meshes {
+        let gm = make_unit_box_glb_mesh(qm.name)
+        let scale = if qm.scale_m > 0.05 { qm.scale_m } else { 1.0 }
+        let idx = meshes.len()
+        let pos = v3(qm.pos.x, qm.pos.y, qm.pos.z)
+        let inst = make_glb_instance(idx, gm, pos, scale, 0.0, 104u64)
+        meshes.push(gm)
+        instances.push(inst)
+    }
+    GlbScene { meshes, instances }
+}
+
+/// Exports a `bs.scene.Scene3D` directly to glTF 2.0 binary (`.glb`) bytes.
+pub fn export_scene3d_to_glb_bytes(scene: bs.scene.Scene3D) -> Vec<u8> {
+    let glb_scene = scene3d_to_glb_scene(scene)
+    export_glb_scene_bytes(scene.name, glb_scene)
+}
+
+/// Runs pre-render geometry QA on a `bs.scene.Scene3D`, checking bounds, AABB overlaps,
+/// floor clipping, ground-plane float contact (`max_ground_gap_m`), camera near-plane clipping,
+/// and `.glb` round-trip parse.
+pub fn qa_scene3d(
+    shot_id: str,
+    scene: bs.scene.Scene3D,
+    floor_y_m: f64,
+    camera_eye: V3,
+    max_ground_gap_m: f64,
+) -> GlbQaReport {
+    let glb_scene = scene3d_to_glb_scene(scene)
+    let report = qa_glb_scene(shot_id, glb_scene, floor_y_m, camera_eye, [])
+    if max_ground_gap_m >= 0.0 {
+        for m in report.measure.instances {
+            let gap = m.min_y - floor_y_m
+            if gap > max_ground_gap_m {
+                report.defects.push("[GLB_GROUND_FLOAT] $shot_id[${m.instance_index}] ${m.mesh_name}: min_y=${m.min_y} floats ${gap}m above floor_y=$floor_y_m")
+            }
+        }
+    }
+    report.status = if report.defects.is_empty() { "CLEAN" } else { "FAIL" }
+    report
+}

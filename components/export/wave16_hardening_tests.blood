@@ -1,0 +1,172 @@
+/// Wave 16 Bundle 3 unit tests for `bs.export`:
+/// - `verify_export_mp4_boxes` fails closed on `vp09`/`av01`/`mp4v` and missing `hvcC`/`avcC`/`stss`/dimensions
+/// - `validate_profile` enforces 8K dimensions on `youtube_8k60`, rejects unknown profile names,
+///   enforces `+negative_cts_offsets`, and validates YouTube (`384k`) / Facebook (`256k`) audio bitrates
+/// - `build_ffmpeg_encode_args` enforces `validate_safe_media_path` while allowing `pipe:0`/`-` with stream formats
+namespace bs.export
+
+priv fn w16_exp_box(tag: str, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be((8u64 + body.len()).to_u32())
+    b.push_str(tag)
+    b.push_bytes(body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "Wave 16 export: verify_export_mp4_boxes fails closed on vp09/av01/mp4v and missing boxes" {
+    let ok = ExportMp4Boxes {
+        has_ftyp: true,
+        has_moov: true,
+        has_mdat: true,
+        moov_before_mdat: true,
+        has_colr_nclx: true,
+        colr_primaries: 1u64,
+        colr_transfer: 1u64,
+        colr_matrix: 1u64,
+        colr_full_range: 0u64,
+        mdhd_language: "ara",
+        mdhd_languages: ["ara"],
+        has_codec_config: true,
+        video_codec: "hevc",
+        video_sample_entry_fourcc: "hvc1",
+        video_width: 7680u64,
+        video_height: 4320u64,
+        codec_profile_idc: 1u64,
+        codec_level_idc: 186u64,
+        has_stss: true,
+        max_gop_frames: 120u64,
+    }
+    verify_export_mp4_boxes(ok.clone())?
+
+    let no_cfg = ok.clone()
+    no_cfg.has_codec_config = false
+    assert((try { verify_export_mp4_boxes(no_cfg)?; false } catch { e => e.code == "PROBE_CODEC_CONFIG" }))
+
+    let no_fourcc = ok.clone()
+    no_fourcc.video_sample_entry_fourcc = ""
+    assert((try { verify_export_mp4_boxes(no_fourcc)?; false } catch { e => e.code == "PROBE_SAMPLE_ENTRY" }))
+
+    let no_stss = ok.clone()
+    no_stss.has_stss = false
+    assert((try { verify_export_mp4_boxes(no_stss)?; false } catch { e => e.code == "PROBE_STSS" }))
+
+    let no_dim = ok.clone()
+    no_dim.video_height = 0u64
+    assert((try { verify_export_mp4_boxes(no_dim)?; false } catch { e => e.code == "PROBE_DIMENSIONS" }))
+
+    // Synthesized MP4 with alien sample entry (vp09/av01/mp4v) fails closed
+    for alien in ["vp09", "av01", "mp4v"] {
+        let mdhd = Vec.filled(24u64, 0u8)
+        mdhd[20u64] = 0x06u8
+        mdhd[21u64] = 0x41u8
+        let colr_b = std.bytes.Bytes.new()
+        colr_b.push_str("nclx")
+        colr_b.push_u16_be(1u16)
+        colr_b.push_u16_be(1u16)
+        colr_b.push_u16_be(1u16)
+        colr_b.push_byte(0u8)
+        let entry_b = std.bytes.Bytes.new()
+        for _ in 0..78 { entry_b.push_byte(0u8) }
+        let stss_b = std.bytes.Bytes.new()
+        stss_b.push_u32_be(0u32)
+        stss_b.push_u32_be(1u32)
+        stss_b.push_u32_be(1u32)
+        let moov = std.bytes.Bytes.new()
+        moov.push_bytes(w16_exp_box("mdhd", mdhd.view_of()).view_of())
+        moov.push_bytes(w16_exp_box("colr", colr_b.view_of()).view_of())
+        moov.push_bytes(w16_exp_box(alien, entry_b.view_of()).view_of())
+        moov.push_bytes(w16_exp_box("stss", stss_b.view_of()).view_of())
+        let mp4 = std.bytes.Bytes.new()
+        mp4.push_bytes(w16_exp_box("ftyp", std.bytes.of_str("isom")).view_of())
+        mp4.push_bytes(w16_exp_box("moov", moov.view_of()).view_of())
+        mp4.push_bytes(w16_exp_box("mdat", [0u8, 0u8, 0u8, 0u8]).view_of())
+        let boxes = inspect_mp4_boxes_bytes(std.bytes.Bytes.into_vec(move mp4).view_of())
+        assert((try verify_export_mp4_boxes(boxes)).is_err())
+    }
+}
+
+test "Wave 16 export: validate_profile rejects wrong 8K dims, unknown names, missing negative_cts_offsets, and wrong audio bitrates" {
+    // 1. Non-8K dimensions on youtube_8k60 fail with YT_DIM
+    let bad_yt_dim = youtube_8k60()
+    bad_yt_dim.width = 3840u64
+    bad_yt_dim.height = 2160u64
+    assert((try { validate_profile(bad_yt_dim)?; false } catch { e => e.code == "YT_DIM" }))
+
+    // 2. Unknown profile name fails with UNKNOWN_PROFILE
+    let unknown_p = youtube_8k60()
+    unknown_p.name = "custom_4k60"
+    assert((try { validate_profile(unknown_p)?; false } catch { e => e.code == "UNKNOWN_PROFILE" }))
+
+    // 3. Missing +negative_cts_offsets fails with FASTSTART
+    let no_cts = facebook_1080p60()
+    no_cts.gop.movflags = "+faststart"
+    assert((try { validate_profile(no_cts)?; false } catch { e => e.code == "FASTSTART" }))
+
+    // 4. Wrong YouTube audio bitrate (must be 384k) fails with AUDIO_BITRATE
+    let bad_yt_audio = youtube_8k60()
+    bad_yt_audio.audio.bitrate = "256k"
+    assert((try { validate_profile(bad_yt_audio)?; false } catch { e => e.code == "AUDIO_BITRATE" }))
+
+    // 5. Wrong Facebook audio bitrate (must be 256k) fails with AUDIO_BITRATE
+    let bad_fb_audio = facebook_1080p60()
+    bad_fb_audio.audio.bitrate = "384k"
+    assert((try { validate_profile(bad_fb_audio)?; false } catch { e => e.code == "AUDIO_BITRATE" }))
+}
+
+test "Wave 16 export: build_ffmpeg_encode_args enforces validate_safe_media_path and guards stream markers" {
+    let pv = preview_360p15()
+    // Stream markers pipe:0 and - are permitted when input_format is yuv4mpegpipe
+    let pipe_args = build_ffmpeg_encode_args(
+        pv,
+        FfmpegEncodeInput { video_input: "pipe:0", input_format: "yuv4mpegpipe", output_path: "videos/ep01/clips/out.mp4" },
+    )?
+    assert(pipe_args.contains("pipe:0") && pipe_args.contains("yuv4mpegpipe"))
+
+    let dash_args = build_ffmpeg_encode_args(
+        pv,
+        FfmpegEncodeInput { video_input: "-", input_format: "yuv4mpegpipe", output_path: "videos/ep01/clips/out.mp4" },
+    )?
+    assert(dash_args.contains("-"))
+
+    // Stream markers without a stream input_format are rejected
+    assert((try {
+        build_ffmpeg_encode_args(
+            pv,
+            FfmpegEncodeInput { video_input: "pipe:0", input_format: "", output_path: "videos/ep01/clips/out.mp4" },
+        )?
+        false
+    } catch { e => e.code == "UNSAFE_STREAM_INPUT" }))
+
+    assert((try {
+        build_ffmpeg_encode_args(
+            pv,
+            FfmpegEncodeInput { video_input: "-", input_format: "", output_path: "videos/ep01/clips/out.mp4" },
+        )?
+        false
+    } catch { e => e.code == "UNSAFE_STREAM_INPUT" }))
+
+    // Unsafe video_input, audio_path, and output_path rejected by validate_safe_media_path
+    let bad_cases: Vec<(str, str)> = [
+        ("../escape.mp4", "PATH_TRAVERSAL"),
+        ("dist/out.mp4", "FORBIDDEN_DIST"),
+        ("assets/brand/logo.mp4", "PROTECTED_PATH"),
+        ("assets/icons/icon.mp4", "PROTECTED_PATH"),
+        ("videos/iraq-digital-govt/clips/ch01_s01_hook.mp4", "FROZEN_OUTPUT"),
+    ]
+    for pair in bad_cases {
+        let bad = pair.0
+        let want = pair.1
+        assert((try {
+            build_ffmpeg_encode_args(pv, FfmpegEncodeInput { video_input: bad.clone(), output_path: "videos/ep01/out.mp4" })?
+            false
+        } catch { e => e.code == want }))
+        assert((try {
+            build_ffmpeg_encode_args(pv, FfmpegEncodeInput { video_input: "videos/ep01/in.y4m", audio_path: bad.clone(), output_path: "videos/ep01/out.mp4" })?
+            false
+        } catch { e => e.code == want }))
+        assert((try {
+            build_ffmpeg_encode_args(pv, FfmpegEncodeInput { video_input: "videos/ep01/in.y4m", output_path: bad.clone() })?
+            false
+        } catch { e => e.code == want }))
+    }
+}

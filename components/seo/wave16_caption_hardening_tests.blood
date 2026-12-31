@@ -1,0 +1,245 @@
+/// Wave 16 unit tests for SRT UTF-8 BOM stripping, WebVTT NOTE/STYLE/REGION block skipping,
+/// quote-aware TTML tag scanning, and document-wide TTML `tts:direction` enforcement.
+namespace bs.seo
+
+test "Wave 16: parse_vtt_cues_with_errors skips NOTE, STYLE, and REGION blocks containing arrows" {
+    let vtt = std.text.join([
+        "WEBVTT",
+        "Kind: captions",
+        "Language: en",
+        "",
+        "NOTE this comment mentions 00:00:00.000 --> 00:00:01.000",
+        "and another arrow --> on a continuation line",
+        "",
+        "STYLE",
+        "::cue { color: white; /* 00:00:00.000 --> 00:00:02.000 */ }",
+        "",
+        "REGION",
+        "id:top",
+        "width:40% /* --> */",
+        "",
+        "NOTE1",
+        "00:00:01.000 --> 00:00:03.500",
+        "Real caption cue.",
+        "",
+    ], "\n")
+    let res = parse_vtt_cues_with_errors(vtt)
+    assert res.errors.is_empty()
+    assert res.cues.len() == 1u64
+    assert res.cues[0].start_ns == 1000000000u64
+    assert res.cues[0].end_ns == 3500000000u64
+    assert res.cues[0].text == "Real caption cue."
+}
+
+test "Wave 16: parse_srt_cues_with_errors strips UTF-8 BOM on line 1 without SYNC_CAPTION_SEQ" {
+    let bom = "\u{FEFF}"
+    let srt = "${bom}1\n00:00:00,000 --> 00:00:02,500\nFirst caption line.\n\n2\n00:00:02,700 --> 00:00:05,000\nSecond caption line.\n"
+    let res = parse_srt_cues_with_errors(srt)
+    assert res.errors.is_empty()
+    assert res.cues.len() == 2u64
+    assert res.cues[0].seq_num == 1u64
+    assert res.cues[1].seq_num == 2u64
+
+    let issues: Vec<SyncDriftIssue> = []
+    validate_caption_track_quality("en.srt", "srt", res.cues, false, MAX_CUE_CPS, MIN_CUE_GAP_NS, mut issues)
+    assert issues.is_empty()
+}
+
+test "Wave 16: TTML header and direction validation handles quoted '>' in attributes" {
+    let ttml = std.text.join([
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<tt data-note=\"a > b\" xmlns=\"http://www.w3.org/ns/ttml\" xmlns:tts=\"http://www.w3.org/ns/ttml#styling\" xml:lang=\"ar\">",
+        "  <head><styling><style data-note='x > y' xml:id=\"s1\" tts:direction=\"rtl\"/></styling></head>",
+        "  <body data-note=\"b > c\"><div data-note=\"d > e\" style=\"s1\">",
+        "    <p data-note=\"p > q\" begin=\"00:00:00.000\" end=\"00:00:02.000\">مرحبا</p>",
+        "  </div></body>",
+        "</tt>",
+    ], "\n")
+    let root = extract_ttml_root_tag(ttml)
+    assert root.contains("xml:lang=\"ar\"")
+    assert extract_ttml_xml_lang(ttml) == "ar"
+
+    let issues: Vec<SyncDriftIssue> = []
+    validate_caption_format_header("ar.ttml", "ttml", true, ttml, mut issues)
+    assert issues.is_empty()
+
+    let cues = parse_ttml_cues(ttml)?
+    assert cues.len() == 1u64
+    assert cues[0].text == "مرحبا"
+}
+
+test "Wave 16: TTML effective direction requires tt/body/div or every <p> element" {
+    // Only one <p> has RTL style -> must fail
+    let partial_style = std.text.join([
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<tt xmlns=\"http://www.w3.org/ns/ttml\" xmlns:tts=\"http://www.w3.org/ns/ttml#styling\" xml:lang=\"ar\">",
+        "  <head><styling><style xml:id=\"s1\" tts:direction=\"rtl\"/></styling></head>",
+        "  <body><div>",
+        "    <p style=\"s1\" begin=\"00:00:00.000\" end=\"00:00:02.000\">أول سطر</p>",
+        "    <p begin=\"00:00:02.200\" end=\"00:00:04.200\">ثاني سطر</p>",
+        "  </div></body>",
+        "</tt>",
+    ], "\n")
+    let iss_partial: Vec<SyncDriftIssue> = []
+    validate_caption_format_header("ar.ttml", "ttml", true, partial_style, mut iss_partial)
+    assert !iss_partial.is_empty()
+
+    // Only one <p> has direct tts:direction -> must fail
+    let partial_direct = std.text.join([
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<tt xmlns=\"http://www.w3.org/ns/ttml\" xmlns:tts=\"http://www.w3.org/ns/ttml#styling\" xml:lang=\"ar\">",
+        "  <body><div>",
+        "    <p tts:direction=\"rtl\" begin=\"00:00:00.000\" end=\"00:00:02.000\">أول سطر</p>",
+        "    <p begin=\"00:00:02.200\" end=\"00:00:04.200\">ثاني سطر</p>",
+        "  </div></body>",
+        "</tt>",
+    ], "\n")
+    let iss_partial_dir: Vec<SyncDriftIssue> = []
+    validate_caption_format_header("ar.ttml", "ttml", true, partial_direct, mut iss_partial_dir)
+    assert !iss_partial_dir.is_empty()
+
+    // Every <p> carries RTL style -> passes
+    let all_style = std.text.join([
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<tt xmlns=\"http://www.w3.org/ns/ttml\" xmlns:tts=\"http://www.w3.org/ns/ttml#styling\" xml:lang=\"ar\">",
+        "  <head><styling><style xml:id=\"s1\" tts:direction=\"rtl\"/></styling></head>",
+        "  <body><div>",
+        "    <p style=\"s1\" begin=\"00:00:00.000\" end=\"00:00:02.000\">أول سطر</p>",
+        "    <p style=\"s1\" begin=\"00:00:02.200\" end=\"00:00:04.200\">ثاني سطر</p>",
+        "  </div></body>",
+        "</tt>",
+    ], "\n")
+    let iss_all_style: Vec<SyncDriftIssue> = []
+    validate_caption_format_header("ar.ttml", "ttml", true, all_style, mut iss_all_style)
+    assert iss_all_style.is_empty()
+
+    // Every <p> carries direct tts:direction -> passes
+    let all_direct = std.text.join([
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<tt xmlns=\"http://www.w3.org/ns/ttml\" xmlns:tts=\"http://www.w3.org/ns/ttml#styling\" xml:lang=\"ar\">",
+        "  <body><div>",
+        "    <p tts:direction=\"rtl\" begin=\"00:00:00.000\" end=\"00:00:02.000\">أول سطر</p>",
+        "    <p tts:direction=\"rtl\" begin=\"00:00:02.200\" end=\"00:00:04.200\">ثاني سطر</p>",
+        "  </div></body>",
+        "</tt>",
+    ], "\n")
+    let iss_all_direct: Vec<SyncDriftIssue> = []
+    validate_caption_format_header("ar.ttml", "ttml", true, all_direct, mut iss_all_direct)
+    assert iss_all_direct.is_empty()
+}
+
+test "Wave 17: validate_arabic_cue_bidi enforces LRI/FSI stack and strict pure-Arabic mode" {
+    // RLI alone must NOT mask unisolated Latin or digits in either mode
+    assert !validate_arabic_cue_bidi("\u{2067}مؤشر GTMI\u{2069}", false)
+    assert !validate_arabic_cue_bidi("\u{2067}مؤشر GTMI\u{2069}", true)
+    assert !validate_arabic_cue_bidi("\u{2067}عام 2025\u{2069}", false)
+    assert !validate_arabic_cue_bidi("\u{2067}عام 2025\u{2069}", true)
+
+    // Nested RLI inside LRI must NOT satisfy LTR isolation for inner Latin tokens
+    assert !validate_arabic_cue_bidi("\u{2066}outer \u{2067}مؤشر GTMI\u{2069}\u{2069}", false)
+    assert !validate_arabic_cue_bidi("\u{2066}outer \u{2067}مؤشر GTMI\u{2069}\u{2069}", true)
+
+    // Multi-line mixed cue with unisolated second line fails in strict mode too
+    assert !validate_arabic_cue_bidi("\u{2067}الخدمات الرقمية\u{2069}\n\u{2067}GTMI 2025\u{2069}", true)
+
+    // Dedicated LRI (U+2066) or FSI (U+2068) around Latin/digits passes in both modes
+    assert validate_arabic_cue_bidi("\u{2067}مؤشر \u{2066}GTMI\u{2069}\u{2069}", false)
+    assert validate_arabic_cue_bidi("\u{2067}مؤشر \u{2066}GTMI\u{2069}\u{2069}", true)
+    assert validate_arabic_cue_bidi("\u{2067}مؤشر \u{2068}GTMI\u{2069}\u{2069}", false)
+    assert validate_arabic_cue_bidi("\u{2067}مؤشر \u{2068}GTMI\u{2069}\u{2069}", true)
+    assert validate_arabic_cue_bidi("\u{2067}عام \u{2066}2025\u{2069} ومؤشر \u{2068}UR\u{2069}\u{2069}", true)
+}
+
+test "Wave 17: TTML validator rejects self-closing containers, missing 2nd div direction, and direction overrides" {
+    // 1. Self-closing <body/> must fail
+    let self_body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><tt xmlns=\"http://www.w3.org/ns/ttml\" xmlns:tts=\"http://www.w3.org/ns/ttml#styling\" xml:lang=\"ar\" tts:direction=\"rtl\"><body/></tt>"
+    let iss1: Vec<SyncDriftIssue> = []
+    validate_caption_format_header("ar.ttml", "ttml", true, self_body, mut iss1)
+    assert !iss1.is_empty()
+
+    // 2. Self-closing <div tts:direction="rtl"/> must fail
+    let self_div = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><tt xmlns=\"http://www.w3.org/ns/ttml\" xmlns:tts=\"http://www.w3.org/ns/ttml#styling\" xml:lang=\"ar\"><body><div tts:direction=\"rtl\"/></body></tt>"
+    let iss2: Vec<SyncDriftIssue> = []
+    validate_caption_format_header("ar.ttml", "ttml", true, self_div, mut iss2)
+    assert !iss2.is_empty()
+
+    // 3. Second <div> missing direction must fail
+    let second_div_missing = std.text.join([
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<tt xmlns=\"http://www.w3.org/ns/ttml\" xmlns:tts=\"http://www.w3.org/ns/ttml#styling\" xml:lang=\"ar\">",
+        "  <body>",
+        "    <div tts:direction=\"rtl\"><p begin=\"00:00:00.000\" end=\"00:00:02.000\">أول سطر</p></div>",
+        "    <div><p begin=\"00:00:02.200\" end=\"00:00:04.200\">ثاني سطر</p></div>",
+        "  </body>",
+        "</tt>",
+    ], "\n")
+    let iss3: Vec<SyncDriftIssue> = []
+    validate_caption_format_header("ar.ttml", "ttml", true, second_div_missing, mut iss3)
+    assert !iss3.is_empty()
+
+    // 4. <p tts:direction="ltr"> override inside RTL container must fail
+    let p_override = std.text.join([
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<tt xmlns=\"http://www.w3.org/ns/ttml\" xmlns:tts=\"http://www.w3.org/ns/ttml#styling\" xml:lang=\"ar\" tts:direction=\"rtl\">",
+        "  <body><div>",
+        "    <p tts:direction=\"ltr\" begin=\"00:00:00.000\" end=\"00:00:02.000\">سطر مخالف</p>",
+        "  </div></body>",
+        "</tt>",
+    ], "\n")
+    let iss4: Vec<SyncDriftIssue> = []
+    validate_caption_format_header("ar.ttml", "ttml", true, p_override, mut iss4)
+    assert !iss4.is_empty()
+
+    // 5. <p style="s_ltr"> conflicting style override inside RTL container must fail
+    let style_override = std.text.join([
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<tt xmlns=\"http://www.w3.org/ns/ttml\" xmlns:tts=\"http://www.w3.org/ns/ttml#styling\" xml:lang=\"ar\">",
+        "  <head><styling>",
+        "    <style xml:id=\"s_rtl\" tts:direction=\"rtl\"/>",
+        "    <style xml:id=\"s_ltr\" tts:direction=\"ltr\"/>",
+        "  </styling></head>",
+        "  <body><div style=\"s_rtl\">",
+        "    <p style=\"s_ltr\" begin=\"00:00:00.000\" end=\"00:00:02.000\">سطر مخالف</p>",
+        "  </div></body>",
+        "</tt>",
+    ], "\n")
+    let iss5: Vec<SyncDriftIssue> = []
+    validate_caption_format_header("ar.ttml", "ttml", true, style_override, mut iss5)
+    assert !iss5.is_empty()
+
+    // 6. Two <div> containers both inheriting or declaring RTL pass cleanly
+    let two_divs_ok = std.text.join([
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<tt xmlns=\"http://www.w3.org/ns/ttml\" xmlns:tts=\"http://www.w3.org/ns/ttml#styling\" xml:lang=\"ar\">",
+        "  <head><styling><style xml:id=\"s1\" tts:direction=\"rtl\"/></styling></head>",
+        "  <body>",
+        "    <div style=\"s1\"><p begin=\"00:00:00.000\" end=\"00:00:02.000\">أول سطر</p></div>",
+        "    <div tts:direction=\"rtl\"><p begin=\"00:00:02.200\" end=\"00:00:04.200\">ثاني سطر</p></div>",
+        "  </body>",
+        "</tt>",
+    ], "\n")
+    let iss6: Vec<SyncDriftIssue> = []
+    validate_caption_format_header("ar.ttml", "ttml", true, two_divs_ok, mut iss6)
+    assert iss6.is_empty()
+}
+
+test "Wave 17: parse_ttml_cues_with_errors flags self-closing <p/> and strips quoted '>' inline tags" {
+    let ttml = std.text.join([
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<tt xmlns=\"http://www.w3.org/ns/ttml\" xmlns:tts=\"http://www.w3.org/ns/ttml#styling\" xml:lang=\"en\" tts:direction=\"ltr\">",
+        "  <body><div>",
+        "    <p begin=\"00:00:00.000\" end=\"00:00:02.000\"/>",
+        "    <p begin=\"00:00:02.200\" end=\"00:00:04.200\"><span tts:fontFamily=\"a>b\">text</span></p>",
+        "    <p/>",
+        "    <p begin=\"00:00:04.500\" end=\"00:00:06.500\">second cue</p>",
+        "  </div></body>",
+        "</tt>",
+    ], "\n")
+    let res = parse_ttml_cues_with_errors(ttml)
+    assert res.errors.len() == 2u64
+    assert res.cues.len() == 2u64
+    assert res.cues[0].text == "text"
+    assert res.cues[0].start_ns == 2200000000u64
+    assert res.cues[1].text == "second cue"
+    assert res.cues[1].start_ns == 4500000000u64
+}
