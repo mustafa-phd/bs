@@ -95,21 +95,77 @@ priv fn is_valid_srgb_icc_header(icc: [u8]) -> bool {
 
 /// Deterministically embeds the canonical 548-byte sRGB IEC61966-2.1 ICC v2.1.0 profile
 /// from `bs.png.srgb_icc_profile_bytes()` into a JPEG buffer as an `APP2` (`0xFFE2`) `ICC_PROFILE` segment.
-priv fn embed_srgb_icc_in_jpeg(data: [u8]) -> Vec<u8> fails { ExportError } {
+/// Inserts immediately after any leading `APP0` JFIF (`0xFFE0`) segment (ITU-T T.871 section 10.1),
+/// or immediately after `SOI` (`0xFFD8`) if no leading `APP0` segment exists.
+/// Fails closed on truncated or out-of-bounds leading `APP0` segment lengths.
+pub fn embed_srgb_icc_in_jpeg(data: [u8]) -> Vec<u8> fails { ExportError } {
     if data.len() < 4u64 || data[0] != 255u8 || data[1] != 216u8 {
         fail ExportError { code: "UPLOAD_JPEG_INVALID", message: "cannot embed ICC: missing JPEG SOI header" }
+    }
+    let insert_pos: u64 = 2u64
+    if data[2u64] == 255u8 {
+        let m: u64 = 2u64
+        while m < data.len() && data[m] == 255u8 {
+            m += 1u64
+        }
+        if m < data.len() && data[m] == 0xE0u8 {
+            let len_off = m + 1u64
+            if len_off + 2u64 > data.len() {
+                fail ExportError {
+                    code: "UPLOAD_JPEG_INVALID",
+                    message: "cannot embed ICC: truncated leading APP0 segment length at offset $len_off",
+                }
+            }
+            let app0_len = jpeg_be_u16(data, len_off)
+            if app0_len < 2u64 || len_off + app0_len > data.len() {
+                fail ExportError {
+                    code: "UPLOAD_JPEG_INVALID",
+                    message: "cannot embed ICC: out-of-bounds leading APP0 segment length $app0_len at offset $len_off",
+                }
+            }
+            insert_pos = len_off + app0_len
+        }
     }
     let icc = bs.png.srgb_icc_profile_bytes()
     let seg_len = 2u64 + 14u64 + icc.len()
     let out = std.bytes.Bytes.with_capacity(data.len() + seg_len + 2u64)
-    out.push_bytes([0xFFu8, 0xD8u8])
+    out.push_bytes(data[0u64..insert_pos])
     out.push_bytes([0xFFu8, 0xE2u8])
     out.push_u16_be(seg_len.to_u16())
     out.push_str("ICC_PROFILE")
     out.push_bytes([0u8, 1u8, 1u8])
     out.push_bytes(icc.view_of())
-    out.push_bytes(data[2u64..data.len()])
+    out.push_bytes(data[insert_pos..data.len()])
     std.bytes.Bytes.into_vec(move out)
+}
+
+/// Executes `make-upload-jpeg`: runs FFmpeg via `build_upload_jpeg_cmd`, reads the raw output bytes,
+/// embeds the canonical sRGB `APP2 ICC_PROFILE` after any leading `APP0`, writes the tagged bytes
+/// back to `out_jpeg`, and verifies the tagged bytes with `verify_upload_jpeg_bytes`.
+pub fn execute_make_upload_jpeg(
+    ffmpeg_bin: str,
+    source_png: str,
+    out_jpeg: str,
+    qscale: u64,
+) -> CommandExecResult needs { std.sys.Fs, std.sys.Process } fails { ExportError } {
+    let cmd = build_upload_jpeg_cmd(ffmpeg_bin, source_png, out_jpeg, qscale)?
+    let res = execute_export_command(
+        ExportCommand {
+            stage: "ffmpeg_upload_jpeg",
+            program: ffmpeg_bin.clone(),
+            args: cmd[1u64..cmd.len()].to_vec(),
+        },
+        true,
+    )?
+    let raw = std.sys.Fs.read(out_jpeg) catch {
+        _ => fail ExportError { code: "READ", message: "unable to read generated JPEG $out_jpeg" }
+    }
+    let tagged = embed_srgb_icc_in_jpeg(raw.view_of())?
+    let _ = verify_upload_jpeg_bytes(out_jpeg, tagged.view_of())?
+    std.sys.Fs.write(out_jpeg, tagged) catch {
+        _ => fail ExportError { code: "WRITE", message: "unable to write ICC-tagged JPEG $out_jpeg" }
+    }
+    res
 }
 
 priv fn jpeg_be_u16(data: [u8], off: u64) -> u64 {
