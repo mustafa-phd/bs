@@ -129,9 +129,9 @@ test "Wave 19 export: execute_export_plan creates dirs, preserves active_profile
     }
 }
 
-test "Wave 19 export: validate_video_input rejects disallowed file input_format demuxers" {
+test "Wave 19 export: validate_video_input rejects disallowed file input_format demuxers and normalizes lowercase" {
     let pv = mobile_preview_720p()
-    let bad_fmts: Vec<str> = ["lavfi", "concat", "hls", "rtsp", "subfile"]
+    let bad_fmts: Vec<str> = ["lavfi", "concat", "hls", "rtsp", "subfile", "webm"]
     for fmt in bad_fmts {
         let r1 = try build_ffmpeg_encode_args(
             pv,
@@ -145,37 +145,102 @@ test "Wave 19 export: validate_video_input rejects disallowed file input_format 
         )
         assert(r2 is .Err(e) && e.code == "UNSAFE_INPUT_FORMAT")
     }
+    // Non-numeric pipe: suffix is rejected as a protocol prefix rather than treated as a stream marker
+    let bad_pipe = try build_ffmpeg_encode_args(
+        pv,
+        FfmpegEncodeInput { video_input: "pipe:abc", input_format: "yuv4mpegpipe", output_path: "videos/ep01/out.mp4" },
+    )
+    assert(bad_pipe is .Err(e) && e.code == "PATH_PROTOCOL")
+
+    // Uppercase/whitespace allowed demuxers emit normalized lowercase tokens after -f and pass arg invariants
     let ok_args = build_ffmpeg_encode_args(
         pv,
-        FfmpegEncodeInput { video_input: "videos/ep01/in.y4m", input_format: "yuv4mpegpipe", output_path: "videos/ep01/out.mp4" },
+        FfmpegEncodeInput { video_input: "videos/ep01/in.y4m", input_format: "  YUV4MPEGPIPE  ", output_path: "videos/ep01/out.mp4" },
     )?
-    assert(ok_args.contains("-f") && ok_args.contains("yuv4mpegpipe"))
+    assert(ok_args.contains("-f") && ok_args.contains("yuv4mpegpipe") && !ok_args.contains("YUV4MPEGPIPE"))
+    bs.security.verify_ffmpeg_arg_invariants(ok_args)?
+
+    let ok_png = build_preview_png_encode_args(
+        pv,
+        FfmpegEncodeInput { video_input: "videos/ep01/in.mp4", input_format: " MP4 ", output_path: "videos/ep01/out.png" },
+    )?
+    assert(ok_png.contains("-f") && ok_png.contains("mp4") && !ok_png.contains("MP4"))
+    bs.security.verify_ffmpeg_arg_invariants(ok_png)?
 }
 
-test "Wave 19 export: film validation and -- termination enforced across direct-pipe, mezzanine, and plan builders" {
+test "Wave 19 export: film and mezzanine_path validation enforced across direct-pipe, mezzanine, and plan builders" {
     let pv = preview_360p15()
     let bins = ToolchainBins {}
-    let bad_films: Vec<(str, str)> = [
+    let nul_bytes = std.bytes.Bytes.new()
+    nul_bytes.push_str("videos/ep01/a")
+    nul_bytes.push_byte(0u8)
+    nul_bytes.push_str(".blood")
+    let nul_film = nul_bytes.to_str()?
+
+    let bad_paths: Vec<(str, str)> = [
         ("../escape.blood", "PATH_TRAVERSAL"),
         ("-flag", "PATH_LEADING_DASH"),
+        ("--help", "PATH_LEADING_DASH"),
         ("/abs/film.blood", "PATH_TRAVERSAL"),
         ("file:film.blood", "PATH_PROTOCOL"),
+        ("http://evil.example/film.blood", "PATH_PROTOCOL"),
+        (nul_film, "PATH_NUL"),
+        ("dist/film.blood", "FORBIDDEN_DIST"),
+        ("IMAGE-SOURCES.md", "PROTECTED_PATH"),
+        ("assets/brand/logo.svg", "PROTECTED_PATH"),
+        ("assets/icons/x.svg", "PROTECTED_PATH"),
+        ("videos/iraq-digital-govt/clips/ch01_01.png", "FROZEN_OUTPUT"),
     ]
-    for pair in bad_films {
+    for pair in bad_paths {
         let bf = pair.0
         let want = pair.1
         assert((try { build_direct_bloodshot_ffmpeg_cmd(bins, pv, DirectPipeRequest { film: bf.clone(), output_path: "videos/ep01/out.mp4" })?; false } catch { e => e.code == want }))
         assert((try { build_direct_bloodshot_preview_png_cmd(bins, pv, DirectPipeRequest { film: bf.clone(), output_path: "videos/ep01/out.png" })?; false } catch { e => e.code == want }))
-        assert((try { build_bloodshot_mezzanine_cmd("bloodshot", bf, "videos/ep01/mezz.mkv", pv.deep_render)?; false } catch { e => e.code == want }))
-        assert((try { build_episode_export_plan("ep01", bf, ["preview_360p15"], "", false)?; false } catch { e => e.code == want }))
+        assert((try { build_bloodshot_mezzanine_cmd("bloodshot", bf.clone(), "videos/ep01/mezz.mkv", pv.deep_render)?; false } catch { e => e.code == want }))
+        assert((try { build_bloodshot_mezzanine_cmd("bloodshot", "videos/ep01/film.blood", bf.clone(), pv.deep_render)?; false } catch { e => e.code == want }))
+        assert((try { build_episode_export_plan_with_audio("ep01", bf, ["preview_360p15"], PlatformAudioPaths {}, false, bins, ComplexityTier.Medium)?; false } catch { e => e.code == want }))
     }
 
-    let mezz = build_bloodshot_mezzanine_cmd("bloodshot", "videos/ep01/film.blood", "videos/ep01/mezz.mkv", pv.deep_render)?
+    let mezz = build_bloodshot_mezzanine_cmd("bloodshot", "./videos/ep01/film.blood", "./videos/ep01/mezz.mkv", pv.deep_render)?
     assert(mezz.args.contains("--"))
     let n = mezz.args.len()
     assert(mezz.args[n - 3u64] == "--" && mezz.args[n - 2u64] == "videos/ep01/film.blood" && mezz.args[n - 1u64] == "videos/ep01/mezz.mkv")
 
-    let plan = build_episode_export_plan("ep01", "videos/ep01/film.blood", ["preview_360p15"], "", false)?
+    let plan = build_episode_export_plan("ep01", "./videos/ep01/film.blood", ["preview_360p15"], "", false)?
     assert(plan.commands[0].args == ["verify", "--", "videos/ep01/film.blood"])
     assert(plan.commands[1].args[3].contains("-- \"$$film\" \"$$fifo\""))
+    assert(plan.commands[1].args[6] == "videos/ep01/film.blood")
+}
+
+test "Wave 19 export: plan, execute, and preview-png CLI subcommands reject unsafe and symlinked film paths" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_w19_cli_film_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let ws = tmp.join("ws")?
+        let outside = tmp.join("outside")?
+        std.sys.Fs.make_dir_all("$ws/videos/ep01")?
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.write_text("$ws/videos/ep01/film.blood", "// ok\n")?
+        std.sys.write_text("$outside/secret.blood", "// outside\n")?
+        std.sys.Fs.symlink("$outside/secret.blood", "$ws/videos/ep01/escape.blood")?
+
+        let bad_films: Vec<str> = [
+            "-flag",
+            "../escape.blood",
+            "file:film.blood",
+            "assets/brand/logo.svg",
+            "dist/film.blood",
+            "videos/ep01/escape.blood",
+        ]
+        for bf in bad_films {
+            assert(run_plan_or_execute_cli(ws, ["plan", "ep01", bf.clone(), "preview_360p15"]) == 1u8)
+            assert(run_plan_or_execute_cli(ws, ["execute", "ep01", bf.clone(), "preview_360p15"]) == 1u8)
+            assert(run_preview_png_cli(ws, ["preview-png", "preview_360p15", bf.clone(), "videos/ep01/out.png"]) == 1u8)
+        }
+
+        // Legitimate workspace-relative film paths succeed in dry-run plan, execute, and preview-png
+        assert(run_plan_or_execute_cli(ws, ["plan", "ep01", "videos/ep01/film.blood", "preview_360p15"]) == 0u8)
+        assert(run_plan_or_execute_cli(ws, ["execute", "ep01", "videos/ep01/film.blood", "preview_360p15"]) == 0u8)
+        assert(run_preview_png_cli(ws, ["preview-png", "preview_360p15", "videos/ep01/film.blood", "videos/ep01/out.png"]) == 0u8)
+    }
 }
