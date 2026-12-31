@@ -1,10 +1,11 @@
-"""Tests for .github/workflows/instant-merge.yml structure, syntax, and runtime behavior."""
+"""Tests for .github/workflows/instant-merge.yml structure, syntax, and runtime."""
 
 from __future__ import annotations
 
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -118,7 +119,9 @@ def _parse_workflow_yaml(text: str) -> dict[str, Any]:
                 val_stripped = val.strip()
                 pos += 1
                 if val_stripped in {"|", "|-", ">", ">-"}:
-                    item[key.strip()], pos = parse_block_scalar(pos, seq_indent + 2, val_stripped)
+                    item[key.strip()], pos = parse_block_scalar(
+                        pos, seq_indent + 2, val_stripped
+                    )
                 elif val_stripped:
                     item[key.strip()] = _parse_scalar(val_stripped)
                 else:
@@ -126,10 +129,11 @@ def _parse_workflow_yaml(text: str) -> dict[str, Any]:
                     item[key.strip()] = child
                 next_pos = skip_blank_and_comments(pos)
                 if next_pos < total:
-                    next_indent = len(lines[next_pos]) - len(lines[next_pos].lstrip(" "))
-                    if next_indent > seq_indent and not lines[next_pos][next_indent:].startswith(
-                        "- "
-                    ):
+                    next_line = lines[next_pos]
+                    next_indent = len(next_line) - len(next_line.lstrip(" "))
+                    if next_indent > seq_indent and not next_line[
+                        next_indent:
+                    ].startswith("- "):
                         extra, pos = parse_map(next_pos, next_indent)
                         item.update(extra)
                 items.append(item)
@@ -154,7 +158,9 @@ def _parse_workflow_yaml(text: str) -> dict[str, Any]:
             val_stripped = val.strip()
             pos += 1
             if val_stripped in {"|", "|-", ">", ">-"}:
-                mapping[key_name], pos = parse_block_scalar(pos, map_indent, val_stripped)
+                mapping[key_name], pos = parse_block_scalar(
+                    pos, map_indent, val_stripped
+                )
             elif val_stripped:
                 mapping[key_name] = _parse_scalar(val_stripped)
             else:
@@ -179,7 +185,8 @@ def _extract_embedded_scripts(workflow: dict[str, Any]) -> list[tuple[str, str, 
         for step in job_cfg.get("steps") or []:
             run_script = step.get("run")
             if isinstance(run_script, str):
-                scripts.append((job_name, str(step.get("name", "<unnamed>")), run_script))
+                step_name = str(step.get("name", "<unnamed>"))
+                scripts.append((job_name, step_name, run_script))
     return scripts
 
 
@@ -234,11 +241,23 @@ if len(args) >= 2 and args[0] == "pr" and args[1] == "view":
     pr_num = m.group(1) if m else url
     pr_cfg = config.get("prs", {{}}).get(pr_num)
     if pr_cfg is None:
-        emit(stderr=f"GraphQL: Could not resolve to a PullRequest with the number of {{pr_num}}", rc=1)
+        emit(
+            stderr=(
+                "GraphQL: Could not resolve to a PullRequest "
+                f"with the number of {{pr_num}}"
+            ),
+            rc=1,
+        )
     if pr_cfg.get("view_error"):
         err = pr_cfg["view_error"]
-        emit(stdout=err.get("stdout", ""), stderr=err.get("stderr", "view failed"), rc=err.get("rc", 1))
-    pr_state = "MERGED" if pr_num in state["merged_prs"] else pr_cfg.get("state", "OPEN")
+        emit(
+            stdout=err.get("stdout", ""),
+            stderr=err.get("stderr", "view failed"),
+            rc=err.get("rc", 1),
+        )
+    pr_state = (
+        "MERGED" if pr_num in state["merged_prs"] else pr_cfg.get("state", "OPEN")
+    )
     fields = [
         pr_state,
         "true" if pr_cfg.get("isDraft", False) else "false",
@@ -273,7 +292,10 @@ if len(args) >= 2 and args[0] == "pr" and args[1] == "merge":
     if merge_mode == "ok":
         state["merged_prs"].append(pr_num)
         emit(stdout="Merged pull request")
-    emit(stderr=pr_cfg.get("merge_error", "Pull request is not mergeable right now"), rc=1)
+    emit(
+        stderr=pr_cfg.get("merge_error", "Pull request is not mergeable right now"),
+        rc=1,
+    )
 
 if len(args) >= 2 and args[0] == "api":
     method = "GET"
@@ -310,7 +332,11 @@ if len(args) >= 2 and args[0] == "api":
     if method == "GET" and "/commits/" in endpoint and endpoint.endswith("/status"):
         get_err = config.get("status_get_error")
         if get_err:
-            emit(stdout=get_err.get("stdout", ""), stderr=get_err.get("stderr", ""), rc=get_err.get("rc", 1))
+            emit(
+                stdout=get_err.get("stdout", ""),
+                stderr=get_err.get("stderr", ""),
+                rc=get_err.get("rc", 1),
+            )
         emit(stdout="")
 
     if method == "POST" and "/statuses/" in endpoint:
@@ -318,13 +344,21 @@ if len(args) >= 2 and args[0] == "api":
         if post_err:
             target_state = post_err.get("only_state")
             if not target_state or fields_map.get("state") == target_state:
-                emit(stdout=post_err.get("stdout", ""), stderr=post_err.get("stderr", ""), rc=post_err.get("rc", 1))
+                emit(
+                    stdout=post_err.get("stdout", ""),
+                    stderr=post_err.get("stderr", ""),
+                    rc=post_err.get("rc", 1),
+                )
         emit(stdout='{{"state": "ok"}}')
 
     if method == "GET" and "/issues/" in endpoint and "/comments" in endpoint:
         emit(stdout="")
 
-    if method in ("POST", "PATCH", "DELETE") and "/issues/" in endpoint and "comments" in endpoint:
+    if (
+        method in ("POST", "PATCH", "DELETE")
+        and "/issues/" in endpoint
+        and "comments" in endpoint
+    ):
         emit(stdout='{{"id": 1}}')
 
     if method == "DELETE" and "/git/refs/heads/" in endpoint:
@@ -370,18 +404,19 @@ def _run_workflow_script(
     env["GH_STUB_CONFIG"] = str(config_path)
     env["GH_STUB_STATE"] = str(state_path)
     env["GH_STUB_LOG"] = str(log_path)
-    env["GH_TOKEN"] = "test-token"
+    env["GH_TOKEN"] = "test-token"  # noqa: S105
     env["GITHUB_REPOSITORY"] = "mustafa-phd/bs"
     env["GITHUB_RUN_ID"] = "999001"
     env["GITHUB_SERVER_URL"] = "https://github.com"
-    env["EVENT_NAME"] = "pull_request_target"
+    env["EVENT_NAME"] = "pull_request"
     env["TARGET_PR_NUMBER"] = ""
     env["TARGET_PR_URL"] = ""
     env["TARGET_HEAD_SHA"] = ""
     env.update(env_overrides)
 
-    proc = subprocess.run(
-        ["bash", str(script_path)],
+    bash_exe = shutil.which("bash") or "/bin/bash"
+    proc = subprocess.run(  # noqa: S603
+        [bash_exe, str(script_path)],
         env=env,
         capture_output=True,
         text=True,
@@ -404,10 +439,11 @@ def test_workflow_yaml_structure_and_security_guardrails() -> None:
     # PyYAML parses bare `on:` as boolean True in YAML 1.1; our stdlib parser uses "on".
     triggers = workflow.get("on") or workflow.get(True)
     assert isinstance(triggers, dict)
-    assert "pull_request_target" in triggers
-    assert "pull_request" not in triggers
-    assert triggers["pull_request_target"]["branches"] == ["main"]
-    assert triggers["pull_request_target"]["types"] == [
+    assert "pull_request" in triggers
+    assert "pull_request_target" not in triggers
+    assert "pull_request_target" not in raw
+    assert triggers["pull_request"]["branches"] == ["main"]
+    assert triggers["pull_request"]["types"] == [
         "opened",
         "reopened",
         "synchronize",
@@ -429,13 +465,15 @@ def test_workflow_yaml_structure_and_security_guardrails() -> None:
     }
 
     job_if = merge_job["if"]
-    assert "github.event_name == 'pull_request_target'" in job_if
-    assert "github.event_name == 'pull_request'" not in job_if
+    assert "github.event_name == 'pull_request'" in job_if
+    assert "github.event_name == 'pull_request_target'" not in job_if
     assert "!github.event.pull_request.draft" in job_if
     assert "github.event.pull_request.base.ref == 'main'" in job_if
-    assert "github.event.pull_request.head.repo.full_name == github.repository" in job_if
+    assert (
+        "github.event.pull_request.head.repo.full_name == github.repository" in job_if
+    )
 
-    # Security guardrail: pull_request_target must NEVER check out PR code.
+    # Security guardrail: workflow must NEVER check out PR code.
     assert "actions/checkout" not in raw
     for step in merge_job["steps"]:
         assert "uses" not in step or "checkout" not in str(step["uses"]).lower()
@@ -446,11 +484,12 @@ def test_embedded_bash_scripts_pass_syntax_check(tmp_path: Path) -> None:
     scripts = _extract_embedded_scripts(workflow)
     assert scripts, "Expected at least one embedded shell script"
 
+    bash_exe = shutil.which("bash") or "/bin/bash"
     for idx, (job_name, step_name, script) in enumerate(scripts):
         script_file = tmp_path / f"step_{idx}.sh"
         script_file.write_text(script, encoding="utf-8")
-        proc = subprocess.run(
-            ["bash", "-n", str(script_file)],
+        proc = subprocess.run(  # noqa: S603
+            [bash_exe, "-n", str(script_file)],
             capture_output=True,
             text=True,
             check=False,
@@ -465,20 +504,22 @@ def test_script_preserves_fork_guard_and_sweep_time_budget() -> None:
     assert 'if [ "$is_cross_repo" = "true" ]; then' in script
     assert 'PR_STOP_REASON="SKIP_FORK"' in script
     assert "SWEEP_TIME_BUDGET_SECONDS=420" in script
-    assert 'if [ "$(elapsed_seconds)" -ge "$SWEEP_TIME_BUDGET_SECONDS" ]; then' in script
+    assert (
+        'if [ "$(elapsed_seconds)" -ge "$SWEEP_TIME_BUDGET_SECONDS" ]; then' in script
+    )
 
 
-def test_missing_pr_number_on_pull_request_target_exits_nonzero(tmp_path: Path) -> None:
+def test_missing_pr_number_on_pull_request_exits_nonzero(tmp_path: Path) -> None:
     proc, calls = _run_workflow_script(
         tmp_path,
         stub_config={"open_prs": [202]},
         env_overrides={
-            "EVENT_NAME": "pull_request_target",
+            "EVENT_NAME": "pull_request",
             "TARGET_PR_NUMBER": "",
         },
     )
     assert proc.returncode == 1
-    assert "Missing PR number for pull_request_target event." in proc.stderr
+    assert "Missing PR number for pull_request event." in proc.stderr
     assert not any(call[:2] == ["pr", "list"] for call in calls)
 
 
@@ -579,7 +620,7 @@ def test_post_outcome_sweep_runs_for_every_targeted_outcome(
         tmp_path,
         stub_config=stub_config,
         env_overrides={
-            "EVENT_NAME": "pull_request_target",
+            "EVENT_NAME": "pull_request",
             "TARGET_PR_NUMBER": "115",
             "TARGET_PR_URL": "https://github.com/mustafa-phd/bs/pull/115",
             "TARGET_HEAD_SHA": "abc115def000",
@@ -591,7 +632,7 @@ def test_post_outcome_sweep_runs_for_every_targeted_outcome(
         f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     )
 
-    # sweep_open_prs must always execute and drain PR #202 while excluding target PR #115.
+    # sweep_open_prs must always execute and drain PR #202 while excluding PR #115.
     assert any(call[:2] == ["pr", "list"] for call in calls), (
         f"Outcome {outcome_label}: expected sweep_open_prs to invoke `gh pr list`"
     )
@@ -642,7 +683,7 @@ def test_cross_repo_fork_pr_is_skipped_without_mutations(tmp_path: Path) -> None
         tmp_path,
         stub_config=stub_config,
         env_overrides={
-            "EVENT_NAME": "pull_request_target",
+            "EVENT_NAME": "pull_request",
             "TARGET_PR_NUMBER": "116",
             "TARGET_PR_URL": "https://github.com/mustafa-phd/bs/pull/116",
             "TARGET_HEAD_SHA": "fork116sha",
@@ -650,7 +691,10 @@ def test_cross_repo_fork_pr_is_skipped_without_mutations(tmp_path: Path) -> None
     )
 
     assert proc.returncode == 0
-    assert "PR #116 is from a cross-repository fork; skipping instant merge." in proc.stdout
+    assert (
+        "PR #116 is from a cross-repository fork; skipping instant merge."
+        in proc.stdout
+    )
     assert not any(
         call[:2] == ["pr", "merge"] and call[2].endswith("/pull/116") for call in calls
     )
@@ -659,8 +703,10 @@ def test_cross_repo_fork_pr_is_skipped_without_mutations(tmp_path: Path) -> None
     )
 
 
-def test_post_commit_status_auth_error_fails_fast_on_conflict_path(tmp_path: Path) -> None:
-    """Caller uses `set_commit_status ... || true`; POST auth error must still exit 1 immediately."""
+def test_post_commit_status_auth_error_fails_fast_on_conflict_path(
+    tmp_path: Path,
+) -> None:
+    """POST auth error must exit 1 despite `set_commit_status ... || true`."""
     stub_config = {
         "allow_auto_merge": False,
         "merge_strategies": "--squash",
@@ -690,7 +736,7 @@ def test_post_commit_status_auth_error_fails_fast_on_conflict_path(tmp_path: Pat
         tmp_path,
         stub_config=stub_config,
         env_overrides={
-            "EVENT_NAME": "pull_request_target",
+            "EVENT_NAME": "pull_request",
             "TARGET_PR_NUMBER": "115",
             "TARGET_PR_URL": "https://github.com/mustafa-phd/bs/pull/115",
             "TARGET_HEAD_SHA": "deadbeef115",
@@ -704,8 +750,10 @@ def test_post_commit_status_auth_error_fails_fast_on_conflict_path(tmp_path: Pat
     assert not any(call[:2] == ["pr", "list"] for call in calls)
 
 
-def test_post_commit_status_auth_error_fails_fast_on_success_path(tmp_path: Path) -> None:
-    """ensure_success_status wraps set_commit_status in `if`; POST 401 must still exit 1 immediately."""
+def test_post_commit_status_auth_error_fails_fast_on_success_path(
+    tmp_path: Path,
+) -> None:
+    """POST 401 must exit 1 immediately inside `if set_commit_status`."""
     stub_config = {
         "allow_auto_merge": False,
         "merge_strategies": "--squash",
@@ -729,7 +777,7 @@ def test_post_commit_status_auth_error_fails_fast_on_success_path(tmp_path: Path
         tmp_path,
         stub_config=stub_config,
         env_overrides={
-            "EVENT_NAME": "pull_request_target",
+            "EVENT_NAME": "pull_request",
             "TARGET_PR_NUMBER": "115",
             "TARGET_PR_URL": "https://github.com/mustafa-phd/bs/pull/115",
             "TARGET_HEAD_SHA": "cafebabe115",
@@ -744,7 +792,9 @@ def test_post_commit_status_auth_error_fails_fast_on_success_path(tmp_path: Path
     assert not any(call[:2] == ["pr", "list"] for call in calls)
 
 
-def test_post_commit_status_non_auth_error_still_warns_without_aborting(tmp_path: Path) -> None:
+def test_post_commit_status_non_auth_error_still_warns_without_aborting(
+    tmp_path: Path,
+) -> None:
     stub_config = {
         "allow_auto_merge": False,
         "merge_strategies": "--squash",
@@ -774,7 +824,7 @@ def test_post_commit_status_non_auth_error_still_warns_without_aborting(tmp_path
         tmp_path,
         stub_config=stub_config,
         env_overrides={
-            "EVENT_NAME": "pull_request_target",
+            "EVENT_NAME": "pull_request",
             "TARGET_PR_NUMBER": "115",
             "TARGET_PR_URL": "https://github.com/mustafa-phd/bs/pull/115",
             "TARGET_HEAD_SHA": "beef0000115",
@@ -782,7 +832,10 @@ def test_post_commit_status_non_auth_error_still_warns_without_aborting(tmp_path
     )
 
     assert proc.returncode == 1
-    assert "::error title=GitHub API authentication/permission failure::" not in proc.stderr
+    assert (
+        "::error title=GitHub API authentication/permission failure::"
+        not in proc.stderr
+    )
     assert "WARNING: Failed to publish commit status (failure)" in proc.stderr
     # Non-auth status failure does not abort; post-conflict sweep still runs.
     assert any(call[:2] == ["pr", "list"] for call in calls)
