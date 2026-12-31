@@ -26,12 +26,10 @@ priv fn flag_value(args: Vec<str>, flag: str) -> str {
     ""
 }
 
-priv fn load_rules_or_default(args: Vec<str>) -> bs.editorial.EditorialRules needs { std.sys.Fs } {
+priv fn load_rules_or_default(args: Vec<str>) -> bs.editorial.EditorialRules needs { std.sys.Fs } fails { bs.editorial.EditorialLoadError } {
     let custom = flag_value(args, "--rules")
     if !custom.is_empty() {
-        return bs.editorial.load_editorial_rules(custom) catch {
-            bs.editorial.EditorialLoadError { .. } => bs.editorial.EditorialRules.defaults()
-        }
+        return bs.editorial.load_editorial_rules(custom)?
     }
     bs.editorial.EditorialRules.defaults()
 }
@@ -78,7 +76,12 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
     let pos = positional_args(sub, args)
     let as_json = args.contains("--json")
     let dry_run = args.contains("--dry-run")
-    let rules = load_rules_or_default(args)
+    let rules = load_rules_or_default(args) catch {
+        bs.editorial.EditorialLoadError { message } => {
+            std.sys.Stdio.eprintln("CLI error: failed to load editorial rules: $message")
+            return 1u8
+        }
+    }
 
     match sub {
         "scaffold" => {
@@ -96,6 +99,10 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
                 }
                 bs.security.SecurityError { code, message } => {
                     std.sys.Stdio.eprintln("scaffold FAIL: [$code] $message")
+                    return 1u8
+                }
+                bs.seo.SpecParseError { message } => {
+                    std.sys.Stdio.eprintln("scaffold FAIL: $message")
                     return 1u8
                 }
             }
@@ -127,6 +134,10 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
                 }
                 bs.security.SecurityError { code, message } => {
                     std.sys.Stdio.eprintln("sync FAIL: [$code] $message")
+                    return 1u8
+                }
+                bs.seo.SpecParseError { message } => {
+                    std.sys.Stdio.eprintln("sync FAIL: $message")
                     return 1u8
                 }
             }
@@ -222,15 +233,17 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
             }
             let preview_out = flag_value(args, "--preview-out")
             if !preview_out.is_empty() {
-                let ep_opt: Option<str> = try { .Some(std.sys.Fs.read_text(std.path.join(ep_dir, "episode.json"))?) } catch {
-                    std.sys.IoError { .. } | std.Malformed { .. } => .None
-                }
-                let spec = if ep_opt is .Some(ep_raw) {
-                    bs.seo.parse_episode_spec(ep_raw) catch {
-                        bs.seo.SpecParseError { .. } => bs.seo.sample_episode_spec(rep.manifest.episode_slug)
+                let ep_raw = std.sys.Fs.read_text(std.path.join(ep_dir, "episode.json")) catch {
+                    std.sys.IoError { .. } | std.Malformed { .. } => {
+                        std.sys.Stdio.eprintln("thumb-check FAIL: cannot read $ep_dir/episode.json for --preview-out")
+                        return 1u8
                     }
-                } else {
-                    bs.seo.sample_episode_spec(rep.manifest.episode_slug)
+                }
+                let spec = bs.seo.parse_episode_spec(ep_raw) catch {
+                    bs.seo.SpecParseError { message } => {
+                        std.sys.Stdio.eprintln("thumb-check FAIL: invalid episode.json for --preview-out: $message")
+                        return 1u8
+                    }
                 }
                 let png_bytes = bs.seo.encode_layout_preview_png(
                     bs.seo.MOBILE_PREVIEW_W,
@@ -269,17 +282,20 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
             } else {
                 allowlist_arg
             }
-            if (std.sys.Fs.exists(allowlist_path) ?? false) || !allowlist_arg.is_empty() {
-                let _ = bs.security.HostAllowlist.load_file(allowlist_path) catch {
+            let allowlist_opt: Option<bs.security.HostAllowlist> = if (std.sys.Fs.exists(allowlist_path) ?? false) || !allowlist_arg.is_empty() {
+                let loaded = bs.security.HostAllowlist.load_file(allowlist_path) catch {
                     e => {
                         std.sys.Stdio.eprintln("validate FAIL: [${e.code}] ${e.message}")
                         return 1u8
                     }
                 }
+                .Some(loaded)
+            } else {
+                .None
             }
             let ep_arg = flag_value(args, "--episode")
             if !ep_arg.is_empty() {
-                let rep = validate_episode(repo_root, ep_arg, rules)
+                let rep = validate_episode_with_allowlist(repo_root, ep_arg, rules, allowlist_opt)
                 print_qc_report(rep, as_json)
                 return if rep.passed { 0u8 } else { 1u8 }
             }
@@ -295,15 +311,14 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
                 let validated_count: u64 = 0u64
                 for e in entries {
                     let ep_dir = std.path.join(videos_dir, e.name)
-                    let ep_manifest = std.path.join(ep_dir, "episode.json")
-                    if is_standalone_showcase_dir(repo_root, ep_dir, e.name) || !(std.sys.Fs.exists(ep_manifest) ?? false) {
+                    if is_standalone_showcase_dir(repo_root, ep_dir, e.name) {
                         if !as_json {
                             write_line("SKIP showcase: $ep_dir")
                         }
                         continue
                     }
                     validated_count += 1u64
-                    let rep = validate_episode(repo_root, ep_dir, rules)
+                    let rep = validate_episode_with_allowlist(repo_root, ep_dir, rules, allowlist_opt)
                     print_qc_report(rep, as_json)
                     if !rep.passed { all_ok = false }
                 }

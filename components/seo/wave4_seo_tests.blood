@@ -148,7 +148,7 @@ test "scaffold_or_sync_episode fails closed on unsafe TTML before creating dirs 
                 got_security_err = true
                 ScaffoldResult { episode_dir: "", dry_run: false, files: [] }
             }
-            std.sys.IoError { .. } => ScaffoldResult { episode_dir: "", dry_run: false, files: [] }
+            std.sys.IoError { .. } | SpecParseError { .. } => ScaffoldResult { episode_dir: "", dry_run: false, files: [] }
         }
         assert got_security_err
         let exists = std.sys.Fs.exists("videos/wave4-ttml-sec") catch {
@@ -286,4 +286,149 @@ test "upload JPEG validator handles fill bytes, TEM/RST, SOF2, C2PA, and fails c
     // Truncated segment length (< 2 bytes remaining) must fail closed
     let trunc_seg: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8, 0x00u8]
     assert !inspect_upload_jpeg_bytes(trunc_seg.view_of()).valid_jpeg
+}
+
+test "wave5 metadata_seo emits <=5000-char YouTube Studio Paste Block with overflow note and deduplicates Verified Sources URLs" {
+    let spec = sample_episode_spec("wave5-studio-cap")
+    let many_sources: Vec<bs.editorial.SourceClaim> = []
+    for i in 0u64..40u64 {
+        let url = "https://example.org/official-report/iraq-digital-economy/2026/document-series-item-${i + 1u64}-full-archive.pdf"
+        let dig = bs.security.sha256_str("CLM-${i + 1u64}|$url")
+        many_sources.push(bs.editorial.SourceClaim {
+            claim_id: "CLM-${pad3(i + 1u64)}",
+            chapter_id: "ch-01",
+            claim_text: "بيان رسمي موثق رقم ${i + 1u64}.",
+            source_title: "Official Digital Economy Report Volume ${i + 1u64}",
+            source_url: url.clone(),
+            source_type: "official_docs",
+            verified_at: "2026-12-30T00:00:00Z",
+            status: "verified",
+            mla_citation: "Ministry Archive. \"Official Report ${i + 1u64}.\" Gov, 2026, $url. Accessed 30 Dec. 2026.",
+            c2pa_provenance: "urn:c2pa:jumbf:al-farqadi:test:clm-${i + 1u64}:sha256:$dig",
+            content_sha256: dig,
+        })
+    }
+    spec.sources = many_sources
+    let md = generate_metadata_seo(spec)
+    assert md.contains("## YouTube Studio Paste Block\n")
+    assert md.contains("## Verified Sources\n")
+    assert md.contains("sources_manifest.json")
+    assert !md.contains("\u{2066}") && !md.contains("\u{2067}") && !md.contains("\u{2069}")
+
+    // Verify Verified Sources does NOT duplicate URL before MLA:
+    assert !md.contains("document-series-item-1-full-archive.pdf — MLA:")
+    assert md.contains("- [CLM-001] Official Digital Economy Report Volume 1 — MLA:")
+
+    // Extract Studio block and confirm <= 5000 Unicode chars
+    let start_pos = md.find("## YouTube Studio Paste Block\n")? + 30u64
+    let rest = md[start_pos..md.len()]
+    let end_pos = rest.find("\n## ") catch { NotFound => rest.len() }
+    let studio_block = rest[0..end_pos].trim()
+    let chars: u64 = 0u64
+    for _ in studio_block.chars() { chars += 1u64 }
+    assert chars > 0u64 && chars <= 5000u64
+}
+
+test "wave5 analytics_cadence populates Facebook KPIs and keeps legacy ReviewWindowSpec JSON backward-compatible" {
+    let spec = sample_episode_spec("wave5-fb-kpi")
+    let cad = generate_analytics_cadence(spec)
+    assert cad.review_windows.len() == 2u64
+    for w in cad.review_windows {
+        assert w.facebook_kpis.min_3s_view_rate_pct > 0.0
+        assert w.facebook_kpis.min_1m_retention_pct > 0.0
+        assert w.facebook_kpis.min_avg_watch_time_s > 0.0
+        assert w.facebook_kpis.min_shares_per_1k_views > 0.0
+        assert !w.facebook_kpis.facebook_action_playbook.trim().is_empty()
+    }
+    // Legacy JSON without facebook_kpis must still decode cleanly
+    let legacy_json = "{\"window_id\":\"48h\",\"hours_after_publish\":48,\"single_variable_rule\":true,\"min_ctr_pct\":6.0,\"min_retention_30s_pct\":65.0,\"min_apv_pct\":45.0,\"action_playbook\":\"Keep one variable.\"}"
+    let decoded = std.json.decode<ReviewWindowSpec>(legacy_json)?
+    assert decoded.window_id == "48h"
+    assert decoded.facebook_kpis.min_3s_view_rate_pct == 0.0
+    assert decoded.facebook_kpis.facebook_action_playbook.is_empty()
+}
+
+test "wave5 engagement_kit splits Shorts/Reels with distinct hooks, URL-free Reels, runtime-paced cards <=420s, and CTA metadata" {
+    let sec = bs.timing.NS_PER_SEC
+    let spec = sample_episode_spec("wave5-eng-kit")
+    // Mirror uneven 29m31s chapter distribution (previously left a 574s gap from 07:07 to 16:41)
+    let starts_s: Vec<u64> = [0u64, 120u64, 215u64, 270u64, 427u64, 577u64, 776u64, 1001u64, 1106u64, 1210u64, 1374u64, 1452u64, 1527u64, 1631u64]
+    let total_s: u64 = 1771u64
+    let chs: Vec<ChapterSpec> = []
+    for i in 0u64..starts_s.len() {
+        let end_s = if i + 1u64 < starts_s.len() { starts_s[i + 1u64] } else { total_s }
+        chs.push(ChapterSpec {
+            id: "ch-${pad2(i + 1u64)}",
+            title_ar: "المحور ${i + 1u64}",
+            title_en: "Chapter ${i + 1u64}",
+            start_ns: starts_s[i] * sec,
+            duration_ns: (end_s - starts_s[i]) * sec,
+            start_beat: i * 10u64,
+            beats: 10u64,
+        })
+    }
+    spec.chapters = chs
+
+    let cards = select_even_info_card_chapters(spec, 5u64)
+    assert cards.len() == 5u64
+    for i in 0u64..(cards.len() - 1u64) {
+        let gap_s = (cards[i + 1u64].start_ns - cards[i].start_ns) / sec
+        assert gap_s <= 420u64
+    }
+
+    let kit = generate_engagement_kit(spec)
+    assert kit.contains("### YouTube Shorts (9:16)\n")
+    assert kit.contains("### Facebook Reels (9:16)\n")
+    assert kit.contains("| Type: Playlist | CTA:")
+    assert kit.contains("| Type: Video | CTA:")
+    assert kit.contains("| Type: Link | CTA:")
+
+    // Confirm zero external URLs inside ### Facebook Reels (9:16)
+    let reels_pos = kit.find("### Facebook Reels (9:16)\n")? + 26u64
+    let reels_rest = kit[reels_pos..kit.len()]
+    let reels_end = reels_rest.find("\n## ") catch { NotFound => reels_rest.len() }
+    let reels_body = reels_rest[0..reels_end]
+    assert !reels_body.contains("https://")
+    assert !reels_body.contains("http://")
+    assert !reels_body.contains("youtube.com")
+    assert reels_body.contains("## Facebook First Comment")
+}
+
+test "wave5 scaffold_or_sync_episode and try_generate_captions_bundle fail closed on broken script_segments.json" {
+    provide { std.sys.MemFs } {
+        let spec = sample_episode_spec("wave5-script-fail")
+        // 1. When script_segments.json does not exist, fallback to lip_sync_cues succeeds
+        let ok_res = scaffold_or_sync_episode("videos/wave5-script-fail", spec, false)?
+        assert ok_res.files.len() == 13u64
+        let orig_ar_srt = std.sys.Fs.read_text("videos/wave5-script-fail/captions/ar.srt")?
+
+        // 2. When script_segments.json exists with invalid JSON, fail closed without overwriting captions
+        std.sys.write_text("videos/wave5-script-fail/script_segments.json", "{ broken json")?
+        let got_parse_err = false
+        let _ = scaffold_or_sync_episode("videos/wave5-script-fail", spec, false) catch {
+            SpecParseError { .. } => {
+                got_parse_err = true
+                ScaffoldResult { episode_dir: "", dry_run: false, files: [] }
+            }
+            std.sys.IoError { .. } | bs.security.SecurityError { .. } => ScaffoldResult { episode_dir: "", dry_run: false, files: [] }
+        }
+        assert got_parse_err
+        assert std.sys.Fs.read_text("videos/wave5-script-fail/captions/ar.srt")? == orig_ar_srt
+
+        // 3. When script_segments.json exists with invalid UTF-8 bytes, fail closed
+        std.sys.Fs.write("videos/wave5-script-fail/script_segments.json", [0xFFu8, 0xFEu8, 0xFDu8])?
+        let got_utf8_err = false
+        let _ = scaffold_or_sync_episode("videos/wave5-script-fail", spec, false) catch {
+            SpecParseError { .. } => {
+                got_utf8_err = true
+                ScaffoldResult { episode_dir: "", dry_run: false, files: [] }
+            }
+            std.sys.IoError { .. } | bs.security.SecurityError { .. } => ScaffoldResult { episode_dir: "", dry_run: false, files: [] }
+        }
+        assert got_utf8_err
+
+        // 4. try_generate_captions_bundle fails closed on invalid JSON and succeeds on .None
+        assert (try try_generate_captions_bundle(spec, .Some("{ bad"))).is_err()
+        assert (try try_generate_captions_bundle(spec, .None)).is_ok()
+    }
 }
