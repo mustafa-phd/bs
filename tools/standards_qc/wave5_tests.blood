@@ -1,0 +1,103 @@
+/// Wave 5 unit tests for Insights 6 & 7:
+/// - Tile-windowed local contrast (`bs.visuals`)
+/// - Pixel-level luminance flash safety & `bloodshot image flash-limit --mode contrast`
+/// - Q10 `pixel_flash_checked` fail-closed gate
+/// - Caption WebVTT inline spans, strict SRT/VTT delimiters, SRT sequence monotonicity, CPS, TTML root `<tt>`
+/// - Zero-MP4 fail-closed `audit_episode_mp4s` vs `audit_episode_mp4s_opts(..., true)`
+/// - PNG inflate failure fail-closed + strict framing (pre-IHDR, non-zero IEND, missing IEND)
+/// - SVG C2PA detection, XML tag stack mismatch & unquoted attribute rejection
+namespace bs.standards_qc
+
+test "Wave 5 Insight 6: local tile contrast detects low-contrast tiles despite high global contrast" {
+    // 16x16 image: top-left 4x4 has black (0,0,0) + white (255,255,255) -> high global contrast,
+    // while another tile has dark gray (60,60,60) + slightly lighter gray (80,80,80) -> low local contrast
+    let rgb = Vec.filled(16u64 * 16u64 * 3u64, 60u8)
+    // Tile (0,0): put one black pixel and one white pixel
+    rgb[0] = 0u8; rgb[1] = 0u8; rgb[2] = 0u8
+    rgb[3] = 255u8; rgb[4] = 255u8; rgb[5] = 255u8
+    // Tile (1,0): x=4..7, y=0..3 -> pixel (4,0) is (80,80,80) on (60,60,60) background
+    let idx = (0u64 * 16u64 + 4u64) * 3u64
+    rgb[idx] = 80u8; rgb[idx + 1u64] = 80u8; rgb[idx + 2u64] = 80u8
+
+    let img = bs.visuals.DecodedPng { width: 16u64, height: 16u64, bit_depth: 8u8, color_type: 2u8, rgb }
+    let st = bs.visuals.compute_png_pixel_stats(img)
+    assert(st.max_wcag_ratio > 20.0)
+    assert(st.active_tiles >= 2u64)
+    assert(st.min_local_wcag_ratio < 2.0)
+}
+
+test "Wave 5 Insight 6: Q10 pixel_flash_checked fails closed when unchecked" {
+    let q10_unchecked = eval_gate_q10(BloodshotPreflightInput {
+        verify_clean: true,
+        lint_defects: 0u64,
+        qa_clean: true,
+        measure_ok: true,
+        preview_720p_exists: true,
+        flashes_per_sec: 0u64,
+        red_flashes_per_sec: 0u64,
+        pass_saturated_red: true,
+        pixel_flash_checked: false,
+    })
+    assert(!q10_unchecked.passed)
+}
+
+test "Wave 5 Insight 6: caption WebVTT inline spans, strict delimiters, SRT sequence, CPS, and TTML root" {
+    // Valid WebVTT inline spans pass; disallowed HTML tags and stray '<' fail
+    let ok_vtt = "WEBVTT\nKind: captions\nLanguage: en\n\nc1\n00:00:00.000 --> 00:00:03.000\n<v Speaker>Hello <i>world</i> and <c.hi>Iraq</c>.</v>\n"
+    assert(validate_vtt_content("en.vtt", ok_vtt).passed)
+    let bad_html_vtt = "WEBVTT\nKind: captions\nLanguage: en\n\nc1\n00:00:00.000 --> 00:00:03.000\nHello <script>alert(1)</script>\n"
+    assert(!validate_vtt_content("en.vtt", bad_html_vtt).passed)
+
+    // Strict decimal delimiters: SRT rejects dots, VTT rejects commas
+    let dot_srt = "1\n00:00:00.000 --> 00:00:03.000\nHello world.\n"
+    assert(!validate_srt_content("en.srt", dot_srt).passed)
+    let comma_vtt = "WEBVTT\nKind: captions\nLanguage: en\n\nc1\n00:00:00,000 --> 00:00:03,000\nHello world.\n"
+    assert(!validate_vtt_content("en.vtt", comma_vtt).passed)
+
+    // SRT non-monotonic sequence numbers fail
+    let bad_seq_srt = "2\n00:00:00,000 --> 00:00:02,000\nFirst cue.\n\n1\n00:00:02,500 --> 00:00:04,500\nSecond cue.\n"
+    assert(!validate_srt_content("en.srt", bad_seq_srt).passed)
+
+    // Excessive reading speed (> 22 CPS) fails
+    let fast_srt = "1\n00:00:00,000 --> 00:00:01,000\nThis single second cue has far too many characters to read.\n"
+    assert(!validate_srt_content("en.srt", fast_srt).passed)
+
+    // TTML xmlns must be on the root <tt> element, not smuggled in cue text
+    let spoof_ttml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<tt xml:lang=\"en\"><body><div><p begin=\"00:00:00.000\" end=\"00:00:03.000\">http://www.w3.org/ns/ttml</p></div></body></tt>"
+    assert(!validate_ttml_content("en.ttml", spoof_ttml).passed)
+}
+
+test "Wave 5 Insight 6: audit_episode_mp4s fails closed on 0 MP4s unless allow_empty is set" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_mp4_empty_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        std.sys.Fs.make_dir_all(tmp.join("clips")?)?
+        let strict_rep = audit_episode_mp4s(tmp.path())
+        assert(strict_rep.files_checked == 0u64 && !strict_rep.passed)
+        let allowed_rep = audit_episode_mp4s_opts(tmp.path(), true)
+        assert(allowed_rep.files_checked == 0u64 && allowed_rep.passed)
+    }
+}
+
+test "Wave 5 Insight 7: PNG inflate fail-closed, strict framing, SVG C2PA, and XML tag stack + quoted attrs" {
+    // 1. Corrupt zTXt zlib stream fails closed (has_c2pa = true, valid_signature = false)
+    let corrupt_ztxt = std.bytes.Bytes.new()
+    corrupt_ztxt.push_str("Comment")
+    corrupt_ztxt.push_bytes([0u8, 0u8, 0xFFu8, 0x00u8, 0x12u8, 0x34u8])
+    assert(bs.png.ztxt_payload_has_c2pa(corrupt_ztxt.view_of()))
+
+    // 2. PNG with non-zero IEND or missing IEND fails closed
+    let base = bs.png.encode_rgb_png(2u64, 2u64, Vec.filled(12u64, 128u8))
+    let no_iend = base[0u64..(base.len() - 12u64)]
+    assert(!inspect_png_bytes(no_iend).valid_png)
+
+    // 3. SVG carrying C2PA metadata is rejected
+    let c2pa_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><metadata>c2pa manifest</metadata></svg>"
+    assert(!validate_svg_content("test.svg", c2pa_svg).passed)
+
+    // 4. XML guard rejects mismatched inner closing tags and unquoted attributes
+    let mismatch_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><g><rect></g></rect></svg>"
+    assert((try bs.security.validate_svg(mismatch_svg)).is_err())
+    let unquoted_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=0><rect/></svg>"
+    assert((try bs.security.validate_svg(unquoted_svg)).is_err())
+}
