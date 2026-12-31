@@ -12,23 +12,6 @@ pub struct GuardedFetchResult {
     pub body: str
 }
 
-/// Poly Haven `/files/<slug>` JSON response structures.
-@derive(std.Json)
-priv struct PolyHavenFileEntry {
-    pub url: str = ""
-    pub size: u64 = 0u64
-}
-
-@derive(std.Json)
-priv struct PolyHavenFormatMap {
-    pub hdr: PolyHavenFileEntry = PolyHavenFileEntry {}
-}
-
-@derive(std.Json)
-priv struct PolyHavenFilesResp {
-    pub hdri: Map<str, PolyHavenFormatMap> = Map.new()
-}
-
 /// Splits raw `curl -D -` stdout into `(headers, body)` at the first blank line.
 pub fn split_http_headers_and_body(raw: str) -> (str, str) {
     if (try raw.find("\r\n\r\n")) is .Ok(idx) {
@@ -248,60 +231,50 @@ pub fn strip_html_tags(raw: str) -> str {
     if trimmed.is_empty() { "Wikimedia Commons Contributor" } else { trimmed }
 }
 
-/// Queries Poly Haven `/files/<slug>` (keyless CC0) and returns an `environment_hdri` candidate.
-pub fn fetch_polyhaven_hdri_candidate(
-    slug: str,
-    list: bs.security.HostAllowlist,
-    tags: Vec<str>,
-) -> Option<MediaCandidate> needs { std.sys.Process, std.sys.Stdio } {
-    let url = "https://api.polyhaven.com/files/${slug}"
-    let fetched = guarded_http_get_text(url, list, []) catch {
-        bs.security.SecurityError { code, message } => {
-            std.sys.Stdio.eprintln("WARN: Poly Haven fetch failed ($slug): [$code] $message")
-            return .None
-        }
-    }
-    let resp = std.json.decode<PolyHavenFilesResp>(fetched.body) catch { std.json.Bad { .. } => return .None }
-    let .Some(fmt_map) = resp.hdri.lookup("2k") else { return .None }
-    let hdr_url = fmt_map.hdr.url
-    if hdr_url.is_empty() || (try list.validate_url(hdr_url)) is .Err(_) {
-        return .None
-    }
-    .Some(MediaCandidate {
-        candidate_id: "polyhaven_${slug}_2k",
-        provider: "poly_haven",
-        role: "environment_hdri",
-        source_url: hdr_url.clone(),
-        creator: "Poly Haven",
-        license: "CC0",
-        width: 2048u64,
-        height: 1024u64,
-        color_space: "Linear-sRGB",
-        pix_fmt: "rgbe",
-        color_range: "pc",
-        hdr_enabled: true,
-        sha256: "0000000000000000000000000000000000000000000000000000000000000000",
-        tags: tags.clone(),
-        sharpness_score: 0.95,
-        byte_size: fmt_map.hdr.size,
-        redirect_hops: [],
-    })
-}
-
-priv fn fetch_best_cluster_candidate(
+priv fn fetch_cluster_candidates(
     cluster: MotifQueryCluster,
     list: bs.security.HostAllowlist,
-) -> Option<MediaCandidate> needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
-    if fetch_pexels_search_candidate(cluster, list) is .Some(c) {
-        return .Some(c)
+    max_k: u64,
+) -> Vec<MediaCandidate> needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let out: Vec<MediaCandidate> = []
+    let seen = Set.new<str>()
+    if cluster.cluster_id == "nasa_orbital" {
+        for c in fetch_nasa_search_candidates(cluster, list, max_k) {
+            if out.len() >= max_k { break }
+            if !seen.contains(c.source_url) {
+                seen.insert(c.source_url.clone())
+                out.push(c.clone())
+            }
+        }
     }
-    if fetch_unsplash_search_candidate(cluster, list) is .Some(c) {
-        return .Some(c)
+    if out.len() < max_k {
+        if fetch_pexels_search_candidate(cluster, list) is .Some(c) && !seen.contains(c.source_url) {
+            seen.insert(c.source_url.clone())
+            out.push(c)
+        }
     }
-    if fetch_pixabay_search_candidate(cluster, list) is .Some(c) {
-        return .Some(c)
+    if out.len() < max_k {
+        if fetch_unsplash_search_candidate(cluster, list) is .Some(c) && !seen.contains(c.source_url) {
+            seen.insert(c.source_url.clone())
+            out.push(c)
+        }
     }
-    fetch_wikimedia_search_candidate(cluster, list)
+    if out.len() < max_k {
+        if fetch_pixabay_search_candidate(cluster, list) is .Some(c) && !seen.contains(c.source_url) {
+            seen.insert(c.source_url.clone())
+            out.push(c)
+        }
+    }
+    if out.len() < max_k {
+        for c in fetch_wikimedia_search_candidates(cluster, list, max_k) {
+            if out.len() >= max_k { break }
+            if !seen.contains(c.source_url) {
+                seen.insert(c.source_url.clone())
+                out.push(c.clone())
+            }
+        }
+    }
+    out
 }
 
 /// CLI handler for `bs.media fetch-media <shot_plan.json> [--out <media_manifest.json>] [--repo-root <dir>] [--allowlist <path>]`.
@@ -370,55 +343,65 @@ pub fn run_fetch_media_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env
         if cluster.role == "environment_hdri" {
             continue
         }
-        let .Some(cand) = fetch_best_cluster_candidate(cluster, list) else {
-            continue
-        }
-        if seen_urls.contains(cand.source_url) {
-            continue
-        }
-        seen_urls.insert(cand.source_url.clone())
-        let raw_tmp = "$tmp_dir/raw_${idx}.img"
-        let png_tmp = "$tmp_dir/norm_${idx}.png"
-        let hops = guarded_download_file(cand.source_url, list, raw_tmp) catch {
-            bs.security.SecurityError { code, message } => {
-                std.sys.Stdio.eprintln("WARN: download skipped (${cluster.cluster_id}): [$code] $message")
+        let target_k = target_candidates_for_cluster(cluster.shot_count)
+        let candidates = fetch_cluster_candidates(cluster, list, target_k)
+        let cached_for_cluster: u64 = 0u64
+        for cand in candidates {
+            if cached_for_cluster >= target_k {
+                break
+            }
+            if seen_urls.contains(cand.source_url) {
                 continue
             }
-        }
-        let meta = cand.clone()
-        meta.redirect_hops = hops
-        let cached = store_normalized_plate_with_policy(repo_root, raw_tmp, png_tmp, meta, admission_policy) catch {
-            bs.security.SecurityError { code, message } => {
-                std.sys.Stdio.eprintln("WARN: normalize skipped (${cluster.cluster_id}): [$code] $message")
-                continue
+            seen_urls.insert(cand.source_url.clone())
+            let raw_tmp = "$tmp_dir/raw_${idx}.img"
+            let png_tmp = "$tmp_dir/norm_${idx}.png"
+            let hops = guarded_download_file(cand.source_url, list, raw_tmp) catch {
+                bs.security.SecurityError { code, message } => {
+                    std.sys.Stdio.eprintln("WARN: download skipped (${cluster.cluster_id}): [$code] $message")
+                    continue
+                }
             }
-        }
-        if filter_candidate_with_allowlist(cached, list, cached.redirect_hops, cached.byte_size) is .None {
-            plate_pool.push(cached)
-            idx += 1u64
+            let meta = cand.clone()
+            meta.redirect_hops = hops
+            let cached = store_normalized_plate_with_policy(repo_root, raw_tmp, png_tmp, meta, admission_policy) catch {
+                bs.security.SecurityError { code, message } => {
+                    std.sys.Stdio.eprintln("WARN: normalize skipped (${cluster.cluster_id}): [$code] $message")
+                    continue
+                }
+            }
+            if filter_candidate_with_allowlist(cached, list, cached.redirect_hops, cached.byte_size) is .None {
+                plate_pool.push(cached)
+                cached_for_cluster += 1u64
+                idx += 1u64
+            }
         }
     }
 
-    // Fetch and cache a CC0 Poly Haven HDRI under assets/hdri/ and push into plate_pool
-    if fetch_polyhaven_hdri_candidate("urban_street_01", list, ["hdri", "environment", "urban", "skyline", "studio"]) is .Some(hdri_cand) {
-        let hdri_tmp = "$tmp_dir/env_0.hdr"
-        let hops = guarded_download_file(hdri_cand.source_url, list, hdri_tmp) catch {
-            bs.security.SecurityError { code, message } => {
-                std.sys.Stdio.eprintln("WARN: HDRI download skipped: [$code] $message")
-                []
-            }
-        }
-        if !hops.is_empty() {
-            let meta = hdri_cand.clone()
-            meta.redirect_hops = hops
-            let hdri_res = try store_cached_hdri(repo_root, hdri_tmp, meta, list.max_bytes)
-            match hdri_res {
-                .Ok(cached_hdri) => {
-                    if filter_candidate_with_allowlist(cached_hdri, list, cached_hdri.redirect_hops, cached_hdri.byte_size) is .None {
-                        plate_pool.push(cached_hdri)
-                    }
+    // Fetch and cache thematic CC0 Poly Haven HDRIs under assets/hdri/ and push into plate_pool
+    let hdri_idx: u64 = 0u64
+    for hspec in thematic_polyhaven_hdri_specs() {
+        if fetch_polyhaven_hdri_candidate(hspec.slug, list, hspec.tags) is .Some(hdri_cand) {
+            let hdri_tmp = "$tmp_dir/env_${hdri_idx}.hdr"
+            let hops = guarded_download_file(hdri_cand.source_url, list, hdri_tmp) catch {
+                bs.security.SecurityError { code, message } => {
+                    std.sys.Stdio.eprintln("WARN: HDRI download skipped (${hspec.slug}): [$code] $message")
+                    []
                 }
-                .Err(e) => std.sys.Stdio.eprintln("WARN: HDRI cache skipped: [${e.code}] ${e.message}")
+            }
+            if !hops.is_empty() {
+                let meta = hdri_cand.clone()
+                meta.redirect_hops = hops
+                let hdri_res = try store_cached_hdri(repo_root, hdri_tmp, meta, list.max_bytes)
+                match hdri_res {
+                    .Ok(cached_hdri) => {
+                        if filter_candidate_with_allowlist(cached_hdri, list, cached_hdri.redirect_hops, cached_hdri.byte_size) is .None {
+                            plate_pool.push(cached_hdri)
+                            hdri_idx += 1u64
+                        }
+                    }
+                    .Err(e) => std.sys.Stdio.eprintln("WARN: HDRI cache skipped (${hspec.slug}): [${e.code}] ${e.message}")
+                }
             }
         }
     }

@@ -15,6 +15,7 @@ BLOOD_BUILD_FLAGS ?= --release --opt=$(BLOOD_BUILD_OPT) --lto=$(BLOOD_BUILD_LTO)
 BLOODSHOT_TRACE ?= auto
 BLOODSHOT_SPP ?= 32
 BLOODSHOT_CACHE_DIR ?= $(CURDIR)/.blood-cache/bloodshot
+BS_VLM_SCORER_BIN ?= $(CURDIR)/scripts/vlm_scorer.py
 export BLOOD_CPU
 export BLOOD_JOBS
 export BLOOD_THREADS
@@ -102,7 +103,7 @@ shot-gate-report:
 	@for ep in videos/*/episode.json; do \
 	  [ -f "$$ep" ] || continue; \
 	  ep_dir=$$(dirname "$$ep"); \
-	  $(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- generate-report "$$ep_dir" --write; \
+	  BS_VLM_SCORER_BIN="$(BS_VLM_SCORER_BIN)" $(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- generate-report "$$ep_dir" --write --require-vlm; \
 	done
 
 build-release:
@@ -222,6 +223,7 @@ qc: preflight
 	  fi; \
 	  if [ -f "$$ep_dir/media_manifest.json" ]; then \
 	    $(BLOOD) $(DB_FLAGS) run bs.media.main -- verify-media-manifest "$$ep_dir/media_manifest.json" --repo-root .; \
+	    BS_VLM_SCORER_BIN="$(BS_VLM_SCORER_BIN)" $(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- verify-manifest "$$ep_dir" --repo-root . --require-vlm; \
 	  fi; \
 	  if [ -f "$$ep_dir/media_themes.json" ]; then \
 	    $(BLOOD) $(DB_FLAGS) run bs.media.main -- validate-themes "$$ep_dir/media_themes.json"; \

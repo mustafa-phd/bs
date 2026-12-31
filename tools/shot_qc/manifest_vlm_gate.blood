@@ -1,0 +1,360 @@
+/// Two-stage cached local VLM manifest verification gate for `bs.shot_qc`.
+namespace bs.shot_qc
+
+@derive(std.Json)
+priv struct VlmMediaManifestDoc {
+    pub schema_version: str = ""
+    pub video_slug: str = ""
+    pub mappings: Vec<MediaManifestMapping> = []
+}
+
+@derive(std.Json)
+priv struct VlmShotPlanDoc {
+    pub schema_version: str = ""
+    pub video_slug: str = ""
+    pub shots: Vec<ShotPlanEntry> = []
+}
+
+priv fn is_vlm_hdri_mapping(m: MediaManifestMapping) -> bool {
+    let p_lo = std.text.ascii_lower_str(m.asset_path)
+    m.binding_api == "Color2D.upload_env_hdr" || p_lo.ends_with(".hdr") || p_lo.ends_with(".exr")
+}
+
+@derive(std.Json)
+priv struct VlmBatchItem {
+    pub shot_id: str
+    pub image: str
+    pub sha256: str
+    pub prompt: str
+    pub negatives: Vec<str>
+}
+
+@derive(std.Json)
+priv struct VlmBatchRequest {
+    pub seed: u64
+    pub cache_dir: str
+    pub items: Vec<VlmBatchItem>
+}
+
+@derive(std.Json)
+priv struct VlmBatchResultItem {
+    pub shot_id: str
+    pub image: str = ""
+    pub similarity: f64
+    pub negative_hit: str = ""
+    pub cached: bool = false
+}
+
+@derive(std.Json)
+priv struct VlmBatchResponse {
+    pub model_version: str = ""
+    pub seed: u64 = 0u64
+    pub unique_images_encoded: u64 = 0u64
+    pub cache_hits: u64 = 0u64
+    pub results: Vec<VlmBatchResultItem> = []
+}
+
+priv struct CachedPlateVisual {
+    pub width: u64
+    pub height: u64
+    pub dyn_range: f64
+    pub feat: VisualFeatureDescriptor
+}
+
+/// Runs batched local VLM scoring via `scorer_bin --manifest-batch <tmp_json> --json`.
+priv fn run_vlm_manifest_batch(
+    scorer_bin: str,
+    req: VlmBatchRequest,
+) -> VlmBatchResponse needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { SubprocessError } {
+    let rb = std.sys.Random.bytes(8u64) catch { std.os.Errno { .. } => Vec.filled(8u64, 1u8) }
+    let nonce = bs.security.sha256_bytes(rb.view_of())[0..16]
+    let tmp_path = "/tmp/bs_vlm_batch_${nonce}.json"
+    let encoded = std.json.encode(req)
+    std.sys.write_text(tmp_path, encoded) catch {
+        std.sys.IoError { .. } => fail SubprocessError {
+            program: scorer_bin.clone(),
+            message: "unable to write VLM batch request to $tmp_path",
+            missing_binary: false,
+        }
+    }
+    defer { let _ = try std.sys.Fs.remove(tmp_path) }
+    let spec = bs.cli_guard.CommandSpec {
+        program: scorer_bin.clone(),
+        args: ["--manifest-batch", tmp_path.clone(), "--json"],
+    }
+    let raw = exec_command_spec(spec)?
+    std.json.decode<VlmBatchResponse>(raw) catch {
+        std.json.Bad { .. } => fail SubprocessError {
+            program: scorer_bin.clone(),
+            message: "invalid JSON from VLM batch scorer '$scorer_bin'",
+            missing_binary: false,
+        }
+    }
+}
+
+/// Two-stage manifest verifier:
+/// - Structural checks: `media_themes.json`, `shot_plan.json`, file existence, SHA-256, dimensions.
+/// - Stage 1: `evaluate_theme_visual_alignment` on unique decoded PNG plates.
+/// - Stage 2: Batched/cached VLM scoring via `BS_VLM_SCORER_BIN` across all `(shot_id, plate)`
+///   mappings against `media_themes.json` prompts (threshold `0.78`, empty `negative_hit`,
+///   failing closed with `vlm_unavailable` when `require_vlm` is true and scorer is unavailable).
+pub fn verify_episode_media_manifest_with_opts(
+    episode_dir: str,
+    repo_root: str,
+    external_vlm_bin: Option<str>,
+    require_vlm: bool,
+) -> ManifestVerificationReport needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let errors: Vec<str> = []
+    let shot_failures: Vec<str> = []
+    let manifest_path = std.path.join(episode_dir, "media_manifest.json")
+    let raw = std.sys.Fs.read_text(manifest_path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            errors.push("missing or unreadable media_manifest.json at $manifest_path")
+            return ManifestVerificationReport {
+                episode_dir: episode_dir.clone(),
+                mappings_checked: 0u64,
+                themes_matched: 0u64,
+                plates_verified: 0u64,
+                model_version: LOCAL_SEMANTIC_MODEL_VERSION,
+                plates_semantically_verified: 0u64,
+                shot_failures,
+                passed: false,
+                errors,
+            }
+        }
+    }
+    let doc = std.json.decode<VlmMediaManifestDoc>(raw) catch {
+        std.json.Bad { .. } => {
+            errors.push("invalid JSON in $manifest_path")
+            return ManifestVerificationReport {
+                episode_dir: episode_dir.clone(),
+                mappings_checked: 0u64,
+                themes_matched: 0u64,
+                plates_verified: 0u64,
+                model_version: LOCAL_SEMANTIC_MODEL_VERSION,
+                plates_semantically_verified: 0u64,
+                shot_failures,
+                passed: false,
+                errors,
+            }
+        }
+    }
+    if doc.mappings.is_empty() {
+        errors.push("media_manifest.json has 0 mappings in $manifest_path")
+    }
+
+    let themes = load_episode_media_themes(episode_dir)
+    let theme_ids: Map<str, LocalThemeRecord> = Map.new()
+    for t in themes {
+        theme_ids.insert(t.theme_id.clone(), t.clone())
+    }
+
+    let plan_path = std.path.join(episode_dir, "shot_plan.json")
+    let plan_ids: Map<str, bool> = Map.new()
+    let has_plan = false
+    if (std.sys.Fs.exists(plan_path) ?? false) {
+        let plan_opt: Option<str> = try std.sys.Fs.read_text(plan_path)
+        if plan_opt is .Some(plan_raw) {
+            if (try std.json.decode<VlmShotPlanDoc>(plan_raw)) is .Ok(pdoc) {
+                has_plan = !pdoc.shots.is_empty()
+                for sp in pdoc.shots {
+                    plan_ids.insert(sp.shot_id.clone(), true)
+                }
+            }
+        }
+    }
+
+    let vlm_bin_str = match external_vlm_bin {
+        .Some(b) => b.trim().clone()
+        .None => ""
+    }
+    let plate_sha_cache: Map<str, str> = Map.new()
+    let plate_dim_cache: Map<str, str> = Map.new()
+    let plate_vis_cache: Map<str, CachedPlateVisual> = Map.new()
+    let batch_items: Vec<VlmBatchItem> = []
+    let default_negs = default_vlm_negative_terms()
+
+    let themes_matched = 0u64
+    let plates_verified = 0u64
+    let hdri_verified = 0u64
+    let stage1_passed = 0u64
+
+    for m in doc.mappings {
+        let theme_opt = theme_ids.lookup(m.shot_id)
+        if theme_opt is .Some(th) {
+            themes_matched += 1u64
+            let neg = find_negative_term_in_text("${th.theme_id} ${th.query} ${th.context_ar}")
+            if !neg.is_empty() {
+                let msg = "shot '${m.shot_id}' theme contains negative term '$neg'"
+                errors.push(msg.clone())
+                shot_failures.push(msg)
+            }
+        } else {
+            let msg = "shot '${m.shot_id}' in media_manifest.json has no exact entry in media_themes.json"
+            errors.push(msg.clone())
+            shot_failures.push(msg)
+        }
+        if has_plan && !plan_ids.contains(m.shot_id) {
+            errors.push("shot '${m.shot_id}' in media_manifest.json is missing from shot_plan.json")
+        }
+
+        let full_plate = std.path.join(repo_root, m.asset_path)
+        let cached_sha = plate_sha_cache.lookup(m.asset_path)
+        let actual_sha = ""
+        let actual_dim = ""
+        let is_hdri = is_vlm_hdri_mapping(m)
+
+        if cached_sha is .Some(s) {
+            actual_sha = s
+            actual_dim = plate_dim_cache.lookup(m.asset_path) ?? ""
+        } else {
+            let pbytes = std.sys.Fs.read(full_plate) catch {
+                std.sys.IoError { .. } => {
+                    let msg = "shot '${m.shot_id}' plate missing or unreadable: $full_plate"
+                    errors.push(msg.clone())
+                    shot_failures.push(msg)
+                    continue
+                }
+            }
+            if is_hdri {
+                if pbytes.is_empty() {
+                    let msg = "shot '${m.shot_id}' HDRI '$full_plate' is empty"
+                    errors.push(msg.clone())
+                    shot_failures.push(msg)
+                    continue
+                }
+                actual_sha = bs.security.sha256_bytes(pbytes.view_of())
+                actual_dim = "${m.width}x${m.height}"
+            } else {
+                let info = bs.png.inspect_png_color_chunks(pbytes.view_of())
+                if !info.valid_signature || !info.has_idat || info.width < 1280u64 || info.height < 720u64 {
+                    let msg = "shot '${m.shot_id}' plate '$full_plate' invalid PNG or below 1280x720 (${info.width}x${info.height})"
+                    errors.push(msg.clone())
+                    shot_failures.push(msg)
+                    continue
+                }
+                actual_sha = bs.security.sha256_bytes(pbytes.view_of())
+                actual_dim = "${info.width}x${info.height}"
+                if vlm_bin_str.is_empty() || pbytes.len() <= 2000000u64 {
+                    let dec_res = try bs.visuals.decode_png_rgb(pbytes.view_of())
+                    if dec_res is .Ok(img) {
+                        let pstats = bs.visuals.compute_png_pixel_stats(img)
+                        let feat = extract_visual_features(img)
+                        let dyn_range = pstats.max_luminance - pstats.min_luminance
+                        plate_vis_cache.insert(m.asset_path.clone(), CachedPlateVisual {
+                            width: img.width,
+                            height: img.height,
+                            dyn_range,
+                            feat,
+                        })
+                    } else {
+                        let msg = "shot '${m.shot_id}' plate PNG decode failed: $full_plate"
+                        errors.push(msg.clone())
+                        shot_failures.push(msg)
+                        continue
+                    }
+                }
+            }
+            plate_sha_cache.insert(m.asset_path.clone(), actual_sha.clone())
+            plate_dim_cache.insert(m.asset_path.clone(), actual_dim.clone())
+        }
+        if m.sha256.len() != 64u64 || actual_sha != m.sha256 {
+            let msg = "shot '${m.shot_id}' plate SHA-256 mismatch for '${m.asset_path}': manifest=${m.sha256}, disk=$actual_sha"
+            errors.push(msg.clone())
+            shot_failures.push(msg)
+            continue
+        }
+        let expected_dim = "${m.width}x${m.height}"
+        if !is_hdri && m.width > 0u64 && m.height > 0u64 && actual_dim != expected_dim {
+            let msg = "shot '${m.shot_id}' plate dimensions mismatch: manifest=$expected_dim, disk=$actual_dim"
+            errors.push(msg.clone())
+            shot_failures.push(msg)
+            continue
+        }
+        plates_verified += 1u64
+
+        if is_hdri {
+            hdri_verified += 1u64
+            continue
+        }
+
+        if theme_opt is .Some(th) {
+            if plate_vis_cache.lookup(m.asset_path) is .Some(vis) {
+                let (vis_score, vis_neg) = evaluate_features_for_theme(vis.width, vis.height, vis.dyn_range, vis.feat, th)
+                if !vis_neg.is_empty() && (vis_neg == "flat_frame" || vis_neg == "empty_frame" || vis_neg == "neon_pink" || vis_neg == "low_detail_blank" || vis_neg == "uniform_palette" || vis_neg == "low_res") {
+                    let msg = "shot '${m.shot_id}' failed Stage 1 visual prefilter: $vis_neg (score=$vis_score)"
+                    errors.push(msg.clone())
+                    shot_failures.push(msg)
+                } else {
+                    stage1_passed += 1u64
+                }
+            }
+            batch_items.push(VlmBatchItem {
+                shot_id: m.shot_id.clone(),
+                image: full_plate.clone(),
+                sha256: actual_sha.clone(),
+                prompt: th.query.clone(),
+                negatives: default_negs.clone(),
+            })
+        }
+    }
+
+    let model_version = LOCAL_SEMANTIC_MODEL_VERSION
+    let plates_semantically_verified = 0u64
+
+    if require_vlm && vlm_bin_str.is_empty() {
+        let msg = "vlm_unavailable: --require-vlm set but BS_VLM_SCORER_BIN is unset (fail-closed)"
+        errors.push(msg.clone())
+        shot_failures.push(msg)
+    } else if !vlm_bin_str.is_empty() && !batch_items.is_empty() {
+        let cache_dir = std.path.join(repo_root, ".blood-cache/vlm-embeddings")
+        let req = VlmBatchRequest {
+            seed: LOCAL_SEMANTIC_SEED,
+            cache_dir,
+            items: batch_items.clone(),
+        }
+        let batch_res = try run_vlm_manifest_batch(vlm_bin_str, req)
+        match batch_res {
+            .Ok(resp) => {
+                if !resp.model_version.is_empty() {
+                    model_version = resp.model_version
+                }
+                if resp.results.len() != batch_items.len() {
+                    let msg = "vlm_unavailable: VLM batch returned ${resp.results.len()} results for ${batch_items.len()} shots"
+                    errors.push(msg.clone())
+                    shot_failures.push(msg)
+                } else {
+                    plates_semantically_verified = hdri_verified
+                    for item in resp.results {
+                        if !item.negative_hit.is_empty() || item.similarity < LOCAL_SEMANTIC_THRESHOLD {
+                            let msg = "shot '${item.shot_id}' failed VLM gate: similarity=${item.similarity} (< ${LOCAL_SEMANTIC_THRESHOLD}) negative_hit='${item.negative_hit}'"
+                            errors.push(msg.clone())
+                            shot_failures.push(msg)
+                        } else {
+                            plates_semantically_verified += 1u64
+                        }
+                    }
+                }
+            }
+            .Err(SubprocessError { message, .. }) => {
+                let msg = "vlm_unavailable: external VLM batch scorer failed closed: $message"
+                errors.push(msg.clone())
+                shot_failures.push(msg)
+            }
+        }
+    } else if !require_vlm {
+        plates_semantically_verified = stage1_passed + hdri_verified
+    }
+
+    ManifestVerificationReport {
+        episode_dir: episode_dir.clone(),
+        mappings_checked: doc.mappings.len(),
+        themes_matched,
+        plates_verified,
+        model_version,
+        plates_semantically_verified,
+        shot_failures,
+        passed: !doc.mappings.is_empty() && errors.is_empty(),
+        errors,
+    }
+}
