@@ -1,5 +1,5 @@
 /// Pure (`caps: []`) ITU-T T.81 & ISO/IEC 19566-5 JPEG XT `APP11` container & C2PA inspector (`bs.png`).
-/// Reassembles multi-segment `APP11` (`0xEB`, `CI == "JP"`) boxes grouped by `En` and ordered by `Z`
+/// Reassembles multi-segment `APP11` (`0xEB`, `CI == "JP"`) boxes grouped by `(TBox, En)` and ordered by `Z`
 /// within a strict cumulative memory budget, failing closed on invalid numbering or budget exhaustion.
 namespace bs.png
 
@@ -188,6 +188,7 @@ pub fn inspect_jpeg_bytes(data: [u8]) -> JpegInspectReport {
     let saw_eoi = false
     let saw_valid_sof = false
     let app11_groups = Map.new<u64, Vec<App11Part>>()
+    let app11_by_en = Map.new<u64, Vec<App11Part>>()
     let app11_keys: Vec<u64> = []
     let app11_total_bytes: u64 = 0u64
     let icc_parts: Vec<IccPart> = []
@@ -311,11 +312,12 @@ pub fn inspect_jpeg_bytes(data: [u8]) -> JpegInspectReport {
             }
         }
         if marker == 0xEBu8 {
-            // ISO/IEC 19566-5 JPEG XT APP11: CI="JP" (2B) + En (2B) + Z (4B) + box payload
+            // ISO/IEC 18477-3 & ISO/IEC 19566-5 JPEG XT APP11:
+            // CI="JP" (2B) + En (2B) + Z (4B) + LBox (4B) + TBox (4B) + box payload
             let body_len = body_end - body
             if body_len >= 2u64 && data[body] == 0x4Au8 && data[body + 1u64] == 0x50u8 {
-                if body_len < 8u64 {
-                    rep.error = "truncated JPEG XT APP11 JP header"
+                if body_len < 16u64 {
+                    rep.error = "truncated JPEG XT APP11 JP box header"
                     return rep
                 }
                 let en = jpeg_be_u16(data, body + 2u64)
@@ -326,6 +328,8 @@ pub fn inspect_jpeg_bytes(data: [u8]) -> JpegInspectReport {
                 }
                 let pay_start = body + 8u64
                 let pay_len = body_end - pay_start
+                let tbox = read_u32_be(data, pay_start + 4u64)
+                let group_key = (tbox << 16u64) | en
                 if pay_len > JPEG_APP11_REASSEMBLY_BUDGET
                     || app11_total_bytes + pay_len > JPEG_APP11_REASSEMBLY_BUDGET
                 {
@@ -334,13 +338,20 @@ pub fn inspect_jpeg_bytes(data: [u8]) -> JpegInspectReport {
                 }
                 app11_total_bytes += pay_len
                 let part = App11Part { z, start: pay_start, end: body_end }
-                if app11_groups.lookup(en) is .Some(existing) {
+                if app11_groups.lookup(group_key) is .Some(existing) {
                     let updated = existing.clone()
                     updated.push(part)
-                    app11_groups.insert(en, updated)
+                    app11_groups.insert(group_key, updated)
                 } else {
-                    app11_keys.push(en)
-                    app11_groups.insert(en, [part])
+                    app11_keys.push(group_key)
+                    app11_groups.insert(group_key, [part])
+                }
+                if app11_by_en.lookup(en) is .Some(existing_en) {
+                    let updated_en = existing_en.clone()
+                    updated_en.push(part)
+                    app11_by_en.insert(en, updated_en)
+                } else {
+                    app11_by_en.insert(en, [part])
                 }
             } else if range_has_c2pa_ascii(data, body, body_end) {
                 rep.has_c2pa = true
@@ -351,9 +362,13 @@ pub fn inspect_jpeg_bytes(data: [u8]) -> JpegInspectReport {
         off = body_end
     }
 
-    for en in app11_keys {
-        if app11_groups.lookup(en) is .Some(parts) {
+    for group_key in app11_keys {
+        if app11_groups.lookup(group_key) is .Some(parts) {
             if reassemble_and_check_app11(data, parts.view_of(), mut rep.has_c2pa) is .Some(err_msg) {
+                let en = group_key & 0xFFFFu64
+                if app11_by_en.lookup(en) is .Some(en_parts) {
+                    let _ = reassemble_and_check_app11(data, en_parts.view_of(), mut rep.has_c2pa)
+                }
                 rep.error = err_msg
                 return rep
             }
