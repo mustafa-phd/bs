@@ -1,4 +1,4 @@
-/// Local text-box contrast sampling and real `bloodshot image flash-limit --mode contrast`
+/// Local text-box contrast sampling and centralized `bloodshot qa <media> --json`
 /// subprocess execution for `bs.lookdev`.
 namespace bs.lookdev
 
@@ -10,6 +10,13 @@ pub struct TextContrastBox {
     pub y: u64
     pub w: u64
     pub h: u64
+}
+
+/// Per-clip declared text bounding boxes inside `<episode_dir>/layout.json`.
+@derive(Eq, std.Json)
+pub struct ClipLayoutBoxes {
+    pub clip_name: str
+    pub text_boxes: Vec<TextContrastBox>
 }
 
 /// Real episode PNG still pixel, flash, and local text-box contrast audit summary for `bs.lookdev gate --episode <dir>`.
@@ -26,8 +33,10 @@ pub struct EpisodeClipAudit {
     pub max_red_flashes_per_sec: u64
     pub pass_saturated_red: bool
     pub pixel_flash_checked: bool
+    pub flash_backend: str
     pub passed: bool
     pub defects: Vec<str>
+    pub warnings: Vec<str> = []
 }
 
 /// Local foreground/background contrast measurement inside a single declared bounding box.
@@ -46,17 +55,8 @@ pub struct BoxContrastResult {
 pub struct EpisodeLayoutBoxes {
     pub frame_w: u64
     pub frame_h: u64
-    pub text_boxes: Vec<TextContrastBox>
-}
-
-/// Decoded JSON output from `bloodshot image flash-limit --mode contrast --json`.
-@derive(Copy, Eq, std.Json)
-pub struct LookdevFlashLimitReport {
-    pub passed: bool
-    pub flashes_per_sec: u64
-    pub red_flashes_per_sec: u64
-    pub pass_saturated_red: bool
-    pub pixel_flash_checked: bool
+    pub text_boxes: Vec<TextContrastBox> = []
+    pub clip_text_boxes: Vec<ClipLayoutBoxes> = []
 }
 
 /// Converts a layout-space `bs.tokens.Rect` (scaled by `scale`) into a clamped pixel `TextContrastBox`.
@@ -142,10 +142,12 @@ pub fn evaluate_all_text_boxes(f: RgbFrame, boxes: Vec<TextContrastBox>) -> Vec<
     out
 }
 
-/// Loads optional declared text bounding boxes from `<episode_dir>/layout.json` and scales
-/// them to `frame_w x frame_h`. Returns `.None` if no layout metadata file exists.
-pub fn load_episode_text_boxes(
+/// Loads optional declared text bounding boxes from `<episode_dir>/layout.json` for `clip_name`
+/// (falling back to top-level `text_boxes`) and scales them to `frame_w x frame_h`.
+/// Returns `.None` if no layout metadata file exists or no boxes are declared.
+pub fn load_episode_text_boxes_for_clip(
     episode_dir: str,
+    clip_name: str,
     frame_w: u64,
     frame_h: u64,
 ) -> Option<Vec<TextContrastBox>> needs { std.sys.Fs } {
@@ -159,13 +161,28 @@ pub fn load_episode_text_boxes(
     let meta = std.json.decode<EpisodeLayoutBoxes>(raw) catch {
         std.json.Bad { .. } => return .None
     }
-    if meta.frame_w == 0u64 || meta.frame_h == 0u64 || meta.text_boxes.is_empty() {
+    if meta.frame_w == 0u64 || meta.frame_h == 0u64 {
+        return .None
+    }
+    let selected: Vec<TextContrastBox> = []
+    if !clip_name.is_empty() {
+        for cb in meta.clip_text_boxes {
+            if cb.clip_name == clip_name {
+                selected = cb.text_boxes.clone()
+                break
+            }
+        }
+    }
+    if selected.is_empty() {
+        selected = meta.text_boxes.clone()
+    }
+    if selected.is_empty() {
         return .None
     }
     let sx = frame_w.to_f64() / meta.frame_w.to_f64()
     let sy = frame_h.to_f64() / meta.frame_h.to_f64()
     let scaled: Vec<TextContrastBox> = []
-    for b in meta.text_boxes {
+    for b in selected {
         scaled.push(TextContrastBox {
             label: b.label.clone(),
             x: std.f64.floor(b.x.to_f64() * sx).to_u64(),
@@ -177,49 +194,57 @@ pub fn load_episode_text_boxes(
     .Some(scaled)
 }
 
-/// Executes real `bloodshot image flash-limit --in <clips_dir> --mode contrast --json`.
-/// Fails closed (returns `passed = false`, `pixel_flash_checked = false`, `pass_saturated_red = false`)
-/// whenever `bloodshot` is unavailable, exits non-zero, or returns malformed JSON.
-pub fn run_lookdev_flash_limit(
+/// Loads optional declared text bounding boxes from `<episode_dir>/layout.json` and scales
+/// them to `frame_w x frame_h`. Returns `.None` if no layout metadata file exists.
+pub fn load_episode_text_boxes(
+    episode_dir: str,
+    frame_w: u64,
+    frame_h: u64,
+) -> Option<Vec<TextContrastBox>> needs { std.sys.Fs } {
+    load_episode_text_boxes_for_clip(episode_dir, "", frame_w, frame_h)
+}
+
+/// Executes centralized `bloodshot qa <media_path> --json` via `bs.cli_guard.build_qa_json_cmd`.
+/// Returns `(report, error_message, missing_binary)`. Fails closed whenever `bloodshot` is
+/// unavailable, exits non-zero, returns malformed JSON, or reports flash violations.
+pub fn run_lookdev_qa_flash(
     bloodshot_bin: str,
-    clips_dir: str,
-) -> (LookdevFlashLimitReport, str) needs { std.sys.Process } {
-    let fail_rep = LookdevFlashLimitReport {
+    media_path: str,
+) -> (bs.cli_guard.QaFlashReport, str, bool) needs { std.sys.Process } {
+    let fail_rep = bs.cli_guard.QaFlashReport {
         passed: false,
         flashes_per_sec: 0u64,
         red_flashes_per_sec: 0u64,
         pass_saturated_red: false,
         pixel_flash_checked: false,
     }
-    let cmd = std.sys.command(bloodshot_bin)
-    cmd.args.push("image")
-    cmd.args.push("flash-limit")
-    cmd.args.push("--in")
-    cmd.args.push(clips_dir.clone())
-    cmd.args.push("--mode")
-    cmd.args.push("contrast")
-    cmd.args.push("--json")
+    let spec = bs.cli_guard.build_qa_json_cmd(bloodshot_bin, media_path)
+    let cmd = std.sys.command(spec.program)
+    for a in spec.args {
+        cmd.args.push(a.clone())
+    }
     let out = std.sys.Process.run(cmd) catch {
         std.sys.IoError { .. } => {
-            return (fail_rep, "bloodshot binary '$bloodshot_bin' unavailable for 'image flash-limit --mode contrast' (fail-closed)")
+            return (fail_rep, "bloodshot binary '$bloodshot_bin' unavailable for 'bloodshot qa --json' (fail-closed)", true)
         }
         std.sys.Nonzero { output } => {
-            return (fail_rep, "'$bloodshot_bin image flash-limit --mode contrast' exited non-zero: ${output.stderr}")
+            let err_txt = std.bytes.to_str(output.stderr) catch { std.Malformed { .. } => "<non-utf8 stderr>" }
+            return (fail_rep, "'$bloodshot_bin qa $media_path --json' exited non-zero: $err_txt", false)
         }
     }
-    let parsed = std.json.decode<LookdevFlashLimitReport>(out.stdout) catch {
+    let stdout_txt = std.bytes.to_str(out.stdout) catch {
+        std.Malformed { .. } => {
+            return (fail_rep, "'$bloodshot_bin qa $media_path --json' emitted non-UTF8 stdout", false)
+        }
+    }
+    let parsed = bs.cli_guard.parse_qa_flash_report(stdout_txt) catch {
         std.json.Bad { .. } => {
-            return (fail_rep, "'$bloodshot_bin image flash-limit --mode contrast' emitted malformed JSON")
+            return (fail_rep, "'$bloodshot_bin qa $media_path --json' emitted malformed JSON", false)
         }
     }
-    if !parsed.pixel_flash_checked {
-        return (fail_rep, "'$bloodshot_bin image flash-limit --mode contrast' did not verify pixel flashes")
+    let (ok, err_msg) = bs.cli_guard.evaluate_qa_flash_report(parsed)
+    if !ok {
+        return (parsed, err_msg, false)
     }
-    if !parsed.passed || parsed.flashes_per_sec > 2u64 || parsed.red_flashes_per_sec > 2u64 || !parsed.pass_saturated_red {
-        return (
-            parsed,
-            "bloodshot image flash-limit --mode contrast FAILED (general=${parsed.flashes_per_sec}/s, red=${parsed.red_flashes_per_sec}/s, red_ok=${parsed.pass_saturated_red})",
-        )
-    }
-    (parsed, "")
+    (parsed, "", false)
 }
