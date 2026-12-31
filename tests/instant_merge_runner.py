@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -19,30 +20,7 @@ from instant_merge_helpers import (  # noqa: E402
     GH_STUB_SOURCE,
     _extract_embedded_scripts,
     _load_workflow,
-)
-
-_DISPATCH_STUB_HOOK = r"""
-    if (
-        method == "POST"
-        and "/actions/workflows/" in endpoint
-        and endpoint.endswith("/dispatches")
-    ):
-        dispatch_err = config.get("dispatch_error")
-        if dispatch_err:
-            emit(
-                stdout=dispatch_err.get("stdout", ""),
-                stderr=dispatch_err.get("stderr", ""),
-                rc=dispatch_err.get("rc", 1),
-            )
-        emit(stdout="")
-"""
-
-_EXTENDED_GH_STUB_SOURCE = GH_STUB_SOURCE.replace(
-    '    if method == "DELETE" and "/git/refs/heads/" in endpoint:\n'
-    '        emit(stdout="")\n',
-    '    if method == "DELETE" and "/git/refs/heads/" in endpoint:\n'
-    '        emit(stdout="")\n'
-    + _DISPATCH_STUB_HOOK,
+    _write_scenario_file,
 )
 
 
@@ -82,10 +60,7 @@ def run_job_script(
     bin_dir.mkdir(exist_ok=True)
 
     gh_path = bin_dir / "gh"
-    gh_path.write_text(
-        _EXTENDED_GH_STUB_SOURCE.format(python_exe=sys.executable),
-        encoding="utf-8",
-    )
+    gh_path.write_text(GH_STUB_SOURCE, encoding="utf-8")
     gh_path.chmod(gh_path.stat().st_mode | stat.S_IXUSR)
 
     sleep_path = bin_dir / "sleep"
@@ -94,20 +69,30 @@ def run_job_script(
 
     date_path = bin_dir / "date"
     if fake_date_epochs is not None:
-        epochs_file = tmp_path / "fake_date_epochs.json"
-        epochs_file.write_text(json.dumps(fake_date_epochs), encoding="utf-8")
+        epochs_file = tmp_path / "fake_date_epochs.txt"
+        epochs_file.write_text(
+            "\n".join(str(epoch) for epoch in fake_date_epochs) + "\n",
+            encoding="utf-8",
+        )
         idx_file = tmp_path / "fake_date_idx.txt"
-        idx_file.write_text("0", encoding="utf-8")
+        idx_file.write_text("0\n", encoding="utf-8")
         date_script = (
-            f"#!{sys.executable}\n"
-            "import json, sys\n"
-            "from pathlib import Path\n"
-            f"epochs = json.loads(Path({str(epochs_file)!r}).read_text())\n"
-            f"idx_p = Path({str(idx_file)!r})\n"
-            "idx = int(idx_p.read_text().strip())\n"
-            "val = epochs[idx] if idx < len(epochs) else epochs[-1]\n"
-            "idx_p.write_text(str(idx + 1))\n"
-            "sys.stdout.write(str(val) + '\\n')\n"
+            "#!/bin/sh\n"
+            "set -eu\n"
+            f"EPOCHS_FILE={shlex.quote(str(epochs_file))}\n"
+            f"IDX_FILE={shlex.quote(str(idx_file))}\n"
+            'read -r idx < "$IDX_FILE"\n'
+            "i=0\n"
+            'val=""\n'
+            "while IFS= read -r line; do\n"
+            '  val="$line"\n'
+            '  if [ "$i" -eq "$idx" ]; then\n'
+            "    break\n"
+            "  fi\n"
+            "  i=$((i + 1))\n"
+            'done < "$EPOCHS_FILE"\n'
+            'printf \'%s\\n\' "$((idx + 1))" > "$IDX_FILE"\n'
+            'printf \'%s\\n\' "$val"\n'
         )
         date_path.write_text(date_script, encoding="utf-8")
         date_path.chmod(date_path.stat().st_mode | stat.S_IXUSR)
@@ -115,12 +100,14 @@ def run_job_script(
         date_path.unlink()
 
     config_path = tmp_path / "gh_config.json"
+    scenario_path = tmp_path / "gh_scenario.sh"
     state_path = tmp_path / "gh_state.json"
     log_path = tmp_path / "gh_calls.jsonl"
     output_path = tmp_path / "github_output.txt"
     script_path = tmp_path / f"{job_name}.sh"
 
     config_path.write_text(json.dumps(stub_config), encoding="utf-8")
+    _write_scenario_file(scenario_path, stub_config)
     for p in (state_path, log_path, output_path):
         if p.exists():
             p.unlink()
@@ -129,6 +116,7 @@ def run_job_script(
     env = os.environ.copy()
     env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
     env["GH_STUB_CONFIG"] = str(config_path)
+    env["GH_STUB_SCENARIO_FILE"] = str(scenario_path)
     env["GH_STUB_STATE"] = str(state_path)
     env["GH_STUB_LOG"] = str(log_path)
     env["GITHUB_OUTPUT"] = str(output_path)
