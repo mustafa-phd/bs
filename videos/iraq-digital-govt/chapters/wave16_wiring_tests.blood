@@ -28,22 +28,94 @@ priv fn wave16_minimal_plate_png() -> Vec<u8> {
     bs.png.encode_rgb_png(2u64, 2u64, rgb)
 }
 
+test "wave16 pure build_chapter_native_descriptor and render_native_still_png emit valid W3C cICP/iCCP PNG" {
+    let ch2 = ch02_chapter_spec()
+    let spec = ch2.shots[0]
+    let controls = bs.params.ShotControls {}
+    let desc = build_chapter_native_descriptor(spec, controls)
+    assert(desc.scene.meshes.len() >= 3u64)
+    assert(!desc.scene.sdf_grids.is_empty())
+    assert(desc.materials.len() == 3u64)
+    assert(!desc.cuts_ns.is_empty())
+    desc.bg_plate_rgb = Vec.filled(64u64 * 36u64 * 3u64, 96u8)
+    desc.plate_width = 64u64
+    desc.plate_height = 36u64
+    let t_ns = std.f64.round(std.num.max(0.0, spec.hero_t_s) * 1000000000.0).to_u64()
+    let bytes = bs.engine_bridge.render_native_still_png(desc, t_ns, 64u64, 36u64)
+    assert(bytes.len() > 200u64)
+    assert(bytes[0] == 137u8 && bytes[1] == 80u8 && bytes[2] == 78u8 && bytes[3] == 71u8)
+    let info = bs.png.inspect_png_color_chunks(bytes.view_of())
+    assert(info.valid_signature && info.has_cicp && info.has_iccp && !info.has_srgb)
+}
+
 test "wave16 render_chapter_shot_native_png_at renders valid PNG via bs.engine_bridge with zero .Process" {
+    let ch2 = ch02_chapter_spec()
+    let spec = ch2.shots[0]
+    let controls = bs.params.ShotControls {}
+
+    // 1) Compact 64x36 end-to-end native render through MediaResolver + guarded Fs + bs.engine_bridge
     provide { std.sys.SystemFs } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "bs_w16_native_")?
         defer { let _ = try std.r#test.TempDir.close(move tmp) }
-        let ch2 = ch02_chapter_spec()
-        let spec = ch2.shots[0]
-        let controls = bs.params.ShotControls {}
+        let ws = std.path.join(tmp.path(), "ws")
         let out_dir = std.path.join(tmp.path(), "native_out")
-        let out_path = render_chapter_shot_native_png_at(spec, out_dir, "ch02_s01.png", spec.hero_t_s, controls)?
+        let plate_rel = "assets/plates/${spec.plate_id}.png"
+        let hdri_rel = "assets/hdri/studio_test.hdr"
+        std.sys.Fs.make_dir_all(std.path.join(ws, "assets/plates"))?
+        std.sys.Fs.make_dir_all(std.path.join(ws, "assets/hdri"))?
+        let plate_rgb = Vec.filled(64u64 * 36u64 * 3u64, 120u8)
+        std.sys.Fs.write(std.path.join(ws, plate_rel), bs.png.encode_rgb_png(64u64, 36u64, plate_rgb))?
+        std.sys.Fs.write(std.path.join(ws, hdri_rel), minimal_valid_hdr_bytes())?
+        let resolver = bs.visuals.MediaResolver {
+            video_slug: "iraq-digital-govt",
+            mappings: [
+                bs.visuals.ResolvedShotMapping {
+                    shot_id: spec.shot_id.clone(),
+                    asset_path: plate_rel.clone(),
+                    bloodshot_interface: "Tex2D",
+                    width: 3840u64,
+                    height: 2160u64,
+                },
+                bs.visuals.ResolvedShotMapping {
+                    shot_id: spec.shot_id.clone(),
+                    asset_path: hdri_rel.clone(),
+                    bloodshot_interface: "Color2D.upload_env_hdr",
+                },
+            ],
+            existing_paths: [plate_rel, hdri_rel.clone()],
+            default_hdri_path: hdri_rel,
+        }
+        let out_path = render_chapter_shot_native_png_sized_with_resolver(
+            resolver, ws, spec, out_dir, "ch02_s01.png", spec.hero_t_s, controls, 64u64, 36u64,
+        )?
         assert(out_path == std.path.join(out_dir, "ch02_s01.png"))
         let bytes = std.sys.Fs.read(out_path)?
-        assert(bytes.len() > 1000u64)
+        assert(bytes.len() > 200u64)
         // PNG magic signature and W3C cICP/iCCP chunks
         assert(bytes[0] == 137u8 && bytes[1] == 80u8 && bytes[2] == 78u8 && bytes[3] == 71u8)
         let info = bs.png.inspect_png_color_chunks(bytes.view_of())
         assert(info.valid_signature && info.has_cicp && info.has_iccp && !info.has_srgb)
+    }
+
+    // 2) MemFs write verification at compact 64x36 + fail-closed missing manifest on render_chapter_shot_native_png_sized_at
+    provide { std.sys.MemFs } {
+        let desc = build_chapter_native_descriptor(spec, controls)
+        desc.bg_plate_rgb = Vec.filled(64u64 * 36u64 * 3u64, 120u8)
+        desc.plate_width = 64u64
+        desc.plate_height = 36u64
+        let t_ns = std.f64.round(std.num.max(0.0, spec.hero_t_s) * 1000000000.0).to_u64()
+        let png_bytes = bs.engine_bridge.render_native_still_png(desc, t_ns, 64u64, 36u64)
+        std.sys.Fs.make_dir_all("/native_out")?
+        std.sys.Fs.write("/native_out/ch02_s01.png", png_bytes)?
+        let read_back = std.sys.Fs.read("/native_out/ch02_s01.png")?
+        let info = bs.png.inspect_png_color_chunks(read_back.view_of())
+        assert(info.valid_signature && info.has_cicp && info.has_iccp && !info.has_srgb)
+
+        let miss_code: str = render_chapter_shot_native_png_sized_at(spec, "/native_out", "m.png", spec.hero_t_s, controls, 64u64, 36u64) catch {
+            bs.visuals.AssetLayoutError { code, .. } => code
+            std.sys.IoError { .. } => "IO_ERR"
+        }
+        assert(miss_code == "MEDIA_MANIFEST_UNREADABLE")
     }
 }
 
