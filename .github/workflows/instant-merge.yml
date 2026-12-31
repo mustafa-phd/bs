@@ -154,7 +154,7 @@ jobs:
             local sha="$1"
             local status_state="$2"
             local description="$3"
-            local combined rc
+            local combined rc desired_desc_b64 existing_line existing_state existing_desc_b64
             local -a cmd
 
             if [ -z "${sha:-}" ]; then
@@ -163,6 +163,30 @@ jobs:
             fi
 
             description="${description:0:140}"
+
+            if [ "$status_state" = "failure" ]; then
+              desired_desc_b64=$(printf '%s' "$description" | base64 | tr -d '\r\n')
+              existing_state=""
+              existing_desc_b64=""
+              if run_gh_with_retry gh api "repos/${GITHUB_REPOSITORY}/commits/${sha}/status" \
+                --jq '(.statuses // []) | map(select(.context == "instant-merge")) | if length > 0 then .[0] | [(if (.state // "") == "" then "NONE" else .state end), ((.description // "") | @base64)] | @tsv else empty end'; then
+                if [ -n "$GH_STDOUT" ]; then
+                  existing_line=$(printf '%s\n' "$GH_STDOUT" | head -n 1)
+                  IFS=$'\t' read -r existing_state existing_desc_b64 <<< "$existing_line"
+                  if [ "$existing_state" = "$status_state" ] && [ "$existing_desc_b64" = "$desired_desc_b64" ]; then
+                    echo "Commit status context=instant-merge state=${status_state} on ${sha} is already up to date; skipping duplicate POST."
+                    return 0
+                  fi
+                fi
+              else
+                combined="${GH_STDERR}${GH_STDOUT:+$'\n'$GH_STDOUT}"
+                if is_auth_error "$combined"; then
+                  fail_auth_error "gh api commit status ${sha}" "$combined"
+                fi
+                echo "WARNING: Failed to query existing commit status on ${sha} for PR #${PR_NUMBER} (exit=${GH_RC}): $(flatten_msg "$combined"); falling back to posting status." >&2
+              fi
+            fi
+
             cmd=(gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${sha}"
               -f "state=${status_state}"
               -f "context=instant-merge"
@@ -852,8 +876,8 @@ jobs:
               --state open \
               --base main \
               --limit 100 \
-              --json number,isDraft,isCrossRepository,createdAt \
-              --jq 'sort_by(.createdAt, .number) | .[] | select((.isDraft // false) == false and (.isCrossRepository // false) == false) | .number'; then
+              --json number,isDraft,isCrossRepository,createdAt,mergeable,mergeStateStatus \
+              --jq 'map(select((.isDraft // false) == false and (.isCrossRepository // false) == false)) | sort_by((if ((.mergeable // "") == "CONFLICTING" or (.mergeStateStatus // "") == "DIRTY") then 1 else 0 end), .createdAt, .number) | .[] | .number'; then
               combined="${GH_STDERR}${GH_STDOUT:+$'\n'$GH_STDOUT}"
               if is_auth_error "$combined"; then
                 fail_auth_error "gh pr list" "$combined"
@@ -878,7 +902,7 @@ jobs:
               return 0
             fi
 
-            echo "Candidate open PRs (oldest first): ${candidate_prs[*]}"
+            echo "Candidate open PRs (non-conflicting first, oldest first within each group): ${candidate_prs[*]}"
 
             for pr_num in "${candidate_prs[@]}"; do
               if [ "$processed" -ge "$MAX_SWEEP_PRS" ]; then
@@ -890,19 +914,21 @@ jobs:
                 break
               fi
 
-              processed=$(( processed + 1 ))
               process_pr "$pr_num" "sweep"
               case "$PR_OUTCOME" in
                 MERGED)
+                  processed=$(( processed + 1 ))
                   merged=$(( merged + 1 ))
                   ;;
                 CONFLICT)
                   conflicts=$(( conflicts + 1 ))
                   ;;
                 SKIPPED|AUTO_MERGE_QUEUED)
+                  processed=$(( processed + 1 ))
                   skipped=$(( skipped + 1 ))
                   ;;
                 *)
+                  processed=$(( processed + 1 ))
                   failed=$(( failed + 1 ))
                   ;;
               esac
