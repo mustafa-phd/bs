@@ -116,41 +116,24 @@ pub fn build_bloodshot_audio_qa_cmd(
     }
 }
 
-/// Executes an `AudioCommand` via `std.sys.Process.run` when `execute == true`, or returns
-/// a deterministic dry-run result when `execute == false` (safe for tests).
+/// Executes an `AudioCommand` via canonical `bs.cli_runtime.execute_command` when `execute == true`,
+/// or returns a deterministic dry-run result when `execute == false` (safe for tests).
 pub fn execute_audio_command(
     cmd: AudioCommand,
     execute: bool,
-) -> AudioExecResult needs { std.sys.Process } fails { AudioError } {
-    if !execute {
-        return AudioExecResult {
+) -> bs.cli_runtime.SubprocessExecResult needs { std.sys.Process } fails { AudioError } {
+    bs.cli_runtime.execute_command(
+        bs.cli_runtime.SubprocessCommand {
             stage: cmd.stage.clone(),
             program: cmd.program.clone(),
-            executed: false,
-            exit_ok: true,
-            stdout: "",
-            stderr: "",
+            args: cmd.args.clone(),
+        },
+        execute,
+    ) catch {
+        bs.cli_runtime.SubprocessError { is_nonzero, message } => fail AudioError {
+            code: if is_nonzero { "AUDIO_EXEC_NONZERO" } else { "AUDIO_EXEC_IO" },
+            message,
         }
-    }
-    let sys_cmd = std.sys.command(cmd.program)
-    sys_cmd.args = cmd.args.clone()
-    let out = std.sys.Process.run(sys_cmd) catch {
-        std.sys.IoError { .. } => fail AudioError {
-            code: "AUDIO_EXEC_IO",
-            message: "failed to spawn '${cmd.program}' for stage '${cmd.stage}'",
-        }
-        std.sys.Nonzero { output } => fail AudioError {
-            code: "AUDIO_EXEC_NONZERO",
-            message: "stage '${cmd.stage}' (${cmd.program}) exited non-zero: ${output.stderr}",
-        }
-    }
-    AudioExecResult {
-        stage: cmd.stage.clone(),
-        program: cmd.program.clone(),
-        executed: true,
-        exit_ok: true,
-        stdout: out.stdout,
-        stderr: out.stderr,
     }
 }
 
@@ -248,7 +231,7 @@ priv fn verify_lufs_bounds(integrated_lufs: f64, spec: AudioMasterSpec, stage_la
 /// Verifies Pass-2 `loudnorm` stderr in `Pass2Output` mode (requiring `"normalization_type": "linear"`,
 /// integrated loudness within `spec.target_lufs +/- spec.mastering_tolerance_lu`, and
 /// pre-AAC true peak `<= spec.aac_headroom_dbtp`).
-pub fn verify_pass2_loudnorm_stderr(ffmpeg_stderr: str, spec: AudioMasterSpec) -> LoudnessMetrics fails { AudioError } {
+pub fn verify_pass2_loudnorm_stderr(ffmpeg_stderr: str, spec: AudioMasterSpec) -> bs.audio_qc_core.LoudnessMetrics fails { AudioError } {
     let m = parse_loudness_metrics_with_mode(ffmpeg_stderr, LoudnessMode.Pass2Output)?
     verify_lufs_bounds(m.integrated_lufs, spec, "Pass-2 master")?
     if !std.f64.is_finite(m.true_peak_dbtp) || m.true_peak_dbtp > spec.aac_headroom_dbtp {
@@ -262,7 +245,7 @@ pub fn verify_pass2_loudnorm_stderr(ffmpeg_stderr: str, spec: AudioMasterSpec) -
 
 /// Verifies post-resample 48 kHz `master_wav` loudness and true peak (`<= spec.aac_headroom_dbtp`,
 /// `-1.5 dBTP`) directly from the quantized `master_wav` audit stderr (`InputAudit` mode).
-pub fn verify_post_resample_master_stderr(ffmpeg_stderr: str, spec: AudioMasterSpec) -> LoudnessMetrics fails { AudioError } {
+pub fn verify_post_resample_master_stderr(ffmpeg_stderr: str, spec: AudioMasterSpec) -> bs.audio_qc_core.LoudnessMetrics fails { AudioError } {
     let m = parse_loudness_metrics_with_mode(ffmpeg_stderr, LoudnessMode.InputAudit)?
     verify_lufs_bounds(m.integrated_lufs, spec, "post-resample master")?
     if !std.f64.is_finite(m.true_peak_dbtp) || m.true_peak_dbtp > spec.aac_headroom_dbtp {
@@ -276,7 +259,7 @@ pub fn verify_post_resample_master_stderr(ffmpeg_stderr: str, spec: AudioMasterS
 
 /// Verifies post-AAC `.m4a` integrated loudness (`spec.target_lufs +/- spec.mastering_tolerance_lu`)
 /// and true peak (`<= spec.master_ceiling_dbtp`) from FFmpeg audit stderr.
-pub fn verify_post_aac_stderr(ffmpeg_stderr: str, spec: AudioMasterSpec) -> LoudnessMetrics fails { AudioError } {
+pub fn verify_post_aac_stderr(ffmpeg_stderr: str, spec: AudioMasterSpec) -> bs.audio_qc_core.LoudnessMetrics fails { AudioError } {
     let m = parse_loudness_metrics_with_mode(ffmpeg_stderr, LoudnessMode.InputAudit)?
     verify_lufs_bounds(m.integrated_lufs, spec, "post-AAC")?
     if !std.f64.is_finite(m.true_peak_dbtp) || m.true_peak_dbtp > spec.master_ceiling_dbtp {
@@ -289,39 +272,15 @@ pub fn verify_post_aac_stderr(ffmpeg_stderr: str, spec: AudioMasterSpec) -> Loud
 }
 
 /// Delegates RIFF/WAVE header inspection to `bs.audio_qc_core.inspect_wav_bytes`.
-pub fn inspect_wav_bytes(data: [u8]) -> WavHeaderInfo fails { AudioError } {
-    let core_info = bs.audio_qc_core.inspect_wav_bytes(data) catch {
+pub fn inspect_wav_bytes(data: [u8]) -> bs.audio_qc_core.WavHeaderInfo fails { AudioError } {
+    bs.audio_qc_core.inspect_wav_bytes(data) catch {
         e => fail AudioError { code: e.code, message: e.message }
-    }
-    WavHeaderInfo {
-        audio_format: core_info.audio_format,
-        channels: core_info.channels,
-        sample_rate_hz: core_info.sample_rate_hz,
-        bits_per_sample: core_info.bits_per_sample,
-        data_bytes: core_info.data_bytes,
-        has_adm_chunk: core_info.has_adm_chunk,
-        is_extensible_pcm: core_info.is_extensible_pcm,
-        container_bits_per_sample: core_info.container_bits_per_sample,
-        block_align: core_info.block_align,
-        data_offset: core_info.data_offset,
     }
 }
 
 /// Delegates archival stem validation (`A5` and `A6`) to `bs.audio_qc_core.validate_stem_wav`.
-pub fn validate_stem_wav(info: WavHeaderInfo) fails { AudioError } {
-    let core_info = bs.audio_qc_core.WavHeaderInfo {
-        audio_format: info.audio_format,
-        channels: info.channels,
-        sample_rate_hz: info.sample_rate_hz,
-        bits_per_sample: info.bits_per_sample,
-        data_bytes: info.data_bytes,
-        has_adm_chunk: info.has_adm_chunk,
-        is_extensible_pcm: info.is_extensible_pcm,
-        container_bits_per_sample: info.container_bits_per_sample,
-        block_align: info.block_align,
-        data_offset: info.data_offset,
-    }
-    bs.audio_qc_core.validate_stem_wav(core_info) catch {
+pub fn validate_stem_wav(info: bs.audio_qc_core.WavHeaderInfo) fails { AudioError } {
+    bs.audio_qc_core.validate_stem_wav(info) catch {
         e => fail AudioError { code: e.code, message: e.message }
     }
 }
