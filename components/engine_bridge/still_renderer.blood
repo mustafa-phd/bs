@@ -1,57 +1,204 @@
-/// Deterministic pure-Blood HD still renderer (`bs.engine_bridge`).
-/// Composes pinned `materials`, `color`, `noise`, `bs.visuals` shared 3D builders, and
-/// `bs.motion` choreography into W3C PNG Third Edition stills (`cICP`/`iCCP`/`sRGB`)
-/// via canonical `bs.png` without invoking headless Chrome.
+/// Scene-driven pure-Blood native still renderer (`bs.engine_bridge`).
+/// Consumes `NativeFilmDescriptor` meshes (`Mesh3D`), volumetric `SdfGrid` buffers,
+/// studio `Light3D` rigs, pinned `materials` OpenPBR catalog recipes, 16-bit linear
+/// `LinearFrame16` + `CinemaGrade` LUT grading, and `StageSurface` / `TextReveal` RTL
+/// overlays at full requested target resolution (`width x height`), writing W3C PNG
+/// Third Edition stills (`cICP`/`iCCP`) via canonical `bs.png` without headless Chrome.
 namespace bs.engine_bridge
 
-/// Evaluates the shared studio architectural SDF scene at point `p` with evaluated `nod_rad`.
-pub fn eval_bridge_scene_sdf(p: bs.visuals.V3, nod_rad: f64) -> bs.visuals.SdfHit {
-    let floor = bs.visuals.SdfHit { d: p.y, mat: 102u64 }
-    let col_x = bs.visuals.rep_lim(p.x, 4.5, -1.0, 1.0)
-    let col = bs.visuals.sdf_fluted_column(bs.visuals.v3(col_x, p.y, p.z + 5.0), 0.0, 6.2, 0.42, 101u64)
-    let ceil = bs.visuals.sdf_coffered_ceiling(p, 6.2, 4.5, 4.5, 118u64)
-    let rack = bs.visuals.sdf_full_server_rack(bs.visuals.v3(p.x + 2.4, p.y, p.z + 4.0), 2.85, 118u64)
-    let pump = bs.visuals.sdf_full_pumpjack(p, bs.visuals.v3(2.8, 0.0, -7.5), 0.55, 0.35, nod_rad)
-    bs.visuals.hit_min(floor, bs.visuals.hit_min(col, bs.visuals.hit_min(ceil, bs.visuals.hit_min(rack, pump))))
+@derive(Copy)
+priv struct CachedLight {
+    pos: bs.visuals.V3
+    color_lin: bs.visuals.V3
+    intensity: f64
 }
 
-priv fn eval_authored_meshes_sdf(p: bs.visuals.V3, meshes: Vec<bs.scene.Mesh3D>) -> bs.visuals.SdfHit {
-    let best = bs.visuals.SdfHit { d: 1e6, mat: 104u64 }
-    let slot = 0u64
-    for m in meshes {
-        let sc = if m.scale_m > 0.05 { m.scale_m } else { 1.0 }
-        let half = sc * 0.5
-        let cx = slot.to_f64() * (sc + 1.5)
-        let cz = -4.0
-        let dx = std.f64.abs(p.x - cx) - half
-        let dy = std.f64.abs(p.y - half) - half
-        let dz = std.f64.abs(p.z - cz) - half
-        let ox = std.num.max(dx, 0.0)
-        let oy = std.num.max(dy, 0.0)
-        let oz = std.num.max(dz, 0.0)
-        let d = std.f64.sqrt(ox * ox + oy * oy + oz * oz) + std.num.min(std.num.max(dx, std.num.max(dy, dz)), 0.0) - 0.015
-        if d < best.d {
-            best = bs.visuals.SdfHit { d, mat: 104u64 }
+@derive(Copy)
+priv struct CachedMaterial {
+    has_recipe: bool
+    recipe: materials.RecipeId
+    tint_r: f64
+    tint_g: f64
+    tint_b: f64
+    roughness: f64
+    metallic: f64
+    ao_strength: f64
+}
+
+priv fn cache_scene_materials(mats: Vec<bs.scene.Material3D>) -> Vec<CachedMaterial> {
+    let out: Vec<CachedMaterial> = []
+    for mat in mats {
+        let slug = resolve_material_catalog_slug(mat.recipe)
+        let tint = color.Rgb.from_srgb_u8(mat.base_color.r, mat.base_color.g, mat.base_color.b)
+        let has_r = false
+        let rid: materials.RecipeId = .Flat
+        if !slug.is_empty() {
+            if materials.find(slug) is .Some(spec) {
+                has_r = true
+                rid = spec.recipe
+            }
         }
-        slot += 1u64
+        out.push(CachedMaterial {
+            has_recipe: has_r,
+            recipe: rid,
+            tint_r: tint.r.to_f64(),
+            tint_g: tint.g.to_f64(),
+            tint_b: tint.b.to_f64(),
+            roughness: mat.roughness,
+            metallic: mat.metallic,
+            ao_strength: mat.weather.ao_strength,
+        })
     }
-    best
+    if out.is_empty() {
+        out.push(CachedMaterial {
+            has_recipe: false,
+            recipe: .Flat,
+            tint_r: 0.45,
+            tint_g: 0.42,
+            tint_b: 0.38,
+            roughness: 0.45,
+            metallic: 0.2,
+            ao_strength: 0.3,
+        })
+    }
+    out
 }
 
-priv fn agx_channel_to_u16(lin: f64) -> u16 {
-    let x = std.num.max(lin, 0.0)
-    let mapped = x / (1.0 + x)
-    let enc = if mapped <= 0.0031308 {
-        12.92 * mapped
+priv fn cache_scene_lights(lights: Vec<bs.scene.Light3D>, scene_exposure: f64) -> Vec<CachedLight> {
+    let out: Vec<CachedLight> = []
+    let exp_s = if scene_exposure > 0.0 { scene_exposure } else { 1.0 }
+    for l in lights {
+        let c = color.Rgb.from_srgb_u8(l.color.r, l.color.g, l.color.b)
+        out.push(CachedLight {
+            pos: bs.visuals.v3(l.position.x, l.position.y, l.position.z),
+            color_lin: bs.visuals.v3(c.r.to_f64(), c.g.to_f64(), c.b.to_f64()),
+            intensity: std.num.max(l.intensity, 0.05) * 0.35 * exp_s,
+        })
+    }
+    if out.is_empty() {
+        out.push(CachedLight {
+            pos: bs.visuals.v3(2.2, 3.0, 2.4),
+            color_lin: bs.visuals.v3(1.0, 0.96, 0.90),
+            intensity: 1.4 * exp_s,
+        })
+    }
+    out
+}
+
+priv fn shade_scene_hit(
+    h: SceneHit,
+    rd: bs.visuals.V3,
+    mats: Vec<CachedMaterial>,
+    lights: Vec<CachedLight>,
+    seed: u32,
+) -> bs.visuals.V3 {
+    let m_idx = if h.mat_idx < mats.len() { h.mat_idx } else { 0u64 }
+    let cm = mats[m_idx]
+    let albedo_r = cm.tint_r
+    let albedo_g = cm.tint_g
+    let albedo_b = cm.tint_b
+    let rough = cm.roughness
+    let metal = cm.metallic
+    let ao = 1.0 - cm.ao_strength * 0.25
+    if cm.has_recipe {
+        let sample = materials.eval_recipe(cm.recipe, (h.p.x * 0.5).to_f32(), (h.p.z * 0.5 + h.p.y * 0.5).to_f32(), seed)
+        albedo_r = 0.55 * sample.color.r.to_f64() + 0.45 * cm.tint_r
+        albedo_g = 0.55 * sample.color.g.to_f64() + 0.45 * cm.tint_g
+        albedo_b = 0.55 * sample.color.b.to_f64() + 0.45 * cm.tint_b
+        rough = std.num.clamp(0.5 * sample.roughness.to_f64() + 0.5 * cm.roughness, 0.04, 0.96)
+        metal = std.num.clamp(0.5 * sample.metallic.to_f64() + 0.5 * cm.metallic, 0.0, 1.0)
+        ao = std.num.clamp(sample.ao.to_f64(), 0.25, 1.0)
+    }
+    if h.is_floor {
+        let gx = std.f64.abs(std.f64.sin(h.p.x * 2.618))
+        let gz = std.f64.abs(std.f64.sin(h.p.z * 2.618))
+        let grout = if gx < 0.025 || gz < 0.025 { 0.65 } else { 1.0 }
+        albedo_r = albedo_r * 0.35 * grout
+        albedo_g = albedo_g * 0.36 * grout
+        albedo_b = albedo_b * 0.44 * grout
+        rough = std.num.clamp(rough * 0.65, 0.14, 0.65)
+    }
+    let surf = bs.visuals.PbrSurface {
+        albedo: bs.visuals.v3(albedo_r, albedo_g, albedo_b),
+        roughness: rough,
+        metallic: metal,
+        coat: if h.is_floor { 0.45 } else { 0.18 },
+        emissive: bs.visuals.v3(0.0, 0.0, 0.0),
+    }
+    let v = bs.visuals.v3_scale(rd, -1.0)
+    let accum = bs.visuals.v3(albedo_r * 0.10 * ao, albedo_g * 0.11 * ao, albedo_b * 0.15 * ao)
+    for l in lights {
+        let to_l = bs.visuals.v3_sub(l.pos, h.p)
+        let d2 = bs.visuals.v3_dot(to_l, to_l)
+        let dist = std.f64.sqrt(std.num.max(d2, 0.25))
+        let ldir = bs.visuals.v3_scale(to_l, 1.0 / dist)
+        let atten = l.intensity / (1.0 + 0.045 * d2)
+        let lcol = bs.visuals.v3_scale(l.color_lin, atten)
+        let contrib = bs.visuals.eval_direct_pbr(h.n, v, ldir, lcol, surf, 1.0)
+        accum = bs.visuals.v3_add(accum, contrib)
+    }
+    let fog_t = std.num.clamp(1.0 - std.f64.exp(-h.t * h.t * 0.0014), 0.0, 0.85)
+    bs.visuals.v3_mix(accum, bs.visuals.v3(0.025, 0.035, 0.070), fog_t)
+}
+
+priv fn blend_rgb_px(mut rgb: Vec<u8>, width: u64, height: u64, x: u64, y: u64, c: bs.tokens.Srgb, alpha: f64) {
+    if x >= width || y >= height { return }
+    let a = std.num.clamp(alpha, 0.0, 1.0)
+    let inv = 1.0 - a
+    let idx = (y * width + x) * 3u64
+    rgb[idx] = std.f64.round(std.num.clamp(c.r.to_f64() * a + rgb[idx].to_f64() * inv, 0.0, 244.0)).to_u8()
+    rgb[idx + 1u64] = std.f64.round(std.num.clamp(c.g.to_f64() * a + rgb[idx + 1u64].to_f64() * inv, 0.0, 244.0)).to_u8()
+    rgb[idx + 2u64] = std.f64.round(std.num.clamp(c.b.to_f64() * a + rgb[idx + 2u64].to_f64() * inv, 0.0, 244.0)).to_u8()
+}
+
+priv fn composite_stage_headline(
+    mut rgb: Vec<u8>,
+    width: u64,
+    height: u64,
+    stage: bs.layout.StageSurface,
+    headline: bs.typography.TextReveal,
+    t_ns: u64,
+) {
+    if headline.spec.text.is_empty() || stage.frame_w <= 0.0 || stage.frame_h <= 0.0 { return }
+    let dur = if headline.duration_ns > 0u64 { headline.duration_ns.to_f64() } else { 1.0 }
+    let elapsed = if t_ns > headline.start_ns { (t_ns - headline.start_ns).to_f64() } else { 0.0 }
+    let prog = std.num.clamp(elapsed / dur, 0.25, 1.0)
+
+    let sx = width.to_f64() / stage.frame_w
+    let sy = height.to_f64() / stage.frame_h
+    let text_w = std.num.clamp(headline.spec.text.len().to_f64() * headline.spec.size_pt * 0.28, 120.0, stage.safe_rect.w * 0.65)
+    let text_h = std.num.clamp(headline.spec.size_pt * 0.85, 18.0, stage.safe_rect.h * 0.14)
+    let lift = (1.0 - prog) * headline.lift_pt
+    let rx = if headline.spec.rtl {
+        std.num.clamp(headline.spec.x - text_w, stage.safe_rect.x, stage.safe_rect.right() - text_w)
     } else {
-        1.055 * std.f64.pow(mapped, 1.0 / 2.4) - 0.055
+        std.num.clamp(headline.spec.x, stage.safe_rect.x, stage.safe_rect.right() - text_w)
     }
-    std.f64.round(std.num.clamp(enc, 0.0, 1.0) * 65535.0).to_u16()
+    let ry = std.num.clamp(headline.spec.y + lift, stage.safe_rect.y, stage.safe_rect.bottom() - text_h)
+
+    let x0 = std.f64.floor(std.num.clamp(rx * sx, 0.0, width.to_f64())).to_u64()
+    let y0 = std.f64.floor(std.num.clamp(ry * sy, 0.0, height.to_f64())).to_u64()
+    let x1 = std.f64.ceil(std.num.clamp((rx + text_w) * sx, 0.0, width.to_f64())).to_u64()
+    let y1 = std.f64.ceil(std.num.clamp((ry + text_h) * sy, 0.0, height.to_f64())).to_u64()
+
+    let scrim = bs.tokens.color_bg_canvas()
+    for y in y0..y1 {
+        for x in x0..x1 {
+            blend_rgb_px(mut rgb, width, height, x, y, scrim, 0.52 * prog)
+        }
+    }
+    let bar_h = std.num.max(1u64, std.f64.round(2.0 * sy).to_u64())
+    let by0 = if y1 > bar_h { y1 - bar_h } else { y0 }
+    for y in by0..y1 {
+        for x in x0..x1 {
+            blend_rgb_px(mut rgb, width, height, x, y, headline.spec.ink, 0.65 * prog)
+        }
+    }
 }
 
-/// Renders a deterministic PNG still (`width x height`, e.g. `1280x720` HD or fast preview)
-/// using native `materials`, `color`, `noise`, `bs.visuals` shared builders, authored
-/// `desc.scene.meshes`, `CinemaGrade` AgX tone mapping, and canonical `bs.png`
+/// Renders a deterministic PNG still (`width x height`) directly from `NativeFilmDescriptor`
+/// meshes, `SdfGrid` volumes, `Light3D` rigs, catalog `Material3D` recipes, 16-bit linear
+/// `LinearFrame16` + `CinemaGrade` LUT grading, and `StageSurface` / `TextReveal` overlays
 /// (16-bit RGB48 when `desc.canvas.deep` is `true`, otherwise 8-bit RGB24).
 pub fn render_native_still_png(
     desc: NativeFilmDescriptor,
@@ -59,97 +206,67 @@ pub fn render_native_still_png(
     width: u64,
     height: u64,
 ) -> Vec<u8> {
-    let tele = eval_native_frame_telemetry(desc, t_ns)
+    let w = if width > 0u64 { width } else { 1u64 }
+    let h = if height > 0u64 { height } else { 1u64 }
     let choreo = bs.motion.eval_camera_choreography(desc.grid, desc.choreography, t_ns)
+    let focal = std.num.clamp(choreo.camera.focal_m / 0.036, 0.85, 3.8)
     let cam = bs.visuals.ShotCamera3D {
         eye: bs.visuals.v3(choreo.camera.eye.x, choreo.camera.eye.y, choreo.camera.eye.z),
         target: bs.visuals.v3(choreo.camera.target.x, choreo.camera.target.y, choreo.camera.target.z),
-        focal: 1.56,
+        focal,
         env_mode: 2u64,
         shaft_a: bs.visuals.v3(0.0, 4.6, -6.0),
-        shaft_a_col: bs.visuals.v3(1.15, 0.88, 0.42),
+        shaft_a_col: bs.visuals.v3(1.0, 0.85, 0.45),
         shaft_a_spread: 0.14,
         shaft_b: bs.visuals.v3(-2.4, 2.6, -4.0),
-        shaft_b_col: bs.visuals.v3(0.22, 0.82, 1.12),
+        shaft_b_col: bs.visuals.v3(0.25, 0.78, 1.05),
         shaft_b_spread: 0.18,
-        fog_density: 0.0012,
-        fog_col: bs.visuals.v3(0.03, 0.05, 0.09),
+        fog_density: 0.0014,
+        fog_col: bs.visuals.v3(0.025, 0.035, 0.070),
     }
-    let cfg = bs.visuals.RaymarchConfig.studio_default()
     let basis = bs.visuals.build_camera_basis(cam)
-    let mctrl = bs.visuals.MaterialLookControls {}
-    let lctrl = bs.visuals.LightingLookControls { exposure_ev: desc.grade.exposure_ev }
     let ngen = noise.Noise { seed: desc.controls.seed.to_u32() }
-    let grade_gain = std.f64.pow(2.0, desc.grade.exposure_ev)
 
-    let use_deep = desc.canvas.deep
-    let rgb = if use_deep { [] } else { Vec.filled(width * height * 3u64, 0u8) }
-    let rgb16 = if use_deep { Vec.filled(width * height * 3u64, 0u16) } else { [] }
-    let aspect = width.to_f64() / (if height > 0u64 { height.to_f64() } else { 1.0 })
+    let bounds: Vec<MeshBounds> = []
+    for m in desc.scene.meshes {
+        bounds.push(compute_mesh_bounds(m))
+    }
+    let cached_mats = cache_scene_materials(desc.materials)
+    let cached_lights = cache_scene_lights(desc.scene.lights, desc.scene.exposure)
+    let floor_mat_idx = if cached_mats.len() > 2u64 { 2u64 } else { 0u64 }
 
-    for y in 0u64..height {
-        let v = 1.0 - 2.0 * ((y.to_f64() + 0.5) / height.to_f64())
-        let row_off = y * width * 3u64
-        for x in 0u64..width {
-            let u = (2.0 * ((x.to_f64() + 0.5) / width.to_f64()) - 1.0) * aspect
+    let lin_buf = bs.scene.LinearFrame16.new(w, h, 4.0)
+    let aspect = w.to_f64() / h.to_f64()
+    let ev_sky = std.f64.pow(2.0, desc.controls.exposure_ev)
+    let seed_u32 = desc.controls.seed.to_u32()
+
+    for y in 0u64..h {
+        let v = 1.0 - 2.0 * ((y.to_f64() + 0.5) / h.to_f64())
+        for x in 0u64..w {
+            let u = (2.0 * ((x.to_f64() + 0.5) / w.to_f64()) - 1.0) * aspect
             let rd = bs.visuals.camera_ray_dir(basis, u, v)
-
-            let t = 0.05
-            let hit_mat = 0u64
-            let hit = false
-            for _ in 0u64..cfg.max_steps {
-                let p = bs.visuals.v3_add(basis.eye, bs.visuals.v3_scale(rd, t))
-                let h_arch = eval_bridge_scene_sdf(p, tele.pumpjack_nod_rad)
-                let h = if desc.scene.meshes.is_empty() {
-                    h_arch
-                } else {
-                    bs.visuals.hit_min(h_arch, eval_authored_meshes_sdf(p, desc.scene.meshes))
-                }
-                if h.d < cfg.hit_eps {
-                    hit_mat = h.mat
-                    hit = true
-                    break
-                }
-                t += h.d
-                if t > cfg.max_dist { break }
-            }
-
-            let lin_col = if hit {
-                let p = bs.visuals.v3_add(basis.eye, bs.visuals.v3_scale(rd, t))
-                let e = cfg.normal_eps
-                let nx = eval_bridge_scene_sdf(bs.visuals.v3(p.x + e, p.y, p.z), tele.pumpjack_nod_rad).d
-                    - eval_bridge_scene_sdf(bs.visuals.v3(p.x - e, p.y, p.z), tele.pumpjack_nod_rad).d
-                let ny = eval_bridge_scene_sdf(bs.visuals.v3(p.x, p.y + e, p.z), tele.pumpjack_nod_rad).d
-                    - eval_bridge_scene_sdf(bs.visuals.v3(p.x, p.y - e, p.z), tele.pumpjack_nod_rad).d
-                let nz = eval_bridge_scene_sdf(bs.visuals.v3(p.x, p.y, p.z + e), tele.pumpjack_nod_rad).d
-                    - eval_bridge_scene_sdf(bs.visuals.v3(p.x, p.y, p.z - e), tele.pumpjack_nod_rad).d
-                let n = bs.visuals.v3_norm(bs.visuals.v3(nx, ny, nz))
-                bs.visuals.shade_arch_surface(p, n, rd, t, hit_mat, 0.85, 0.9, cam, mctrl, lctrl)
+            let hit = trace_descriptor_scene(desc.scene, bounds, basis.eye, rd, floor_mat_idx)
+            let lin_col = if hit.hit {
+                shade_scene_hit(hit, rd, cached_mats, cached_lights, seed_u32)
             } else {
-                let cloud = bs.visuals.cloud_fbm_4(u * 1.4 + tele.ease_weight * 0.2, v * 1.8)
-                let cell = ngen.worley2(u.to_f32() * 2.0f32, v.to_f32() * 2.0f32)
-                let sky_boost = 0.04 + 0.14 * cloud + 0.03 * cell.f1.value.to_f64()
-                bs.visuals.v3((0.02 + sky_boost * 0.6) * grade_gain, (0.04 + sky_boost * 0.8) * grade_gain, (0.11 + sky_boost * 1.4) * grade_gain)
+                let sky_t = std.num.clamp(0.5 * (rd.y + 1.0), 0.0, 1.0)
+                let cell = ngen.worley2(u.to_f32() * 1.6f32, v.to_f32() * 1.6f32)
+                let glow = 0.008 + 0.018 * (1.0 - sky_t) + 0.006 * cell.f1.value.to_f64()
+                bs.visuals.v3((0.005 + glow * 0.55) * ev_sky, (0.008 + glow * 0.72) * ev_sky, (0.022 + glow * 1.25) * ev_sky)
             }
-
-            let idx = row_off + x * 3u64
-            if use_deep {
-                rgb16[idx] = agx_channel_to_u16(lin_col.x)
-                rgb16[idx + 1u64] = agx_channel_to_u16(lin_col.y)
-                rgb16[idx + 2u64] = agx_channel_to_u16(lin_col.z)
-            } else {
-                let srgb = bs.visuals.agx_tonemap_to_srgb(lin_col)
-                let crgb = color.Rgb.from_srgb_u8(srgb.r, srgb.g, srgb.b)
-                let out_u8 = crgb.to_srgb_u8()
-                rgb[idx] = out_u8[0]
-                rgb[idx + 1u64] = out_u8[1]
-                rgb[idx + 2u64] = out_u8[2]
-            }
+            lin_buf.set_rgb_linear(x, y, lin_col.x, lin_col.y, lin_col.z)
         }
     }
-    if use_deep {
-        bs.png.encode_rgb16_png(width, height, rgb16)
+
+    let rgb = desc.grade.grade_linear_buffer(lin_buf)
+    composite_stage_headline(mut rgb, w, h, desc.stage, desc.headline, t_ns)
+    if desc.canvas.deep {
+        let rgb16 = Vec.with_capacity(rgb.len())
+        for b in rgb {
+            rgb16.push(b.to_u16() * 257u16)
+        }
+        bs.png.encode_rgb16_png(w, h, rgb16)
     } else {
-        bs.png.encode_rgb_png(width, height, rgb)
+        bs.png.encode_rgb_png(w, h, rgb)
     }
 }
