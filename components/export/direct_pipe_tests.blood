@@ -231,90 +231,147 @@ test "direct bloodshot-to-ffmpeg FIFO command works for both production and prev
     assert(pv_plan.commands[4].args[9] == "draft" && pv_plan.commands[4].args.contains("ultrafast") && pv_plan.commands[4].args.contains("640x360") && pv_plan.commands[4].args.contains("15"))
 }
 
+priv fn cleanup_rel_dir(dir: str) needs { std.sys.Process } {
+    let _ = try execute_export_command(ExportCommand { stage: "rm", program: "rm", args: ["-rf", dir.clone()] }, true)
+}
+
 test "direct bloodshot-to-ffmpeg FIFO execution streams end-to-end and cleans up temp FIFO" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("bs_direct_pipe_")?
         defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let out_dir = "target/bs_test_direct_pipe_e2e"
+        defer { cleanup_rel_dir(out_dir) }
 
         let mock_bs = tmp.join("mock_bloodshot.sh")?
         let mock_ff = tmp.join("mock_ffmpeg.sh")?
-        let out_mp4 = tmp.join("out_direct.mp4")?
         let marker = tmp.join("fifo_path.txt")?
+        let out_mp4 = "$out_dir/out_direct.mp4"
 
-        let bs_script = "#!/usr/bin/env bash\nset -euo pipefail\nfifo=\"$$3\"\nprintf '%s' \"$$fifo\" > \"${marker}\"\nprintf 'YUV4MPEG2 W16 H16 F60:1 Ip A1:1 C420\\nFRAME\\n' > \"$$fifo\"\n"
-        std.sys.write_text(mock_bs, bs_script)?
+        std.sys.write_text(mock_bs, "#!/usr/bin/env bash\nset -euo pipefail\nfifo=\"$$3\"\nprintf '%s' \"$$fifo\" > \"${marker}\"\nprintf 'YUV4MPEG2 W16 H16 F60:1 Ip A1:1 C420\\nFRAME\\n' > \"$$fifo\"\n")?
+        std.sys.write_text(mock_ff, "#!/usr/bin/env bash\nset -euo pipefail\nfifo=\"$$5\"\ncontent=$$(cat \"$$fifo\")\nout=\"$${@: -1}\"\nprintf 'DIRECT_OK:%s' \"$$content\" > \"$$out\"\n")?
+        let _ = execute_export_command(ExportCommand { stage: "chmod", program: "chmod", args: ["+x", mock_bs.clone(), mock_ff.clone()] }, true)?
 
-        let ff_script = "#!/usr/bin/env bash\nset -euo pipefail\nfifo=\"$$5\"\ncontent=$$(cat \"$$fifo\")\nout=\"$${@: -1}\"\nprintf 'DIRECT_OK:%s' \"$$content\" > \"$$out\"\n"
-        std.sys.write_text(mock_ff, ff_script)?
-
-        let _ = execute_export_command(
-            ExportCommand { stage: "chmod", program: "chmod", args: ["+x", mock_bs.clone(), mock_ff.clone()] },
-            true,
-        )?
-
-        let bins = ToolchainBins {
-            bloodshot_bin: mock_bs,
-            ffmpeg_bin: mock_ff,
-            ffprobe_bin: "ffprobe",
-            ssimulacra2_bin: "ssimulacra2",
-        }
+        let bins = ToolchainBins { bloodshot_bin: mock_bs, ffmpeg_bin: mock_ff, ffprobe_bin: "ffprobe", ssimulacra2_bin: "ssimulacra2" }
         let cmd = build_direct_bloodshot_ffmpeg_cmd(
             bins,
             mobile_preview_720p(),
-            DirectPipeRequest {
-                film: "ep01_film",
-                audio_path: "",
-                output_path: out_mp4.clone(),
-            },
+            DirectPipeRequest { film: "ep01_film", audio_path: "", output_path: out_mp4.clone() },
         )?
         let res = execute_export_command(cmd, true)?
         assert(res.executed && res.exit_ok)
-
-        let out_txt = std.sys.Fs.read_text(out_mp4)?
-        assert(out_txt.contains("DIRECT_OK:YUV4MPEG2"))
+        assert(std.sys.Fs.read_text(out_mp4)?.contains("DIRECT_OK:YUV4MPEG2"))
 
         let used_fifo = std.sys.Fs.read_text(marker)?
-        assert(!used_fifo.is_empty())
-        assert(!(std.sys.Fs.exists(used_fifo) ?? true))
+        assert(!used_fifo.is_empty() && !(std.sys.Fs.exists(used_fifo) ?? true))
     }
 }
 
-test "direct FIFO pipe exits non-zero immediately on early producer failure without deadlock and creates missing parent dirs" {
+test "direct FIFO pipe fails promptly on early failure or mid-stream crash without deadlock and cleans temp dir" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("bs_fifo_fail_")?
         defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let out_dir = "target/bs_test_direct_pipe_fail"
+        defer { cleanup_rel_dir(out_dir) }
 
-        // Producer exits non-zero (false) before opening FIFO; consumer blocks on FIFO read.
+        let early_bs = tmp.join("early_fail_bs.sh")?
+        let crash_bs = tmp.join("mid_crash_bs.sh")?
         let mock_ff = tmp.join("blocking_ff.sh")?
+        let dir_marker = tmp.join("tmp_dir.txt")?
+        let crash_marker = tmp.join("crash_dir.txt")?
+        std.sys.write_text(early_bs, "#!/usr/bin/env bash\nprintf '%s' \"$$(dirname \"$$3\")\" > \"${dir_marker}\"\nexit 1\n")?
+        std.sys.write_text(crash_bs, "#!/usr/bin/env bash\nprintf '%s' \"$$(dirname \"$$3\")\" > \"${crash_marker}\"\nprintf 'YUV4MPEG2 W16 H16 F15:1 Ip A1:1 C420\\nFRAME\\n' > \"$$3\"\nexit 1\n")?
         std.sys.write_text(mock_ff, "#!/usr/bin/env bash\nset -euo pipefail\ncat \"$$5\" >/dev/null\n")?
-        let _ = execute_export_command(
-            ExportCommand { stage: "chmod", program: "chmod", args: ["+x", mock_ff.clone()] },
-            true,
-        )?
+        let _ = execute_export_command(ExportCommand { stage: "chmod", program: "chmod", args: ["+x", early_bs.clone(), crash_bs.clone(), mock_ff.clone()] }, true)?
 
-        let nested_out = tmp.join("clean_ep/exports/preview_360p15.mp4")?
+        let nested_out = "$out_dir/clean_ep/exports/preview_360p15.mp4"
         let fail_cmd = build_direct_bloodshot_ffmpeg_cmd(
-            ToolchainBins {
-                bloodshot_bin: "false",
-                ffmpeg_bin: mock_ff.clone(),
-                ffprobe_bin: "ffprobe",
-                ssimulacra2_bin: "ssimulacra2",
-            },
+            ToolchainBins { bloodshot_bin: early_bs, ffmpeg_bin: mock_ff.clone(), ffprobe_bin: "ffprobe", ssimulacra2_bin: "ssimulacra2" },
             preview_360p15(),
-            DirectPipeRequest {
-                film: "ep01_film",
-                audio_path: "",
-                output_path: nested_out.clone(),
-            },
+            DirectPipeRequest { film: "ep01_film", audio_path: "", output_path: nested_out },
         )?
         let res = try execute_export_command(fail_cmd, true)
         assert(res.is_err())
-        if res is .Err(e) {
-            assert(e.code == "EXEC_NONZERO")
-        }
-        // Wrapper created the missing nested parent directory before launching processes.
-        let nested_dir = tmp.join("clean_ep/exports")?
-        assert(std.sys.Fs.exists(nested_dir) ?? false)
+        if res is .Err(e) { assert(e.code == "EXEC_NONZERO") }
+        let used_dir = std.sys.Fs.read_text(dir_marker)?
+        assert(!used_dir.is_empty() && !(std.sys.Fs.exists(used_dir) ?? true))
+        assert(std.sys.Fs.exists("$out_dir/clean_ep/exports") ?? false)
+
+        // Producer crashing mid-stream in full export must fail non-zero and clean up temp dir.
+        let crash_cmd = build_direct_bloodshot_ffmpeg_cmd(
+            ToolchainBins { bloodshot_bin: crash_bs, ffmpeg_bin: mock_ff, ffprobe_bin: "ffprobe", ssimulacra2_bin: "ssimulacra2" },
+            preview_360p15(),
+            DirectPipeRequest { film: "ep01_film", audio_path: "", output_path: "$out_dir/mid_crash.mp4" },
+        )?
+        let crash_res = try execute_export_command(crash_cmd, true)
+        assert(crash_res.is_err())
+        if crash_res is .Err(e) { assert(e.code == "EXEC_NONZERO") }
+        let crash_dir = std.sys.Fs.read_text(crash_marker)?
+        assert(!crash_dir.is_empty() && !(std.sys.Fs.exists(crash_dir) ?? true))
+    }
+}
+
+test "direct preview-png handles multi-frame producer cleanly without SIGPIPE failure and never masks real errors" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_preview_png_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let out_dir = "target/bs_test_preview_png"
+        defer { cleanup_rel_dir(out_dir) }
+
+        let multi_bs = tmp.join("multi_bs.sh")?
+        let single_ff = tmp.join("single_ff.sh")?
+        let fail_bs = tmp.join("fail_bs.sh")?
+        let dir_marker = tmp.join("dir.txt")?
+        let pid_marker = tmp.join("pid.txt")?
+        std.sys.write_text(multi_bs, "#!/usr/bin/env bash\nprintf '%s' \"$$(dirname \"$$3\")\" > \"${dir_marker}\"\nprintf '%s' \"$$$$\" > \"${pid_marker}\"\n{ printf 'YUV4MPEG2 W16 H16 F15:1 Ip A1:1 C420\\n'; for _ in $$(seq 1 5000); do printf 'FRAME\\n0123456789abcdef\\n'; done; } > \"$$3\"\n")?
+        std.sys.write_text(single_ff, "#!/usr/bin/env bash\nset -euo pipefail\nhead -n 2 \"$$5\" >/dev/null\nout=\"$${@: -1}\"\nprintf 'PNG_FRAME_1' > \"$$out\"\n")?
+        std.sys.write_text(fail_bs, "#!/usr/bin/env bash\nexit 1\n")?
+        let _ = execute_export_command(ExportCommand { stage: "chmod", program: "chmod", args: ["+x", multi_bs.clone(), single_ff.clone(), fail_bs.clone()] }, true)?
+
+        let out_png = "$out_dir/shot01.png"
+        let ok_cmd = build_direct_bloodshot_preview_png_cmd(
+            ToolchainBins { bloodshot_bin: multi_bs, ffmpeg_bin: single_ff.clone(), ffprobe_bin: "ffprobe", ssimulacra2_bin: "ssimulacra2" },
+            preview_360p15(),
+            DirectPipeRequest { film: "ep01_film", audio_path: "", output_path: out_png.clone() },
+        )?
+        let ok_res = execute_export_command(ok_cmd, true)?
+        assert(ok_res.executed && ok_res.exit_ok)
+        assert(std.sys.Fs.read_text(out_png)? == "PNG_FRAME_1")
+        let used_dir = std.sys.Fs.read_text(dir_marker)?
+        assert(!used_dir.is_empty() && !(std.sys.Fs.exists(used_dir) ?? true))
+        let prod_pid = std.sys.Fs.read_text(pid_marker)?
+        let alive = try execute_export_command(ExportCommand { stage: "kill0", program: "kill", args: ["-0", prod_pid] }, true)
+        assert(alive.is_err())
+
+        // Early producer failure in preview-png mode must still fail non-zero.
+        let bad_cmd = build_direct_bloodshot_preview_png_cmd(
+            ToolchainBins { bloodshot_bin: fail_bs, ffmpeg_bin: single_ff, ffprobe_bin: "ffprobe", ssimulacra2_bin: "ssimulacra2" },
+            preview_360p15(),
+            DirectPipeRequest { film: "ep01_film", audio_path: "", output_path: "$out_dir/should_fail.png" },
+        )?
+        let bad_res = try execute_export_command(bad_cmd, true)
+        assert(bad_res.is_err())
+        if bad_res is .Err(e) { assert(e.code == "EXEC_NONZERO") }
+    }
+}
+
+test "direct-pipe builders enforce validate_safe_media_path on output and audio paths" {
+    let cases: Vec<(str, str)> = [
+        ("assets/brand/logo.png", "PROTECTED_PATH"),
+        ("assets/icons/x.png", "PROTECTED_PATH"),
+        ("../escape.png", "PATH_TRAVERSAL"),
+        ("dist/out.mp4", "FORBIDDEN_DIST"),
+        ("videos/iraq-digital-govt/clips/ch01_01.png", "FROZEN_OUTPUT"),
+    ]
+    let pv = preview_360p15()
+    let bins = ToolchainBins {}
+    for pair in cases {
+        let bad_path = pair.0
+        let want = pair.1
+        assert((try { build_direct_bloodshot_ffmpeg_cmd(bins, pv, DirectPipeRequest { film: "f.blood", audio_path: "", output_path: bad_path.clone() })?; false } catch { e => e.code == want }))
+        assert((try { build_direct_bloodshot_ffmpeg_cmd(bins, pv, DirectPipeRequest { film: "f.blood", audio_path: bad_path.clone(), output_path: "videos/ep01/out.mp4" })?; false } catch { e => e.code == want }))
+        assert((try { build_direct_bloodshot_preview_png_cmd(bins, pv, DirectPipeRequest { film: "f.blood", audio_path: "", output_path: bad_path.clone() })?; false } catch { e => e.code == want }))
+        assert((try { build_direct_bloodshot_preview_png_cmd(bins, pv, DirectPipeRequest { film: "f.blood", audio_path: bad_path.clone(), output_path: "videos/ep01/out.png" })?; false } catch { e => e.code == want }))
+        assert((try { build_preview_png_encode_args(pv, FfmpegEncodeInput { video_input: "in.y4m", output_path: bad_path.clone() })?; false } catch { e => e.code == want }))
     }
 }
 
