@@ -62,34 +62,20 @@ def test_deterministic_scoring(tmp_path: Path) -> None:
     cache_dir = str(tmp_path / "cache")
 
     rec1, cached1 = vlm_scorer.get_or_encode(
-        str(img),
-        "",
-        cache_dir,
-        vlm_scorer.OFFLINE_MODEL_VERSION,
-        {},
+        str(img), "", cache_dir, vlm_scorer.OFFLINE_MODEL_VERSION, {},
         repo_root=str(tmp_path),
     )
     sim1, neg1 = vlm_scorer.score_features_against_prompt(
-        rec1,
-        str(img),
-        "Baghdad skyline daylight architecture",
-        ["neon_pink"],
-        20261230,
+        rec1, str(img), "Baghdad skyline daylight architecture",
+        ["neon_pink"], 20261230,
     )
     rec2, cached2 = vlm_scorer.get_or_encode(
-        str(img),
-        "",
-        cache_dir,
-        vlm_scorer.OFFLINE_MODEL_VERSION,
-        {},
+        str(img), "", cache_dir, vlm_scorer.OFFLINE_MODEL_VERSION, {},
         repo_root=str(tmp_path),
     )
     sim2, neg2 = vlm_scorer.score_features_against_prompt(
-        rec2,
-        str(img),
-        "Baghdad skyline daylight architecture",
-        ["neon_pink"],
-        20261230,
+        rec2, str(img), "Baghdad skyline daylight architecture",
+        ["neon_pink"], 20261230,
     )
 
     assert not cached1
@@ -109,27 +95,15 @@ def test_embedding_cache_hits_mem_and_disk(
     mem_cache: dict[tuple[str, str], dict[str, object]] = {}
 
     _, first_cached = vlm_scorer.get_or_encode(
-        str(img),
-        "",
-        cache_dir,
-        vlm_scorer.OFFLINE_MODEL_VERSION,
-        mem_cache,
+        str(img), "", cache_dir, vlm_scorer.OFFLINE_MODEL_VERSION, mem_cache,
         repo_root=str(tmp_path),
     )
     _, mem_cached = vlm_scorer.get_or_encode(
-        str(img),
-        "",
-        cache_dir,
-        vlm_scorer.OFFLINE_MODEL_VERSION,
-        mem_cache,
+        str(img), "", cache_dir, vlm_scorer.OFFLINE_MODEL_VERSION, mem_cache,
         repo_root=str(tmp_path),
     )
     _, disk_cached = vlm_scorer.get_or_encode(
-        str(img),
-        "",
-        cache_dir,
-        vlm_scorer.OFFLINE_MODEL_VERSION,
-        {},
+        str(img), "", cache_dir, vlm_scorer.OFFLINE_MODEL_VERSION, {},
         repo_root=str(tmp_path),
     )
     assert not first_cached
@@ -231,13 +205,8 @@ def test_truthful_model_version_even_with_dummy_onnx(
     cache_dir = str(tmp_path / "cache")
 
     args_single = argparse.Namespace(
-        image=str(img),
-        prompt="Baghdad daylight",
-        negatives="",
-        seed=20261230,
-        cache_dir=cache_dir,
-        repo_root=str(tmp_path),
-        json=True,
+        image=str(img), prompt="Baghdad daylight", negatives="", seed=20261230,
+        cache_dir=cache_dir, repo_root=str(tmp_path), json=True,
     )
     assert vlm_scorer.run_single(args_single) == 0
     single_out = json.loads(capsys.readouterr().out)
@@ -255,11 +224,8 @@ def test_truthful_model_version_even_with_dummy_onnx(
         encoding="utf-8",
     )
     args_batch = argparse.Namespace(
-        manifest_batch=str(batch_path),
-        cache_dir="",
-        repo_root=str(tmp_path),
-        seed=20261230,
-        json=True,
+        manifest_batch=str(batch_path), cache_dir="", repo_root=str(tmp_path),
+        seed=20261230, json=True,
     )
     assert vlm_scorer.run_batch(args_batch) == 0
     batch_out = json.loads(capsys.readouterr().out)
@@ -451,3 +417,31 @@ def test_run_batch_hashes_each_unique_plate_once_and_rejects_forged_hint(
     )
     assert vlm_scorer.run_batch(forged_args) == 1
     assert "forged or mismatched sha256_hint" in capsys.readouterr().err
+
+
+def test_subprocess_manifest_batch_outside_repo_root_rejected(tmp_path: Path) -> None:
+    scorer = REPO_ROOT / "scripts" / "vlm_scorer.py"
+    repo_dir = tmp_path / "fake_repo"
+    repo_dir.mkdir()
+    img = _make_textured_image(repo_dir / "shot.png")
+    cache_dir = repo_dir / ".blood-cache" / "vlm-embeddings"
+
+    outside_batch = tmp_path / "outside_batch.json"
+    outside_batch.write_text(
+        json.dumps({
+            "seed": 20261230,
+            "cache_dir": str(cache_dir),
+            "items": [{"shot_id": "s1", "image": str(img), "prompt": "Baghdad"}],
+        }),
+        encoding="utf-8",
+    )
+    res = subprocess.run(  # noqa: S603
+        [
+            sys.executable, str(scorer),
+            "--manifest-batch", str(outside_batch),
+            "--repo-root", str(repo_dir), "--json",
+        ],
+        cwd=repo_dir, capture_output=True, text=True, check=False,
+    )
+    assert res.returncode == 1
+    assert "escapes repo-root" in res.stderr
