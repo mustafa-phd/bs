@@ -25,43 +25,70 @@ pub fn audit_python_file(path: str, content: str, mut report: GuardrailReport) {
     }
 }
 
-/// Recursively collects `.py` files from already-listed directory entries.
-priv fn collect_python_files_entries(
-    dir: str,
-    entries: Vec<std.sys.DirEntry>,
-    mut out: Vec<str>,
-) needs { std.sys.Fs } {
-    for e in entries {
-        if should_skip_scan_dir(e.name) {
-            continue
-        }
-        let full = std.path.join(dir, e.name)
-        if e.name.ends_with(".py") {
-            out.push(full)
-        } else {
-            let sub = std.sys.Fs.list(full) catch { std.sys.IoError { .. } => continue }
-            collect_python_files_entries(full, sub, mut out)
-        }
-    }
+/// Canonical list of directory names skipped during workspace source scans.
+priv fn scan_skip_dirs() -> Vec<str> {
+    [
+        ".git",
+        "target",
+        ".blood",
+        ".blood-db",
+        ".blood-cache",
+        ".cache",
+        ".toolchain",
+        "assets",
+        "clips",
+        "thumbnails",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".pytest_cache",
+    ]
 }
 
-/// Recursively collects `.py` files under `dir`, skipping build/cache/venv directories.
-priv fn collect_python_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
-    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
-    collect_python_files_entries(dir, entries, mut out)
+/// Safely walks `dir` for regular source files with extension `ext` using `bs.security.walk_files_guarded`.
+priv fn walk_workspace_files(dir: str, ext: str) -> Vec<str> needs { std.sys.Fs } fails { bs.security.WalkError } {
+    bs.security.walk_files_guarded(
+        dir,
+        bs.security.SafeWalkOptions {
+            extensions: [ext.clone()],
+            skip_dirs: scan_skip_dirs(),
+        },
+    )?
+}
+
+/// Reads a workspace source file via `bs.security.read_text_guarded_capped` enforcing the 40 KiB
+/// hard ceiling before loading bytes into memory, recording structured guardrail errors on failure.
+priv fn read_guarded_source_file(path: str, mut report: GuardrailReport) -> Option<str> needs { std.sys.Fs } {
+    let text = bs.security.read_text_guarded_capped(path, FILE_SIZE_MAX_BYTES) catch {
+        bs.security.GuardedReadError { kind, message } => {
+            match kind {
+                .TooLarge => {
+                    report.files_checked += 1u64
+                    report.errors.push("$path exceeds 40 KB hard ceiling ($message)")
+                }
+                .NonRegular => {
+                    report.errors.push("non-regular file rejected during workspace guardrail audit: $message")
+                }
+                .Io | .InvalidUtf8 => {
+                    report.errors.push("unable to read $path during workspace guardrail audit: $message")
+                }
+            }
+            return .None
+        }
+    }
+    .Some(text)
 }
 
 /// Audits all `.py` files under `repo_root` against file-size and line-count guardrails.
 priv fn audit_workspace_python_files(repo_root: str, mut report: GuardrailReport) needs { std.sys.Fs } {
-    let py_files: Vec<str> = []
-    collect_python_files(repo_root, mut py_files)
-    for f in py_files {
-        let text = std.sys.Fs.read_text(f) catch {
-            std.sys.IoError { .. } | std.Malformed { .. } => {
-                report.errors.push("unable to read $f during workspace guardrail audit")
-                continue
-            }
+    let py_files = walk_workspace_files(repo_root, ".py") catch {
+        bs.security.WalkError { message, .. } => {
+            report.errors.push("unable to scan $repo_root for Python files during workspace guardrail audit: $message")
+            return
         }
+    }
+    for f in py_files {
+        let .Some(text) = read_guarded_source_file(f, mut report) else { continue }
         audit_python_file(f, text, mut report)
     }
 }

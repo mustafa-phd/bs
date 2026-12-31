@@ -44,3 +44,126 @@ test "Wave 11: validate_ttml rejects non-NCName xml:id payloads with XML_INVALID
     }
     assert got_code == "XML_INVALID_ID"
 }
+
+test "walk_files_guarded skips symlinks, extension-named dirs, skip_dirs, and enforces max_depth" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "bs_walk_sym_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all(std.path.join(root, "sub/deep/too_deep"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "skip_me"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, ".hidden"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "fake.blood"))?
+
+        let top_file = std.path.join(root, "ok.blood")
+        let sub_file = std.path.join(root, "sub/nested.blood")
+        let deep_file = std.path.join(root, "sub/deep/deep.blood")
+        let skipped_file = std.path.join(root, "skip_me/ignored.blood")
+        let hidden_file = std.path.join(root, ".hidden/secret.blood")
+        let ext_dir_child = std.path.join(root, "fake.blood/inside.blood")
+        std.sys.write_text(top_file, "// top\n")?
+        std.sys.write_text(sub_file, "// sub\n")?
+        std.sys.write_text(deep_file, "// deep\n")?
+        std.sys.write_text(skipped_file, "// skip\n")?
+        std.sys.write_text(hidden_file, "// hidden\n")?
+        std.sys.write_text(ext_dir_child, "// inside ext dir\n")?
+
+        // Directory symlink loop, directory symlink, and file symlink must all be ignored
+        let loop_link = std.path.join(root, "loop_dir")
+        let sub_link = std.path.join(root, "sym_sub")
+        let file_link = std.path.join(root, "sym.blood")
+        std.sys.Fs.symlink(root, loop_link)?
+        std.sys.Fs.symlink(std.path.join(root, "sub"), sub_link)?
+        std.sys.Fs.symlink(top_file, file_link)?
+
+        // Bounded walk with max_depth = 1 collects depth 0 and depth 1 only
+        let found = walk_files_guarded(
+            root,
+            SafeWalkOptions {
+                extensions: [".blood"],
+                skip_dirs: ["skip_me"],
+                max_depth: 1u64,
+                skip_hidden_dirs: true,
+            },
+        )?
+        assert found.len() == 2u64
+        assert found.contains(top_file)
+        assert found.contains(sub_file)
+        assert !found.contains(deep_file)
+        assert !found.contains(skipped_file)
+        assert !found.contains(hidden_file)
+        assert !found.contains(ext_dir_child)
+        assert !found.contains(file_link)
+
+        // fail_on_max_depth = true fails closed when depth cap is exceeded
+        let depth_err = try {
+            let _ = walk_files_guarded(
+                root,
+                SafeWalkOptions {
+                    extensions: [".blood"],
+                    skip_dirs: ["skip_me"],
+                    max_depth: 1u64,
+                    skip_hidden_dirs: true,
+                    fail_on_max_depth: true,
+                },
+            )?
+            false
+        } catch {
+            WalkError { kind, .. } => kind == .MaxDepthExceeded
+        }
+        assert depth_err
+
+        // read_text_guarded_capped rejects file symlinks with NonRegular
+        let sym_read_err = try {
+            let _ = read_text_guarded_capped(file_link, 1024u64)?
+            false
+        } catch {
+            GuardedReadError { kind, .. } => kind == .NonRegular
+        }
+        assert sym_read_err
+    }
+}
+
+test "walk_files_guarded fails closed on missing root and unreadable directories" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "bs_walk_err_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        // Missing root fails with ListFailed
+        let missing = std.path.join(tmp.path(), "does_not_exist")
+        let missing_err = try {
+            let _ = walk_files_guarded(missing, SafeWalkOptions { extensions: [".blood"] })?
+            false
+        } catch {
+            WalkError { kind, path, .. } => kind == .ListFailed && path == missing
+        }
+        assert missing_err
+
+        // Unreadable root directory (0o000) fails with ListFailed
+        let locked_root = std.path.join(tmp.path(), "locked_root")
+        std.sys.Fs.create_dir_mode(locked_root, 0u32)?
+        defer { let _ = try std.sys.Fs.remove(locked_root) }
+        let locked_root_err = try {
+            let _ = walk_files_guarded(locked_root, SafeWalkOptions { extensions: [".blood"] })?
+            false
+        } catch {
+            WalkError { kind, path, .. } => kind == .ListFailed && path == locked_root
+        }
+        assert locked_root_err
+
+        // Unreadable subdirectory inside readable root fails with ListFailed
+        let readable = std.path.join(tmp.path(), "readable")
+        std.sys.Fs.make_dir_all(readable)?
+        let locked_sub = std.path.join(readable, "locked_sub")
+        std.sys.Fs.create_dir_mode(locked_sub, 0u32)?
+        defer { let _ = try std.sys.Fs.remove(locked_sub) }
+        let locked_sub_err = try {
+            let _ = walk_files_guarded(readable, SafeWalkOptions { extensions: [".blood"] })?
+            false
+        } catch {
+            WalkError { kind, path, .. } => kind == .ListFailed && path == locked_sub
+        }
+        assert locked_sub_err
+    }
+}
