@@ -128,6 +128,16 @@ preflight-bins:
 	@$(BLOOD) $(DB_FLAGS) build --release bs.standards_qc.main -o "$(QC_BIN_DIR)/bs_standards_qc"
 	@$(BLOOD) $(DB_FLAGS) build --release bs.lookdev.main -o "$(QC_BIN_DIR)/bs_lookdev"
 	@$(BLOOD) $(DB_FLAGS) build --release bs.shot_qc.main -o "$(QC_BIN_DIR)/bs_shot_qc"
+	@$(BLOOD) $(DB_FLAGS) build --release bs.export.main -o "$(QC_BIN_DIR)/bs_export"
+	@$(BLOOD) $(DB_FLAGS) build --release bs.audio_master.main -o "$(QC_BIN_DIR)/bs_audio_master"
+	@for pkg in videos/*/package.blood; do \
+	  [ -f "$$pkg" ] || continue; \
+	  ep_entry=$$(sed -n 's/^[[:space:]]*entry:[[:space:]]*"\([^"]*\)".*/\1/p' "$$pkg" | head -n1); \
+	  if [ -n "$$ep_entry" ]; then \
+	    ep_bin="ep_$$(printf '%s' "$$ep_entry" | tr '.-' '__')"; \
+	    $(BLOOD) $(DB_FLAGS) build --release "$$ep_entry" -o "$(QC_BIN_DIR)/$$ep_bin"; \
+	  fi; \
+	done
 
 qc-bins: preflight-bins
 	@$(BLOOD) $(DB_FLAGS) build --release bs.media.main -o "$(QC_BIN_DIR)/bs_media"
@@ -151,31 +161,15 @@ standards: preflight-bins
 	  "$(QC_BIN_DIR)/bs_preflight" standards-check . "$$ep_dir"; \
 	done
 	@"$(QC_BIN_DIR)/bs_standards_qc" check-contract .
-	@$(BLOOD) $(DB_FLAGS) run bs.export.main -- validate-profile youtube_8k60
-	@$(BLOOD) $(DB_FLAGS) run bs.export.main -- validate-profile facebook_1080p60
-	@$(BLOOD) $(DB_FLAGS) run bs.export.main -- validate-profile mobile_preview_720p
-	@$(BLOOD) $(DB_FLAGS) run bs.audio_master.main -- validate-spec
-	@set +e; \
-	  env_out=$$("$(QC_BIN_DIR)/bs_preflight" check-env --strict 2>&1); \
-	  env_rc=$$?; \
-	  set -e; \
-	  printf '%s\n' "$$env_out"; \
-	  if [ "$$env_rc" -ne 0 ]; then \
-	    if printf '%s\n' "$$env_out" | grep -q 'GUARDRAIL ERROR:'; then \
-	      echo "ERROR: check-env --strict reported guardrail errors" >&2; \
-	      exit 1; \
-	    fi; \
-	    if [ "$${STRICT_ENV:-0}" = "1" ]; then \
-	      echo "ERROR: check-env --strict failed with warnings (STRICT_ENV=1)" >&2; \
-	      exit 1; \
-	    fi; \
-	    unexpected_warns=$$(printf '%s\n' "$$env_out" | grep '^GUARDRAIL WARN:' | grep -Ev '^GUARDRAIL WARN: (\./videos/iraq-digital-govt/|legacy waiver \(frozen ch01_render\.blood only\):)' || true); \
-	    if [ -n "$$unexpected_warns" ]; then \
-	      echo "ERROR: check-env --strict failed on guardrail warnings:" >&2; \
-	      printf '%s\n' "$$unexpected_warns" >&2; \
-	      exit 1; \
-	    fi; \
-	  fi
+	@"$(QC_BIN_DIR)/bs_export" validate-profile youtube_8k60
+	@"$(QC_BIN_DIR)/bs_export" validate-profile facebook_1080p60
+	@"$(QC_BIN_DIR)/bs_export" validate-profile mobile_preview_720p
+	@"$(QC_BIN_DIR)/bs_audio_master" validate-spec
+	@if [ "$${STRICT_ENV:-0}" = "1" ]; then \
+	  "$(QC_BIN_DIR)/bs_preflight" check-env --strict; \
+	else \
+	  "$(QC_BIN_DIR)/bs_preflight" check-env --strict --allow-waived-dir videos/iraq-digital-govt/ --allow-legacy-waiver; \
+	fi
 
 py-check:
 	@if command -v $(RUFF) >/dev/null 2>&1; then \
@@ -233,9 +227,10 @@ preflight: standards test
 	  if [ -f "$$ep_dir/package.blood" ]; then \
 	    ep_entry=$$(sed -n 's/^[[:space:]]*entry:[[:space:]]*"\([^"]*\)".*/\1/p' "$$ep_dir/package.blood" | head -n1); \
 	    if [ -n "$$ep_entry" ]; then \
-	      $(BLOOD) $(DB_FLAGS) run "$$ep_entry" -- --lint --json; \
-	      $(BLOOD) $(DB_FLAGS) run "$$ep_entry" -- --dump-layout f0 --json >/dev/null; \
-	      $(BLOOD) $(DB_FLAGS) run "$$ep_entry" -- --params --json >/dev/null; \
+	      ep_bin="$(QC_BIN_DIR)/ep_$$(printf '%s' "$$ep_entry" | tr '.-' '__')"; \
+	      "$$ep_bin" --lint --json; \
+	      "$$ep_bin" --dump-layout f0 --json >/dev/null; \
+	      "$$ep_bin" --params --json >/dev/null; \
 	    fi; \
 	  fi; \
 	  "$(QC_BIN_DIR)/bs_standards_qc" check-episode-pngs "$$ep_dir"; \

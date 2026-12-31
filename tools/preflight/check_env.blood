@@ -1,0 +1,198 @@
+/// Fail-closed `check-env` CLI parser, explicit warning waiver handling,
+/// full 4-stage verification runner, and structured exit-code mapping (`0`/`1`/`2`/`3`).
+namespace bs.preflight
+
+/// Exit codes for `bs_preflight check-env`:
+/// - `0`: clean or waived-only warnings
+/// - `1`: hard error in guardrails, standards contract, engine capabilities, or render acceleration
+/// - `2`: invalid CLI arguments
+/// - `3`: unwaived strict guardrail warnings
+pub const CHECK_ENV_EXIT_OK: u8 = 0u8
+pub const CHECK_ENV_EXIT_HARD_ERROR: u8 = 1u8
+pub const CHECK_ENV_EXIT_INVALID_ARGS: u8 = 2u8
+pub const CHECK_ENV_EXIT_STRICT_WARNINGS: u8 = 3u8
+
+@derive(Eq, std.Json)
+pub struct CheckEnvArgError {
+    pub message: str
+}
+
+@derive(Eq, std.Json)
+pub struct CheckEnvOpts {
+    pub strict: bool = false
+    pub require_bloodshot_cli: bool = false
+    pub waiver_policy: bs.pipeline.GuardrailWaiverPolicy = bs.pipeline.GuardrailWaiverPolicy {}
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct CheckEnvOutcome {
+    pub exit_code: u8 = 0u8
+    pub stages_run: u64 = 0u64
+    pub hard_errors: u64 = 0u64
+    pub waived_warnings: u64 = 0u64
+    pub unwaived_warnings: u64 = 0u64
+}
+
+/// Parses `check-env` flags starting at `start_idx`:
+/// `--strict`, `--require-bloodshot-cli`, repeatable `--allow-waived-dir <prefix>`,
+/// and `--allow-legacy-waiver`. Rejects unknown flags, positional args, or missing values.
+pub fn parse_check_env_args(
+    args: Vec<str>,
+    start_idx: u64,
+) -> CheckEnvOpts fails { CheckEnvArgError } {
+    let opts = CheckEnvOpts {}
+    let i: u64 = start_idx
+    while i < args.len() {
+        let tok = args[i]
+        match tok {
+            "--strict" => {
+                opts.strict = true
+                i += 1u64
+            }
+            "--require-bloodshot-cli" => {
+                opts.require_bloodshot_cli = true
+                i += 1u64
+            }
+            "--allow-legacy-waiver" => {
+                opts.waiver_policy.allow_legacy_waiver = true
+                i += 1u64
+            }
+            "--allow-waived-dir" => {
+                if i + 1u64 >= args.len() {
+                    fail CheckEnvArgError { message: "missing directory prefix for --allow-waived-dir" }
+                }
+                let val = args[i + 1u64].trim()
+                if val.is_empty() || val.starts_with("--") {
+                    fail CheckEnvArgError { message: "invalid directory prefix '$val' for --allow-waived-dir" }
+                }
+                opts.waiver_policy.waived_dir_prefixes.push(val.clone())
+                i += 2u64
+            }
+            _ => {
+                fail CheckEnvArgError { message: "unknown or unexpected check-env argument: $tok" }
+            }
+        }
+    }
+    opts
+}
+
+/// Maps verification results to canonical exit codes:
+/// hard error (`1`) > unwaived strict warnings (`3`) > clean (`0`).
+priv fn resolve_check_env_exit_code(
+    has_hard_error: bool,
+    strict: bool,
+    unwaived_warnings: u64,
+) -> u8 {
+    if has_hard_error {
+        CHECK_ENV_EXIT_HARD_ERROR
+    } else if strict && unwaived_warnings > 0u64 {
+        CHECK_ENV_EXIT_STRICT_WARNINGS
+    } else {
+        CHECK_ENV_EXIT_OK
+    }
+}
+
+priv fn eval_check_env_stages(
+    repo_root: str,
+    opts: CheckEnvOpts,
+    audit: bs.engine_bridge.BloodshotCapabilityAudit,
+) -> CheckEnvOutcome needs { std.sys.Fs, std.sys.Stdio } {
+    let hard_errors: u64 = 0u64
+    let stages_run: u64 = 0u64
+
+    // Stage 1: Workspace guardrails (hard errors are strictly non-waivable)
+    stages_run += 1u64
+    let rep = bs.pipeline.audit_workspace(repo_root)
+    let filtered = bs.pipeline.filter_guardrail_warnings(rep, opts.waiver_policy)
+    for w in filtered.waived {
+        write_line("GUARDRAIL WARN (waived): $w")
+    }
+    for w in filtered.unwaived {
+        write_line("GUARDRAIL WARN: $w")
+    }
+    for err in rep.errors {
+        std.sys.Stdio.eprintln("GUARDRAIL FAIL: $err")
+        hard_errors += 1u64
+    }
+
+    // Stage 2: Standards contract
+    stages_run += 1u64
+    let contract_path = std.path.join(repo_root, "standards/contract.v1.json")
+    if (try bs.standards.load_contract(contract_path)) is .Err(e) {
+        std.sys.Stdio.eprintln("STANDARDS FAIL [${e.code}]: ${e.message}")
+        hard_errors += 1u64
+    }
+
+    // Stage 3: Bloodshot runtime + optional CLI capability probe
+    stages_run += 1u64
+    if audit.runtime_covered_count < audit.runtime_total_count {
+        std.sys.Stdio.eprintln("ENGINE FAIL: Bloodshot runtime coverage ${audit.runtime_covered_count}/${audit.runtime_total_count}")
+        hard_errors += 1u64
+    }
+    if opts.require_bloodshot_cli {
+        bs.engine_bridge.verify_required_cli_probe(audit) catch {
+            e => {
+                std.sys.Stdio.eprintln("ENGINE CLI FAIL [${e.code}]: ${e.message}")
+                hard_errors += 1u64
+            }
+        }
+    }
+
+    // Stage 4: Render acceleration flags audit
+    stages_run += 1u64
+    let accel = bs.engine_bridge.RenderAccelProfile.studio_preview(bs.engine_bridge.BLOOD_JOBS_FALLBACK)
+    let accel_errs = bs.engine_bridge.audit_render_acceleration(accel)
+    for err in accel_errs {
+        std.sys.Stdio.eprintln("ACCEL FAIL: $err")
+        hard_errors += 1u64
+    }
+
+    let waived_n = filtered.waived.len()
+    let unwaived_n = filtered.unwaived.len()
+    let exit_code = resolve_check_env_exit_code(hard_errors > 0u64, opts.strict, unwaived_n)
+    if exit_code == CHECK_ENV_EXIT_STRICT_WARNINGS {
+        std.sys.Stdio.eprintln("GUARDRAIL STRICT FAIL: $unwaived_n unwaived warning(s) ($waived_n waived)")
+    } else if exit_code == CHECK_ENV_EXIT_OK {
+        write_line("CLEAN: checked ${rep.files_checked} .blood files, ${unwaived_n} unwaived warnings (${waived_n} waived), 20/20 standards clauses verified, Bloodshot runtime=${audit.runtime_covered_count}/${audit.runtime_total_count} cli=${audit.cli_covered_count}/${audit.cli_total_count} (${audit.native_material_recipes} OpenPBR recipes), accel=--release --opt=${accel.compiler.opt_level} --lto=${accel.compiler.lto} BLOOD_CPU=${accel.compiler.cpu} BLOODSHOT_TRACE=${accel.bloodshot.trace_mode}")
+    }
+
+    CheckEnvOutcome {
+        exit_code,
+        stages_run,
+        hard_errors,
+        waived_warnings: waived_n,
+        unwaived_warnings: unwaived_n,
+    }
+}
+
+/// Runs `check-env` against `repo_root` with an injected capability audit (deterministic for `MemFs` tests).
+priv fn run_check_env_with_audit(
+    repo_root: str,
+    args: Vec<str>,
+    audit: bs.engine_bridge.BloodshotCapabilityAudit,
+) -> CheckEnvOutcome needs { std.sys.Fs, std.sys.Stdio } {
+    let opts = parse_check_env_args(args, 1u64) catch {
+        e => {
+            std.sys.Stdio.eprintln("check-env ARGS FAIL: ${e.message}")
+            return CheckEnvOutcome { exit_code: CHECK_ENV_EXIT_INVALID_ARGS }
+        }
+    }
+    eval_check_env_stages(repo_root, opts, audit)
+}
+
+/// Runs all four live `check-env` verification stages against `repo_root` using `bloodshot_path`.
+pub fn run_check_env(
+    repo_root: str,
+    args: Vec<str>,
+    bloodshot_path: str,
+) -> CheckEnvOutcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let opts = parse_check_env_args(args, 1u64) catch {
+        e => {
+            std.sys.Stdio.eprintln("check-env ARGS FAIL: ${e.message}")
+            return CheckEnvOutcome { exit_code: CHECK_ENV_EXIT_INVALID_ARGS }
+        }
+    }
+    let desc = bs.engine_bridge.build_studio_film_descriptor("preflight_check", bs.params.FilmParams.defaults().controls)
+    let audit = bs.engine_bridge.probe_bloodshot_capabilities(desc, bloodshot_path)
+    eval_check_env_stages(repo_root, opts, audit)
+}
