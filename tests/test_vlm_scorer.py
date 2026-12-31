@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import struct
 import sys
+import zlib
 from pathlib import Path
 
 import pytest
@@ -39,7 +41,8 @@ def _make_solid_image(path: Path, rgb: tuple[int, int, int], width: int = 64, he
 
 def test_pixel_cap_bounded() -> None:
     assert Image.MAX_IMAGE_PIXELS == 120_000_000
-    assert vlm_scorer.MAX_IMAGE_FILE_BYTES == 64 * 1024 * 1024
+    assert vlm_scorer.DEFAULT_MAX_IMAGE_BYTES == 52_428_800
+    assert vlm_scorer.MAX_IMAGE_FILE_BYTES == 52_428_800
 
 
 def test_deterministic_scoring(tmp_path: Path) -> None:
@@ -176,3 +179,114 @@ def test_rejects_oversized_file_and_missing_image(
     rc = vlm_scorer.run_single(args)
     assert rc == 1
     assert "byte cap" in capsys.readouterr().err
+
+
+def _make_png_with_ihdr_dims(path: Path, width: int, height: int) -> Path:
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    sig = b"\x89PNG\r\n\x1a\n"
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    idat = zlib.compress(b"\x00\x00\x00\x00")
+    path.write_bytes(sig + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b""))
+    return path
+
+
+def test_rejects_forged_sha256_hint_and_prevents_cache_poisoning(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    img_good = _make_textured_image(tmp_path / "good.png")
+    img_bad = _make_solid_image(tmp_path / "pink.png", (245, 20, 220))
+    cache_dir = str(tmp_path / "cache")
+
+    # Warm cache with good image
+    good_sha = vlm_scorer.compute_file_sha256(str(img_good))
+    rec_good, cached_good = vlm_scorer.get_or_encode(
+        str(img_good), good_sha, cache_dir, vlm_scorer.OFFLINE_MODEL_VERSION, {}
+    )
+    assert not cached_good
+    assert rec_good["image_sha256"] == good_sha
+
+    # Forged hint pointing img_bad to img_good's cached SHA must be rejected
+    with pytest.raises(ValueError, match="forged or mismatched sha256_hint"):
+        vlm_scorer.get_or_encode(
+            str(img_bad), good_sha, cache_dir, vlm_scorer.OFFLINE_MODEL_VERSION, {}
+        )
+
+    # Batch mode also rejects forged sha256 hint with exit code 1
+    batch_path = tmp_path / "forged_batch.json"
+    batch_path.write_text(
+        json.dumps({
+            "seed": 20261230,
+            "cache_dir": cache_dir,
+            "items": [
+                {
+                    "shot_id": "s_forged",
+                    "image": str(img_bad),
+                    "sha256": good_sha,
+                    "prompt": "Baghdad daylight",
+                    "negatives": [],
+                }
+            ],
+        }),
+        encoding="utf-8",
+    )
+    args = argparse.Namespace(
+        manifest_batch=str(batch_path),
+        cache_dir="",
+        seed=20261230,
+        json=True,
+    )
+    rc = vlm_scorer.run_batch(args)
+    assert rc == 1
+    assert "forged or mismatched sha256_hint" in capsys.readouterr().err
+
+
+def test_rejects_decompression_pixel_bomb(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # 20_000 x 15_000 = 300_000_000 pixels > 2 * Image.MAX_IMAGE_PIXELS (240_000_000) -> DecompressionBombError
+    bomb = _make_png_with_ihdr_dims(tmp_path / "bomb.png", 20_000, 15_000)
+    with pytest.raises(Image.DecompressionBombError):
+        vlm_scorer.encode_image_visual_features(
+            str(bomb), vlm_scorer.compute_file_sha256(str(bomb)), vlm_scorer.OFFLINE_MODEL_VERSION
+        )
+
+    args = argparse.Namespace(
+        image=str(bomb),
+        prompt="test",
+        negatives="",
+        seed=20261230,
+        cache_dir=str(tmp_path / "cache"),
+        json=True,
+    )
+    rc = vlm_scorer.run_single(args)
+    assert rc == 1
+    assert "exceeds limit" in capsys.readouterr().err
+
+
+def test_rejects_malformed_batch_inputs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{ invalid json", encoding="utf-8")
+    args_bad = argparse.Namespace(
+        manifest_batch=str(bad_json),
+        cache_dir="",
+        seed=20261230,
+        json=True,
+    )
+    assert vlm_scorer.run_batch(args_bad) == 1
+    assert "batch read error" in capsys.readouterr().err
+
+    non_list = tmp_path / "non_list.json"
+    non_list.write_text(json.dumps({"items": "not-a-list"}), encoding="utf-8")
+    args_non_list = argparse.Namespace(
+        manifest_batch=str(non_list),
+        cache_dir="",
+        seed=20261230,
+        json=True,
+    )
+    assert vlm_scorer.run_batch(args_non_list) == 1
+    assert "'items' must be a list" in capsys.readouterr().err

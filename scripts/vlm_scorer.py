@@ -31,7 +31,8 @@ from typing import Any
 from PIL import Image, UnidentifiedImageError
 
 Image.MAX_IMAGE_PIXELS = 120_000_000
-MAX_IMAGE_FILE_BYTES = 64 * 1024 * 1024
+DEFAULT_MAX_IMAGE_BYTES = 52_428_800
+MAX_IMAGE_FILE_BYTES = DEFAULT_MAX_IMAGE_BYTES
 
 DEFAULT_SEED = 20261230
 DEFAULT_CACHE_DIR = ".blood-cache/vlm-embeddings"
@@ -150,6 +151,10 @@ def encode_image_visual_features(image_path: str, image_sha256: str, model_versi
         orig_w, orig_h = raw_im.size
         if orig_w <= 0 or orig_h <= 0:
             raise ValueError(f"invalid image dimensions: {orig_w}x{orig_h}")
+        if Image.MAX_IMAGE_PIXELS is not None and orig_w * orig_h > Image.MAX_IMAGE_PIXELS:
+            raise Image.DecompressionBombError(
+                f"image size ({orig_w * orig_h} pixels) exceeds limit of {Image.MAX_IMAGE_PIXELS} pixels"
+            )
         png_meta = _extract_png_text_meta(raw_im)
         rgb = raw_im.convert("RGB")
         small = rgb.resize((GRID_W, GRID_H), Image.Resampling.BILINEAR)
@@ -449,9 +454,13 @@ def get_or_encode(
     model_version: str,
     mem_cache: dict[tuple[str, str], dict[str, Any]],
 ) -> tuple[dict[str, Any], bool]:
-    sha = sha256_hint.strip().lower() if sha256_hint else ""
-    if len(sha) != 64:
-        sha = compute_file_sha256(image_path)
+    actual_sha = compute_file_sha256(image_path)
+    hint = sha256_hint.strip().lower() if sha256_hint else ""
+    if hint and hint != actual_sha:
+        raise ValueError(
+            f"forged or mismatched sha256_hint for {image_path}: hint={hint}, disk={actual_sha}"
+        )
+    sha = actual_sha
     key = (model_version, sha)
     if key in mem_cache:
         return mem_cache[key], True
