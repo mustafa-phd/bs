@@ -19,7 +19,7 @@ from instant_merge_runner import (  # noqa: E402
 def test_sweep_dispatches_continuation_when_max_sweep_prs_reached(
     tmp_path: Path,
 ) -> None:
-    pr_numbers = list(range(301, 313))  # 12 PRs -> 10 processed, 2 remaining
+    pr_numbers = [301, 302, 303]  # 3 PRs -> 2 processed, 1 remaining
     proc, calls, _ = run_job_script(
         tmp_path,
         "merge",
@@ -27,13 +27,14 @@ def test_sweep_dispatches_continuation_when_max_sweep_prs_reached(
         env_overrides={
             "EVENT_NAME": "schedule",
             "CONTINUATION_DEPTH": "0",
+            "MAX_SWEEP_PRS": "2",
         },
     )
 
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     merged_calls = [call for call in calls if call[:2] == ["pr", "merge"]]
-    assert len(merged_calls) == 10
-    assert "remaining=2" in proc.stdout
+    assert len(merged_calls) == 2
+    assert "remaining=1" in proc.stdout
 
     dispatches = find_dispatch_calls(calls)
     assert len(dispatches) == 1
@@ -44,7 +45,7 @@ def test_sweep_dispatches_continuation_when_max_sweep_prs_reached(
 def test_sweep_does_not_dispatch_continuation_at_exact_max_sweep_prs(
     tmp_path: Path,
 ) -> None:
-    pr_numbers = list(range(401, 411))  # Exactly 10 PRs -> 0 remaining
+    pr_numbers = [401, 402]  # Exactly 2 PRs -> 0 remaining
     proc, calls, _ = run_job_script(
         tmp_path,
         "merge",
@@ -52,12 +53,13 @@ def test_sweep_does_not_dispatch_continuation_at_exact_max_sweep_prs(
         env_overrides={
             "EVENT_NAME": "schedule",
             "CONTINUATION_DEPTH": "0",
+            "MAX_SWEEP_PRS": "2",
         },
     )
 
     assert proc.returncode == 0
     merged_calls = [call for call in calls if call[:2] == ["pr", "merge"]]
-    assert len(merged_calls) == 10
+    assert len(merged_calls) == 2
     assert "remaining=0" in proc.stdout
     assert find_dispatch_calls(calls) == []
 
@@ -96,7 +98,7 @@ def test_sweep_dispatches_continuation_when_time_budget_reached(
 
 
 def test_sweep_stops_dispatching_at_continuation_depth_cap(tmp_path: Path) -> None:
-    pr_numbers = list(range(601, 613))  # 12 PRs -> 10 processed, 2 remaining
+    pr_numbers = [601, 602, 603]  # 3 PRs -> 2 processed, 1 remaining
     proc, calls, _ = run_job_script(
         tmp_path,
         "merge",
@@ -104,11 +106,12 @@ def test_sweep_stops_dispatching_at_continuation_depth_cap(tmp_path: Path) -> No
         env_overrides={
             "EVENT_NAME": "workflow_dispatch",
             "CONTINUATION_DEPTH": "3",
+            "MAX_SWEEP_PRS": "2",
         },
     )
 
     assert proc.returncode == 0
-    assert "remaining=2" in proc.stdout
+    assert "remaining=1" in proc.stdout
     assert "::warning title=Sweep continuation cap reached::" in proc.stderr
     assert find_dispatch_calls(calls) == []
 
@@ -116,7 +119,7 @@ def test_sweep_stops_dispatching_at_continuation_depth_cap(tmp_path: Path) -> No
 def test_sweep_clamps_invalid_continuation_depth_without_dispatch(
     tmp_path: Path,
 ) -> None:
-    pr_numbers = list(range(701, 713))
+    pr_numbers = [701, 702, 703]
     proc, calls, _ = run_job_script(
         tmp_path,
         "merge",
@@ -124,6 +127,7 @@ def test_sweep_clamps_invalid_continuation_depth_without_dispatch(
         env_overrides={
             "EVENT_NAME": "workflow_dispatch",
             "CONTINUATION_DEPTH": "not-a-number",
+            "MAX_SWEEP_PRS": "2",
         },
     )
 
@@ -134,7 +138,7 @@ def test_sweep_clamps_invalid_continuation_depth_without_dispatch(
 
 
 def test_continuation_dispatch_auth_error_fails_fast(tmp_path: Path) -> None:
-    stub_config = make_clean_prs_config(list(range(801, 813)))
+    stub_config = make_clean_prs_config([801, 802, 803])
     stub_config["dispatch_error"] = {
         "stderr": "gh: Resource not accessible by integration (HTTP 403)",
         "rc": 1,
@@ -146,6 +150,7 @@ def test_continuation_dispatch_auth_error_fails_fast(tmp_path: Path) -> None:
         env_overrides={
             "EVENT_NAME": "schedule",
             "CONTINUATION_DEPTH": "0",
+            "MAX_SWEEP_PRS": "2",
         },
     )
 

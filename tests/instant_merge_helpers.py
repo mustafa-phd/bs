@@ -9,7 +9,6 @@ import shlex
 import shutil
 import stat
 import subprocess
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -260,8 +259,8 @@ def _write_scenario_file(scenario_path: Path, stub_config: dict[str, Any]) -> No
 
 GH_STUB_SOURCE = r"""#!/bin/sh
 set -eu
-SCENARIO_FILE="${{GH_STUB_SCENARIO_FILE:-${{GH_STUB_CONFIG}}.sh}}"
-compile_scenario() {{
+SCENARIO_FILE="${GH_STUB_SCENARIO_FILE:-${GH_STUB_CONFIG}.sh}"
+compile_scenario() {
   jq -r '
     def err($k; $p): if .[$k] then .[$k] as $e |
       "\($p)_SET=1", "\($p)_OUT="+(($e.stdout//"")|tostring|@sh),
@@ -276,7 +275,7 @@ compile_scenario() {{
     err("status_get_error";"STATUS_GET_ERR"),
     err("status_post_error";"STATUS_POST_ERR"),
     err("dispatch_error";"DISPATCH_ERR"),
-    ((.prs//{{}})|to_entries[]|.key as $k|.value as $v|
+    ((.prs//{})|to_entries[]|.key as $k|.value as $v|
       "PR_\($k)_EXISTS=1",
       (if $v.view_error then $v.view_error as $ve |
         "PR_\($k)_VIEW_ERR_SET=1",
@@ -298,88 +297,88 @@ compile_scenario() {{
       "PR_\($k)_AUTO_MERGE_ERR="+(($v.auto_merge_error
         //"auto-merge failed")|tostring|@sh)
     )' "$GH_STUB_CONFIG" > "$SCENARIO_FILE"
-}}
-if [ -z "${{GH_STUB_SCENARIO_FILE:-}}" ]; then
+}
+if [ -z "${GH_STUB_SCENARIO_FILE:-}" ]; then
   if [ ! -f "$GH_STUB_LOG" ] || [ ! -f "$SCENARIO_FILE" ]; then compile_scenario; fi
 fi
 _NL='
 '
 _TAB='	'
-_esc_rep() {{
+_esc_rep() {
   _in="$1"; _pat="$2"; _rep="$3"; _out=""
   while :; do
     case "$_in" in
-      *"$_pat"*) _out="${{_out}}${{_in%%"$_pat"*}}${{_rep}}"; _in="${{_in#*"$_pat"}}" ;;
-      *) _out="${{_out}}${{_in}}"; break ;;
+      *"$_pat"*) _out="${_out}${_in%%"$_pat"*}${_rep}"; _in="${_in#*"$_pat"}" ;;
+      *) _out="${_out}${_in}"; break ;;
     esac
   done
-}}
-json_escape() {{
+}
+json_escape() {
   _esc_rep "$1" '\' '\\'; _esc_rep "$_out" '"' '\"'
   _esc_rep "$_out" "$_NL" '\n'; _esc_rep "$_out" "$_TAB" '\t'
   _esc="$_out"
-}}
+}
 _log_buf='['; _first=1
 for _arg in "$@"; do
-  [ "$_first" -eq 0 ] && _log_buf="${{_log_buf}},"
+  [ "$_first" -eq 0 ] && _log_buf="${_log_buf},"
   _first=0
   case "$_arg" in
     *\"*|*\\*|*"$_TAB"*|*"$_NL"*)
-      json_escape "$_arg"; _log_buf="${{_log_buf}}\"${{_esc}}\"" ;;
-    *) _log_buf="${{_log_buf}}\"${{_arg}}\"" ;;
+      json_escape "$_arg"; _log_buf="${_log_buf}\"${_esc}\"" ;;
+    *) _log_buf="${_log_buf}\"${_arg}\"" ;;
   esac
 done
 printf '%s]\n' "$_log_buf" >> "$GH_STUB_LOG"
 . "$SCENARIO_FILE"
-emit() {{
+emit() {
   [ -n "$1" ] && printf '%s\n' "$1"
   [ -n "$2" ] && printf '%s\n' "$2" >&2
   exit "$3"
-}}
-is_pr_merged() {{
+}
+is_pr_merged() {
   [ -f "$GH_STUB_STATE" ] || return 1
   while IFS= read -r _m; do [ "$_m" = "$1" ] && return 0; done < "$GH_STUB_STATE"
   return 1
-}}
-mark_pr_merged() {{ printf '%s\n' "$1" >> "$GH_STUB_STATE"; }}
-arg1="${{1:-}}"; arg2="${{2:-}}"; arg3="${{3:-}}"
+}
+mark_pr_merged() { printf '%s\n' "$1" >> "$GH_STUB_STATE"; }
+arg1="${1:-}"; arg2="${2:-}"; arg3="${3:-}"
 if [ "$arg1" = "pr" ] && [ "$arg2" = "view" ]; then
-  case "$arg3" in */pull/*) pr_num="${{arg3##*/pull/}}" ;; *) pr_num="$arg3" ;; esac
-  eval "_exists=\${{PR_${{pr_num}}_EXISTS:-0}}"
+  case "$arg3" in */pull/*) pr_num="${arg3##*/pull/}" ;; *) pr_num="$arg3" ;; esac
+  eval "_exists=\${PR_${pr_num}_EXISTS:-0}"
   if [ "$_exists" != "1" ]; then
     emit "" "GraphQL: Could not resolve to a PullRequest with the number of $pr_num" 1
   fi
-  eval "_verr=\${{PR_${{pr_num}}_VIEW_ERR_SET:-0}}"
+  eval "_verr=\${PR_${pr_num}_VIEW_ERR_SET:-0}"
   if [ "$_verr" = "1" ]; then
-    eval "_vo=\${{PR_${{pr_num}}_VIEW_ERR_OUT:-}}"
-    eval "_vm=\${{PR_${{pr_num}}_VIEW_ERR_ERR:-view failed}}"
-    eval "_vr=\${{PR_${{pr_num}}_VIEW_ERR_RC:-1}}"
+    eval "_vo=\${PR_${pr_num}_VIEW_ERR_OUT:-}"
+    eval "_vm=\${PR_${pr_num}_VIEW_ERR_ERR:-view failed}"
+    eval "_vr=\${PR_${pr_num}_VIEW_ERR_RC:-1}"
     emit "$_vo" "$_vm" "$_vr"
   fi
   if is_pr_merged "$pr_num"; then _state="MERGED"
-  else eval "_state=\${{PR_${{pr_num}}_STATE:-OPEN}}"; fi
-  eval "_rest=\${{PR_${{pr_num}}_REST:-}}"
+  else eval "_state=\${PR_${pr_num}_STATE:-OPEN}"; fi
+  eval "_rest=\${PR_${pr_num}_REST:-}"
   printf '%s\t%s\n' "$_state" "$_rest"; exit 0
 fi
-[ "$arg1" = "pr" ] && [ "$arg2" = "list" ] && emit "${{OPEN_PRS:-}}" "" 0
+[ "$arg1" = "pr" ] && [ "$arg2" = "list" ] && emit "${OPEN_PRS:-}" "" 0
 if [ "$arg1" = "pr" ] && [ "$arg2" = "merge" ]; then
-  case "$arg3" in */pull/*) pr_num="${{arg3##*/pull/}}" ;; *) pr_num="$arg3" ;; esac
+  case "$arg3" in */pull/*) pr_num="${arg3##*/pull/}" ;; *) pr_num="$arg3" ;; esac
   is_auto=0
   for _tok in "$@"; do [ "$_tok" = "--auto" ] && is_auto=1 && break; done
   if [ "$is_auto" -eq 1 ]; then
-    eval "_am=\${{PR_${{pr_num}}_AUTO_MERGE:-queued}}"
+    eval "_am=\${PR_${pr_num}_AUTO_MERGE:-queued}"
     [ "$_am" = "queued" ] && emit "Auto-merge enabled" "" 0
     if [ "$_am" = "merged" ]; then
       mark_pr_merged "$pr_num"; emit "Merged via auto-merge" "" 0
     fi
-    eval "_ae=\${{PR_${{pr_num}}_AUTO_MERGE_ERR:-auto-merge failed}}"
+    eval "_ae=\${PR_${pr_num}_AUTO_MERGE_ERR:-auto-merge failed}"
     emit "" "$_ae" 1
   fi
-  eval "_mm=\${{PR_${{pr_num}}_MERGE:-ok}}"
+  eval "_mm=\${PR_${pr_num}_MERGE:-ok}"
   if [ "$_mm" = "ok" ]; then
     mark_pr_merged "$pr_num"; emit "Merged pull request" "" 0
   fi
-  eval "_me=\${{PR_${{pr_num}}_MERGE_ERR:-Pull request is not mergeable right now}}"
+  eval "_me=\${PR_${pr_num}_MERGE_ERR:-Pull request is not mergeable right now}"
   emit "" "$_me" 1
 fi
 if [ "$arg1" = "api" ]; then
@@ -395,39 +394,39 @@ if [ "$arg1" = "api" ]; then
             esac; shift
           fi ;;
       -f) if [ "$#" -gt 0 ]; then
-            case "$1" in state=*) field_state="${{1#state=}}" ;; esac; shift
+            case "$1" in state=*) field_state="${1#state=}" ;; esac; shift
           fi ;;
       --jq) [ "$#" -gt 0 ] && shift ;;
       --paginate|-*) ;;
       *) [ -z "$endpoint" ] && endpoint="$_tok" ;;
     esac
   done
-  repo="${{GITHUB_REPOSITORY:-mustafa-phd/bs}}"
+  repo="${GITHUB_REPOSITORY:-mustafa-phd/bs}"
   if [ "$method" = "GET" ] && [ "$endpoint" = "repos/$repo" ]; then
-    printf '%s\t%s\n' "${{ALLOW_AUTO:-false}}" "${{MERGE_STRATEGIES:---squash}}"; exit 0
+    printf '%s\t%s\n' "${ALLOW_AUTO:-false}" "${MERGE_STRATEGIES:---squash}"; exit 0
   fi
-  case "${{method}}:${{endpoint}}" in
+  case "${method}:${endpoint}" in
     GET:*/commits/*/status)
-      if [ "${{STATUS_GET_ERR_SET:-0}}" = "1" ]; then
-        emit "${{STATUS_GET_ERR_OUT:-}}" "${{STATUS_GET_ERR_ERR:-}}" \
-          "${{STATUS_GET_ERR_RC:-1}}"
+      if [ "${STATUS_GET_ERR_SET:-0}" = "1" ]; then
+        emit "${STATUS_GET_ERR_OUT:-}" "${STATUS_GET_ERR_ERR:-}" \
+          "${STATUS_GET_ERR_RC:-1}"
       fi; exit 0 ;;
     POST:*/statuses/*)
-      if [ "${{STATUS_POST_ERR_SET:-0}}" = "1" ]; then
-        _only="${{STATUS_POST_ERR_ONLY:-}}"
+      if [ "${STATUS_POST_ERR_SET:-0}" = "1" ]; then
+        _only="${STATUS_POST_ERR_ONLY:-}"
         if [ -z "$_only" ] || [ "$field_state" = "$_only" ]; then
-          emit "${{STATUS_POST_ERR_OUT:-}}" "${{STATUS_POST_ERR_ERR:-}}" \
-            "${{STATUS_POST_ERR_RC:-1}}"
+          emit "${STATUS_POST_ERR_OUT:-}" "${STATUS_POST_ERR_ERR:-}" \
+            "${STATUS_POST_ERR_RC:-1}"
         fi
       fi
-      emit '{{"state": "ok"}}' "" 0 ;;
+      emit '{"state": "ok"}' "" 0 ;;
     GET:*/issues/*/comments*|DELETE:*/git/refs/heads/*) exit 0 ;;
     POST:*/issues/*comments*|PATCH:*/issues/*comments*|DELETE:*/issues/*comments*)
-      emit '{{"id": 1}}' "" 0 ;;
+      emit '{"id": 1}' "" 0 ;;
     POST:*/actions/workflows/*/dispatches)
-      if [ "${{DISPATCH_ERR_SET:-0}}" = "1" ]; then
-        emit "${{DISPATCH_ERR_OUT:-}}" "${{DISPATCH_ERR_ERR:-}}" \
-          "${{DISPATCH_ERR_RC:-1}}"
+      if [ "${DISPATCH_ERR_SET:-0}" = "1" ]; then
+        emit "${DISPATCH_ERR_OUT:-}" "${DISPATCH_ERR_ERR:-}" \
+          "${DISPATCH_ERR_RC:-1}"
       fi; exit 0 ;;
   esac
 fi
@@ -444,10 +443,7 @@ def _run_workflow_script(
     bin_dir.mkdir(exist_ok=True)
 
     gh_path = bin_dir / "gh"
-    gh_path.write_text(
-        GH_STUB_SOURCE.format(python_exe=sys.executable),
-        encoding="utf-8",
-    )
+    gh_path.write_text(GH_STUB_SOURCE, encoding="utf-8")
     gh_path.chmod(gh_path.stat().st_mode | stat.S_IXUSR)
 
     sleep_path = bin_dir / "sleep"

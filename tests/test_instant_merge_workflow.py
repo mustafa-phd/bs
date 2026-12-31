@@ -19,7 +19,11 @@ from instant_merge_helpers import (  # noqa: E402
     _extract_embedded_scripts,
     _load_workflow,
 )
-from instant_merge_runner import get_job_script, run_job_script  # noqa: E402
+from instant_merge_runner import (  # noqa: E402
+    get_job_script,
+    make_clean_prs_config,
+    run_job_script,
+)
 
 
 def test_only_instant_merge_workflow_file_exists() -> None:
@@ -150,6 +154,8 @@ def test_script_preserves_fork_guard_and_sweep_time_budget() -> None:
         'if [ "$(elapsed_seconds)" -ge "$SWEEP_TIME_BUDGET_SECONDS" ]; then'
         in merge_script
     )
+    assert 'MAX_SWEEP_PRS="${MAX_SWEEP_PRS:-10}"' in merge_script
+    assert "MAX_SWEEP_PRS=10" in merge_script
     assert "MAX_CONTINUATION_DEPTH=3" in merge_script
 
 
@@ -299,3 +305,26 @@ def test_triage_job_skips_fork_and_draft_without_mutations(
     assert not any(
         call[0] == "api" and "-X" in call and "POST" in call for call in calls
     )
+
+
+@pytest.mark.parametrize("invalid_val", ["0", "not-a-number"])
+def test_invalid_max_sweep_prs_warns_and_falls_back_to_default_ten(
+    tmp_path: Path,
+    invalid_val: str,
+) -> None:
+    proc, calls, _ = run_job_script(
+        tmp_path,
+        "merge",
+        stub_config=make_clean_prs_config([901]),
+        env_overrides={
+            "EVENT_NAME": "schedule",
+            "CONTINUATION_DEPTH": "0",
+            "MAX_SWEEP_PRS": invalid_val,
+        },
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "::warning title=Invalid MAX_SWEEP_PRS::" in proc.stderr
+    assert "falling back to 10" in proc.stderr
+    merged_calls = [call for call in calls if call[:2] == ["pr", "merge"]]
+    assert len(merged_calls) == 1
+    assert "remaining=0" in proc.stdout
