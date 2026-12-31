@@ -36,6 +36,7 @@ pub struct SharedMp4Boxes {
     pub video_sample_count: u64 = 0u64
     pub has_codec_config: bool = false
     pub video_codec: str = ""
+    pub video_sample_entry_fourcc: str = ""
     pub codec_profile_idc: u64 = 0u64
     pub codec_level_idc: u64 = 0u64
     pub avg_bitrate_bps: u64 = 0u64
@@ -100,6 +101,7 @@ priv fn scan_shared_mp4_range(
     end: u64,
     depth: u64,
     mut rep: SharedMp4Boxes,
+    mut trk: Mp4TrackState,
 ) {
     if depth > 10u64 {
         set_shared_mp4_error(mut rep, "MP4 box nesting depth exceeds maximum (10)")
@@ -147,7 +149,9 @@ priv fn scan_shared_mp4_range(
                     if !rep.has_mdat { rep.moov_before_mdat = true }
                 }
             }
-            scan_shared_mp4_range(data, body_start, body_end, depth + 1u64, mut rep)
+            let moov_trk = Mp4TrackState {}
+            scan_shared_mp4_range(data, body_start, body_end, depth + 1u64, mut rep, mut moov_trk)
+            commit_track_stsz(mut rep, moov_trk)
         } else if kind == "mdat" {
             if depth == 0u64 {
                 rep.has_mdat = true
@@ -156,11 +160,11 @@ priv fn scan_shared_mp4_range(
             rep.elst_count += 1u64
         } else if kind == "udta" {
             rep.udta_count += 1u64
-            scan_shared_mp4_range(data, body_start, body_end, depth + 1u64, mut rep)
+            scan_shared_mp4_range(data, body_start, body_end, depth + 1u64, mut rep, mut trk)
         } else if kind == "meta" {
             rep.meta_count += 1u64
             if body_len >= 4u64 {
-                scan_shared_mp4_range(data, body_start + 4u64, body_end, depth + 1u64, mut rep)
+                scan_shared_mp4_range(data, body_start + 4u64, body_end, depth + 1u64, mut rep, mut trk)
             }
         } else if kind == "ilst" {
             rep.ilst_count += 1u64
@@ -181,7 +185,7 @@ priv fn scan_shared_mp4_range(
                 }
                 let probe_len = if body_len >= 16u64 { 16u64 } else { 8u64 }
                 if body_len >= 8u64 && mp4_looks_like_box_header(data[body_start..(body_start + probe_len)], body_len) {
-                    scan_shared_mp4_range(data, body_start, body_end, depth + 1u64, mut rep)
+                    scan_shared_mp4_range(data, body_start, body_end, depth + 1u64, mut rep, mut trk)
                 }
             }
         } else if kind == "mvhd" {
@@ -209,9 +213,13 @@ priv fn scan_shared_mp4_range(
             } else {
                 set_shared_mp4_error(mut rep, "malformed or truncated MP4 stss box ($body_len B) at offset $off")
             }
+        } else if kind == "hdlr" {
+            if body_len >= 12u64 && mp4_fourcc(data, body_start + 8u64) == "vide" {
+                trk.is_video_trak = true
+            }
         } else if kind == "stsz" {
-            if body_len >= 12u64 && rep.has_codec_config && rep.video_sample_count == 0u64 {
-                rep.video_sample_count = mp4_be_u32(data, body_start + 8u64)
+            if body_len >= 12u64 && trk.stsz_count == 0u64 {
+                trk.stsz_count = mp4_be_u32(data, body_start + 8u64)
             }
         } else if kind == "colr" {
             if body_len < 4u64 {
@@ -228,6 +236,7 @@ priv fn scan_shared_mp4_range(
                 }
             }
         } else if kind == "avcC" {
+            trk.is_video_trak = true
             if body_len < 7u64 {
                 set_shared_mp4_error(mut rep, "truncated MP4 avcC box ($body_len B) at offset $off")
             } else {
@@ -243,6 +252,7 @@ priv fn scan_shared_mp4_range(
                 }
             }
         } else if kind == "hvcC" {
+            trk.is_video_trak = true
             if body_len < 23u64 {
                 set_shared_mp4_error(mut rep, "truncated MP4 hvcC box ($body_len B) at offset $off")
             } else if parse_hvcc_profile_level(data, body_start, body_end) is .Some(pl) {
@@ -250,17 +260,23 @@ priv fn scan_shared_mp4_range(
             } else {
                 set_shared_mp4_error(mut rep, "malformed MP4 hvcC profile/level at offset $off")
             }
-        } else if kind == "trak" || kind == "mdia" || kind == "minf" || kind == "stbl" || kind == "edts"
+        } else if kind == "trak" {
+            let child_trk = Mp4TrackState { in_trak: true }
+            scan_shared_mp4_range(data, body_start, body_end, depth + 1u64, mut rep, mut child_trk)
+            commit_track_stsz(mut rep, child_trk)
+        } else if kind == "mdia" || kind == "minf" || kind == "stbl" || kind == "edts"
             || kind == "moof" || kind == "traf" || kind == "meco" || kind == "iprp" || kind == "ipco"
         {
-            scan_shared_mp4_range(data, body_start, body_end, depth + 1u64, mut rep)
+            scan_shared_mp4_range(data, body_start, body_end, depth + 1u64, mut rep, mut trk)
         } else if kind == "stsd" {
             if body_len >= 8u64 {
-                scan_shared_mp4_range(data, body_start + 8u64, body_end, depth + 1u64, mut rep)
+                scan_shared_mp4_range(data, body_start + 8u64, body_end, depth + 1u64, mut rep, mut trk)
             }
         } else if kind == "hvc1" || kind == "hev1" || kind == "avc1" || kind == "avc3" {
+            trk.is_video_trak = true
+            record_video_sample_entry_fourcc(mut rep, kind)
             if body_len >= 78u64 {
-                scan_shared_mp4_range(data, body_start + 78u64, body_end, depth + 1u64, mut rep)
+                scan_shared_mp4_range(data, body_start + 78u64, body_end, depth + 1u64, mut rep, mut trk)
             }
         }
         off += box_size
@@ -273,7 +289,8 @@ priv fn scan_shared_mp4_range(
 /// Scans an in-memory MP4 byte buffer (skipping `mdat`, detecting `colr`/`avcC` conflicts).
 pub fn inspect_mp4_bytes(data: [u8]) -> SharedMp4Boxes {
     let rep = SharedMp4Boxes {}
-    scan_shared_mp4_range(data, 0u64, data.len(), 0u64, mut rep)
+    let trk = Mp4TrackState {}
+    scan_shared_mp4_range(data, 0u64, data.len(), 0u64, mut rep, mut trk)
     finalize_shared_mp4_metrics(mut rep, data.len())
     rep
 }
