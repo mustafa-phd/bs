@@ -2,20 +2,18 @@
 """Deterministic local VLM visual-semantic scorer for Bloodshot Studio (bs).
 
 Supports both the single-image `BS_VLM_SCORER_BIN` CLI contract:
-    scripts/vlm_scorer.py --image <path> --prompt <text> [--negatives <csv>] [--seed 20261230] [--json]
+    scripts/vlm_scorer.py --image <path> --prompt <text>
+        [--negatives <csv>] [--seed 20261230] [--repo-root <dir>] [--json]
 and the batched manifest verification mode:
-    scripts/vlm_scorer.py --manifest-batch <batch.json> [--cache-dir <dir>] [--json]
+    scripts/vlm_scorer.py --manifest-batch <batch.json>
+        [--cache-dir <dir>] [--repo-root <dir>] [--json]
 
 Caches L2-normalized image feature embeddings under `.blood-cache/vlm-embeddings/`
 keyed by `(model_version, image_sha256)` so warm and cold manifest runs encode each
 unique plate at most once per SHA-256 hash.
 
-Backend selection:
-  1. Pinned ONNX runtime backend (`siglip-so400m-onnx-v1`) when `onnxruntime`, `numpy`,
-     and a local checkpoint (`BS_VLM_ONNX_MODEL` or `.blood-cache/models/siglip-visual.onnx`)
-     are present.
-  2. Deterministic local Pillow visual-semantic backend (`bs-vlm-visual-semantic-v1`)
-     for offline environments without ONNX weights installed.
+Backend:
+  Deterministic local Pillow visual-semantic backend (`bs-vlm-visual-semantic-v1`).
 """
 
 from __future__ import annotations
@@ -37,41 +35,90 @@ MAX_IMAGE_FILE_BYTES = DEFAULT_MAX_IMAGE_BYTES
 DEFAULT_SEED = 20261230
 DEFAULT_CACHE_DIR = ".blood-cache/vlm-embeddings"
 OFFLINE_MODEL_VERSION = "bs-vlm-visual-semantic-v1"
-ONNX_MODEL_VERSION = "siglip-so400m-onnx-v1"
 
 GRID_W = 64
 GRID_H = 36
 
 
-def _detect_onnx_model_path() -> str | None:
-    env_path = os.environ.get("BS_VLM_ONNX_MODEL", "").strip()
-    if env_path and os.path.isfile(env_path):
-        return env_path
-    default_path = os.path.join(".blood-cache", "models", "siglip-visual.onnx")
-    if os.path.isfile(default_path):
-        return default_path
-    return None
+def _canonical_repo_root(repo_root: str | None) -> tuple[str, str]:
+    raw_root = repo_root if repo_root else os.getcwd()
+    abs_root = os.path.abspath(raw_root)
+    real_root = os.path.realpath(abs_root)
+    if not os.path.isdir(real_root):
+        raise ValueError(f"repo-root is not an existing directory: {raw_root}")
+    return abs_root, real_root
 
 
-def _onnx_available() -> tuple[bool, str | None]:
-    model_path = _detect_onnx_model_path()
-    if not model_path:
-        return False, None
+def _resolve_contained_path(
+    raw_path: str,
+    repo_root: str | None,
+    *,
+    label: str,
+) -> str:
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise ValueError(f"invalid {label} path")
+
+    abs_root, real_root = _canonical_repo_root(repo_root)
+    is_abs = os.path.isabs(raw_path)
+    candidate = raw_path if is_abs else os.path.join(real_root, raw_path)
+    real_path = os.path.realpath(candidate)
+
     try:
-        import numpy  # noqa: F401
-        import onnxruntime  # noqa: F401
-        return True, model_path
-    except (ImportError, OSError):
-        return False, None
+        common = os.path.commonpath([real_root, real_path])
+    except ValueError as exc:
+        raise ValueError(f"{label} escapes repo-root: {raw_path}") from exc
+    if common != real_root:
+        raise ValueError(f"{label} escapes repo-root: {raw_path}")
+
+    if is_abs:
+        if candidate == abs_root or candidate.startswith(abs_root + os.sep):
+            rel_part = candidate[len(abs_root) :].lstrip(os.sep)
+        elif candidate == real_root or candidate.startswith(real_root + os.sep):
+            rel_part = candidate[len(real_root) :].lstrip(os.sep)
+        else:
+            raise ValueError(
+                f"{label} traverses symlink or escapes repo-root: {raw_path}"
+            )
+    else:
+        rel_part = raw_path
+
+    cur = real_root
+    for part in rel_part.split(os.sep):
+        if not part or part == ".":
+            continue
+        if part == "..":
+            cur = os.path.dirname(cur)
+            try:
+                if os.path.commonpath([real_root, cur]) != real_root:
+                    raise ValueError(f"{label} escapes repo-root: {raw_path}")
+            except ValueError as exc:
+                raise ValueError(f"{label} escapes repo-root: {raw_path}") from exc
+            continue
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            raise ValueError(f"symlink not allowed for {label}: {raw_path}")
+
+    return real_path
+
+
+def _validate_cache_file_path(path: str, repo_root: str | None) -> str:
+    if repo_root is not None:
+        return _resolve_contained_path(path, repo_root, label="cache file")
+    if os.path.islink(path):
+        raise ValueError(f"symlink not allowed for cache file: {path}")
+    return path
 
 
 def _check_image_file_size(image_path: str) -> None:
+    if os.path.islink(image_path):
+        raise ValueError(f"symlink not allowed for image: {image_path}")
     if not os.path.isfile(image_path):
         raise FileNotFoundError(f"image not found: {image_path}")
     file_size = os.path.getsize(image_path)
     if file_size > MAX_IMAGE_FILE_BYTES:
         raise ValueError(
-            f"image file exceeds {MAX_IMAGE_FILE_BYTES} byte cap ({file_size} bytes): {image_path}"
+            f"image file exceeds {MAX_IMAGE_FILE_BYTES} byte cap "
+            f"({file_size} bytes): {image_path}"
         )
 
 
@@ -96,8 +143,19 @@ def _cache_path(cache_dir: str, model_version: str, image_sha256: str) -> str:
     return os.path.join(cache_dir, fname)
 
 
-def _load_cached_record(cache_dir: str, model_version: str, image_sha256: str) -> dict[str, Any] | None:
+def _load_cached_record(
+    cache_dir: str,
+    model_version: str,
+    image_sha256: str,
+    repo_root: str | None = None,
+) -> dict[str, Any] | None:
+    if repo_root is not None:
+        cache_dir = _resolve_contained_path(cache_dir, repo_root, label="cache_dir")
+    elif os.path.islink(cache_dir):
+        raise ValueError(f"symlink not allowed for cache_dir: {cache_dir}")
+
     p = _cache_path(cache_dir, model_version, image_sha256)
+    p = _validate_cache_file_path(p, repo_root)
     if not os.path.isfile(p):
         return None
     try:
@@ -116,11 +174,25 @@ def _load_cached_record(cache_dir: str, model_version: str, image_sha256: str) -
     return None
 
 
-def _save_cached_record(cache_dir: str, model_version: str, image_sha256: str, rec: dict[str, Any]) -> None:
+def _save_cached_record(
+    cache_dir: str,
+    model_version: str,
+    image_sha256: str,
+    rec: dict[str, Any],
+    repo_root: str | None = None,
+) -> None:
+    if repo_root is not None:
+        cache_dir = _resolve_contained_path(cache_dir, repo_root, label="cache_dir")
+    elif os.path.islink(cache_dir):
+        raise ValueError(f"symlink not allowed for cache_dir: {cache_dir}")
+
+    dst = _validate_cache_file_path(
+        _cache_path(cache_dir, model_version, image_sha256),
+        repo_root,
+    )
+    tmp = _validate_cache_file_path(f"{dst}.tmp.{os.getpid()}", repo_root)
     try:
         os.makedirs(cache_dir, exist_ok=True)
-        dst = _cache_path(cache_dir, model_version, image_sha256)
-        tmp = f"{dst}.tmp.{os.getpid()}"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(rec, f, separators=(",", ":"), sort_keys=True)
         os.replace(tmp, dst)
@@ -145,15 +217,23 @@ def _extract_png_text_meta(im: Image.Image) -> str:
     return " ".join(parts).lower()
 
 
-def encode_image_visual_features(image_path: str, image_sha256: str, model_version: str) -> dict[str, Any]:
+def encode_image_visual_features(
+    image_path: str,
+    image_sha256: str,
+    model_version: str,
+) -> dict[str, Any]:
     _check_image_file_size(image_path)
     with Image.open(image_path) as raw_im:
         orig_w, orig_h = raw_im.size
         if orig_w <= 0 or orig_h <= 0:
             raise ValueError(f"invalid image dimensions: {orig_w}x{orig_h}")
-        if Image.MAX_IMAGE_PIXELS is not None and orig_w * orig_h > Image.MAX_IMAGE_PIXELS:
+        if (
+            Image.MAX_IMAGE_PIXELS is not None
+            and orig_w * orig_h > Image.MAX_IMAGE_PIXELS
+        ):
             raise Image.DecompressionBombError(
-                f"image size ({orig_w * orig_h} pixels) exceeds limit of {Image.MAX_IMAGE_PIXELS} pixels"
+                f"image size ({orig_w * orig_h} pixels) exceeds limit of "
+                f"{Image.MAX_IMAGE_PIXELS} pixels"
             )
         png_meta = _extract_png_text_meta(raw_im)
         rgb = raw_im.convert("RGB")
@@ -241,7 +321,9 @@ def encode_image_visual_features(image_path: str, image_sha256: str, model_versi
                 horiz_edge += dx
                 vert_edge += dy
                 edge_samples += 1
-                if (GRID_W // 4) <= x < (3 * GRID_W // 4) and (GRID_H // 4) <= y < (3 * GRID_H // 4):
+                in_center_x = (GRID_W // 4) <= x < (3 * GRID_W // 4)
+                in_center_y = (GRID_H // 4) <= y < (3 * GRID_H // 4)
+                if in_center_x and in_center_y:
                     center_edge += e
                     center_samples += 1
 
@@ -259,7 +341,9 @@ def encode_image_visual_features(image_path: str, image_sha256: str, model_versi
 
     non_empty_lum_bins = sum(1 for c in lum_bins if c > 0)
     # Collapse 16 bins into 8 bins to match Blood visual descriptor convention
-    non_empty_8_bins = sum(1 for i in range(0, 16, 2) if (lum_bins[i] + lum_bins[i + 1]) > 0)
+    non_empty_8_bins = sum(
+        1 for i in range(0, 16, 2) if (lum_bins[i] + lum_bins[i + 1]) > 0
+    )
     dyn_range = max(0.0, max_lum - min_lum)
     mean_edge = total_edge / max(1, edge_samples)
     mean_center_edge = center_edge / max(1, center_samples)
@@ -277,7 +361,7 @@ def encode_image_visual_features(image_path: str, image_sha256: str, model_versi
     top_blue_ratio = top_blue_cnt / max(1, top_pixels)
 
     # 64-dim L2-normalized visual feature embedding:
-    # 16 lum bins + 16 spatial grid + 12 chromaticity/ratios + 12 RGB stats + 8 edge/structure
+    # 16 lum bins + 16 spatial grid + 12 chromaticity/ratios + 12 RGB + 8 edge/struct
     raw_vec: list[float] = []
     raw_vec.extend([c / n for c in lum_bins])
     raw_vec.extend(grid_lum_mean)
@@ -356,18 +440,26 @@ def _check_negative_exclusions(
     basename_l = os.path.basename(image_path).lower()
     meta_l = str(stats.get("png_meta", "")).lower()
     hay = f"{basename_l} {meta_l}"
-    norm_negs = [(raw_neg.strip(), raw_neg.strip().lower()) for raw_neg in negatives if raw_neg.strip()]
+    norm_negs = [
+        (raw_neg.strip(), raw_neg.strip().lower())
+        for raw_neg in negatives
+        if raw_neg.strip()
+    ]
 
-    # Check high-specificity visual chromaticity exclusions first (e.g. neon_pink, green_screen)
+    # Check high-specificity chromaticity exclusions first (neon_pink, green_screen)
     for orig, neg in norm_negs:
         if neg == "neon_pink" and float(stats.get("neon_pink_ratio", 0.0)) > 0.25:
             return orig
-        if neg in ("green_screen", "greenscreen") and float(stats.get("green_ratio", 0.0)) > 0.65:
+        if (
+            neg in ("green_screen", "greenscreen")
+            and float(stats.get("green_ratio", 0.0)) > 0.65
+        ):
             return orig
 
     for orig, neg in norm_negs:
         if neg in ("cartoon", "flat_color", "solid_color", "blank") and (
-            int(stats.get("non_empty_8_bins", 0)) <= 2 or float(stats.get("mean_edge", 0.0)) < 0.008
+            int(stats.get("non_empty_8_bins", 0)) <= 2
+            or float(stats.get("mean_edge", 0.0)) < 0.008
         ):
             return orig
         if len(neg) >= 3 and neg in hay:
@@ -408,9 +500,15 @@ def score_features_against_prompt(
 
     # Photographic structural quality (aligned with evaluate_theme_visual_alignment)
     hist_score = 1.0 if bins8 >= 6 else max(0.55, 0.75 + (bins8 - 4.0) * 0.125)
-    edge_score = 1.0 if mean_edge >= 0.05 else max(0.55, 0.72 + (mean_edge / 0.05) * 0.28)
-    comp_score = 1.0 if center_edge >= 0.03 else max(0.55, 0.75 + (center_edge / 0.03) * 0.25)
-    range_score = 1.0 if dyn_range >= 0.65 else max(0.55, 0.72 + (dyn_range / 0.65) * 0.28)
+    edge_score = (
+        1.0 if mean_edge >= 0.05 else max(0.55, 0.72 + (mean_edge / 0.05) * 0.28)
+    )
+    comp_score = (
+        1.0 if center_edge >= 0.03 else max(0.55, 0.75 + (center_edge / 0.03) * 0.25)
+    )
+    range_score = (
+        1.0 if dyn_range >= 0.65 else max(0.55, 0.72 + (dyn_range / 0.65) * 0.28)
+    )
     visual_quality = (
         hist_score * 0.30
         + edge_score * 0.30
@@ -421,28 +519,44 @@ def score_features_against_prompt(
     # Prompt-to-image visual consistency
     p = prompt.lower()
     prompt_fit = 0.90
-    if any(k in p for k in ("night", "dusk", "dark", "cyber", "orbital", "space", "satellite")):
+    night_keys = ("night", "dusk", "dark", "cyber", "orbital", "space", "satellite")
+    day_keys = ("daylight", "sunlight", "sunny", "bright", "desert", "plaza")
+    region_keys = (
+        "baghdad",
+        "tigris",
+        "desert",
+        "sandstone",
+        "mesopotamia",
+        "cuneiform",
+        "souk",
+        "iraq",
+    )
+    if any(k in p for k in night_keys):
         if bright_ratio > 0.85 and dark_ratio < 0.05:
             prompt_fit -= 0.18
         elif dark_ratio >= 0.15:
             prompt_fit += 0.05
-    elif any(k in p for k in ("daylight", "sunlight", "sunny", "bright", "desert", "plaza")):
+    elif any(k in p for k in day_keys):
         if dark_ratio > 0.88 and bright_ratio < 0.03:
             prompt_fit -= 0.18
         elif warm_ratio >= 0.10 or bright_ratio >= 0.08:
             prompt_fit += 0.04
 
-    if any(k in p for k in ("baghdad", "tigris", "desert", "sandstone", "mesopotamia", "cuneiform", "souk", "iraq")) and (
+    if any(k in p for k in region_keys) and (
         warm_ratio >= 0.08 or cool_ratio >= 0.08
     ):
         prompt_fit += 0.03
 
-    # Deterministic tie-breaking jitter bounded to +/-0.005 using seed + image sha + prompt
+    # Deterministic tie-breaking jitter bounded to +/-0.005
     h_in = f"{seed}:{rec['image_sha256']}:{p}".encode()
     h_val = int(hashlib.sha256(h_in).hexdigest()[:8], 16) / 0xFFFFFFFF
     det_delta = (h_val - 0.5) * 0.01
 
-    similarity = visual_quality * 0.65 + min(1.0, max(0.0, prompt_fit)) * 0.35 + det_delta
+    similarity = (
+        visual_quality * 0.65
+        + min(1.0, max(0.0, prompt_fit)) * 0.35
+        + det_delta
+    )
     similarity = round(min(0.995, max(0.0, similarity)), 4)
     return similarity, ""
 
@@ -453,37 +567,78 @@ def get_or_encode(
     cache_dir: str,
     model_version: str,
     mem_cache: dict[tuple[str, str], dict[str, Any]],
+    repo_root: str | None = None,
 ) -> tuple[dict[str, Any], bool]:
-    actual_sha = compute_file_sha256(image_path)
+    if repo_root is not None:
+        resolved_image = _resolve_contained_path(image_path, repo_root, label="image")
+        resolved_cache = _resolve_contained_path(
+            cache_dir, repo_root, label="cache_dir"
+        )
+    else:
+        if os.path.islink(image_path):
+            raise ValueError(f"symlink not allowed for image: {image_path}")
+        if os.path.islink(cache_dir):
+            raise ValueError(f"symlink not allowed for cache_dir: {cache_dir}")
+        resolved_image = image_path
+        resolved_cache = cache_dir
+
+    actual_sha = compute_file_sha256(resolved_image)
     hint = sha256_hint.strip().lower() if sha256_hint else ""
     if hint and hint != actual_sha:
         raise ValueError(
-            f"forged or mismatched sha256_hint for {image_path}: hint={hint}, disk={actual_sha}"
+            f"forged or mismatched sha256_hint for {image_path}: "
+            f"hint={hint}, disk={actual_sha}"
         )
     sha = actual_sha
     key = (model_version, sha)
     if key in mem_cache:
         return mem_cache[key], True
-    disk_rec = _load_cached_record(cache_dir, model_version, sha)
+    disk_rec = _load_cached_record(
+        resolved_cache, model_version, sha, repo_root=repo_root
+    )
     if disk_rec is not None:
         mem_cache[key] = disk_rec
         return disk_rec, True
-    rec = encode_image_visual_features(image_path, sha, model_version)
-    _save_cached_record(cache_dir, model_version, sha, rec)
+    rec = encode_image_visual_features(resolved_image, sha, model_version)
+    _save_cached_record(
+        resolved_cache, model_version, sha, rec, repo_root=repo_root
+    )
     mem_cache[key] = rec
     return rec, False
 
 
 def run_single(args: argparse.Namespace) -> int:
-    onnx_ok, _ = _onnx_available()
-    model_version = ONNX_MODEL_VERSION if onnx_ok else OFFLINE_MODEL_VERSION
-    cache_dir = args.cache_dir or os.environ.get("BS_VLM_CACHE_DIR", DEFAULT_CACHE_DIR)
+    model_version = OFFLINE_MODEL_VERSION
+    repo_root = getattr(args, "repo_root", "") or os.getcwd()
+    raw_cache_dir = (
+        args.cache_dir or os.environ.get("BS_VLM_CACHE_DIR", DEFAULT_CACHE_DIR)
+    )
     negatives = [n.strip() for n in (args.negatives or "").split(",") if n.strip()]
     mem_cache: dict[tuple[str, str], dict[str, Any]] = {}
     try:
-        rec, _ = get_or_encode(args.image, "", cache_dir, model_version, mem_cache)
-        sim, neg_hit = score_features_against_prompt(rec, args.image, args.prompt, negatives, args.seed)
-    except (OSError, ValueError, TypeError, KeyError, Image.DecompressionBombError, UnidentifiedImageError) as exc:
+        cache_dir = _resolve_contained_path(
+            raw_cache_dir, repo_root, label="cache_dir"
+        )
+        image_path = _resolve_contained_path(args.image, repo_root, label="image")
+        rec, _ = get_or_encode(
+            image_path,
+            "",
+            cache_dir,
+            model_version,
+            mem_cache,
+            repo_root=repo_root,
+        )
+        sim, neg_hit = score_features_against_prompt(
+            rec, image_path, args.prompt, negatives, args.seed
+        )
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        Image.DecompressionBombError,
+        UnidentifiedImageError,
+    ) as exc:
         sys.stderr.write(f"vlm_scorer error: {exc}\n")
         return 1
     out = {
@@ -496,8 +651,8 @@ def run_single(args: argparse.Namespace) -> int:
 
 
 def run_batch(args: argparse.Namespace) -> int:
-    onnx_ok, _ = _onnx_available()
-    model_version = ONNX_MODEL_VERSION if onnx_ok else OFFLINE_MODEL_VERSION
+    model_version = OFFLINE_MODEL_VERSION
+    repo_root = getattr(args, "repo_root", "") or os.getcwd()
     try:
         with open(args.manifest_batch, encoding="utf-8") as f:
             payload = json.load(f)
@@ -505,12 +660,34 @@ def run_batch(args: argparse.Namespace) -> int:
         sys.stderr.write(f"vlm_scorer batch read error: {exc}\n")
         return 1
 
-    seed = int(payload.get("seed", args.seed))
-    cache_dir = (
-        payload.get("cache_dir")
+    if not isinstance(payload, dict):
+        sys.stderr.write("vlm_scorer batch error: payload must be a JSON object\n")
+        return 1
+
+    raw_seed = payload.get("seed", args.seed)
+    if isinstance(raw_seed, bool) or not isinstance(raw_seed, int):
+        sys.stderr.write("vlm_scorer batch error: 'seed' must be an integer\n")
+        return 1
+    seed = raw_seed
+
+    raw_payload_cache = payload.get("cache_dir")
+    if raw_payload_cache is not None and not isinstance(raw_payload_cache, str):
+        sys.stderr.write("vlm_scorer batch error: 'cache_dir' must be a string\n")
+        return 1
+
+    raw_cache_dir = (
+        raw_payload_cache
         or args.cache_dir
         or os.environ.get("BS_VLM_CACHE_DIR", DEFAULT_CACHE_DIR)
     )
+    try:
+        cache_dir = _resolve_contained_path(
+            raw_cache_dir, repo_root, label="cache_dir"
+        )
+    except ValueError as exc:
+        sys.stderr.write(f"vlm_scorer batch error: {exc}\n")
+        return 1
+
     items = payload.get("items", [])
     if not isinstance(items, list):
         sys.stderr.write("vlm_scorer batch error: 'items' must be a list\n")
@@ -521,20 +698,46 @@ def run_batch(args: argparse.Namespace) -> int:
     unique_encoded = 0
     cache_hits = 0
 
-    for item in items:
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            sys.stderr.write(
+                f"vlm_scorer batch error: item[{idx}] must be a JSON object\n"
+            )
+            return 1
         shot_id = str(item.get("shot_id", ""))
-        image_path = str(item.get("image", ""))
+        raw_image = item.get("image", "")
+        if not isinstance(raw_image, str) or not raw_image.strip():
+            sys.stderr.write(
+                f"vlm_scorer batch error on shot '{shot_id}': "
+                "'image' must be a non-empty string\n"
+            )
+            return 1
+        image_path = raw_image
         sha_hint = str(item.get("sha256", ""))
         prompt = str(item.get("prompt", ""))
         raw_negs = item.get("negatives", [])
-        negatives = [str(n) for n in raw_negs] if isinstance(raw_negs, list) else []
+        negatives = (
+            [str(n) for n in raw_negs] if isinstance(raw_negs, list) else []
+        )
         try:
-            rec, was_cached = get_or_encode(image_path, sha_hint, cache_dir, model_version, mem_cache)
+            resolved_image = _resolve_contained_path(
+                image_path, repo_root, label="image"
+            )
+            rec, was_cached = get_or_encode(
+                resolved_image,
+                sha_hint,
+                cache_dir,
+                model_version,
+                mem_cache,
+                repo_root=repo_root,
+            )
             if was_cached:
                 cache_hits += 1
             else:
                 unique_encoded += 1
-            sim, neg_hit = score_features_against_prompt(rec, image_path, prompt, negatives, seed)
+            sim, neg_hit = score_features_against_prompt(
+                rec, resolved_image, prompt, negatives, seed
+            )
             results.append({
                 "shot_id": shot_id,
                 "image": image_path,
@@ -542,8 +745,17 @@ def run_batch(args: argparse.Namespace) -> int:
                 "negative_hit": neg_hit,
                 "cached": was_cached,
             })
-        except (OSError, ValueError, TypeError, KeyError, Image.DecompressionBombError, UnidentifiedImageError) as exc:
-            sys.stderr.write(f"vlm_scorer error on shot '{shot_id}' ({image_path}): {exc}\n")
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+            Image.DecompressionBombError,
+            UnidentifiedImageError,
+        ) as exc:
+            sys.stderr.write(
+                f"vlm_scorer error on shot '{shot_id}' ({image_path}): {exc}\n"
+            )
             return 1
 
     out = {
@@ -558,21 +770,45 @@ def run_batch(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Deterministic local VLM visual-semantic scorer for bs")
-    parser.add_argument("--image", default="", help="Path to single PNG/JPEG image to score")
-    parser.add_argument("--prompt", default="", help="Text prompt describing expected shot content")
-    parser.add_argument("--negatives", default="", help="Comma-separated negative exclusion terms")
-    parser.add_argument("--seed", type=int, default=DEFAULT_SEED, help="Deterministic seed")
-    parser.add_argument("--cache-dir", default="", help="Override embedding cache directory")
-    parser.add_argument("--manifest-batch", default="", help="Path to batch JSON request file")
-    parser.add_argument("--json", action="store_true", help="Emit JSON output (always JSON)")
+    parser = argparse.ArgumentParser(
+        description="Deterministic local VLM visual-semantic scorer for bs"
+    )
+    parser.add_argument(
+        "--image", default="", help="Path to single PNG/JPEG image to score"
+    )
+    parser.add_argument(
+        "--prompt", default="", help="Text prompt describing expected shot content"
+    )
+    parser.add_argument(
+        "--negatives", default="", help="Comma-separated negative exclusion terms"
+    )
+    parser.add_argument(
+        "--seed", type=int, default=DEFAULT_SEED, help="Deterministic seed"
+    )
+    parser.add_argument(
+        "--cache-dir", default="", help="Override embedding cache directory"
+    )
+    parser.add_argument(
+        "--repo-root",
+        default="",
+        help="Workspace root directory for path containment (defaults to cwd)",
+    )
+    parser.add_argument(
+        "--manifest-batch", default="", help="Path to batch JSON request file"
+    )
+    parser.add_argument(
+        "--json", action="store_true", help="Emit JSON output (always JSON)"
+    )
     args = parser.parse_args()
 
     if args.manifest_batch:
         return run_batch(args)
     if args.image:
         return run_single(args)
-    sys.stderr.write("Usage: vlm_scorer.py (--image <path> --prompt <text> | --manifest-batch <json>)\n")
+    sys.stderr.write(
+        "Usage: vlm_scorer.py (--image <path> --prompt <text> "
+        "| --manifest-batch <json>)\n"
+    )
     return 2
 
 
