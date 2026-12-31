@@ -1,0 +1,127 @@
+/// Wave 6 unit tests for `bs.standards_qc`:
+/// - Bounded streaming `uuid`/`free`/`skip` C2PA `jumb` superbox detection across 64 KiB chunk boundaries
+/// - Benign studio padding in `free`/`skip` boxes passes without false positives
+/// - Pre-read `Fs.stat()` byte caps in `load_script_for_captions_dir` and `audit_captions_dir`
+namespace bs.standards_qc
+
+priv layer ForbidReadTextFs(blocked_path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if path == blocked_path {
+            fail std.sys.IoError { kind: .Denied, path: "FORBIDDEN_UNBOUNDED_READ_TEXT" }
+        }
+        std.sys.Fs.read_text(path)?
+    }
+    ..
+}
+
+priv fn w6_qc_mp4_box(tag: str, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8u64 + body.len())
+    b.push_u32_be((8u64 + body.len()).to_u32())
+    b.push_str(tag)
+    b.push_bytes(body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// C2PA JUMBF superbox with non-ASCII C2PA claim UUID (`d8fec3d6-1b0e-483c-9297-5828877ec481`)
+/// plus `extra_pad` trailing bytes so its size spans across a 64 KiB chunk boundary.
+priv fn w6_qc_c2pa_jumb(extra_pad: u64) -> Vec<u8> {
+    let total = 33u64 + extra_pad
+    let b = std.bytes.Bytes.with_capacity(total)
+    b.push_u32_be(total.to_u32())
+    b.push_str("jumb")
+    b.push_u32_be(25u32)
+    b.push_str("jumd")
+    b.push_bytes([
+        0xD8u8, 0xFEu8, 0xC3u8, 0xD6u8, 0x1Bu8, 0x0Eu8, 0x48u8, 0x3Cu8,
+        0x92u8, 0x97u8, 0x58u8, 0x28u8, 0x87u8, 0x7Eu8, 0xC4u8, 0x81u8,
+        0x00u8,
+    ])
+    for _ in 0u64..extra_pad { b.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "Wave 6: standards_qc streaming MP4 scanner detects jumb spanning past byte 65536 in uuid/free/skip and passes benign padding" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_w6_qc_mp4_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let ftyp = w6_qc_mp4_box("ftyp", [0u8, 0u8, 0u8, 0u8])
+        let jumb = w6_qc_c2pa_jumb(200u64)
+        let ok_png = PngInspectReport { valid_png: true }
+        let ok_jpg = JpegInspectReport { valid_jpeg: true, width: 16u64, height: 16u64, byte_size: 100u64 }
+
+        // 1. jumb superbox starting at 65500 and spanning past 65536 inside uuid, free, skip is detected
+        for tag in ["uuid", "free", "skip"] {
+            let payload = std.bytes.Bytes.with_capacity(65500u64 + jumb.len())
+            for _ in 0u64..65500u64 { payload.push_byte(0u8) }
+            payload.push_bytes(jumb.view_of())
+            let box_bytes = w6_qc_mp4_box(tag, payload.view_of())
+
+            let full = std.bytes.Bytes.with_capacity(ftyp.len() + box_bytes.len())
+            full.push_bytes(ftyp.view_of())
+            full.push_bytes(box_bytes.view_of())
+            let mp4_path = tmp.join("span_${tag}.mp4")?
+            std.sys.Fs.write(mp4_path, std.bytes.Bytes.into_vec(move full))?
+
+            let (rep, _) = inspect_mp4_file(mp4_path)?
+            assert(!rep.scan_error && rep.has_c2pa_jumbf)
+            assert(!eval_gate_q4(rep, ok_png, ok_jpg).passed)
+        }
+
+        // 2. Benign 70 KiB zero studio padding in free/skip passes cleanly
+        for tag in ["free", "skip"] {
+            let pad = Vec.filled(70000u64, 0u8)
+            let box_bytes = w6_qc_mp4_box(tag, pad.view_of())
+            let full = std.bytes.Bytes.with_capacity(ftyp.len() + box_bytes.len())
+            full.push_bytes(ftyp.view_of())
+            full.push_bytes(box_bytes.view_of())
+            let mp4_path = tmp.join("benign_${tag}.mp4")?
+            std.sys.Fs.write(mp4_path, std.bytes.Bytes.into_vec(move full))?
+
+            let (rep, _) = inspect_mp4_file(mp4_path)?
+            assert(!rep.scan_error && !rep.has_c2pa_jumbf)
+            assert(eval_gate_q4(rep, ok_png, ok_jpg).passed)
+        }
+    }
+}
+
+test "Wave 6: caption audit rejects oversized caption files and script_segments.json via Fs.stat() before Fs.read_text" {
+    provide { std.sys.Host } {
+        assert(MAX_CAPTION_FILE_BYTES == bs.security.XML_MAX_BYTES)
+        let tmp = std.r#test.TempDir.with_prefix("bs_w6_cap_stat_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let cap_dir = tmp.join("captions")?
+        std.sys.Fs.make_dir_all(cap_dir)?
+        let srt_path = std.path.join(cap_dir, "en.srt")
+        let valid_srt = "1\n00:00:00,000 --> 00:00:03,000\nHello world.\n"
+        std.sys.write_text(srt_path, valid_srt)?
+
+        // Within cap -> passes
+        let ok_rep = audit_captions_dir_with_cap(cap_dir, valid_srt.len())
+        assert(ok_rep.passed && ok_rep.files_checked == 1u64)
+
+        // Oversized caption file fails before Fs.read_text is invoked
+        let over_cap_rep = provide { ForbidReadTextFs(srt_path) } {
+            audit_captions_dir_with_cap(cap_dir, valid_srt.len() - 1u64)
+        }
+        assert(!over_cap_rep.passed && over_cap_rep.files_checked == 1u64)
+        assert(over_cap_rep.results[0].errors[0].contains("exceeds pre-read cap"))
+
+        // Oversized script_segments.json fails before Fs.read_text is invoked
+        let script_path = std.path.join(tmp.path(), "script_segments.json")
+        let script_body = "{\"schema_version\":\"1.0.0\",\"video_slug\":\"ep\",\"segments\":[]}"
+        std.sys.write_text(script_path, script_body)?
+        let over_script_rep = provide { ForbidReadTextFs(script_path) } {
+            audit_captions_dir_with_cap(cap_dir, script_body.len() - 1u64)
+        }
+        assert(!over_script_rep.passed)
+        let saw_script_cap = false
+        for r in over_script_rep.results {
+            if r.format == "script_segments" && !r.passed && r.errors[0].contains("exceeds pre-read cap") {
+                saw_script_cap = true
+            }
+        }
+        assert(saw_script_cap)
+    }
+}

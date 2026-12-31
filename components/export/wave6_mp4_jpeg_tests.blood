@@ -1,0 +1,191 @@
+/// Wave 6 unit tests for `bs.export`:
+/// - Fail-closed MP4 box scanning (`scan_error` on malformed/truncated/deep boxes)
+/// - Bounded streaming `uuid`/`free`/`skip` C2PA scanning across 64 KiB chunk boundaries
+/// - Multi-segment JPEG XT `APP11` (`CI == "JP"`, `Z = 1, 2`) C2PA reassembly in `verify_upload_jpeg_bytes`
+namespace bs.export
+
+priv fn w6_mp4_box(tag: str, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8u64 + body.len())
+    b.push_u32_be((8u64 + body.len()).to_u32())
+    b.push_str(tag)
+    b.push_bytes(body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn w6_valid_moov_box() -> Vec<u8> {
+    // mdhd v0 with packed ISO 639-2 'eng' ((5<<10)|(14<<5)|7 = 0x15C7)
+    let mdhd_body = Vec.filled(24u64, 0u8)
+    mdhd_body[20u64] = 0x15u8
+    mdhd_body[21u64] = 0xC7u8
+    let mdhd = w6_mp4_box("mdhd", mdhd_body.view_of())
+
+    // colr nclx 1/1/1/0 (BT.709 limited range)
+    let colr_body = std.bytes.Bytes.with_capacity(11u64)
+    colr_body.push_str("nclx")
+    colr_body.push_u16_be(1u16)
+    colr_body.push_u16_be(1u16)
+    colr_body.push_u16_be(1u16)
+    colr_body.push_byte(0u8)
+    let colr = w6_mp4_box("colr", colr_body.view_of())
+
+    let inner = std.bytes.Bytes.with_capacity(mdhd.len() + colr.len())
+    inner.push_bytes(mdhd.view_of())
+    inner.push_bytes(colr.view_of())
+    w6_mp4_box("moov", inner.view_of())
+}
+
+/// Builds a valid ISO/IEC 19566-5 C2PA JUMBF superbox (`jumb` + `jumd` with non-ASCII C2PA claim
+/// UUID `d8fec3d6-1b0e-483c-9297-5828877ec481`) plus `extra_pad` trailing bytes inside `jumb`.
+priv fn w6_c2pa_jumb_superbox(extra_pad: u64) -> Vec<u8> {
+    let total = 33u64 + extra_pad
+    let b = std.bytes.Bytes.with_capacity(total)
+    b.push_u32_be(total.to_u32())
+    b.push_str("jumb")
+    b.push_u32_be(25u32)
+    b.push_str("jumd")
+    b.push_bytes([
+        0xD8u8, 0xFEu8, 0xC3u8, 0xD6u8, 0x1Bu8, 0x0Eu8, 0x48u8, 0x3Cu8,
+        0x92u8, 0x97u8, 0x58u8, 0x28u8, 0x87u8, 0x7Eu8, 0xC4u8, 0x81u8,
+        0x00u8,
+    ])
+    for _ in 0u64..extra_pad { b.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "Wave 6: malformed box after moov/mdat hiding trailing jumb/c2pa/uuid/udta/meta fails verify_export_mp4_boxes with PROBE_MP4_SCAN" {
+    let ftyp = w6_mp4_box("ftyp", [0u8, 0u8, 0u8, 0u8])
+    let moov = w6_valid_moov_box()
+    let mdat = w6_mp4_box("mdat", [0u8, 0u8, 0u8, 0u8])
+
+    // Baseline valid MP4 passes verify_export_mp4_boxes
+    let clean = std.bytes.Bytes.new()
+    clean.push_bytes(ftyp.view_of())
+    clean.push_bytes(moov.view_of())
+    clean.push_bytes(mdat.view_of())
+    let clean_boxes = inspect_mp4_boxes_bytes(clean.view_of())
+    assert(!clean_boxes.scan_error)
+    verify_export_mp4_boxes(clean_boxes)?
+
+    // Malformed box (size=4 < 8) after moov/mdat hiding trailing jumb/c2pa/uuid/udta/meta must fail closed
+    for hidden_tag in ["jumb", "c2pa", "uuid", "udta", "meta"] {
+        let crafted = std.bytes.Bytes.new()
+        crafted.push_bytes(ftyp.view_of())
+        crafted.push_bytes(moov.view_of())
+        crafted.push_bytes(mdat.view_of())
+        crafted.push_u32_be(4u32) // malformed size < 8
+        crafted.push_str("free")
+        let trailing = w6_mp4_box(hidden_tag, [0u8, 0u8, 0u8, 0u8])
+        crafted.push_bytes(trailing.view_of())
+        let boxes = inspect_mp4_boxes_bytes(crafted.view_of())
+        assert(boxes.scan_error && !boxes.error.is_empty())
+        let res = try verify_export_mp4_boxes(boxes)
+        assert(res is .Err(e) && e.code == "PROBE_MP4_SCAN")
+    }
+
+    // Truncated 64-bit box header and depth overflow set scan_error = true
+    let trunc64 = std.bytes.Bytes.new()
+    trunc64.push_bytes(ftyp.view_of())
+    trunc64.push_u32_be(1u32)
+    trunc64.push_str("mdat")
+    trunc64.push_bytes([0u8, 0u8, 0u8, 0u8]) // only 12 bytes, needs 16
+    let r_trunc = inspect_mp4_boxes_bytes(trunc64.view_of())
+    assert(r_trunc.scan_error)
+    assert((try verify_export_mp4_boxes(r_trunc)) is .Err(e) && e.code == "PROBE_MP4_SCAN")
+
+    let deep = w6_mp4_box("free", [])
+    for _ in 0u64..12u64 {
+        deep = w6_mp4_box("moov", deep.view_of())
+    }
+    let r_deep = inspect_mp4_boxes_bytes(deep.view_of())
+    assert(r_deep.scan_error)
+    assert((try verify_export_mp4_boxes(r_deep)) is .Err(e) && e.code == "PROBE_MP4_SCAN")
+}
+
+test "Wave 6: streaming export MP4 scanner detects jumb spanning past byte 65536 in uuid/free/skip and passes benign free/skip padding" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_w6_exp_mp4_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let ftyp = w6_mp4_box("ftyp", [0u8, 0u8, 0u8, 0u8])
+        let moov = w6_valid_moov_box()
+        let mdat = w6_mp4_box("mdat", [0u8, 0u8, 0u8, 0u8])
+
+        // 1. jumb superbox starting at offset 65500 and spanning past byte 65536 (size 233 B) inside uuid, free, and skip
+        let jumb = w6_c2pa_jumb_superbox(200u64)
+        for tag in ["uuid", "free", "skip"] {
+            let payload = std.bytes.Bytes.with_capacity(65500u64 + jumb.len())
+            for _ in 0u64..65500u64 { payload.push_byte(0u8) }
+            payload.push_bytes(jumb.view_of())
+            let box_bytes = w6_mp4_box(tag, payload.view_of())
+
+            let file_buf = std.bytes.Bytes.with_capacity(ftyp.len() + moov.len() + mdat.len() + box_bytes.len())
+            file_buf.push_bytes(ftyp.view_of())
+            file_buf.push_bytes(moov.view_of())
+            file_buf.push_bytes(mdat.view_of())
+            file_buf.push_bytes(box_bytes.view_of())
+
+            let mp4_path = tmp.join("spanning_${tag}.mp4")?
+            std.sys.Fs.write(mp4_path, std.bytes.Bytes.into_vec(move file_buf))?
+            let boxes = inspect_mp4_boxes_file(mp4_path)?
+            assert(!boxes.scan_error && boxes.has_c2pa_jumbf)
+            let vres = try verify_export_mp4_boxes(boxes)
+            assert(vres is .Err(e) && e.code == "PROBE_C2PA")
+        }
+
+        // 2. Benign 70 KiB zero studio padding in free and skip boxes passes without false positive
+        for tag in ["free", "skip"] {
+            let pad = Vec.filled(70000u64, 0u8)
+            let pad_box = w6_mp4_box(tag, pad.view_of())
+            let file_buf = std.bytes.Bytes.with_capacity(ftyp.len() + moov.len() + mdat.len() + pad_box.len())
+            file_buf.push_bytes(ftyp.view_of())
+            file_buf.push_bytes(moov.view_of())
+            file_buf.push_bytes(mdat.view_of())
+            file_buf.push_bytes(pad_box.view_of())
+
+            let mp4_path = tmp.join("benign_${tag}.mp4")?
+            std.sys.Fs.write(mp4_path, std.bytes.Bytes.into_vec(move file_buf))?
+            let boxes = inspect_mp4_boxes_file(mp4_path)?
+            assert(!boxes.scan_error && !boxes.has_c2pa_jumbf)
+            verify_export_mp4_boxes(boxes)?
+        }
+    }
+}
+
+test "Wave 6: verify_upload_jpeg_bytes rejects multi-segment JPEG XT APP11 (CI=JP, Z=1,2) C2PA JUMBF payload" {
+    // Build a C2PA JUMBF superbox (33 bytes) and split it across two APP11 segments (En=1, Z=1 and Z=2)
+    // so neither segment alone contains a complete JUMBF superbox or ASCII "c2pa" token.
+    let jumb = w6_c2pa_jumb_superbox(0u64)
+    let part1 = jumb[0u64..18u64]
+    let part2 = jumb[18u64..jumb.len()]
+
+    let jpg = std.bytes.Bytes.new()
+    jpg.push_bytes([0xFFu8, 0xD8u8]) // SOI
+
+    // APP11 segment Z = 1 (CI="JP", En=1, Z=1, part1)
+    let seg1_len = (2u64 + 8u64 + part1.len()).to_u16()
+    jpg.push_bytes([0xFFu8, 0xEBu8])
+    jpg.push_u16_be(seg1_len)
+    jpg.push_str("JP")
+    jpg.push_u16_be(1u16)
+    jpg.push_u32_be(1u32)
+    jpg.push_bytes(part1)
+
+    // APP11 segment Z = 2 (CI="JP", En=1, Z=2, part2)
+    let seg2_len = (2u64 + 8u64 + part2.len()).to_u16()
+    jpg.push_bytes([0xFFu8, 0xEBu8])
+    jpg.push_u16_be(seg2_len)
+    jpg.push_str("JP")
+    jpg.push_u16_be(1u16)
+    jpg.push_u32_be(2u32)
+    jpg.push_bytes(part2)
+
+    // Valid SOF0 (1280x720) + EOI
+    jpg.push_bytes([
+        0xFFu8, 0xC0u8, 0x00u8, 0x0Bu8, 0x08u8, 0x02u8, 0xD0u8, 0x05u8, 0x00u8, 0x01u8, 0x01u8, 0x11u8, 0x00u8,
+        0xFFu8, 0xD9u8,
+    ])
+    let with_icc = embed_srgb_icc_in_jpeg(jpg.view_of())?
+
+    let res = try verify_upload_jpeg_bytes("videos/ep01/exports/split_app11.jpg", with_icc.view_of())
+    assert(res is .Err(e) && e.code == "UPLOAD_JPEG_C2PA")
+}

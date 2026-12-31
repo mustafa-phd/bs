@@ -347,30 +347,44 @@ priv fn fs_exists(p: str) -> bool needs { std.sys.Fs } {
     std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
 }
 
-priv fn load_script_for_captions_dir(dir: str) -> Option<Result<bs.seo.ScriptSegmentsDoc, str>> needs { std.sys.Fs } {
+/// Maximum caption or `script_segments.json` file size (2 MiB) enforced via `Fs.stat()` before `Fs.read_text`.
+pub const MAX_CAPTION_FILE_BYTES: u64 = bs.security.XML_MAX_BYTES
+
+priv fn read_text_capped(path: str, max_bytes: u64) -> Result<str, str> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .Err("failed to stat $path") }
+    if st.kind != std.sys.FileKind.File { return .Err("'$path' is not a regular file") }
+    if max_bytes > 0u64 && st.len > max_bytes {
+        return .Err("'$path' size (${st.len} B) exceeds pre-read cap ($max_bytes B)")
+    }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .Err("failed to read $path as UTF-8")
+    }
+    .Ok(raw)
+}
+
+priv fn load_script_for_captions_dir(dir: str, max_bytes: u64) -> Option<Result<bs.seo.ScriptSegmentsDoc, str>> needs { std.sys.Fs } {
     let parent_opt: Option<str> = try { .Some(std.path.parent(dir)?) } catch { NotFound => .None }
     let local = std.path.join(dir, "script_segments.json")
     let candidate: Option<str> = if parent_opt is .Some(p) && fs_exists(std.path.join(p, "script_segments.json")) {
         .Some(std.path.join(p, "script_segments.json"))
     } else if fs_exists(local) { .Some(local) } else { .None }
     let .Some(script_path) = candidate else { return .None }
-    let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(script_path)?) } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => .None
+    let raw = match read_text_capped(script_path, max_bytes) {
+        .Ok(s) => s,
+        .Err(msg) => return .Some(.Err(msg)),
     }
-    let .Some(raw) = raw_opt else { return .Some(.Err("failed to read $script_path as UTF-8")) }
     match (try bs.seo.parse_script_segments(raw)) {
         .Ok(doc) => .Some(.Ok(doc)),
         .Err(e) => .Some(.Err("failed to parse $script_path: ${e.message}")),
     }
 }
 
-/// Audits all `.srt`, `.vtt`, and `.ttml` files in a captions directory (e.g. `videos/<ep>/captions`),
-/// cross-checking script word coverage (>= 98%) and SDH preservation when `script_segments.json` exists.
-pub fn audit_captions_dir(dir: str) -> CaptionAuditReport needs { std.sys.Fs } {
+/// Audits all `.srt`, `.vtt`, and `.ttml` files in a captions directory with an explicit `Fs.stat()` pre-read cap.
+pub fn audit_captions_dir_with_cap(dir: str, max_bytes: u64) -> CaptionAuditReport needs { std.sys.Fs } {
     let results: Vec<CaptionCheckResult> = []
     let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => [] }
     let all_ok = true
-    let script_opt: Option<bs.seo.ScriptSegmentsDoc> = match load_script_for_captions_dir(dir) {
+    let script_opt: Option<bs.seo.ScriptSegmentsDoc> = match load_script_for_captions_dir(dir, max_bytes) {
         .Some(.Ok(doc)) => .Some(doc),
         .Some(.Err(msg)) => {
             all_ok = false
@@ -384,11 +398,8 @@ pub fn audit_captions_dir(dir: str) -> CaptionAuditReport needs { std.sys.Fs } {
         let full = std.path.join(dir, e.name)
         let fmt = if lower.ends_with(".srt") { "srt" } else if lower.ends_with(".vtt") { "vtt" } else if lower.ends_with(".ttml") { "ttml" } else { "" }
         if fmt.is_empty() { continue }
-        let txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text(full)?) } catch {
-            std.sys.IoError { .. } | std.Malformed { .. } => .None
-        }
-        let r = match txt_opt {
-            .Some(txt) => match script_opt {
+        let r = match read_text_capped(full, max_bytes) {
+            .Ok(txt) => match script_opt {
                 .Some(script) => validate_caption_against_script(CaptionFileInput { path: full.clone(), format: fmt.clone(), lang: "", content: txt }, script),
                 .None => match fmt {
                     "srt" => validate_srt_content(full, txt),
@@ -396,13 +407,19 @@ pub fn audit_captions_dir(dir: str) -> CaptionAuditReport needs { std.sys.Fs } {
                     _ => validate_ttml_content(full, txt),
                 },
             },
-            .None => CaptionCheckResult { path: full.clone(), format: fmt.clone(), passed: false, errors: ["failed to read $fmt file as UTF-8"] },
+            .Err(msg) => CaptionCheckResult { path: full.clone(), format: fmt.clone(), passed: false, errors: [msg] },
         }
         if !r.passed { all_ok = false }
         results.push(r)
     }
     let checked = results.len()
     CaptionAuditReport { dir: dir.clone(), files_checked: checked, passed: checked > 0u64 && all_ok, results }
+}
+
+/// Audits all `.srt`, `.vtt`, and `.ttml` files in a captions directory (e.g. `videos/<ep>/captions`),
+/// cross-checking script word coverage (>= 98%) and SDH preservation when `script_segments.json` exists.
+pub fn audit_captions_dir(dir: str) -> CaptionAuditReport needs { std.sys.Fs } {
+    audit_captions_dir_with_cap(dir, MAX_CAPTION_FILE_BYTES)
 }
 
 /// Evaluates caption conformance as a deterministic QC gate (`CAPTIONS`).
