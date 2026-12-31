@@ -1,0 +1,166 @@
+/// Unit and integration tests for direct Bloodshot -> FFmpeg FIFO streaming
+/// and maximum-power `libx265` / `libx264` encoder tuning (`bs.export`).
+namespace bs.export
+
+test "youtube_8k60 libx265 emits max-efficiency preset and x265-params with closed 2s GOP and BT.709" {
+    let yt = youtube_8k60()
+    assert(yt.tuning.preset == "slow")
+    assert(yt.gop.b_frames == 8u64 && yt.gop.refs == 4u64)
+
+    let cmd = build_ffmpeg_encode_cmd(
+        "ffmpeg",
+        yt,
+        "input.y4m",
+        "videos/ep01/audio/yt_384k.m4a",
+        "videos/ep01/exports/ep01_youtube_8k60.mp4",
+    )?
+    assert(cmd.args.contains("-preset") && cmd.args.contains("slow"))
+    assert(cmd.args.contains("-bf") && cmd.args.contains("8"))
+    assert(cmd.args.contains("-refs") && cmd.args.contains("4"))
+    assert(cmd.args.contains("-x265-params"))
+
+    let params = build_x265_params(yt)
+    assert(cmd.args.contains(params))
+    assert(params.contains("level-idc=62"))
+    assert(params.contains("aq-mode=3:aq-strength=0.9"))
+    assert(params.contains("rc-lookahead=40"))
+    assert(params.contains("bframes=8:b-adapt=2:ref=4"))
+    assert(params.contains("rd=4:rdoq-level=2:psy-rd=2.0:psy-rdoq=1.0"))
+    assert(params.contains("sao=0:strong-intra-smoothing=0:rect=1:amp=1"))
+    assert(params.contains("no-open-gop=1:keyint=120:min-keyint=120:scenecut=0"))
+    assert(params.contains("colorprim=bt709:transfer=bt709:colormatrix=bt709:range=limited"))
+}
+
+test "facebook_1080p60 and mobile_preview_720p libx264 emit max-efficiency preset, CABAC, and x264-params" {
+    let fb = facebook_1080p60()
+    assert(fb.tuning.preset == "slow" && fb.tuning.subme == 9u64)
+    assert(fb.gop.b_frames == 6u64 && fb.gop.refs == 4u64)
+
+    let fb_cmd = build_ffmpeg_encode_cmd(
+        "ffmpeg",
+        fb,
+        "input.y4m",
+        "videos/ep01/audio/fb_256k.m4a",
+        "videos/ep01/exports/ep01_facebook_1080p60.mp4",
+    )?
+    assert(fb_cmd.args.contains("-preset") && fb_cmd.args.contains("slow"))
+    assert(fb_cmd.args.contains("-coder") && fb_cmd.args.contains("1"))
+    assert(fb_cmd.args.contains("-flags") && fb_cmd.args.contains("+cgop"))
+    assert(fb_cmd.args.contains("-x264-params"))
+
+    let fb_params = build_x264_params(fb)
+    assert(fb_cmd.args.contains(fb_params))
+    assert(fb_params.contains("aq-mode=3:aq-strength=0.85:rc-lookahead=60"))
+    assert(fb_params.contains("bframes=6:b-adapt=2:ref=4"))
+    assert(fb_params.contains("me=umh:subme=9:trellis=2:psy-rd=1.0,0.15:deblock=-1,-1"))
+    assert(fb_params.contains("open-gop=0:keyint=120:min-keyint=120:scenecut=0"))
+
+    let pv = mobile_preview_720p()
+    assert(pv.tuning.preset == "slow" && pv.tuning.subme == 8u64)
+    let pv_cmd = build_ffmpeg_encode_cmd("ffmpeg", pv, "input.y4m", "", "out_720p.mp4")?
+    let pv_params = build_x264_params(pv)
+    assert(pv_cmd.args.contains(pv_params))
+    assert(pv_params.contains("me=umh:subme=8:trellis=2"))
+    assert(pv_params.contains("open-gop=0:keyint=120:min-keyint=120:scenecut=0"))
+}
+
+test "validate_profile rejects degraded encoder tuning presets, aq_mode, or low subme" {
+    let bad_preset = youtube_8k60()
+    bad_preset.tuning.preset = "ultrafast"
+    let p_err = try { validate_profile(bad_preset)?; false } catch { e => e.code == "ENCODER_PRESET" }
+    assert(p_err)
+
+    let bad_aq = facebook_1080p60()
+    bad_aq.tuning.aq_mode = 1u64
+    let aq_err = try { validate_profile(bad_aq)?; false } catch { e => e.code == "ENCODER_TUNING" }
+    assert(aq_err)
+
+    let bad_subme = facebook_1080p60()
+    bad_subme.tuning.subme = 4u64
+    let s_err = try { validate_profile(bad_subme)?; false } catch { e => e.code == "ENCODER_SUBME" }
+    assert(s_err)
+}
+
+test "direct bloodshot-to-ffmpeg command uses FIFO yuv4mpegpipe with cleanup trap and zero intermediate video" {
+    let yt = youtube_8k60()
+    let cmd = build_direct_bloodshot_ffmpeg_cmd(
+        ToolchainBins {},
+        yt,
+        DirectPipeRequest {
+            film: "videos/ep01/film.blood",
+            audio_path: "videos/ep01/audio/yt_384k.m4a",
+            output_path: "videos/ep01/exports/ep01_youtube_8k60.mp4",
+        },
+    )?
+    assert(cmd.stage == "bloodshot_direct_ffmpeg_youtube_8k60")
+    assert(cmd.program == "bash")
+    assert(cmd.args[0] == "-euo" && cmd.args[1] == "pipefail" && cmd.args[2] == "-c")
+    let script = cmd.args[3]
+    assert(script.contains("mkfifo"))
+    assert(script.contains("trap cleanup EXIT"))
+    assert(script.contains("-f yuv4mpegpipe -i"))
+    assert(script.contains("wait"))
+    // Positional args: _ bloodshot film size fps preset ffmpeg ... output_path
+    assert(cmd.args[4] == "_")
+    assert(cmd.args[5] == "bloodshot")
+    assert(cmd.args[6] == "videos/ep01/film.blood")
+    assert(cmd.args[7] == "7680x4320")
+    assert(cmd.args[8] == "60")
+    assert(cmd.args[9] == "print")
+    assert(cmd.args[10] == "ffmpeg")
+    assert(cmd.args.contains("-fflags") && cmd.args.contains("+bitexact"))
+    assert(cmd.args.contains("+faststart+negative_cts_offsets"))
+    assert(cmd.args.contains("-x265-params"))
+    assert(cmd.args[cmd.args.len() - 1u64] == "videos/ep01/exports/ep01_youtube_8k60.mp4")
+}
+
+test "direct bloodshot-to-ffmpeg FIFO execution streams end-to-end and cleans up temp FIFO" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_direct_pipe_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let mock_bs = tmp.join("mock_bloodshot.sh")?
+        let mock_ff = tmp.join("mock_ffmpeg.sh")?
+        let out_mp4 = tmp.join("out_direct.mp4")?
+        let marker = tmp.join("fifo_path.txt")?
+
+        // Mock bloodshot writes raw Y4M header + frame directly to the FIFO ($3)
+        let bs_script = "#!/usr/bin/env bash\nset -euo pipefail\nfifo=\"$$3\"\nprintf '%s' \"$$fifo\" > \"${marker}\"\nprintf 'YUV4MPEG2 W16 H16 F60:1 Ip A1:1 C420\\nFRAME\\n' > \"$$fifo\"\n"
+        std.sys.write_text(mock_bs, bs_script)?
+
+        // Mock ffmpeg reads directly from -i <fifo> and writes the final output path (last arg)
+        let ff_script = "#!/usr/bin/env bash\nset -euo pipefail\nfifo=\"$$5\"\ncontent=$$(cat \"$$fifo\")\nout=\"$${@: -1}\"\nprintf 'DIRECT_OK:%s' \"$$content\" > \"$$out\"\n"
+        std.sys.write_text(mock_ff, ff_script)?
+
+        let _ = execute_export_command(
+            ExportCommand { stage: "chmod", program: "chmod", args: ["+x", mock_bs.clone(), mock_ff.clone()] },
+            true,
+        )?
+
+        let bins = ToolchainBins {
+            bloodshot_bin: mock_bs,
+            ffmpeg_bin: mock_ff,
+            ffprobe_bin: "ffprobe",
+            ssimulacra2_bin: "ssimulacra2",
+        }
+        let cmd = build_direct_bloodshot_ffmpeg_cmd(
+            bins,
+            facebook_1080p60(),
+            DirectPipeRequest {
+                film: "ep01_film",
+                audio_path: "",
+                output_path: out_mp4.clone(),
+            },
+        )?
+        let res = execute_export_command(cmd, true)?
+        assert(res.executed && res.exit_ok)
+
+        let out_txt = std.sys.Fs.read_text(out_mp4)?
+        assert(out_txt.contains("DIRECT_OK:YUV4MPEG2"))
+
+        // Verify temporary FIFO was cleaned up by trap EXIT
+        let used_fifo = std.sys.Fs.read_text(marker)?
+        assert(!used_fifo.is_empty())
+        assert(!(std.sys.Fs.exists(used_fifo) ?? true))
+    }
+}
