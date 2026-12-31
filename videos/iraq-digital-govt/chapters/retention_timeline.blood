@@ -1,0 +1,379 @@
+/// Render-derived retention timeline builder for `videos/iraq-digital-govt`.
+/// Collects real shot boundaries and `sub_shot_beats` from all 14 compiled chapter modules
+/// (`ch-01`..`ch-14`) without synthetic 6s/30s loops, inline audio/contrast defaults, or
+/// synthetic `retention_points`.
+namespace bs.iraq_digital_govt
+
+priv struct RenderedBeatBoundary {
+    pub chapter_id: str
+    pub shot_id: str
+    pub beat_id: str
+    pub cue_kind: str
+    pub camera_preset: u64
+    pub t_ns: u64
+    pub duration_ns: u64
+}
+
+priv fn camera_move_for_preset(preset: u64) -> str {
+    match preset % 3u64 {
+        0u64 => "push_in"
+        1u64 => "pan_rtl"
+        _ => "focal_shift"
+    }
+}
+
+priv fn lighting_shift_for_cue(cue_kind: str, preset: u64) -> str {
+    if cue_kind == "focus_burst_25_35s" {
+        "contrast_focus"
+    } else if preset % 2u64 == 0u64 {
+        "accent_rim"
+    } else {
+        "key_warmth"
+    }
+}
+
+/// Builds a render-derived `retention_cadence.json` payload directly from all 14 compiled
+/// chapter modules (`ch-01`..`ch-14`), their real shot boundaries, and `sub_shot_beats`.
+/// Emits zero synthetic 6s/30s loops, zero inline audio/contrast defaults, and empty `retention_points`.
+pub fn build_live_retention_cadence(
+    controls: bs.params.ShotControls,
+    backend: bs.scene.RenderBackend,
+) -> LiveRetentionCadenceFile needs { std.sys.Fs } {
+    let chapters = all_episode_chapters()
+    let ch_spans: Vec<bs.retention.ChapterSpan> = []
+    let total_ns = 0u64
+    let boundaries: Vec<RenderedBeatBoundary> = []
+    let motion_cues: Vec<bs.retention.MotionCueContract> = []
+    let camera_lighting_shifts: Vec<bs.retention.CameraLightingShiftCue> = []
+    let open_loops: Vec<bs.retention.OpenLoopCue> = []
+
+    for ch in chapters {
+        let ch_start_ns = ch.start_s * bs.retention.NS_PER_SEC
+        let ch_dur_ns = ch.duration_s * bs.retention.NS_PER_SEC
+        ch_spans.push(bs.retention.ChapterSpan {
+            id: ch.chapter_id.clone(),
+            start_ns: ch_start_ns,
+            duration_ns: ch_dur_ns,
+        })
+        let ch_end_ns = ch_start_ns + ch_dur_ns
+        if ch_end_ns > total_ns {
+            total_ns = ch_end_ns
+        }
+
+        let shot_cursor_s = ch.start_s.to_f64()
+        let ch_first_beat_ns = ch_start_ns
+        let ch_has_beat = false
+        for s in ch.shots {
+            if s.sub_shot_beats.is_empty() {
+                let t_ns = std.f64.round(shot_cursor_s * 1000000000.0).to_u64()
+                let dur_ns = std.num.max(1000000000u64, std.f64.round(s.duration_s * 1000000000.0).to_u64())
+                if !ch_has_beat {
+                    ch_first_beat_ns = t_ns
+                    ch_has_beat = true
+                }
+                boundaries.push(RenderedBeatBoundary {
+                    chapter_id: ch.chapter_id.clone(),
+                    shot_id: s.shot_id.clone(),
+                    beat_id: "${s.shot_id}_cut",
+                    cue_kind: "interrupt_4_8s",
+                    camera_preset: s.index % 3u64,
+                    t_ns,
+                    duration_ns: dur_ns,
+                })
+            } else {
+                for b in s.sub_shot_beats {
+                    let abs_s = shot_cursor_s + b.start_s
+                    let t_ns = std.f64.round(abs_s * 1000000000.0).to_u64()
+                    let dur_ns = std.num.max(500000000u64, std.f64.round(b.duration_s * 1000000000.0).to_u64())
+                    if !ch_has_beat {
+                        ch_first_beat_ns = t_ns
+                        ch_has_beat = true
+                    }
+                    boundaries.push(RenderedBeatBoundary {
+                        chapter_id: ch.chapter_id.clone(),
+                        shot_id: s.shot_id.clone(),
+                        beat_id: b.beat_id.clone(),
+                        cue_kind: b.cue_kind.clone(),
+                        camera_preset: b.camera_preset,
+                        t_ns,
+                        duration_ns: dur_ns,
+                    })
+                }
+            }
+            shot_cursor_s += s.duration_s
+        }
+
+        // One chapter-derived motion cue per compiled chapter (14 total)
+        let mc_pat = match ch.chapter_index % 4u64 {
+            0u64 => "floating_pulse"
+            1u64 => "packet_flow"
+            2u64 => "gauge_sweep"
+            _ => "state_switch"
+        }
+        let mc_dur = std.num.min(4u64 * bs.retention.NS_PER_SEC, ch_dur_ns)
+        motion_cues.push(bs.retention.MotionCueContract {
+            cue_id: "mc_${ch.chapter_id}",
+            chapter_id: ch.chapter_id.clone(),
+            pattern: mc_pat,
+            start_ns: ch_first_beat_ns,
+            duration_ns: mc_dur,
+            beat_period_s: 2.0,
+            amplitude: 0.45,
+            causes_flash: false,
+        })
+
+        if ch.chapter_index >= 2u64 {
+            let open_ns = ch.start_s * bs.retention.NS_PER_SEC
+            let payoff_s = if ch.duration_s > 6u64 { ch.start_s + ch.duration_s - 4u64 } else { ch.start_s + ch.duration_s }
+            open_loops.push(bs.retention.OpenLoopCue {
+                loop_id: "loop_${ch.chapter_id}",
+                chapter_id: ch.chapter_id.clone(),
+                open_t_ns: open_ns,
+                payoff_t_ns: payoff_s * bs.retention.NS_PER_SEC,
+                question_ar: ch.reengage_question_ar.clone(),
+                payoff_summary_ar: "خلاصة ${ch.title_ar} بالأرقام والوثائق",
+            })
+        }
+    }
+
+    // Build render-derived timeline events directly from compiled shot & sub_shot_beats boundaries
+    let tl_events: Vec<LiveTimelineEvent> = []
+    let beat_markers: Vec<bs.retention.BeatMarker> = []
+    let hook_dur_ns = std.num.min(20u64 * bs.retention.NS_PER_SEC, total_ns)
+    tl_events.push(LiveTimelineEvent {
+        id: "hook_ch01_0_20s",
+        source: "Seq",
+        kind: "hook_0_20s",
+        t_ns: 0u64,
+        duration_ns: hook_dur_ns,
+        causes_flash: false,
+    })
+    beat_markers.push(bs.retention.BeatMarker { beat_id: "hook_ch01_0_20s", kind: "hook_0_20s", t_ns: 0u64 })
+
+    let last_focus_ns: u64 = 0u64
+    let b_len = boundaries.len()
+    for i in 0u64..b_len {
+        let b = boundaries[i]
+        if b.t_ns == 0u64 || b.t_ns >= total_ns {
+            continue
+        }
+        // Emit render-derived pattern interrupt at every actual sub-shot beat / shot cut boundary
+        let int_id = "cut_${b.beat_id}"
+        tl_events.push(LiveTimelineEvent {
+            id: int_id.clone(),
+            source: "Scene.cuts",
+            kind: "interrupt_4_8s",
+            t_ns: b.t_ns,
+            duration_ns: 500000000u64,
+            causes_flash: false,
+        })
+        beat_markers.push(bs.retention.BeatMarker { beat_id: int_id, kind: "interrupt_4_8s", t_ns: b.t_ns })
+
+        // Promote a rendered sub-shot beat boundary to focus_burst_25_35s strictly within 25..35s
+        let since_focus = b.t_ns - last_focus_ns
+        let next_t = if i + 1u64 < b_len { boundaries[i + 1u64].t_ns } else { total_ns }
+        let next_gap = next_t - last_focus_ns
+        let should_focus = since_focus >= 25u64 * bs.retention.NS_PER_SEC
+            && (b.cue_kind == "focus_burst_25_35s" || next_gap > 35u64 * bs.retention.NS_PER_SEC)
+        if should_focus && since_focus <= 35u64 * bs.retention.NS_PER_SEC {
+            let fb_id = "focus_${b.beat_id}"
+            let fb_dur = std.num.min(2u64 * bs.retention.NS_PER_SEC, total_ns - b.t_ns)
+            tl_events.push(LiveTimelineEvent {
+                id: fb_id.clone(),
+                source: "Scene.holds",
+                kind: "focus_burst_25_35s",
+                t_ns: b.t_ns,
+                duration_ns: fb_dur,
+                causes_flash: false,
+            })
+            beat_markers.push(bs.retention.BeatMarker { beat_id: fb_id, kind: "focus_burst_25_35s", t_ns: b.t_ns })
+            if fb_dur > 0u64 {
+                camera_lighting_shifts.push(bs.retention.CameraLightingShiftCue {
+                    shift_id: "cam_${b.beat_id}",
+                    chapter_id: b.chapter_id.clone(),
+                    t_ns: b.t_ns,
+                    duration_ns: fb_dur,
+                    camera_move: camera_move_for_preset(b.camera_preset),
+                    lighting_shift: lighting_shift_for_cue("focus_burst_25_35s", b.camera_preset),
+                    flash_rate_hz: 0.0,
+                    causes_flash: false,
+                })
+            }
+            last_focus_ns = b.t_ns
+        }
+    }
+
+    // Chapter re-engagement resets aligned to real compiled chapter boundaries (+ internal reset for >210s chapters)
+    let reset_dur = 3u64 * bs.retention.NS_PER_SEC
+    for ch in chapters {
+        if ch.start_s > 0u64 {
+            let t_ns = ch.start_s * bs.retention.NS_PER_SEC
+            let ev_id = "chapter_reset_${ch.chapter_id}"
+            tl_events.push(LiveTimelineEvent { id: ev_id.clone(), source: "Seq", kind: "chapter_reset_150_210s", t_ns, duration_ns: reset_dur, causes_flash: false })
+            beat_markers.push(bs.retention.BeatMarker { beat_id: ev_id, kind: "chapter_reset_150_210s", t_ns })
+        }
+        if ch.duration_s > 210u64 {
+            let parts = (ch.duration_s + 209u64) / 210u64
+            for k in 1u64..parts {
+                let t_ns = (ch.start_s + (ch.duration_s * k) / parts) * bs.retention.NS_PER_SEC
+                let ev_id = if parts == 2u64 { "chapter_reset_${ch.chapter_id}_internal" } else { "chapter_reset_${ch.chapter_id}_internal_${k}" }
+                tl_events.push(LiveTimelineEvent { id: ev_id.clone(), source: "Seq", kind: "chapter_reset_150_210s", t_ns, duration_ns: reset_dur, causes_flash: false })
+                beat_markers.push(bs.retention.BeatMarker { beat_id: ev_id, kind: "chapter_reset_150_210s", t_ns })
+            }
+        }
+    }
+
+    // Ending window inside final 8s guard
+    let end_t_ns = if total_ns > 6u64 * bs.retention.NS_PER_SEC { total_ns - 6u64 * bs.retention.NS_PER_SEC } else { 0u64 }
+    let end_dur_ns = total_ns - end_t_ns
+    tl_events.push(LiveTimelineEvent {
+        id: "ending_window_ch14",
+        source: "Seq",
+        kind: "ending_window",
+        t_ns: end_t_ns,
+        duration_ns: end_dur_ns,
+        causes_flash: false,
+    })
+    beat_markers.push(bs.retention.BeatMarker { beat_id: "ending_window_ch14", kind: "ending_window", t_ns: end_t_ns })
+
+    // Stable insertion sort by `t_ns` ascending
+    for i in 1u64..tl_events.len() {
+        let j = i
+        while j > 0u64 && tl_events[j - 1u64].t_ns > tl_events[j].t_ns {
+            let tmp_ev = tl_events[j - 1u64].clone()
+            tl_events[j - 1u64] = tl_events[j].clone()
+            tl_events[j] = tmp_ev
+            let tmp_bm = beat_markers[j - 1u64].clone()
+            beat_markers[j - 1u64] = beat_markers[j].clone()
+            beat_markers[j] = tmp_bm
+            j -= 1u64
+        }
+    }
+
+    // Verify `chapter_reengage_seq` across ch-02..ch-14 and `closing_guard_seq` on ch-14
+    let grid = bs.timing.BeatGrid { bpm: EPISODE_BPM, phase_s: 0.0 }
+    let tpl_params = bs.retention.TemplateParams {}
+    let reengage_ok = 0u64
+    let lint_defects: Vec<LiveLintDefect> = []
+    for ch in chapters {
+        if ch.chapter_index >= 2u64 {
+            let seq = bs.retention.chapter_reengage_seq(
+                ch.chapter_index,
+                ch.title_ar,
+                ch.reengage_question_ar,
+                ch.start_s,
+                grid,
+                tpl_params,
+            )
+            let t_defs = bs.retention.validate_template_sequence(seq, total_ns, tpl_params)
+            if t_defs.is_empty() {
+                reengage_ok += 1u64
+            } else {
+                for td in t_defs {
+                    lint_defects.push(LiveLintDefect {
+                        code: td.code.clone(),
+                        frame: ch.start_s * EPISODE_FPS,
+                        message: "${ch.chapter_id}: ${td.message}",
+                    })
+                }
+            }
+        }
+    }
+
+    let closing_seq = bs.retention.closing_guard_seq(
+        "الاختبار العملي يبدأ بالقانون والشفافية",
+        total_ns,
+        end_t_ns,
+        grid,
+        tpl_params,
+    )
+    let closing_defs = bs.retention.validate_template_sequence(closing_seq, total_ns, tpl_params)
+    let closing_ok = closing_defs.is_empty()
+    for cd in closing_defs {
+        lint_defects.push(LiveLintDefect {
+            code: cd.code.clone(),
+            frame: (total_ns / bs.retention.NS_PER_SEC) * EPISODE_FPS,
+            message: "closing_guard_seq: ${cd.message}",
+        })
+    }
+
+    let ep_lint = lint_all_chapters(controls, backend)
+    for d in ep_lint.defects {
+        lint_defects.push(LiveLintDefect {
+            code: "CHAPTER_LINT_DEFECT",
+            frame: 0u64,
+            message: d.clone(),
+        })
+    }
+
+    // Verify render-derived R2 interrupt gaps (4s..8s) and R3 focus burst gaps (25s..35s)
+    let prev_int = 0u64
+    let r2_ok = true
+    let prev_fb = 0u64
+    let r3_ok = true
+    for ev in tl_events {
+        if ev.kind == "interrupt_4_8s" {
+            let g = ev.t_ns - prev_int
+            if g < 4u64 * bs.retention.NS_PER_SEC || g > 8u64 * bs.retention.NS_PER_SEC {
+                r2_ok = false
+                lint_defects.push(LiveLintDefect { code: "R2_INTERRUPT_GAP", frame: (ev.t_ns / bs.retention.NS_PER_SEC) * EPISODE_FPS, message: "interrupt ${ev.id} gap ${g / 1000000u64}ms outside 4000..8000ms" })
+            }
+            prev_int = ev.t_ns
+        } else if ev.kind == "focus_burst_25_35s" {
+            let g = ev.t_ns - prev_fb
+            if g < 25u64 * bs.retention.NS_PER_SEC || g > 35u64 * bs.retention.NS_PER_SEC {
+                r3_ok = false
+                lint_defects.push(LiveLintDefect { code: "R3_FOCUS_GAP", frame: (ev.t_ns / bs.retention.NS_PER_SEC) * EPISODE_FPS, message: "focus burst ${ev.id} gap ${g / 1000000u64}ms outside 25000..35000ms" })
+            }
+            prev_fb = ev.t_ns
+        }
+    }
+    if total_ns > prev_int && (total_ns - prev_int) > 8u64 * bs.retention.NS_PER_SEC { r2_ok = false }
+    if total_ns > prev_fb && (total_ns - prev_fb) > 35u64 * bs.retention.NS_PER_SEC { r3_ok = false }
+
+    let pacing_score = 20u64
+        + (if r2_ok { 20u64 } else { 0u64 })
+        + (if r3_ok { 20u64 } else { 0u64 })
+        + (if reengage_ok == 13u64 { 20u64 } else { 0u64 })
+        + (if closing_ok { 20u64 } else { 0u64 })
+    let pacing_passed = pacing_score == 100u64 && r2_ok && r3_ok && closing_ok
+    let lint_status = if lint_defects.is_empty() && pacing_passed { "CLEAN" } else { "DIRTY" }
+
+    LiveRetentionCadenceFile {
+        schema_version: "1.0.0",
+        video_slug: EPISODE_SLUG,
+        duration_ns: total_ns,
+        fps: EPISODE_FPS,
+        beat_grid_bpm: EPISODE_BPM,
+        ending_guard_s: 8u64,
+        compiled_chapters: chapters.len(),
+        pacing_score,
+        pacing_passed,
+        cadence_score: .Some(pacing_score),
+        reengage_templates_verified: reengage_ok,
+        closing_guard_verified: closing_ok,
+        retention_points: [],
+        beat_markers,
+        open_loops,
+        timeline: LiveDumpLayoutTimeline {
+            video_slug: EPISODE_SLUG,
+            duration_ns: total_ns,
+            fps: EPISODE_FPS,
+            beat_grid_bpm: EPISODE_BPM,
+            events: tl_events,
+            chapters: ch_spans,
+        },
+        lint: LiveLintReport {
+            status: lint_status,
+            frames_checked: ep_lint.frames_checked,
+            defects: lint_defects,
+        },
+        motion_cues,
+        camera_lighting_shifts,
+        r5_exempt_cues: [LiveR5ExemptCueRule { segment_id: "seg_0129", cta_kind: "mid_roll_subscribe" }],
+        r5_editorial_waivers: [
+            LiveR5EditorialWaiver { segment_id: "seg_0392", reason: "Awaiting explicit user approval before modifying script_segments.json (verdict lead-in at 1739.344s)" },
+            LiveR5EditorialWaiver { segment_id: "seg_0397", reason: "Awaiting explicit user approval before modifying script_segments.json (next-episode teaser at 1760.145s)" },
+        ],
+    }
+}

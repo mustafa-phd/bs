@@ -134,12 +134,12 @@ PREFLIGHT_BIN_FILES := \
 	$(QC_BIN_DIR)/bs_lookdev \
 	$(QC_BIN_DIR)/bs_shot_qc \
 	$(QC_BIN_DIR)/bs_export \
-	$(QC_BIN_DIR)/bs_audio_master
+	$(QC_BIN_DIR)/bs_audio_master \
+	$(QC_BIN_DIR)/bs_retention_qa
 QC_BIN_FILES := \
 	$(QC_BIN_DIR)/bs_media \
 	$(QC_BIN_DIR)/bs_seo_qc \
-	$(QC_BIN_DIR)/bs_brand_qc \
-	$(QC_BIN_DIR)/bs_retention_qa
+	$(QC_BIN_DIR)/bs_brand_qc
 
 $(QC_BIN_DIR)/bs_preflight: $(BLOOD_CORE_SRCS)
 	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
@@ -323,9 +323,17 @@ preflight: standards test geom-qa
 	    ep_entry=$$(sed -n 's/^[[:space:]]*entry:[[:space:]]*"\([^"]*\)".*/\1/p' "$$ep_dir/package.blood" | head -n1); \
 	    if [ -n "$$ep_entry" ]; then \
 	      ep_bin="$(QC_BIN_DIR)/ep_$$(printf '%s' "$$ep_entry" | tr '.-' '__')"; \
-	      "$$ep_bin" --lint --json; \
-	      "$$ep_bin" --dump-layout f0 --json >/dev/null; \
-	      "$$ep_bin" --params --json >/dev/null; \
+	      ( \
+	        live_lint=$$(mktemp); \
+	        live_layout=$$(mktemp); \
+	        live_timeline=$$(mktemp); \
+	        trap 'rm -f "$$live_lint" "$$live_layout" "$$live_timeline"' EXIT; \
+	        "$$ep_bin" --lint --json >"$$live_lint"; \
+	        "$$ep_bin" --dump-layout f0 --json >"$$live_layout"; \
+	        "$$ep_bin" --dump-retention-timeline >"$$live_timeline"; \
+	        "$$ep_bin" --params --json >/dev/null; \
+	        "$(QC_BIN_DIR)/bs_retention_qa" audit --episode "$$ep_dir" --live-lint "$$live_lint" --live-layout "$$live_layout" --live-timeline "$$live_timeline"; \
+	      ); \
 	    fi; \
 	  fi; \
 	  "$(QC_BIN_DIR)/bs_standards_qc" check-episode-pngs "$$ep_dir"; \
@@ -403,6 +411,20 @@ qc: qc-bins preflight
 	    "$(QC_BIN_DIR)/bs_media" validate-themes "$$ep_dir/media_themes.json"; \
 	    "$(QC_BIN_DIR)/bs_standards_qc" check-episode-mp4s "$$ep_dir"; \
 	    "$(QC_BIN_DIR)/bs_standards_qc" check-captions "$$ep_dir/captions"; \
+	    if [ -f "$$ep_dir/package.blood" ]; then \
+	      ep_entry=$$(sed -n 's/^[[:space:]]*entry:[[:space:]]*"\([^"]*\)".*/\1/p' "$$ep_dir/package.blood" | head -n1); \
+	      if [ -n "$$ep_entry" ]; then \
+	        ep_bin="$(QC_BIN_DIR)/ep_$$(printf '%s' "$$ep_entry" | tr '.-' '__')"; \
+	        live_lint=$$(mktemp); \
+	        live_layout=$$(mktemp); \
+	        live_timeline=$$(mktemp); \
+	        trap 'rm -f "$$digests_file" "$$live_lint" "$$live_layout" "$$live_timeline"' EXIT; \
+	        "$$ep_bin" --lint --json >"$$live_lint"; \
+	        "$$ep_bin" --dump-layout f0 --json >"$$live_layout"; \
+	        "$$ep_bin" --dump-retention-timeline >"$$live_timeline"; \
+	        "$(QC_BIN_DIR)/bs_retention_qa" audit --episode "$$ep_dir" --live-lint "$$live_lint" --live-layout "$$live_layout" --live-timeline "$$live_timeline"; \
+	      fi; \
+	    fi; \
 	  ); \
 	done
 	@"$(QC_BIN_DIR)/bs_standards_qc" check-svg assets/brand
