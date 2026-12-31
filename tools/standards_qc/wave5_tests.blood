@@ -101,3 +101,57 @@ test "Wave 5 Insight 7: PNG inflate fail-closed, strict framing, SVG C2PA, and X
     let unquoted_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=0><rect/></svg>"
     assert((try bs.security.validate_svg(unquoted_svg)).is_err())
 }
+
+priv fn make_mp4_box_w5(tag: str, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8u64 + body.len())
+    b.push_u32_be((8u64 + body.len()).to_u32())
+    b.push_str(tag)
+    b.push_bytes(body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "Wave 5 C2PA & MP4 scanner: scan_error on malformed/deep boxes, >65536 uuid streaming, and moof/traf/free/skip/meco/iprp/ipco descent" {
+    // 1. Malformed box size sets scan_error = true and fails eval_gate_q4
+    let bad_mp4 = std.bytes.Bytes.new()
+    bad_mp4.push_u32_be(4u32) // invalid size < 8
+    bad_mp4.push_str("ftyp")
+    let r_bad = inspect_mp4_bytes(bad_mp4.view_of())
+    assert(r_bad.scan_error && !r_bad.error.is_empty())
+    let ok_png = PngInspectReport { valid_png: true }
+    let ok_jpg = JpegInspectReport { valid_jpeg: true, width: 16u64, height: 16u64, byte_size: 100u64 }
+    assert(!eval_gate_q4(r_bad, ok_png, ok_jpg).passed)
+
+    // 2. Nesting depth > 10 sets scan_error = true
+    let nested = make_mp4_box_w5("free", [])
+    for _ in 0u64..12u64 {
+        nested = make_mp4_box_w5("moov", nested.view_of())
+    }
+    let r_deep = inspect_mp4_bytes(nested.view_of())
+    assert(r_deep.scan_error)
+
+    // 3. C2PA hidden inside moof, traf, free, skip, meco, iprp, ipco is detected
+    let c2pa_leaf = make_mp4_box_w5("jumb", [0u8, 1u8, 2u8, 3u8])
+    for container in ["moof", "traf", "free", "skip", "meco", "iprp", "ipco"] {
+        let wrapped = make_mp4_box_w5(container, c2pa_leaf.view_of())
+        let r = inspect_mp4_bytes(wrapped.view_of())
+        assert(r.has_c2pa_jumbf && !r.scan_error)
+    }
+
+    // 4. Streaming inspect_mp4_file detects C2PA placed beyond byte 65536 inside a large uuid box
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_mp4_uuid_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let uuid_body = std.bytes.Bytes.with_capacity(70000u64)
+        for _ in 0u64..68000u64 { uuid_body.push_byte(0u8) }
+        uuid_body.push_str("c2pa")
+        let uuid_box = make_mp4_box_w5("uuid", uuid_body.view_of())
+        let ftyp = make_mp4_box_w5("ftyp", [0u8, 0u8, 0u8, 0u8])
+        let full = std.bytes.Bytes.with_capacity(ftyp.len() + uuid_box.len())
+        full.push_bytes(ftyp.view_of())
+        full.push_bytes(uuid_box.view_of())
+        let mp4_path = tmp.join("large_uuid.mp4")?
+        std.sys.Fs.write(mp4_path, std.bytes.Bytes.into_vec(move full))?
+        let (r_file, _) = inspect_mp4_file(mp4_path)?
+        assert(r_file.has_c2pa_jumbf && !r_file.scan_error)
+    }
+}

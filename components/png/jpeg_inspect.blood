@@ -1,0 +1,252 @@
+/// Pure (`caps: []`) ITU-T T.81 & ISO/IEC 19566-5 JPEG XT `APP11` container & C2PA inspector (`bs.png`).
+/// Reassembles multi-segment `APP11` (`0xEB`, `CI == "JP"`) boxes grouped by `En` and ordered by `Z`
+/// within a strict cumulative memory budget, failing closed on invalid numbering or budget exhaustion.
+namespace bs.png
+
+/// Maximum cumulative bytes buffered across all ISO/IEC 19566-5 JPEG XT `APP11` segments (4 MiB).
+pub const JPEG_APP11_REASSEMBLY_BUDGET: u64 = 4194304u64
+
+/// Parsed JPEG marker and C2PA inspection result.
+@derive(Eq, std.Json)
+pub struct JpegInspectReport {
+    pub valid_jpeg: bool = false
+    pub width: u64 = 0u64
+    pub height: u64 = 0u64
+    pub byte_size: u64 = 0u64
+    pub has_c2pa: bool = false
+    pub error: str = ""
+}
+
+@derive(Copy)
+priv struct App11Part {
+    pub z: u64
+    pub start: u64
+    pub end: u64
+}
+
+priv fn jpeg_be_u16(data: [u8], off: u64) -> u64 {
+    data[off].to_u64() * 256u64 + data[off + 1u64].to_u64()
+}
+
+priv fn is_jpeg_standalone_marker(marker: u8) -> bool {
+    marker == 0x01u8
+        || (marker >= 0xD0u8 && marker <= 0xD7u8)
+        || marker == 0xD8u8
+        || marker == 0xD9u8
+}
+
+priv fn is_jpeg_sof_marker(marker: u8) -> bool {
+    marker >= 0xC0u8
+        && marker <= 0xCFu8
+        && marker != 0xC4u8
+        && marker != 0xC8u8
+        && marker != 0xCCu8
+}
+
+priv fn app11_same_box_header(data: [u8], a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> u64 {
+    if a_end - a_start < 8u64 || b_end - b_start < 8u64 {
+        return 0u64
+    }
+    for i in 0u64..8u64 {
+        if data[a_start + i] != data[b_start + i] {
+            return 0u64
+        }
+    }
+    let lbox = read_u32_be(data, a_start)
+    if lbox == 1u64 && a_end - a_start >= 16u64 && b_end - b_start >= 16u64 {
+        let same_xl = for i in 8u64..16u64 {
+            if data[a_start + i] != data[b_start + i] {
+                break false
+            }
+        } else {
+            true
+        }
+        if same_xl {
+            return 16u64
+        }
+    }
+    8u64
+}
+
+priv fn reassemble_and_check_app11(
+    data: [u8],
+    parts: [App11Part],
+    mut has_c2pa: bool,
+) -> Option<str> {
+    if parts.is_empty() {
+        return .None
+    }
+    // Sort by Z (insertion sort; segment counts per En are small)
+    let ordered: Vec<App11Part> = []
+    for p in parts {
+        ordered.push(p)
+    }
+    let n = ordered.len()
+    for i in 1u64..n {
+        let key = ordered[i]
+        let j = i
+        while j > 0u64 && ordered[j - 1u64].z > key.z {
+            ordered[j] = ordered[j - 1u64]
+            j -= 1u64
+        }
+        ordered[j] = key
+    }
+    // Validate strict 1-based contiguous sequence: Z = 1, 2, ..., n (no 0, no duplicates, no gaps)
+    for i in 0u64..n {
+        let expected_z = i + 1u64
+        if ordered[i].z != expected_z {
+            return .Some("invalid JPEG XT APP11 segment sequence number Z=${ordered[i].z} (expected $expected_z)")
+        }
+    }
+    let first = ordered[0]
+    let total_cap: u64 = 0u64
+    for p in ordered {
+        total_cap += p.end - p.start
+    }
+    let buf = std.bytes.Bytes.with_capacity(total_cap)
+    buf.push_bytes(data[first.start..first.end])
+    for i in 1u64..n {
+        let p = ordered[i]
+        let skip = app11_same_box_header(data, first.start, first.end, p.start, p.end)
+        let pay_start = p.start + skip
+        if pay_start < p.end {
+            buf.push_bytes(data[pay_start..p.end])
+        }
+    }
+    let v = buf.view_of()
+    if has_c2pa_jumbf_structure(v) || range_has_c2pa_ascii(v, 0u64, v.len()) {
+        has_c2pa = true
+    }
+    .None
+}
+
+/// Inspects a JPEG byte stream per ITU-T T.81 and ISO/IEC 19566-5 (JPEG XT `APP11` multi-segment
+/// box reassembly). Fails closed on truncated/malformed markers, invalid `APP11` `Z` sequence
+/// numbering, or exceeding `JPEG_APP11_REASSEMBLY_BUDGET`.
+pub fn inspect_jpeg_bytes(data: [u8]) -> JpegInspectReport {
+    let rep = JpegInspectReport { byte_size: data.len() }
+    if data.len() < 4u64 || data[0] != 255u8 || data[1] != 216u8 {
+        rep.error = "invalid JPEG SOI signature"
+        return rep
+    }
+    if has_c2pa_jumbf_structure(data) {
+        rep.has_c2pa = true
+    }
+
+    let off: u64 = 2u64
+    let saw_eoi_or_sos = false
+    let saw_valid_sof = false
+    let app11_groups = Map.new<u64, Vec<App11Part>>()
+    let app11_keys: Vec<u64> = []
+    let app11_total_bytes: u64 = 0u64
+
+    while off < data.len() {
+        if data[off] != 255u8 {
+            rep.error = "desynchronized JPEG marker stream at offset $off"
+            return rep
+        }
+        while off < data.len() && data[off] == 255u8 {
+            off += 1u64
+        }
+        if off >= data.len() {
+            rep.error = "truncated JPEG marker at EOF"
+            return rep
+        }
+        let marker = data[off]
+        off += 1u64
+        if marker == 0x00u8 {
+            rep.error = "invalid 0xFF00 marker outside entropy stream"
+            return rep
+        }
+        if marker == 0xD9u8 {
+            saw_eoi_or_sos = true
+            break
+        }
+        if is_jpeg_standalone_marker(marker) {
+            continue
+        }
+        if off + 2u64 > data.len() {
+            rep.error = "truncated JPEG segment length at offset $off"
+            return rep
+        }
+        let seg_len = jpeg_be_u16(data, off)
+        if seg_len < 2u64 || off + seg_len > data.len() {
+            rep.error = "malformed JPEG segment length $seg_len at offset $off"
+            return rep
+        }
+        let body = off + 2u64
+        let body_end = off + seg_len
+        if marker == 0xDAu8 {
+            saw_eoi_or_sos = true
+            break
+        }
+        if is_jpeg_sof_marker(marker) {
+            if seg_len < 8u64 {
+                rep.error = "truncated JPEG SOF segment"
+                return rep
+            }
+            rep.height = jpeg_be_u16(data, body + 1u64)
+            rep.width = jpeg_be_u16(data, body + 3u64)
+            if rep.width == 0u64 || rep.height == 0u64 {
+                rep.error = "zero JPEG dimensions in SOF"
+                return rep
+            }
+            saw_valid_sof = true
+        }
+        if marker == 0xEBu8 {
+            // ISO/IEC 19566-5 JPEG XT APP11: CI="JP" (2B) + En (2B) + Z (4B) + box payload
+            let body_len = body_end - body
+            if body_len >= 2u64 && data[body] == 0x4Au8 && data[body + 1u64] == 0x50u8 {
+                if body_len < 8u64 {
+                    rep.error = "truncated JPEG XT APP11 JP header"
+                    return rep
+                }
+                let en = jpeg_be_u16(data, body + 2u64)
+                let z = read_u32_be(data, body + 4u64)
+                if z == 0u64 {
+                    rep.error = "invalid JPEG XT APP11 sequence number Z=0"
+                    return rep
+                }
+                let pay_start = body + 8u64
+                let pay_len = body_end - pay_start
+                if pay_len > JPEG_APP11_REASSEMBLY_BUDGET
+                    || app11_total_bytes + pay_len > JPEG_APP11_REASSEMBLY_BUDGET
+                {
+                    rep.error = "JPEG XT APP11 reassembly memory budget (${JPEG_APP11_REASSEMBLY_BUDGET} B) exceeded"
+                    return rep
+                }
+                app11_total_bytes += pay_len
+                let part = App11Part { z, start: pay_start, end: body_end }
+                if app11_groups.lookup(en) is .Some(existing) {
+                    let updated = existing.clone()
+                    updated.push(part)
+                    app11_groups.insert(en, updated)
+                } else {
+                    app11_keys.push(en)
+                    app11_groups.insert(en, [part])
+                }
+            } else if range_has_c2pa_ascii(data, body, body_end) {
+                rep.has_c2pa = true
+            }
+        } else if (marker == 0xE1u8 || marker == 0xFEu8) && range_has_c2pa_ascii(data, body, body_end) {
+            rep.has_c2pa = true
+        }
+        off = body_end
+    }
+
+    for en in app11_keys {
+        if app11_groups.lookup(en) is .Some(parts) {
+            if reassemble_and_check_app11(data, parts.view_of(), mut rep.has_c2pa) is .Some(err_msg) {
+                rep.error = err_msg
+                return rep
+            }
+        }
+    }
+
+    if saw_eoi_or_sos && saw_valid_sof {
+        rep.valid_jpeg = true
+    } else if rep.error.is_empty() {
+        rep.error = "incomplete JPEG stream (missing SOF or SOS/EOI)"
+    }
+    rep
+}
