@@ -31,10 +31,12 @@ test "youtube_8k60 libx265 emits max-efficiency preset and x265-params with clos
     assert(params.contains("colorprim=bt709:transfer=bt709:colormatrix=bt709:range=limited"))
 }
 
-test "facebook_1080p60 and mobile_preview_720p libx264 emit max-efficiency preset, CABAC, and x264-params" {
+test "facebook_1080p60 emits production slow tuning while mobile_preview_720p emits ultrafast preview tuning" {
     let fb = facebook_1080p60()
+    assert(!fb.tuning.fast_preview)
     assert(fb.tuning.preset == "slow" && fb.tuning.subme == 9u64)
     assert(fb.gop.b_frames == 6u64 && fb.gop.refs == 4u64)
+    assert(fb.deep_render.preset == "print")
 
     let fb_cmd = build_ffmpeg_encode_cmd(
         "ffmpeg",
@@ -56,15 +58,36 @@ test "facebook_1080p60 and mobile_preview_720p libx264 emit max-efficiency prese
     assert(fb_params.contains("open-gop=0:keyint=120:min-keyint=120:scenecut=0"))
 
     let pv = mobile_preview_720p()
-    assert(pv.tuning.preset == "slow" && pv.tuning.subme == 8u64)
+    assert(pv.tuning.fast_preview)
+    assert(pv.tuning.preset == "ultrafast")
+    assert(pv.tuning.rc_lookahead == 0u64 && pv.tuning.b_adapt == 0u64)
+    assert(pv.tuning.aq_mode == 0u64 && pv.tuning.subme == 0u64)
+    assert(pv.gop.b_frames == 0u64 && pv.gop.refs == 1u64)
+    assert(pv.deep_render.preset == "draft")
+
     let pv_cmd = build_ffmpeg_encode_cmd("ffmpeg", pv, "input.y4m", "", "out_720p.mp4")?
+    assert(pv_cmd.args.contains("-preset") && pv_cmd.args.contains("ultrafast"))
+    assert(!pv_cmd.args.contains("slow"))
+    assert(pv_cmd.args.contains("-coder") && pv_cmd.args.contains("1"))
+    assert(pv_cmd.args.contains("-flags") && pv_cmd.args.contains("+cgop"))
+    assert(pv_cmd.args.contains("-fflags") && pv_cmd.args.contains("+bitexact"))
+    assert(pv_cmd.args.contains("+faststart+negative_cts_offsets"))
+    assert(pv_cmd.args.contains("-avoid_negative_ts") && pv_cmd.args.contains("make_zero"))
+    assert(pv_cmd.args.contains("-map_metadata") && pv_cmd.args.contains("-map_chapters"))
+
     let pv_params = build_x264_params(pv)
     assert(pv_cmd.args.contains(pv_params))
-    assert(pv_params.contains("me=umh:subme=8:trellis=2"))
     assert(pv_params.contains("open-gop=0:keyint=120:min-keyint=120:scenecut=0"))
+    assert(!pv_params.contains("me=umh"))
+    assert(!pv_params.contains("trellis=2"))
+    assert(!pv_params.contains("rc-lookahead=60"))
+    assert(!pv_params.contains("b-adapt=2"))
+    assert(!pv_params.contains("psy-rd"))
+    assert(!pv_params.contains("aq-mode=3"))
 }
 
-test "validate_profile rejects degraded encoder tuning presets, aq_mode, or low subme" {
+test "validate_profile enforces strict separation between production and fast_preview tuning" {
+    // Production profiles reject degraded presets, aq_mode, low subme, or leaked fast_preview
     let bad_preset = youtube_8k60()
     bad_preset.tuning.preset = "ultrafast"
     let p_err = try { validate_profile(bad_preset)?; false } catch { e => e.code == "ENCODER_PRESET" }
@@ -79,6 +102,132 @@ test "validate_profile rejects degraded encoder tuning presets, aq_mode, or low 
     bad_subme.tuning.subme = 4u64
     let s_err = try { validate_profile(bad_subme)?; false } catch { e => e.code == "ENCODER_SUBME" }
     assert(s_err)
+
+    let prod_fast = youtube_8k60()
+    prod_fast.tuning = EncoderTuningSpec.mobile_preview_720p_h264()
+    let pf_err = try { validate_profile(prod_fast)?; false } catch { e => e.code == "ENCODER_MODE" }
+    assert(pf_err)
+
+    // Preview profile fails closed if slow preset, slow lookahead/b-adapt, or fast_preview=false leaks in
+    let pv_slow = mobile_preview_720p()
+    pv_slow.tuning.preset = "slow"
+    let pvs_err = try { validate_profile(pv_slow)?; false } catch { e => e.code == "ENCODER_PRESET" }
+    assert(pvs_err)
+
+    let pv_la = mobile_preview_720p()
+    pv_la.tuning.rc_lookahead = 40u64
+    let pvla_err = try { validate_profile(pv_la)?; false } catch { e => e.code == "ENCODER_TUNING" }
+    assert(pvla_err)
+
+    let pv_ba = mobile_preview_720p()
+    pv_ba.tuning.b_adapt = 2u64
+    let pvba_err = try { validate_profile(pv_ba)?; false } catch { e => e.code == "ENCODER_TUNING" }
+    assert(pvba_err)
+
+    let pv_prod = mobile_preview_720p()
+    pv_prod.tuning = EncoderTuningSpec.facebook_1080p60_h264()
+    pv_prod.gop = GopContainerSpec.h264_social_mp4()
+    let pvp_err = try { validate_profile(pv_prod)?; false } catch { e => e.code == "ENCODER_MODE" }
+    assert(pvp_err)
+}
+
+test "build_fast_preview_png_cmd emits -c:v png -compression_level 1 and rejects non-png outputs" {
+    let cmd = build_fast_preview_png_cmd("ffmpeg", "videos/ep01/preview.mp4", "videos/ep01/preview_f0.png")?
+    assert(cmd.stage == "ffmpeg_fast_preview_png")
+    assert(cmd.program == "ffmpeg")
+    assert(cmd.args.contains("-c:v") && cmd.args.contains("png"))
+    assert(cmd.args.contains("-compression_level") && cmd.args.contains("1"))
+    assert(cmd.args.contains("-frames:v") && cmd.args.contains("-fflags") && cmd.args.contains("+bitexact"))
+    assert(cmd.args[cmd.args.len() - 1u64] == "videos/ep01/preview_f0.png")
+
+    let bad_ext = try { build_fast_preview_png_cmd("ffmpeg", "in.mp4", "out.jpg")?; false } catch { e => e.code == "PREVIEW_PNG_EXT" }
+    assert(bad_ext)
+}
+
+test "real ffmpeg and ffprobe smoke encode verifies mobile_preview_720p, production profiles, and fast preview PNG" {
+    provide { std.sys.Host } {
+        let has_ff = (try execute_export_command(
+            ExportCommand { stage: "check_ffmpeg", program: "ffmpeg", args: ["-version"] },
+            true,
+        )).is_ok()
+        if !has_ff {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("bs_ff_smoke_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        // 1. mobile_preview_720p ultrafast encode + ffprobe + MP4 box verification + fast preview PNG
+        let src_720 = tmp.join("in_720p.y4m")?
+        let pv_mp4 = tmp.join("pv_720p.mp4")?
+        let pv_png = tmp.join("pv_f0.png")?
+        let _ = execute_export_command(
+            ExportCommand {
+                stage: "gen_720",
+                program: "ffmpeg",
+                args: ["-y", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=60", "-frames:v", "6", "-pix_fmt", "yuv420p", src_720.clone()],
+            },
+            true,
+        )?
+        let pv = mobile_preview_720p()
+        let pv_cmd = build_ffmpeg_encode_cmd("ffmpeg", pv, src_720, "", pv_mp4)?
+        let pv_res = execute_export_command(pv_cmd, true)?
+        assert(pv_res.executed && pv_res.exit_ok)
+
+        let pv_boxes = inspect_mp4_boxes_file(pv_mp4)?
+        assert(pv_boxes.has_ftyp && pv_boxes.has_moov && pv_boxes.has_mdat && pv_boxes.moov_before_mdat)
+        assert(!pv_boxes.has_c2pa_jumbf)
+        assert(pv_boxes.has_colr_nclx && pv_boxes.colr_primaries == 1u64 && pv_boxes.colr_transfer == 1u64 && pv_boxes.colr_matrix == 1u64 && pv_boxes.colr_full_range == 0u64)
+        assert(pv_boxes.mdhd_language == "ara" && pv_boxes.avcc_cabac_enabled == .Some(true))
+        let pv_probe = execute_export_command(build_ffprobe_cmd("ffprobe", pv_mp4), true)?
+        let pv_info = parse_ffprobe_video_json_with_mp4(pv_probe.stdout, .Some(pv_boxes))?
+        assert(pv_info.codec_name == "h264" && pv_info.codec_tag_string == "avc1")
+        assert(pv_info.profile == "High" && pv_info.level == 32u64)
+        assert(pv_info.width == 1280u64 && pv_info.height == 720u64 && pv_info.r_frame_rate == "60/1")
+        assert(pv_info.pix_fmt == "yuv420p" && pv_info.color_range == "tv")
+        assert(pv_info.color_primaries == "bt709" && pv_info.color_transfer == "bt709" && pv_info.color_space == "bt709")
+        assert(pv_info.closed_gop && pv_info.gop_frames == 120u64 && pv_info.cabac_enabled && pv_info.moov_before_mdat)
+
+        let png_cmd = build_fast_preview_png_cmd("ffmpeg", pv_mp4, pv_png)?
+        let png_res = execute_export_command(png_cmd, true)?
+        assert(png_res.executed && png_res.exit_ok)
+        assert(std.sys.Fs.exists(pv_png) ?? false)
+
+        // 2. facebook_1080p60 production slow smoke encode
+        let fb_mp4 = tmp.join("fb_1080p.mp4")?
+        let src_1080 = tmp.join("in_1080p.y4m")?
+        let _ = execute_export_command(
+            ExportCommand {
+                stage: "gen_1080",
+                program: "ffmpeg",
+                args: ["-y", "-f", "lavfi", "-i", "color=c=black:s=1920x1080:r=60", "-frames:v", "2", "-pix_fmt", "yuv420p", src_1080.clone()],
+            },
+            true,
+        )?
+        let fb_cmd = build_ffmpeg_encode_cmd("ffmpeg", facebook_1080p60(), src_1080, "", fb_mp4)?
+        let fb_res = execute_export_command(fb_cmd, true)?
+        assert(fb_res.executed && fb_res.exit_ok)
+        let fb_boxes = inspect_mp4_boxes_file(fb_mp4)?
+        assert(fb_boxes.has_ftyp && fb_boxes.moov_before_mdat && !fb_boxes.has_c2pa_jumbf)
+        assert(fb_boxes.has_colr_nclx && fb_boxes.mdhd_language == "ara" && fb_boxes.avcc_cabac_enabled == .Some(true))
+
+        // 3. youtube_8k60 production slow libx265 smoke encode (1 frame)
+        let yt_mp4 = tmp.join("yt_8k.mp4")?
+        let src_8k = tmp.join("in_8k.y4m")?
+        let _ = execute_export_command(
+            ExportCommand {
+                stage: "gen_8k",
+                program: "ffmpeg",
+                args: ["-y", "-f", "lavfi", "-i", "color=c=black:s=7680x4320:r=60", "-frames:v", "1", "-pix_fmt", "yuv420p", src_8k.clone()],
+            },
+            true,
+        )?
+        let yt_cmd = build_ffmpeg_encode_cmd("ffmpeg", youtube_8k60(), src_8k, "", yt_mp4)?
+        let yt_res = execute_export_command(yt_cmd, true)?
+        assert(yt_res.executed && yt_res.exit_ok)
+        let yt_boxes = inspect_mp4_boxes_file(yt_mp4)?
+        assert(yt_boxes.has_ftyp && yt_boxes.moov_before_mdat && !yt_boxes.has_c2pa_jumbf)
+        assert(yt_boxes.has_colr_nclx && yt_boxes.mdhd_language == "ara")
+    }
 }
 
 test "direct bloodshot-to-ffmpeg command uses FIFO yuv4mpegpipe with cleanup trap and zero intermediate video" {
