@@ -1,0 +1,313 @@
+/// Single-pass W3C CSS Syntax Module Level 3 tokenizer for `bs.security`.
+/// Handles CSS comments, single/double-quoted strings, backslash escapes, unescaped newline
+/// string termination, unquoted `url(...)` tokens, functions, and at-keywords in one pass
+/// without turning escaped quotes into raw string delimiters.
+namespace bs.security
+
+/// W3C CSS Syntax Module Level 3 token kind emitted by `tokenize_css`.
+@derive(Copy)
+priv enum CssTokKind {
+    AtKeyword
+    Ident
+    Function
+    Url
+    StringTok
+    LParen
+    RParen
+    Whitespace
+    Delim
+}
+
+/// Single CSS token with its decoded logical value.
+priv struct CssToken {
+    pub kind: CssTokKind
+    pub text: str
+}
+
+priv fn is_css_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8
+}
+
+priv fn is_css_ident_char(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+        || b == 45u8
+        || b >= 128u8
+}
+
+/// Decodes a single CSS backslash escape starting at `raw[i] == '\\'`.
+/// Returns `(next_index, opt_decoded_byte)`. Backslash+newline returns `(next_i, .None)`.
+priv fn decode_one_css_escape(raw: str, i: u64) -> (u64, Option<u8>) {
+    let n = raw.len()
+    if i + 1u64 >= n {
+        return (n, .None)
+    }
+    let next = raw.byte(i + 1u64)
+    if next == 10u8 || next == 12u8 {
+        return (i + 2u64, .None)
+    }
+    if next == 13u8 {
+        let step = if i + 2u64 < n && raw.byte(i + 2u64) == 10u8 { 3u64 } else { 2u64 }
+        return (i + step, .None)
+    }
+    if css_hex_digit(next) is .Some(_) {
+        let k = i + 1u64
+        let count: u64 = 0u64
+        let code: u64 = 0u64
+        while k < n && count < 6u64 {
+            if css_hex_digit(raw.byte(k)) is .Some(d) {
+                code = (code << 4u64) | d
+                k += 1u64
+                count += 1u64
+            } else {
+                break
+            }
+        }
+        if k < n {
+            let ws = raw.byte(k)
+            if ws == 13u8 && k + 1u64 < n && raw.byte(k + 1u64) == 10u8 {
+                k += 2u64
+            } else if is_css_ws(ws) {
+                k += 1u64
+            }
+        }
+        if code > 0u64 && code < 128u64 {
+            return (k, .Some(code.to_u8()))
+        }
+        return (k, .None)
+    }
+    (i + 2u64, .Some(next))
+}
+
+priv fn skip_css_comment_at(raw: str, i: u64) -> u64 fails { SecurityError } {
+    let end_c = raw.find_from("*/", i + 2u64) catch {
+        NotFound => fail SecurityError { code: "XML_MALFORMED", message: "unclosed CSS block comment '/*'" }
+    }
+    end_c + 2u64
+}
+
+priv fn consume_css_ident(raw: str, start: u64) -> (u64, str) fails { SecurityError } {
+    let n = raw.len()
+    let i = start
+    let out = std.bytes.Bytes.new()
+    while i < n {
+        let b = raw.byte(i)
+        if b == 47u8 && i + 1u64 < n && raw.byte(i + 1u64) == 42u8 {
+            i = skip_css_comment_at(raw, i)?
+            continue
+        }
+        if b == 92u8 {
+            let (nxt, ch_opt) = decode_one_css_escape(raw, i)
+            if ch_opt is .Some(ch) {
+                out.push_byte(ch)
+            }
+            i = nxt
+            continue
+        }
+        if is_css_ident_char(b) {
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        break
+    }
+    let s = out.to_str() catch {
+        std.Malformed { .. } => fail SecurityError { code: "XML_MALFORMED", message: "malformed UTF-8 in CSS identifier" }
+    }
+    (i, s)
+}
+
+/// Single-pass W3C CSS Syntax Module Level 3 tokenizer.
+priv fn tokenize_css(raw: str, strict_quotes: bool) -> Vec<CssToken> fails { SecurityError } {
+    let toks: Vec<CssToken> = []
+    let n = raw.len()
+    let i: u64 = 0u64
+    let paren_depth: u64 = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b == 47u8 && i + 1u64 < n && raw.byte(i + 1u64) == 42u8 {
+            i = skip_css_comment_at(raw, i)?
+            continue
+        }
+        if is_css_ws(b) {
+            while i < n && is_css_ws(raw.byte(i)) { i += 1u64 }
+            toks.push(CssToken { kind: .Whitespace, text: " " })
+            continue
+        }
+        if b == 34u8 || b == 39u8 {
+            let q = b
+            i += 1u64
+            let sbuf = std.bytes.Bytes.new()
+            let closed = false
+            while i < n {
+                let c = raw.byte(i)
+                if c == 92u8 {
+                    let (nxt, ch_opt) = decode_one_css_escape(raw, i)
+                    if ch_opt is .Some(ch) {
+                        sbuf.push_byte(ch)
+                    }
+                    i = nxt
+                    continue
+                }
+                if c == q {
+                    closed = true
+                    i += 1u64
+                    break
+                }
+                if c == 10u8 || c == 13u8 || c == 12u8 {
+                    if strict_quotes {
+                        fail SecurityError { code: "XML_MALFORMED", message: "unescaped newline inside CSS string literal" }
+                    }
+                    closed = true
+                    i += 1u64
+                    break
+                }
+                sbuf.push_byte(c)
+                i += 1u64
+            }
+            if !closed && strict_quotes {
+                fail SecurityError { code: "XML_MALFORMED", message: "unclosed CSS string literal" }
+            }
+            let val = sbuf.to_str() catch {
+                std.Malformed { .. } => fail SecurityError { code: "XML_MALFORMED", message: "malformed UTF-8 in CSS string literal" }
+            }
+            toks.push(CssToken { kind: .StringTok, text: val })
+            continue
+        }
+        if b == 64u8 {
+            let (nxt, name) = consume_css_ident(raw, i + 1u64)?
+            if !name.is_empty() {
+                toks.push(CssToken { kind: .AtKeyword, text: std.text.ascii_lower_str(name) })
+                i = nxt
+            } else {
+                toks.push(CssToken { kind: .Delim, text: "@" })
+                i += 1u64
+            }
+            continue
+        }
+        if b == 40u8 {
+            paren_depth += 1u64
+            toks.push(CssToken { kind: .LParen, text: "(" })
+            i += 1u64
+            continue
+        }
+        if b == 41u8 {
+            if strict_quotes && paren_depth == 0u64 {
+                fail SecurityError { code: "XML_MALFORMED", message: "unbalanced ')' in CSS" }
+            }
+            if paren_depth > 0u64 { paren_depth -= 1u64 }
+            toks.push(CssToken { kind: .RParen, text: ")" })
+            i += 1u64
+            continue
+        }
+        if is_css_ident_char(b) || b == 92u8 {
+            let (nxt, ident) = consume_css_ident(raw, i)?
+            if nxt == i {
+                i += 1u64
+                continue
+            }
+            let lower_id = std.text.ascii_lower_str(ident)
+            // Handle escaped '@' prefix (e.g. `\40 import` or `\@import`)
+            if lower_id.starts_with("@") {
+                if lower_id.len() > 1u64 {
+                    toks.push(CssToken { kind: .AtKeyword, text: lower_id[1u64..lower_id.len()].clone() })
+                    i = nxt
+                    continue
+                }
+                let p = nxt
+                while p < n {
+                    if is_css_ws(raw.byte(p)) {
+                        p += 1u64
+                    } else if raw.byte(p) == 47u8 && p + 1u64 < n && raw.byte(p + 1u64) == 42u8 {
+                        p = skip_css_comment_at(raw, p)?
+                    } else {
+                        break
+                    }
+                }
+                let (nxt2, kw) = consume_css_ident(raw, p)?
+                if !kw.is_empty() {
+                    toks.push(CssToken { kind: .AtKeyword, text: std.text.ascii_lower_str(kw) })
+                    i = nxt2
+                    continue
+                }
+                toks.push(CssToken { kind: .Delim, text: "@" })
+                i = nxt
+                continue
+            }
+            if nxt < n && raw.byte(nxt) == 40u8 {
+                if lower_id == "url" {
+                    let p = nxt + 1u64
+                    while p < n {
+                        if is_css_ws(raw.byte(p)) {
+                            p += 1u64
+                        } else if raw.byte(p) == 47u8 && p + 1u64 < n && raw.byte(p + 1u64) == 42u8 {
+                            p = skip_css_comment_at(raw, p)?
+                        } else {
+                            break
+                        }
+                    }
+                    if p < n && (raw.byte(p) == 34u8 || raw.byte(p) == 39u8) {
+                        paren_depth += 1u64
+                        toks.push(CssToken { kind: .Function, text: "url" })
+                        i = nxt + 1u64
+                        continue
+                    }
+                    let ubuf = std.bytes.Bytes.new()
+                    let closed_u = false
+                    while p < n {
+                        let c = raw.byte(p)
+                        if c == 47u8 && p + 1u64 < n && raw.byte(p + 1u64) == 42u8 {
+                            p = skip_css_comment_at(raw, p)?
+                            continue
+                        }
+                        if c == 41u8 {
+                            closed_u = true
+                            p += 1u64
+                            break
+                        }
+                        if c == 92u8 {
+                            let (unxt, ch_opt) = decode_one_css_escape(raw, p)
+                            if ch_opt is .Some(ch) { ubuf.push_byte(ch) }
+                            p = unxt
+                            continue
+                        }
+                        if c == 34u8 || c == 39u8 || c == 40u8 {
+                            fail SecurityError { code: "XML_EXTERNAL_REF", message: "malformed unquoted CSS url(...) token" }
+                        }
+                        ubuf.push_byte(c)
+                        p += 1u64
+                    }
+                    if !closed_u {
+                        fail SecurityError { code: "XML_EXTERNAL_REF", message: "unclosed CSS url(...) token" }
+                    }
+                    let uval = ubuf.to_str() catch {
+                        std.Malformed { .. } => fail SecurityError { code: "XML_MALFORMED", message: "malformed UTF-8 in CSS url() token" }
+                    }
+                    toks.push(CssToken { kind: .Url, text: uval.trim().clone() })
+                    i = p
+                    continue
+                }
+                paren_depth += 1u64
+                toks.push(CssToken { kind: .Function, text: lower_id })
+                i = nxt + 1u64
+                continue
+            }
+            toks.push(CssToken { kind: .Ident, text: lower_id })
+            i = nxt
+            continue
+        }
+        let d = std.bytes.Bytes.with_capacity(1u64)
+        d.push_byte(b)
+        let ds = d.to_str() catch {
+            std.Malformed { .. } => fail SecurityError { code: "XML_MALFORMED", message: "malformed UTF-8 in CSS delimiter" }
+        }
+        toks.push(CssToken { kind: .Delim, text: ds })
+        i += 1u64
+    }
+    if strict_quotes && paren_depth != 0u64 {
+        fail SecurityError { code: "XML_MALFORMED", message: "unbalanced parentheses in CSS" }
+    }
+    toks
+}
