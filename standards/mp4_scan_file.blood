@@ -198,13 +198,23 @@ priv fn scan_shared_mp4_fd(
         let body_end = off + box_size
 
         if kind == "ftyp" {
-            rep.has_ftyp = true
+            if depth == 0u64 {
+                rep.has_ftyp = true
+            }
         } else if kind == "moov" {
-            rep.has_moov = true
-            if !rep.has_mdat { rep.moov_before_mdat = true }
+            if depth == 0u64 {
+                if rep.has_moov {
+                    set_shared_mp4_error(mut rep, "duplicate top-level MP4 moov box at offset $off")
+                } else {
+                    rep.has_moov = true
+                    if !rep.has_mdat { rep.moov_before_mdat = true }
+                }
+            }
             scan_shared_mp4_fd(fd, body_start, body_end, depth + 1u64, mut rep)
         } else if kind == "mdat" {
-            rep.has_mdat = true
+            if depth == 0u64 {
+                rep.has_mdat = true
+            }
         } else if kind == "elst" {
             rep.elst_count += 1u64
         } else if kind == "udta" {
@@ -224,18 +234,43 @@ priv fn scan_shared_mp4_fd(
         } else if kind == "free" || kind == "skip" {
             scan_fd_blob_c2pa(fd, body_start, body_len, false, mut rep)
             if body_len >= 8u64 && !rep.scan_error {
-                let fh = std.sys.Fs.read_exact_at(fd, body_start, 8u64) catch {
+                let probe_len = if body_len >= 16u64 { 16u64 } else { 8u64 }
+                let fh = std.sys.Fs.read_exact_at(fd, body_start, probe_len) catch {
                     std.sys.IoError { .. } => {
                         set_shared_mp4_error(mut rep, "MP4 read_exact_at failed probing '$kind' at offset $body_start")
                         []
                     }
                 }
-                if fh.len() == 8u64 && mp4_looks_like_box_header(fh.view_of(), body_len) {
+                if fh.len() == probe_len && mp4_looks_like_box_header(fh.view_of(), body_len) {
                     scan_shared_mp4_fd(fd, body_start, body_end, depth + 1u64, mut rep)
                 }
             }
+        } else if kind == "mvhd" {
+            let to_read = if body_len > 36u64 { 36u64 } else { body_len }
+            if to_read < 20u64 {
+                set_shared_mp4_error(mut rep, "truncated MP4 mvhd box ($body_len B) at offset $off")
+            } else {
+                let mvbuf = std.sys.Fs.read_exact_at(fd, body_start, to_read) catch {
+                    std.sys.IoError { .. } => {
+                        set_shared_mp4_error(mut rep, "MP4 mvhd read_exact_at failed at offset $body_start")
+                        []
+                    }
+                }
+                if mvbuf.len() < to_read {
+                    set_shared_mp4_error(mut rep, "MP4 mvhd short read at offset $body_start")
+                } else if parse_mvhd_body(mvbuf.view_of()) is .Some(parsed) {
+                    rep.has_mvhd = true
+                    rep.mvhd_timescale = parsed.0
+                    rep.mvhd_duration = parsed.1
+                    if parsed.2 > 0u64 { rep.duration_ms = parsed.2 }
+                } else {
+                    set_shared_mp4_error(mut rep, "truncated or invalid MP4 mvhd box at offset $off")
+                }
+            }
         } else if kind == "mdhd" {
-            if body_len >= 22u64 {
+            if body_len < 22u64 {
+                set_shared_mp4_error(mut rep, "truncated MP4 mdhd box ($body_len B) at offset $off")
+            } else {
                 let to_read = if body_len > 36u64 { 36u64 } else { body_len }
                 let mbuf = std.sys.Fs.read_exact_at(fd, body_start, to_read) catch {
                     std.sys.IoError { .. } => {
@@ -245,35 +280,75 @@ priv fn scan_shared_mp4_fd(
                 }
                 if mbuf.len() < to_read {
                     set_shared_mp4_error(mut rep, "MP4 mdhd short read at offset $body_start")
-                } else if mbuf.len() >= 22u64 {
-                    let lang_off = if mbuf[0] == 1u8 { 32u64 } else { 20u64 }
-                    if lang_off + 2u64 <= mbuf.len() {
-                        let lang = decode_mp4_iso639_lang(mp4_be_u16(mbuf.view_of(), lang_off))
-                        rep.mdhd_language = lang.clone()
-                        rep.mdhd_languages.push(lang)
+                } else if parse_mdhd_body(mbuf.view_of()) is .Some(parsed) {
+                    rep.mdhd_language = parsed.0.clone()
+                    rep.mdhd_languages.push(parsed.0)
+                    if rep.duration_ms == 0u64 && parsed.1 > 0u64 {
+                        rep.duration_ms = parsed.1
                     }
+                } else {
+                    set_shared_mp4_error(mut rep, "truncated or invalid MP4 mdhd box at offset $off")
+                }
+            }
+        } else if kind == "stss" {
+            if body_len < 12u64 || body_len > 4194304u64 {
+                set_shared_mp4_error(mut rep, "truncated or oversized MP4 stss box ($body_len B) at offset $off")
+            } else {
+                let sbuf = std.sys.Fs.read_exact_at(fd, body_start, body_len) catch {
+                    std.sys.IoError { .. } => {
+                        set_shared_mp4_error(mut rep, "MP4 stss read_exact_at failed at offset $body_start")
+                        []
+                    }
+                }
+                if sbuf.len() < body_len {
+                    set_shared_mp4_error(mut rep, "MP4 stss short read at offset $body_start")
+                } else if parse_stss_body(sbuf.view_of()) is .Some(parsed) {
+                    record_stss_gop(mut rep, parsed.0, parsed.1)
+                } else {
+                    set_shared_mp4_error(mut rep, "malformed or truncated MP4 stss box at offset $off")
+                }
+            }
+        } else if kind == "stsz" {
+            if body_len >= 12u64 && rep.has_codec_config && rep.video_sample_count == 0u64 {
+                let szbuf = std.sys.Fs.read_exact_at(fd, body_start, 12u64) catch {
+                    std.sys.IoError { .. } => {
+                        set_shared_mp4_error(mut rep, "MP4 stsz read_exact_at failed at offset $body_start")
+                        []
+                    }
+                }
+                if szbuf.len() == 12u64 {
+                    rep.video_sample_count = mp4_be_u32(szbuf.view_of(), 8u64)
                 }
             }
         } else if kind == "colr" {
-            if body_len >= 11u64 {
-                let cbuf = std.sys.Fs.read_exact_at(fd, body_start, 11u64) catch {
+            if body_len < 4u64 {
+                set_shared_mp4_error(mut rep, "truncated MP4 colr box ($body_len B) at offset $off")
+            } else {
+                let to_read = if body_len >= 11u64 { 11u64 } else { 4u64 }
+                let cbuf = std.sys.Fs.read_exact_at(fd, body_start, to_read) catch {
                     std.sys.IoError { .. } => {
                         set_shared_mp4_error(mut rep, "MP4 colr read_exact_at failed at offset $body_start")
                         []
                     }
                 }
-                if cbuf.len() < 11u64 {
+                if cbuf.len() < to_read {
                     set_shared_mp4_error(mut rep, "MP4 colr short read at offset $body_start")
                 } else if mp4_fourcc(cbuf.view_of(), 0u64) == "nclx" {
-                    let prim = mp4_be_u16(cbuf.view_of(), 4u64)
-                    let trc = mp4_be_u16(cbuf.view_of(), 6u64)
-                    let mat = mp4_be_u16(cbuf.view_of(), 8u64)
-                    let full = if cbuf[10u64] >= 128u8 { 1u64 } else { 0u64 }
-                    record_colr_nclx(mut rep, prim, trc, mat, full)
+                    if body_len < 11u64 || cbuf.len() < 11u64 {
+                        set_shared_mp4_error(mut rep, "truncated MP4 colr nclx box ($body_len B) at offset $off")
+                    } else {
+                        let prim = mp4_be_u16(cbuf.view_of(), 4u64)
+                        let trc = mp4_be_u16(cbuf.view_of(), 6u64)
+                        let mat = mp4_be_u16(cbuf.view_of(), 8u64)
+                        let full = if cbuf[10u64] >= 128u8 { 1u64 } else { 0u64 }
+                        record_colr_nclx(mut rep, prim, trc, mat, full)
+                    }
                 }
             }
         } else if kind == "avcC" {
-            if body_len >= 7u64 {
+            if body_len < 7u64 {
+                set_shared_mp4_error(mut rep, "truncated MP4 avcC box ($body_len B) at offset $off")
+            } else {
                 let to_read = if body_len > 65536u64 { 65536u64 } else { body_len }
                 let abuf = std.sys.Fs.read_exact_at(fd, body_start, to_read) catch {
                     std.sys.IoError { .. } => {
@@ -283,8 +358,35 @@ priv fn scan_shared_mp4_fd(
                 }
                 if abuf.len() < to_read {
                     set_shared_mp4_error(mut rep, "MP4 avcC short read at offset $body_start")
-                } else if parse_avcc_cabac_flag(abuf.view_of(), 0u64, abuf.len()) is .Some(cabac) {
-                    record_avcc_cabac(mut rep, cabac)
+                } else {
+                    if parse_avcc_profile_level(abuf.view_of(), 0u64, abuf.len()) is .Some(pl) {
+                        record_codec_config(mut rep, "h264", pl.0, pl.1)
+                    } else {
+                        set_shared_mp4_error(mut rep, "malformed MP4 avcC profile/level at offset $off")
+                    }
+                    if parse_avcc_cabac_flag(abuf.view_of(), 0u64, abuf.len()) is .Some(cabac) {
+                        record_avcc_cabac(mut rep, cabac)
+                    } else {
+                        set_shared_mp4_error(mut rep, "malformed or unparseable MP4 avcC PPS at offset $off")
+                    }
+                }
+            }
+        } else if kind == "hvcC" {
+            if body_len < 23u64 {
+                set_shared_mp4_error(mut rep, "truncated MP4 hvcC box ($body_len B) at offset $off")
+            } else {
+                let hbuf = std.sys.Fs.read_exact_at(fd, body_start, 23u64) catch {
+                    std.sys.IoError { .. } => {
+                        set_shared_mp4_error(mut rep, "MP4 hvcC read_exact_at failed at offset $body_start")
+                        []
+                    }
+                }
+                if hbuf.len() < 23u64 {
+                    set_shared_mp4_error(mut rep, "MP4 hvcC short read at offset $body_start")
+                } else if parse_hvcc_profile_level(hbuf.view_of(), 0u64, hbuf.len()) is .Some(pl) {
+                    record_codec_config(mut rep, "hevc", pl.0, pl.1)
+                } else {
+                    set_shared_mp4_error(mut rep, "malformed MP4 hvcC profile/level at offset $off")
                 }
             }
         } else if kind == "trak" || kind == "mdia" || kind == "minf" || kind == "stbl" || kind == "edts"
@@ -322,5 +424,6 @@ pub fn inspect_mp4_file(path: str) -> (SharedMp4Boxes, u64) needs { std.sys.Fs }
     }
     let rep = SharedMp4Boxes {}
     scan_shared_mp4_fd(fd, 0u64, st.len, 0u64, mut rep)
+    finalize_shared_mp4_metrics(mut rep, st.len)
     (rep, st.len)
 }

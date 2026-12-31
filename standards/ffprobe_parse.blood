@@ -110,14 +110,16 @@ pub fn parse_exact_fps(r_frame_rate: str) -> Option<u64> {
     }
 }
 
-/// Derives `(gop_frames, closed_gop)` strictly from decode-order `packets` telemetry.
-/// Fails closed (returns `.None`) if `packets` is absent or empty (never falls back to
-/// display-order `frames`, which hide open-GOP B-frame PTS inversions).
-/// Flags `closed_gop = false` if any non-keyframe packet has `pts < last_key_pts` or if
-/// packet DTS order is non-monotonic.
-pub fn derive_gop_from_packets(
+/// Derives `(gop_frames, closed_gop)` strictly from decode-order `packets` telemetry
+/// for the selected video stream (`target_stream_idx`).
+/// Fails closed (returns `.None`) if `packets` is absent/empty, if any packet lacks `codec_type`,
+/// if multiple video streams exist and a video packet lacks `stream_index`, if any selected video
+/// packet lacks `pts` or `dts`, or if packet DTS order is non-monotonic.
+priv fn derive_gop_from_packets_for_stream(
     root: view std.json.Value,
     fps: u64,
+    target_stream_idx: u64,
+    multi_video: bool,
 ) -> Option<(u64, bool)> {
     let target_2s = if fps > 0u64 { fps * 2u64 } else { 120u64 }
     let key_indices: Vec<u64> = []
@@ -127,38 +129,48 @@ pub fn derive_gop_from_packets(
     let last_key_pts: i64 = 0i64
     let have_prev_dts = false
     let prev_dts: i64 = 0i64
+    let saw_dts = false
+    let saw_no_dts = false
 
     let .Some(pkts) = root.get_view("packets") else { return .None }
     if !pkts.is_array() || pkts.len() == 0u64 {
         return .None
     }
     for i in 0u64..pkts.len() {
-        let .Some(pk) = pkts.at_view(i) else { continue }
-        if probe_json_str(pk, "codec_type") is .Some(ct) {
-            if ct != "video" { continue }
+        let .Some(pk) = pkts.at_view(i) else { return .None }
+        let .Some(ct) = probe_json_str(pk, "codec_type") else { return .None }
+        if ct != "video" { continue }
+        if probe_json_u64(pk, "stream_index") is .Some(si) {
+            if si != target_stream_idx { continue }
+        } else if multi_video {
+            return .None
         }
-        if probe_json_i64(pk, "dts") is .Some(dts) {
+        if pk.get_view("dts").is_some() {
+            let .Some(dts) = probe_json_i64(pk, "dts") else { return .None }
+            if saw_no_dts {
+                return .None
+            }
             if have_prev_dts && dts < prev_dts {
                 return .None
             }
+            saw_dts = true
             have_prev_dts = true
             prev_dts = dts
+        } else {
+            if saw_dts {
+                return .None
+            }
+            saw_no_dts = true
         }
+        let .Some(pts) = probe_json_i64(pk, "pts") else { return .None }
         let flags = probe_json_str(pk, "flags") ?? ""
         let is_key = flags.contains("K")
-        let pts_opt = probe_json_i64(pk, "pts")
         if is_key {
             key_indices.push(total_video)
-            if pts_opt is .Some(p) {
-                have_key_pts = true
-                last_key_pts = p
-            }
-        } else if have_key_pts {
-            if pts_opt is .Some(p) {
-                if p < last_key_pts {
-                    closed_ok = false
-                }
-            }
+            have_key_pts = true
+            last_key_pts = pts
+        } else if have_key_pts && pts < last_key_pts {
+            closed_ok = false
         }
         total_video += 1u64
     }
@@ -188,6 +200,14 @@ pub fn derive_gop_from_packets(
     .Some((first_gap, closed_ok))
 }
 
+/// Derives `(gop_frames, closed_gop)` strictly from decode-order `packets` telemetry (stream 0).
+pub fn derive_gop_from_packets(
+    root: view std.json.Value,
+    fps: u64,
+) -> Option<(u64, bool)> {
+    derive_gop_from_packets_for_stream(root, fps, 0u64, false)
+}
+
 /// Core fail-closed `ffprobe` video stream parser shared by `bs.export` and `bs.standards_qc`.
 /// Enforces:
 /// - exact integer FPS (`parse_exact_fps`, rejecting `60000/1001`)
@@ -213,12 +233,15 @@ pub fn parse_ffprobe_video_core(
     }
 
     let video_idx: Option<u64> = .None
+    let video_count: u64 = 0u64
     for i in 0u64..streams.len() {
         let .Some(st) = streams.at_view(i) else { continue }
         if probe_json_str(st, "codec_type") is .Some(ct) {
             if ct == "video" {
-                video_idx = .Some(i)
-                break
+                video_count += 1u64
+                if video_idx.is_none() {
+                    video_idx = .Some(i)
+                }
             }
         }
     }
@@ -228,6 +251,7 @@ pub fn parse_ffprobe_video_core(
     let .Some(st) = streams.at_view(idx) else {
         fail VideoProbeError { code: "PROBE_NO_VIDEO", message: "missing video stream entry" }
     }
+    let target_stream_idx = probe_json_u64(st, "index") ?? idx
 
     let .Some(codec_name) = probe_json_str(st, "codec_name") else {
         fail VideoProbeError { code: "PROBE_FIELD", message: "ffprobe video stream missing codec_name" }
@@ -286,13 +310,20 @@ pub fn parse_ffprobe_video_core(
         fail VideoProbeError { code: "PROBE_FIELD", message: "ffprobe video stream has empty or zero compliance field" }
     }
 
-    let derived_gop = derive_gop_from_packets(root, fps)
-    let gop_opt: Option<u64> = if probe_json_u64(st, "gop_frames") is .Some(g) {
+    let has_packets = root.get_view("packets").is_some()
+    let derived_gop = derive_gop_from_packets_for_stream(root, fps, target_stream_idx, video_count > 1u64)
+    if has_packets && derived_gop.is_none() {
+        fail VideoProbeError {
+            code: "PROBE_UNMEASURED",
+            message: "ffprobe JSON 'packets' array is invalid or incomplete (missing codec_type/pts/dts/stream_index or non-monotonic DTS)",
+        }
+    }
+    let gop_opt: Option<u64> = if derived_gop is .Some(pair) {
+        .Some(pair.0)
+    } else if probe_json_u64(st, "gop_frames") is .Some(g) {
         .Some(g)
     } else if probe_json_u64(root, "gop_frames") is .Some(g) {
         .Some(g)
-    } else if derived_gop is .Some(pair) {
-        .Some(pair.0)
     } else {
         .None
     }
@@ -302,12 +333,12 @@ pub fn parse_ffprobe_video_core(
             message: "ffprobe JSON missing decode-order packets GOP telemetry (or explicit gop_frames)",
         }
     }
-    let closed_opt: Option<bool> = if probe_json_bool(st, "closed_gop") is .Some(c) {
+    let closed_opt: Option<bool> = if derived_gop is .Some(pair) {
+        .Some(pair.1)
+    } else if probe_json_bool(st, "closed_gop") is .Some(c) {
         .Some(c)
     } else if probe_json_bool(root, "closed_gop") is .Some(c) {
         .Some(c)
-    } else if derived_gop is .Some(pair) {
-        .Some(pair.1)
     } else {
         .None
     }

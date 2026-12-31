@@ -1,0 +1,107 @@
+/// Wave 10 Bundle 5 regression tests for `bs.audio_qc_core`:
+/// fail-closed Pass2Output linear check, 24-in-32-bit WAVE_FORMAT_EXTENSIBLE container vs valid-bit
+/// tracking & archival stem rejection, and `ebur128` active-speech separation measurement.
+namespace bs.audio_qc_core
+
+priv fn make_extensible_wav(
+    channels: u16,
+    sample_rate: u32,
+    container_bits: u16,
+    valid_bits: u16,
+    block_align: u16,
+    data_bytes: u32,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let fmt_len: u32 = 40u32
+    let riff_size: u32 = 4u32 + (8u32 + fmt_len) + (8u32 + data_bytes)
+    b.push_str("RIFF")
+    b.push_u32_le(riff_size)
+    b.push_str("WAVE")
+    // fmt chunk (40 bytes, WAVE_FORMAT_EXTENSIBLE = 0xFFFE)
+    b.push_str("fmt ")
+    b.push_u32_le(fmt_len)
+    b.push_u16_le(65534u16) // WAVE_FORMAT_EXTENSIBLE
+    b.push_u16_le(channels)
+    b.push_u32_le(sample_rate)
+    b.push_u32_le(sample_rate * block_align.to_u32())
+    b.push_u16_le(block_align)
+    b.push_u16_le(container_bits)
+    b.push_u16_le(22u16) // cbSize
+    b.push_u16_le(valid_bits) // wValidBitsPerSample
+    b.push_u32_le(3u32) // dwChannelMask (L+R)
+    // KSDATAFORMAT_SUBTYPE_PCM GUID
+    b.push_bytes([1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 16u8, 0u8, 128u8, 0u8, 0u8, 170u8, 0u8, 56u8, 155u8, 113u8])
+    // data chunk
+    b.push_str("data")
+    b.push_u32_le(data_bytes)
+    for _ in 0u32..data_bytes { b.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "Wave 10 audio_qc_core: Pass2Output summary mode requires explicit Normalization Type linear" {
+    let summary_no_norm = "Input Integrated: -19.0 LUFS\nOutput Integrated: -14.0 LUFS\nOutput True Peak: -1.5 dBTP\n"
+    let err_missing = try {
+        parse_loudness_metrics_with_mode(summary_no_norm, LoudnessMode.Pass2Output)?
+        false
+    } catch {
+        e => e.code == "LOUDNORM_NOT_LINEAR"
+    }
+    assert(err_missing)
+
+    let summary_dynamic = "Output Integrated: -14.0 LUFS\nOutput True Peak: -1.5 dBTP\nNormalization Type: dynamic\n"
+    let err_dyn = try {
+        parse_loudness_metrics_with_mode(summary_dynamic, LoudnessMode.Pass2Output)?
+        false
+    } catch {
+        e => e.code == "LOUDNORM_NOT_LINEAR"
+    }
+    assert(err_dyn)
+
+    let summary_linear = "Output Integrated: -14.0 LUFS\nOutput True Peak: -1.5 dBTP\nNormalization Type: linear\n"
+    let ok = parse_loudness_metrics_with_mode(summary_linear, LoudnessMode.Pass2Output)?
+    assert(ok.integrated_lufs == -14.0 && ok.true_peak_dbtp == -1.5)
+}
+
+test "Wave 10 audio_qc_core: 24-in-32-bit extensible WAV tracks block_align and is rejected by validate_stem_wav" {
+    // 24-in-32-bit stereo WAV: block_align=8, data_bytes=80 (aligned to 8, NOT to 6)
+    let wav_24_in_32 = make_extensible_wav(2u16, 48000u32, 32u16, 24u16, 8u16, 80u32)
+    let info = inspect_wav_bytes(wav_24_in_32.view_of())?
+    assert(info.bits_per_sample == 24u64 && info.container_bits_per_sample == 32u64 && info.block_align == 8u64)
+
+    // Misaligned data_bytes=82 (not divisible by block_align=8) fails WAV_ALIGNMENT
+    let wav_misaligned = make_extensible_wav(2u16, 48000u32, 32u16, 24u16, 8u16, 82u32)
+    let align_err = try { inspect_wav_bytes(wav_misaligned.view_of())?; false } catch { e => e.code == "WAV_ALIGNMENT" }
+    assert(align_err)
+
+    // Archival stem validation strictly rejects 24-in-32-bit container (must be packed 24-bit pcm_s24le)
+    let stem_err = try { validate_stem_wav(info)?; false } catch { e => e.code == "A5_STEM_SPEC" }
+    assert(stem_err)
+
+    // Packed 24-bit extensible stereo WAV (container=24, valid=24, block_align=6) passes both
+    let wav_packed_24 = make_extensible_wav(2u16, 48000u32, 24u16, 24u16, 6u16, 60u32)
+    let packed_info = inspect_wav_bytes(wav_packed_24.view_of())?
+    assert(packed_info.container_bits_per_sample == 24u64 && packed_info.block_align == 6u64)
+    validate_stem_wav(packed_info)?
+}
+
+test "Wave 10 audio_qc_core: ebur128 active-speech separation measurement" {
+    let dlg_log = "[Parsed_ebur128_0 @ 0x1] t: 0.1  TARGET:-23 LUFS  M: -50.0 S: -50.0  I: -18.0 LUFS\n[Parsed_ebur128_0 @ 0x1] t: 0.2  TARGET:-23 LUFS  M: -16.0 S: -16.0  I: -16.0 LUFS\n[Parsed_ebur128_0 @ 0x1] t: 0.3  TARGET:-23 LUFS  M: -14.0 S: -15.0  I: -15.0 LUFS\n"
+    let bg_ok_log = "[Parsed_ebur128_0 @ 0x1] t: 0.1  TARGET:-23 LUFS  M: -20.0 S: -20.0\n[Parsed_ebur128_0 @ 0x1] t: 0.2  TARGET:-23 LUFS  M: -38.0 S: -38.0\n[Parsed_ebur128_0 @ 0x1] t: 0.3  TARGET:-23 LUFS  M: -37.0 S: -37.0\n"
+    let rep = measure_speech_separation_ebur128(dlg_log, bg_ok_log, -36.0)?
+    assert(rep.active_frames == 2u64)
+    // mean dialogue = -15.0, mean bg = -37.5 => separation = 22.5 dB
+    assert(rep.speech_separation_db > 22.4 && rep.speech_separation_db < 22.6)
+
+    // No active speech frames above threshold fails closed
+    let silent_dlg = "[Parsed_ebur128_0 @ 0x1] t: 0.1 M: -60.0 S: -60.0\n"
+    let no_speech_err = try {
+        measure_speech_separation_ebur128(silent_dlg, bg_ok_log, -36.0)?
+        false
+    } catch {
+        e => e.code == "SPEECH_WINDOW_EMPTY"
+    }
+    assert(no_speech_err)
+
+    // Empty/malformed logs fail closed
+    assert((try measure_speech_separation_ebur128("no ebur128 frames", bg_ok_log, -36.0)).is_err())
+}
