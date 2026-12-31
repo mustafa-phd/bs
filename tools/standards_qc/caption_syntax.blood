@@ -16,9 +16,7 @@ priv fn is_allowed_vtt_span_tag(tag_inner: str) -> bool {
         return name == "i" || name == "b" || name == "u" || name == "c"
             || name == "v" || name == "lang" || name == "ruby" || name == "rt"
     }
-    if (t.len() == 12u64 && t.byte(2) == 58u8 && t.byte(5) == 58u8 && t.byte(8) == 46u8)
-        || (t.len() == 9u64 && t.byte(2) == 58u8 && t.byte(5) == 46u8)
-    {
+    if bs.seo.parse_caption_timestamp_ns(t, 46u8, true).is_some() {
         return true
     }
     let end_idx = t.len()
@@ -96,18 +94,7 @@ pub fn validate_vtt_cue_escaping(content: str, mut errors: Vec<str>) {
 }
 
 pub fn count_visible_line_chars(line: str) -> u64 {
-    let count: u64 = 0u64
-    let in_tag = false
-    for ch in line.chars() {
-        let cp: u32 = ch
-        if cp == 60u32 { in_tag = true; continue }
-        if cp == 62u32 { in_tag = false; continue }
-        if in_tag { continue }
-        if cp >= 0x2066u32 && cp <= 0x2069u32 { continue }
-        if cp == 0x200Eu32 || cp == 0x200Fu32 || cp == 0xFEFFu32 { continue }
-        count += 1u64
-    }
-    count
+    bs.seo.count_visible_caption_chars(line)
 }
 
 pub fn validate_cue_timestamp_lines(format: str, content: str, sep: u8, allow_short: bool, mut errors: Vec<str>) {
@@ -123,12 +110,15 @@ pub fn validate_cue_timestamp_lines(format: str, content: str, sep: u8, allow_sh
             .Ok(sp) => rhs_all[0u64..sp].trim(),
             .Err(_) => rhs_all,
         }
-        let lhs_ok = (lhs.len() == 12u64 && lhs.byte(2) == 58u8 && lhs.byte(5) == 58u8 && lhs.byte(8) == sep)
-            || (allow_short && lhs.len() == 9u64 && lhs.byte(2) == 58u8 && lhs.byte(5) == sep)
-        let rhs_ok = (rhs.len() == 12u64 && rhs.byte(2) == 58u8 && rhs.byte(5) == 58u8 && rhs.byte(8) == sep)
-            || (allow_short && rhs.len() == 9u64 && rhs.byte(2) == 58u8 && rhs.byte(5) == sep)
-        if (!lhs_ok || !rhs_ok) && bad_lines < 10u64 {
-            errors.push("$format cue timestamp line '$ln' has invalid decimal delimiter or format")
+        let lhs_ns = bs.seo.parse_caption_timestamp_ns(lhs, sep, allow_short)
+        let rhs_ns = bs.seo.parse_caption_timestamp_ns(rhs, sep, allow_short)
+        if lhs_ns is .Some(s_ns) && rhs_ns is .Some(e_ns) {
+            if e_ns <= s_ns && bad_lines < 10u64 {
+                errors.push("$format cue timestamp line '$ln' has end <= begin")
+                bad_lines += 1u64
+            }
+        } else if bad_lines < 10u64 {
+            errors.push("$format cue timestamp line '$ln' has invalid timestamp format or out-of-range numeric fields (mm/ss 0..59, ms 0..999)")
             bad_lines += 1u64
         }
     }
@@ -137,24 +127,65 @@ pub fn validate_cue_timestamp_lines(format: str, content: str, sep: u8, allow_sh
     }
 }
 
-pub fn extract_ttml_root_open_tag(content: str) -> str {
+priv fn extract_tag_attr(tag: str, attr: str) -> Option<str> {
+    let needle = "$attr=\""
+    let start = tag.find(needle) catch { NotFound => return .None }
+    let val_start = start + needle.len()
+    let val_end = tag.find_from("\"", val_start) catch { NotFound => return .None }
+    .Some(tag[val_start..val_end].clone())
+}
+
+/// Validates TTML 1.0 `<p begin="..." end="...">` cue attributes for presence, numeric range
+/// (`mm/ss 0..59`, `ms 0..999`), and strict `end > begin` ordering.
+pub fn validate_ttml_cue_timestamps(content: str, mut errors: Vec<str>) {
     let pos: u64 = 0u64
+    let cue_count: u64 = 0u64
+    let bad_cues: u64 = 0u64
     while pos < content.len() {
-        let lt = content.find_from("<", pos) catch { NotFound => return "" }
-        if lt + 1u64 >= content.len() { return "" }
-        let next = content.byte(lt + 1u64)
-        if next == 63u8 {
-            let end_pi = content.find_from("?>", lt + 2u64) catch { NotFound => return "" }
-            pos = end_pi + 2u64
+        let cand = content.find_from("<p", pos) catch { NotFound => break }
+        let after = cand + 2u64
+        if after >= content.len() { break }
+        let nb = content.byte(after)
+        if !(nb == 32u8 || nb == 9u8 || nb == 10u8 || nb == 13u8 || nb == 62u8) {
+            pos = after
             continue
         }
-        if next == 33u8 {
-            let end_c = content.find_from("-->", lt + 2u64) catch { NotFound => return "" }
-            pos = end_c + 3u64
-            continue
+        let tag_end = content.find_from(">", after) catch {
+            NotFound => {
+                if bad_cues < 10u64 {
+                    errors.push("ttml <p> element has unclosed opening tag")
+                    bad_cues += 1u64
+                }
+                break
+            }
         }
-        let gt = content.find_from(">", lt + 1u64) catch { NotFound => return "" }
-        return content[lt..(gt + 1u64)].clone()
+        cue_count += 1u64
+        let tag = content[cand..tag_end]
+        let b_opt = extract_tag_attr(tag, "begin")
+        let e_opt = extract_tag_attr(tag, "end")
+        if b_opt is .Some(b_raw) && e_opt is .Some(e_raw) {
+            let b_ns = bs.seo.parse_caption_timestamp_ns(b_raw, 46u8, true)
+            let e_ns = bs.seo.parse_caption_timestamp_ns(e_raw, 46u8, true)
+            if b_ns is .Some(s_ns) && e_ns is .Some(end_ns) {
+                if end_ns <= s_ns && bad_cues < 10u64 {
+                    errors.push("ttml <p> cue has end <= begin (begin='$b_raw', end='$e_raw')")
+                    bad_cues += 1u64
+                }
+            } else if bad_cues < 10u64 {
+                errors.push("ttml <p> cue has invalid begin='$b_raw' or end='$e_raw' timestamp (mm/ss 0..59, ms 0..999)")
+                bad_cues += 1u64
+            }
+        } else if bad_cues < 10u64 {
+            errors.push("ttml <p> cue missing required begin or end attribute")
+            bad_cues += 1u64
+        }
+        pos = tag_end + 1u64
     }
-    ""
+    if cue_count == 0u64 {
+        errors.push("missing TTML <p begin=... end=...> timed cues")
+    }
+}
+
+pub fn extract_ttml_root_open_tag(content: str) -> str {
+    bs.seo.extract_ttml_root_tag(content)
 }
