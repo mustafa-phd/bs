@@ -1,0 +1,144 @@
+/// XML character entity and CSS backslash escape decoders for `bs.security`.
+namespace bs.security
+
+priv fn css_hex_digit(ch: u8) -> Option<u64> {
+    if ch >= 48u8 && ch <= 57u8 {
+        .Some((ch - 48u8).to_u64())
+    } else if ch >= 97u8 && ch <= 102u8 {
+        .Some((ch - 97u8 + 10u8).to_u64())
+    } else if ch >= 65u8 && ch <= 70u8 {
+        .Some((ch - 65u8 + 10u8).to_u64())
+    } else {
+        .None
+    }
+}
+
+/// Decodes CSS backslash escapes (`\HHHHHH` 1..6 hex digits plus optional single trailing
+/// whitespace per CSS Syntax Level 3 §4.3.7, and `\<char>` literal escapes) into ASCII-normalized
+/// text so obfuscated `@import`, `url(...)`, and executable URI schemes cannot bypass checks.
+pub fn decode_css_escapes(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b == 92u8 && i + 1u64 < n {
+            let next = raw.byte(i + 1u64)
+            // Backslash + newline (LF or CRLF) is a CSS string line continuation
+            if next == 10u8 {
+                i += 2u64
+                continue
+            }
+            if next == 13u8 {
+                i += if i + 2u64 < n && raw.byte(i + 2u64) == 10u8 { 3u64 } else { 2u64 }
+                continue
+            }
+            if css_hex_digit(next) is .Some(_) {
+                let k = i + 1u64
+                let count: u64 = 0u64
+                let code: u64 = 0u64
+                while k < n && count < 6u64 {
+                    if css_hex_digit(raw.byte(k)) is .Some(d) {
+                        code = (code << 4u64) | d
+                        k += 1u64
+                        count += 1u64
+                    } else {
+                        break
+                    }
+                }
+                // Consume optional single trailing CSS whitespace (SP, TAB, LF, CR, FF)
+                if k < n {
+                    let ws = raw.byte(k)
+                    if ws == 13u8 && k + 1u64 < n && raw.byte(k + 1u64) == 10u8 {
+                        k += 2u64
+                    } else if ws == 32u8 || ws == 9u8 || ws == 10u8 || ws == 13u8 || ws == 12u8 {
+                        k += 1u64
+                    }
+                }
+                if code > 0u64 && code < 128u64 {
+                    out.push_byte(code.to_u8())
+                }
+                i = k
+                continue
+            }
+            // Non-hex escaped character: emit literal char
+            out.push_byte(next)
+            i += 2u64
+            continue
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.to_str() catch { std.Malformed { .. } => raw.clone() }
+}
+
+/// Decodes decimal (`&#NNN;`), hex (`&#xHHH;`), and common named XML character entities
+/// into ASCII-normalized text for URI/scheme inspection.
+/// Strips arbitrary leading zeros on numeric character references so zero-padded entities
+/// cannot bypass URI scheme detection.
+pub fn decode_xml_entities(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b == 38u8 {
+            if i + 1u64 < n && raw.byte(i + 1u64) == 35u8 {
+                let is_hex = i + 2u64 < n && (raw.byte(i + 2u64) == 120u8 || raw.byte(i + 2u64) == 88u8)
+                let k = if is_hex { i + 3u64 } else { i + 2u64 }
+                let saw_digit = false
+                while k < n && raw.byte(k) == 48u8 {
+                    saw_digit = true
+                    k += 1u64
+                }
+                let code: u64 = 0u64
+                let ok = true
+                if is_hex {
+                    while k < n {
+                        let .Some(d) = css_hex_digit(raw.byte(k)) else { break }
+                        saw_digit = true
+                        if code > 0x10FFFFu64 { ok = false } else { code = (code << 4u64) | d }
+                        k += 1u64
+                    }
+                } else {
+                    while k < n {
+                        let ch = raw.byte(k)
+                        if ch < 48u8 || ch > 57u8 { break }
+                        saw_digit = true
+                        let d = (ch - 48u8).to_u64()
+                        if code > 0x10FFFFu64 { ok = false } else { code = code * 10u64 + d }
+                        k += 1u64
+                    }
+                }
+                if ok && saw_digit && k < n && raw.byte(k) == 59u8 && code > 0u64 && code < 128u64 {
+                    out.push_byte(code.to_u8())
+                    i = k + 1u64
+                    continue
+                }
+            } else {
+                let semi = n
+                let limit = if i + 16u64 < n { i + 16u64 } else { n }
+                for j in (i + 1u64)..limit {
+                    let ch = raw.byte(j)
+                    if ch == 59u8 { semi = j; break }
+                    let is_alpha = (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8)
+                    if !is_alpha { break }
+                }
+                if semi < n && semi > i + 1u64 {
+                    let ent = std.text.ascii_lower_str(raw[i + 1u64..semi].clone())
+                    if ent == "colon" { out.push_byte(58u8); i = semi + 1u64; continue }
+                    else if ent == "tab" { out.push_byte(9u8); i = semi + 1u64; continue }
+                    else if ent == "newline" { out.push_byte(10u8); i = semi + 1u64; continue }
+                    else if ent == "amp" { out.push_byte(38u8); i = semi + 1u64; continue }
+                    else if ent == "lt" { out.push_byte(60u8); i = semi + 1u64; continue }
+                    else if ent == "gt" { out.push_byte(62u8); i = semi + 1u64; continue }
+                    else if ent == "quot" { out.push_byte(34u8); i = semi + 1u64; continue }
+                    else if ent == "apos" { out.push_byte(39u8); i = semi + 1u64; continue }
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.to_str() catch { std.Malformed { .. } => raw.clone() }
+}

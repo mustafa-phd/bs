@@ -20,6 +20,80 @@ priv fn write_line(msg: str) needs { std.sys.Stdio } {
     }
 }
 
+/// Runs `check-png <file.png> [role]` with a pre-read `std.sys.Fs.stat()` byte-size cap.
+pub fn run_check_png_with_cap(args: Vec<str>, max_bytes: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("Usage: bs.standards_qc check-png <file.png> [role]")
+        return 2u8
+    }
+    let role = if args.len() > 2 { args[2] } else { "thumb_4k" }
+    let st = std.sys.Fs.stat(args[1]) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("FAIL: cannot stat ${args[1]}")
+            return 1u8
+        }
+    }
+    if st.kind != std.sys.FileKind.File {
+        std.sys.Stdio.eprintln("FAIL: ${args[1]} is not a regular file")
+        return 1u8
+    }
+    if st.len > max_bytes {
+        std.sys.Stdio.eprintln("FAIL: ${args[1]} size ${st.len} bytes exceeds PNG cap $max_bytes bytes")
+        return 1u8
+    }
+    let raw = std.sys.Fs.read(args[1]) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("FAIL: cannot read ${args[1]}")
+            return 1u8
+        }
+    }
+    let png = inspect_png_bytes(raw)
+    let q5 = eval_gate_q5(png, role)
+    write_line(std.json.encode(q5))
+    if q5.passed && !png.has_c2pa { 0u8 } else { 1u8 }
+}
+
+/// Runs `check-png <file.png> [role]` using the canonical 50 MiB `MAX_PNG_BYTES` cap.
+pub fn run_check_png(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    run_check_png_with_cap(args, MAX_PNG_BYTES)
+}
+
+/// Runs `check-jpeg <file.jpg>` with a pre-read `std.sys.Fs.stat()` byte-size cap.
+pub fn run_check_jpeg_with_cap(args: Vec<str>, max_bytes: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("Usage: bs.standards_qc check-jpeg <file.jpg>")
+        return 2u8
+    }
+    let st = std.sys.Fs.stat(args[1]) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("FAIL: cannot stat ${args[1]}")
+            return 1u8
+        }
+    }
+    if st.kind != std.sys.FileKind.File {
+        std.sys.Stdio.eprintln("FAIL: ${args[1]} is not a regular file")
+        return 1u8
+    }
+    if st.len > max_bytes {
+        std.sys.Stdio.eprintln("FAIL: ${args[1]} size ${st.len} bytes exceeds JPEG cap $max_bytes bytes")
+        return 1u8
+    }
+    let raw = std.sys.Fs.read(args[1]) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("FAIL: cannot read ${args[1]}")
+            return 1u8
+        }
+    }
+    let jpg = inspect_jpeg_bytes(raw)
+    write_line(std.json.encode(jpg))
+    if jpg.valid_jpeg && jpg.byte_size <= max_bytes && !jpg.has_c2pa { 0u8 } else { 1u8 }
+}
+
+/// Runs `check-jpeg <file.jpg>` using the canonical `MAX_JPEG_BYTES` (`2,000,000` bytes) cap.
+pub fn run_check_jpeg(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    run_check_jpeg_with_cap(args, MAX_JPEG_BYTES)
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -51,27 +125,11 @@ pub fn main() -> u8 {
                 }
                 let q3 = eval_gate_q3(boxes)
                 write_line(std.json.encode(boxes))
-                if q3.passed && !boxes.has_c2pa_jumbf { 0u8 } else { 1u8 }
+                if q3.passed && !boxes.has_c2pa_jumbf && !boxes.scan_error { 0u8 } else { 1u8 }
             }
             "check-video-probe" => run_check_video_probe(args)
             "check-audio-probe" => run_check_audio_probe(args)
-            "check-png" => {
-                if args.len() < 2 {
-                    std.sys.Stdio.eprintln("Usage: bs.standards_qc check-png <file.png> [role]")
-                    return 2u8
-                }
-                let role = if args.len() > 2 { args[2] } else { "thumb_4k" }
-                let raw = std.sys.Fs.read(args[1]) catch {
-                    std.sys.IoError { .. } => {
-                        std.sys.Stdio.eprintln("FAIL: cannot read ${args[1]}")
-                        return 1u8
-                    }
-                }
-                let png = inspect_png_bytes(raw)
-                let q5 = eval_gate_q5(png, role)
-                write_line(std.json.encode(q5))
-                if q5.passed && !png.has_c2pa { 0u8 } else { 1u8 }
-            }
+            "check-png" => run_check_png(args)
             "check-episode-pngs" => {
                 let root = if args.len() > 1 { args[1] } else { "videos" }
                 let rep = audit_episode_pngs(root)
@@ -79,8 +137,16 @@ pub fn main() -> u8 {
                 if rep.passed { 0u8 } else { 1u8 }
             }
             "check-episode-mp4s" => {
-                let root = if args.len() > 1 { args[1] } else { "videos" }
-                let rep = audit_episode_mp4s(root)
+                let root = "videos"
+                let allow_empty = false
+                for i in 1u64..args.len() {
+                    if args[i] == "--allow-empty" {
+                        allow_empty = true
+                    } else if !args[i].starts_with("--") {
+                        root = args[i].clone()
+                    }
+                }
+                let rep = audit_episode_mp4s_opts(root, allow_empty)
                 write_line(std.json.encode(rep))
                 if rep.passed { 0u8 } else { 1u8 }
             }
@@ -178,21 +244,7 @@ pub fn main() -> u8 {
                 write_line(std.json.encode(g))
                 if g.passed { 0u8 } else { 1u8 }
             }
-            "check-jpeg" => {
-                if args.len() < 2 {
-                    std.sys.Stdio.eprintln("Usage: bs.standards_qc check-jpeg <file.jpg>")
-                    return 2u8
-                }
-                let raw = std.sys.Fs.read(args[1]) catch {
-                    std.sys.IoError { .. } => {
-                        std.sys.Stdio.eprintln("FAIL: cannot read ${args[1]}")
-                        return 1u8
-                    }
-                }
-                let jpg = inspect_jpeg_bytes(raw)
-                write_line(std.json.encode(jpg))
-                if jpg.valid_jpeg && jpg.byte_size <= 2000000u64 && !jpg.has_c2pa { 0u8 } else { 1u8 }
-            }
+            "check-jpeg" => run_check_jpeg(args)
             "gate" => {
                 if args.len() < 2 {
                     std.sys.Stdio.eprintln("Usage: bs.standards_qc gate <bundle.json> [--gate Q1..Q10] [--json] [--repo <root>]")

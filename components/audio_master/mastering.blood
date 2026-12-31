@@ -69,6 +69,8 @@ pub struct AudioTelemetry {
     pub profile: str
     pub bitrate_kbps: u64
     pub has_adm_metadata: bool
+    pub pre_aac_true_peak_dbtp: Option<f64> = .None
+    pub language: str = ""
 }
 
 /// Archival 24-bit 48 kHz PCM WAV stem paths inside `videos/<episode>/stems/`.
@@ -112,6 +114,7 @@ pub struct WavHeaderInfo {
     pub bits_per_sample: u64
     pub data_bytes: u64
     pub has_adm_chunk: bool
+    pub is_extensible_pcm: bool = false
 }
 
 /// Resolved audio toolchain binary paths (env override or PATH lookup, never hardcoded `./scripts/`).
@@ -170,6 +173,7 @@ pub struct AacEncodePaths {
     pub master_wav: str
     pub out_m4a: str
     pub bitrate: str
+    pub language: str = "ara"
 }
 
 /// Named path bundle for FFmpeg `--audio-copy` muxing command.
@@ -178,6 +182,8 @@ pub struct MuxCopyPaths {
     pub video_mp4: str
     pub aac_m4a: str
     pub out_mp4: str
+    pub video_language: str = "ara"
+    pub audio_language: str = "ara"
 }
 
 /// Validates an `AudioMasterSpec` against all six audio clauses (`A1`–`A6`).
@@ -200,19 +206,23 @@ pub fn validate_master_spec(spec: AudioMasterSpec) fails { AudioError } {
             message: "mastering spec must use soxr resampler with precision >= 28, got ${spec.resampler} precision=${spec.resampler_precision}",
         }
     }
-    if !spec.two_pass || spec.target_lufs != -14.0 {
+    if !spec.two_pass || !std.f64.is_finite(spec.target_lufs) || spec.target_lufs != -14.0 {
         fail AudioError {
             code: "A2_TARGET",
             message: "must use two-pass normalization targeting -14.0 LUFS",
         }
     }
-    if spec.master_ceiling_dbtp > -1.0 || spec.aac_headroom_dbtp > -1.5 {
+    if !std.f64.is_finite(spec.master_ceiling_dbtp)
+        || !std.f64.is_finite(spec.aac_headroom_dbtp)
+        || spec.master_ceiling_dbtp > -1.0
+        || spec.aac_headroom_dbtp > -1.5
+    {
         fail AudioError {
             code: "A3_HEADROOM",
             message: "must enforce <= -1.0 dBTP ceiling and <= -1.5 dBTP AAC headroom",
         }
     }
-    if spec.min_speech_separation_db < 20.0 {
+    if !std.f64.is_finite(spec.min_speech_separation_db) || spec.min_speech_separation_db < 20.0 {
         fail AudioError {
             code: "A4_SEPARATION",
             message: "WCAG 2.2 SC 1.4.7 requires >= 20.0 dB speech-to-background separation",
@@ -281,27 +291,47 @@ pub fn validate_audio_telemetry(
             message: "audio telemetry must verify soxr resampler precision >= 28, got ${t.resampler} precision=${t.resampler_precision}",
         }
     }
+    if !std.f64.is_finite(t.integrated_lufs) {
+        fail AudioError {
+            code: "Q7_LOUDNESS",
+            message: "integrated loudness must be finite (got non-finite/NaN)",
+        }
+    }
     let lufs_diff = if t.integrated_lufs > spec.target_lufs {
         t.integrated_lufs - spec.target_lufs
     } else {
         spec.target_lufs - t.integrated_lufs
     }
-    if lufs_diff > spec.qc_tolerance_lu {
+    if !std.f64.is_finite(lufs_diff) || lufs_diff > spec.qc_tolerance_lu {
         fail AudioError {
             code: "Q7_LOUDNESS",
             message: "integrated loudness ${t.integrated_lufs} LUFS exceeds -14.0 +/- ${spec.qc_tolerance_lu} LU",
         }
     }
-    if t.true_peak_dbtp > spec.master_ceiling_dbtp {
+    if !std.f64.is_finite(t.true_peak_dbtp) || t.true_peak_dbtp > spec.master_ceiling_dbtp {
         fail AudioError {
             code: "Q7_TRUE_PEAK",
             message: "true peak ${t.true_peak_dbtp} dBTP exceeds ${spec.master_ceiling_dbtp} dBTP ceiling",
         }
     }
-    if t.speech_separation_db < spec.min_speech_separation_db {
+    if t.pre_aac_true_peak_dbtp is .Some(pre_tp) {
+        if !std.f64.is_finite(pre_tp) || pre_tp > spec.aac_headroom_dbtp {
+            fail AudioError {
+                code: "Q7_AAC_HEADROOM",
+                message: "pre-AAC true peak $pre_tp dBTP exceeds ${spec.aac_headroom_dbtp} dBTP headroom",
+            }
+        }
+    }
+    if !std.f64.is_finite(t.speech_separation_db) || t.speech_separation_db < spec.min_speech_separation_db {
         fail AudioError {
             code: "Q8_SPEECH_SEPARATION",
             message: "speech separation ${t.speech_separation_db} dB is below 20.0 dB (WCAG 2.2 SC 1.4.7)",
+        }
+    }
+    if !t.language.is_empty() && t.language != "ara" && t.language != "eng" {
+        fail AudioError {
+            code: "Q7_LANGUAGE",
+            message: "audio stream language '${t.language}' must be ISO 639-2 'ara' or 'eng'",
         }
     }
     let profile_ok = t.profile == "aac_low" || t.profile == "LC"
@@ -311,7 +341,16 @@ pub fn validate_audio_telemetry(
             message: "expected AAC-LC (aac_low/LC) 48000 Hz stereo, got ${t.codec}/${t.profile} ${t.sample_rate_hz} Hz ${t.channels}ch",
         }
     }
-    let expected_kbps = if target_platform == "youtube" { 384u64 } else { 256u64 }
+    let expected_kbps: u64 = if target_platform == "youtube" {
+        384u64
+    } else if target_platform == "facebook" || target_platform == "mla" || target_platform == "mobile" {
+        256u64
+    } else {
+        fail AudioError {
+            code: "Q7_PLATFORM",
+            message: "unrecognized target_platform '$target_platform' (expected youtube, facebook, mla, or mobile)",
+        }
+    }
     let min_kbps = (expected_kbps * 95u64) / 100u64
     if t.bitrate_kbps < min_kbps {
         fail AudioError {
@@ -353,7 +392,7 @@ pub fn build_ducking_mix_cmd(
     let filter = if !paths.sfx_wav.is_empty() {
         args.push("-i")
         args.push(paths.sfx_wav.clone())
-        "[0:a]asplit=3[dlg_m][dlg_s][dlg_mix];[1:a]volume=${duck.music_idle_db}dB[bed];[bed][dlg_m]sidechaincompress=threshold=$thresh:ratio=${duck.ratio}:attack=${duck.attack_ms}:release=${duck.release_ms}:makeup=1[ducked_music];[2:a][dlg_s]sidechaincompress=threshold=$thresh:ratio=${duck.ratio}:attack=${duck.attack_ms}:release=${duck.release_ms}:makeup=1[ducked_sfx];[dlg_mix][ducked_music][ducked_sfx]amix=inputs=3:duration=longest:normalize=0[out]"
+        "[0:a]asplit=3[dlg_m][dlg_s][dlg_mix];[1:a]volume=${duck.music_idle_db}dB[bed];[bed][dlg_m]sidechaincompress=threshold=$thresh:ratio=${duck.ratio}:attack=${duck.attack_ms}:release=${duck.release_ms}:makeup=1[ducked_music];[2:a]volume=${duck.sfx_idle_db}dB[sfx_bed];[sfx_bed][dlg_s]sidechaincompress=threshold=$thresh:ratio=${duck.ratio}:attack=${duck.attack_ms}:release=${duck.release_ms}:makeup=1[ducked_sfx];[dlg_mix][ducked_music][ducked_sfx]amix=inputs=3:duration=longest:normalize=0[out]"
     } else {
         "[0:a]asplit=2[dlg_m][dlg_mix];[1:a]volume=${duck.music_idle_db}dB[bed];[bed][dlg_m]sidechaincompress=threshold=$thresh:ratio=${duck.ratio}:attack=${duck.attack_ms}:release=${duck.release_ms}:makeup=1[ducked];[dlg_mix][ducked]amix=inputs=2:duration=longest:normalize=0[out]"
     }

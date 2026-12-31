@@ -5,52 +5,71 @@ namespace bs.seo
 
 pub struct ParsedSrtCue {
     pub index: u64
+    pub seq_num: u64 = 0u64
     pub start_ns: u64
     pub end_ns: u64
     pub text: str
     pub line_count: u64
 }
 
-priv fn parse_srt_ts_ns(raw: str) -> Option<u64> {
+priv fn parse_caption_ts_ns(raw: str, sep: u8, allow_short: bool) -> Option<u64> {
     let s = raw.trim()
     if s.len() == 12u64 {
-        if s.byte(2) != 58u8 || s.byte(5) != 58u8 || (s.byte(8) != 44u8 && s.byte(8) != 46u8) {
+        if s.byte(2) != 58u8 || s.byte(5) != 58u8 || s.byte(8) != sep {
             return .None
         }
         let hh = std.num.parse_u64(s[0..2]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
         let mm = std.num.parse_u64(s[3..5]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
         let ss = std.num.parse_u64(s[6..8]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
         let ms = std.num.parse_u64(s[9..12]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        if mm >= 60u64 || ss >= 60u64 {
+            return .None
+        }
         let total_ms = ((hh * 3600u64 + mm * 60u64 + ss) * 1000u64) + ms
         return .Some(total_ms * 1000000u64)
     }
-    if s.len() == 9u64 && s.byte(2) == 58u8 && (s.byte(5) == 46u8 || s.byte(5) == 44u8) {
+    if allow_short && s.len() == 9u64 && s.byte(2) == 58u8 && s.byte(5) == sep {
         let mm = std.num.parse_u64(s[0..2]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
         let ss = std.num.parse_u64(s[3..5]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
         let ms = std.num.parse_u64(s[6..9]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        if mm >= 60u64 || ss >= 60u64 {
+            return .None
+        }
         let total_ms = ((mm * 60u64 + ss) * 1000u64) + ms
         return .Some(total_ms * 1000000u64)
     }
     .None
 }
 
-/// Parses an SRT document into `Vec<ParsedSrtCue>`.
-pub fn parse_srt_cues(srt: str) -> Vec<ParsedSrtCue> {
+priv fn parse_srt_ts_ns(raw: str) -> Option<u64> { parse_caption_ts_ns(raw, 44u8, false) }
+priv fn parse_vtt_ts_ns(raw: str) -> Option<u64> { parse_caption_ts_ns(raw, 46u8, true) }
+
+priv fn parse_cues_with_sep(raw: str, sep: u8, allow_short: bool) -> Vec<ParsedSrtCue> {
     let out: Vec<ParsedSrtCue> = []
-    let lines = srt.lines()
+    let lines = raw.lines()
     let i: u64 = 0u64
     let n = lines.len()
     let idx: u64 = 0u64
     while i < n {
         let ln = lines[i].trim()
         let arrow = ln.find(" --> ") catch { NotFound => { i += 1u64; continue } }
-        let start_opt = parse_srt_ts_ns(ln[0..arrow])
+        let seq_num: u64 = if i > 0u64 {
+            let prev = lines[i - 1u64].trim()
+            if !prev.is_empty() {
+                std.num.parse_u64(prev) catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+            } else {
+                0u64
+            }
+        } else {
+            0u64
+        }
+        let start_opt = parse_caption_ts_ns(ln[0..arrow], sep, allow_short)
         let rhs = ln[(arrow + 5u64)..ln.len()].trim()
         let end_tok = match (try rhs.find(" ")) {
             .Ok(sp) => rhs[0..sp].clone(),
             .Err(_) => rhs.clone(),
         }
-        let end_opt = parse_srt_ts_ns(end_tok)
+        let end_opt = parse_caption_ts_ns(end_tok, sep, allow_short)
         if start_opt is .Some(s_ns) && end_opt is .Some(e_ns) {
             i += 1u64
             let body_lines: Vec<str> = []
@@ -61,6 +80,7 @@ pub fn parse_srt_cues(srt: str) -> Vec<ParsedSrtCue> {
             idx += 1u64
             out.push(ParsedSrtCue {
                 index: idx,
+                seq_num,
                 start_ns: s_ns,
                 end_ns: e_ns,
                 text: std.text.join(body_lines, "\n"),
@@ -73,9 +93,18 @@ pub fn parse_srt_cues(srt: str) -> Vec<ParsedSrtCue> {
     out
 }
 
-/// Parses a WebVTT document into `Vec<ParsedSrtCue>`.
+/// Parses an SRT document into `Vec<ParsedSrtCue>` (requires comma-decimal `HH:MM:SS,mmm`).
+pub fn parse_srt_cues(srt: str) -> Vec<ParsedSrtCue> {
+    parse_cues_with_sep(srt, 44u8, false)
+}
+
+/// Parses a WebVTT document into `Vec<ParsedSrtCue>` (requires dot-decimal `HH:MM:SS.mmm` or `MM:SS.mmm`).
 pub fn parse_vtt_cues(vtt: str) -> Vec<ParsedSrtCue> {
-    parse_srt_cues(vtt)
+    let cues = parse_cues_with_sep(vtt, 46u8, true)
+    for i in 0u64..cues.len() {
+        cues[i].text = cues[i].text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+    }
+    cues
 }
 
 priv fn extract_xml_attr(tag: str, attr: str) -> Option<str> {
@@ -109,8 +138,8 @@ pub fn parse_ttml_cues(ttml: str) -> Vec<ParsedSrtCue> {
         let begin_opt = extract_xml_attr(tag, "begin")
         let end_opt = extract_xml_attr(tag, "end")
         if begin_opt is .Some(b_raw) && end_opt is .Some(e_raw) {
-            let s_opt = parse_srt_ts_ns(b_raw)
-            let e_opt = parse_srt_ts_ns(e_raw)
+            let s_opt = parse_vtt_ts_ns(b_raw)
+            let e_opt = parse_vtt_ts_ns(e_raw)
             if s_opt is .Some(s_ns) && e_opt is .Some(e_ns) {
                 let raw_body = ttml[(tag_end + 1u64)..close_p].clone()
                 let with_nl = raw_body
@@ -150,9 +179,8 @@ priv fn is_word_punct(cp: u32) -> bool {
 }
 
 priv fn push_cp_utf8(mut out: std.bytes.Bytes, cp: u32) {
-    if cp <= 0x7Fu32 {
-        out.push_byte(cp.to_u8())
-    } else if cp <= 0x7FFu32 {
+    if cp <= 0x7Fu32 { out.push_byte(cp.to_u8()) }
+    else if cp <= 0x7FFu32 {
         out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
         out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
     } else if cp <= 0xFFFFu32 {
@@ -172,40 +200,102 @@ pub fn tokenize_caption_words(raw: str) -> Vec<str> {
     let buf = std.bytes.Bytes.with_capacity(raw.len())
     for c in raw.chars() {
         let cp: u32 = c
-        if cp == 0x000Au32 || cp == 0x000Du32 || cp == 0x0009u32 || is_word_punct(cp) {
-            buf.push_byte(32u8)
-        } else if cp >= 65u32 && cp <= 90u32 {
-            buf.push_byte((cp + 32u32).to_u8())
-        } else {
-            push_cp_utf8(mut buf, cp)
-        }
+        if cp == 0x000Au32 || cp == 0x000Du32 || cp == 0x0009u32 || is_word_punct(cp) { buf.push_byte(32u8) }
+        else if cp >= 65u32 && cp <= 90u32 { buf.push_byte((cp + 32u32).to_u8()) }
+        else { push_cp_utf8(mut buf, cp) }
     }
     let clean = buf.to_str() catch { std.Malformed { .. } => raw.clone() }
     let out: Vec<str> = []
     for tok in clean.split_whitespace() {
         let t = tok.trim()
-        if !t.is_empty() {
-            out.push(t.clone())
-        }
+        if !t.is_empty() { out.push(t.clone()) }
     }
     out
 }
 
-priv fn validate_srt_track_quality(
+pub const MAX_CUE_CPS: f64 = 20.0
+pub const TARGET_CUE_CPS: f64 = 17.0
+pub const MIN_CUE_GAP_NS: u64 = 100000000u64
+
+/// Checks that an Arabic caption line has balanced UAX #9 BiDi isolate opens (`U+2066..U+2068`)
+/// and closes (`U+2069`), zero negative nesting depth, and required isolate wrapping.
+pub fn has_balanced_bidi_isolates(line: str, require_wrapping: bool) -> bool {
+    let depth: i64 = 0i64
+    let opens: u64 = 0u64
+    for c in line.chars() {
+        let cp: u32 = c
+        if cp == 0x2066u32 || cp == 0x2067u32 || cp == 0x2068u32 { depth += 1i64; opens += 1u64 }
+        else if cp == 0x2069u32 {
+            depth -= 1i64
+            if depth < 0i64 { return false }
+        }
+    }
+    if depth != 0i64 { return false }
+    if require_wrapping && !line.trim().is_empty() && opens == 0u64 { return false }
+    true
+}
+
+/// Validates WebVTT (`WEBVTT`, `Kind: captions`, `Language: ar|en`) or TTML (`xml:lang`, `tts:direction`) headers.
+pub fn validate_caption_format_header(
+    file: str,
+    format: str,
+    lang_is_ar: bool,
+    raw: str,
+    mut issues: Vec<SyncDriftIssue>,
+) {
+    let lang = if lang_is_ar { "ar" } else { "en" }
+    if format == "vtt" {
+        if !(raw.trim_start().starts_with("WEBVTT") && raw.contains("Kind: captions") && raw.contains("Language: $lang")) {
+            issues.push(SyncDriftIssue {
+                rule_id: "SYNC_CAPTION_HEADER",
+                file: file.clone(),
+                message: "$file missing required WebVTT header (WEBVTT, Kind: captions, Language: $lang)",
+                hint: "emit WEBVTT, Kind: captions, and BCP 47 Language: ar|en header",
+            })
+        }
+    } else if format == "ttml" {
+        let expected_dir = if lang == "ar" { "rtl" } else { "ltr" }
+        if !(raw.contains("xml:lang=\"$lang\"") && raw.contains("tts:direction=\"$expected_dir\"")) {
+            issues.push(SyncDriftIssue {
+                rule_id: "SYNC_CAPTION_HEADER",
+                file: file.clone(),
+                message: "$file missing required TTML header attributes (xml:lang=\"$lang\", tts:direction=\"$expected_dir\")",
+                hint: "emit xml:lang and tts:direction attributes matching track language",
+            })
+        }
+    }
+}
+
+/// Format-agnostic caption track quality validator enforcing overlap, gap, duration, CPS,
+/// total/per-line character caps, dangling punctuation, and Arabic BiDi isolate balance.
+pub fn validate_caption_track_quality(
     file: str,
     cues: Vec<ParsedSrtCue>,
+    is_arabic: bool,
+    max_cps: f64,
+    min_gap_ns: u64,
     mut issues: Vec<SyncDriftIssue>,
 ) {
     let prev_end: u64 = 0u64
     for i in 0..cues.len() {
         let c = cues[i]
-        if i > 0u64 && c.start_ns < prev_end {
-            issues.push(SyncDriftIssue {
-                rule_id: "SYNC_CAPTION_OVERLAP",
-                file: file.clone(),
-                message: "$file cue #${c.index} overlaps previous cue (${c.start_ns} < $prev_end)",
-                hint: "ensure caption cues are strictly non-overlapping",
-            })
+        if i > 0u64 {
+            if c.start_ns < prev_end {
+                issues.push(SyncDriftIssue {
+                    rule_id: "SYNC_CAPTION_OVERLAP",
+                    file: file.clone(),
+                    message: "$file cue #${c.index} overlaps previous cue (${c.start_ns} < $prev_end)",
+                    hint: "ensure caption cues are strictly non-overlapping",
+                })
+            } else if c.start_ns - prev_end < min_gap_ns {
+                let gap_ms = (c.start_ns - prev_end) / 1000000u64
+                issues.push(SyncDriftIssue {
+                    rule_id: "SYNC_CAPTION_GAP",
+                    file: file.clone(),
+                    message: "$file cue #${c.index} inter-cue gap ${gap_ms}ms below ${min_gap_ns / 1000000u64}ms minimum",
+                    hint: "reserve >= 100ms gap between consecutive cues including chapter boundaries",
+                })
+            }
         }
         prev_end = c.end_ns
         let dur = if c.end_ns >= c.start_ns { c.end_ns - c.start_ns } else { 0u64 }
@@ -225,6 +315,36 @@ priv fn validate_srt_track_quality(
                 message: "$file cue #${c.index} exceeds limits ($chars chars, ${c.line_count} lines; max 84 chars / 2 lines)",
                 hint: "wrap and segment cues to <= 84 characters across <= 2 lines",
             })
+        }
+        if dur > 0u64 {
+            let cps = chars.to_f64() / (dur.to_f64() / 1000000000.0)
+            if cps > max_cps {
+                issues.push(SyncDriftIssue {
+                    rule_id: "SYNC_CAPTION_CPS",
+                    file: file.clone(),
+                    message: "$file cue #${c.index} reading speed $cps CPS exceeds $max_cps CPS cap",
+                    hint: "rebalance or split dense cues so reading speed stays within CPS limit",
+                })
+            }
+        }
+        for ln in c.text.split("\n") {
+            let line_chars = visible_char_count(ln)
+            if line_chars > MAX_LINE_CHARS {
+                issues.push(SyncDriftIssue {
+                    rule_id: "SYNC_CAPTION_LINE_LENGTH",
+                    file: file.clone(),
+                    message: "$file cue #${c.index} line exceeds 42-char cap ($line_chars visible chars)",
+                    hint: "wrap every caption line to <= 42 visible characters",
+                })
+            }
+            if is_arabic && !has_balanced_bidi_isolates(ln, true) {
+                issues.push(SyncDriftIssue {
+                    rule_id: "SYNC_CAPTION_BIDI",
+                    file: file.clone(),
+                    message: "$file cue #${c.index} has missing or unbalanced UAX #9 BiDi isolates",
+                    hint: "wrap every Arabic caption line in balanced U+2067/U+2066..U+2069 BiDi isolates",
+                })
+            }
         }
         if ends_with_dangling_punct(c.text) {
             issues.push(SyncDriftIssue {
@@ -292,21 +412,34 @@ priv fn check_chapter_word_coverage(
     }
 }
 
-/// Validates emitted Arabic & English captions against `script_segments.json`:
-/// - >= 98% Arabic & English word coverage per chapter
+/// Validates emitted Arabic & English SRT, WebVTT, and TTML 1.0 captions against `script_segments.json`:
+/// - >= 98% Arabic & English word coverage per chapter across all 6 tracks
 /// - 100% SDH cues present in AR & EN SRT, VTT, and TTML
-/// - zero timestamp overlaps, 1.0..7.0s duration, <= 84 chars / <= 2 lines, zero dangling commas/semicolons
+/// - format headers, zero overlaps, >= 100ms gaps, 1.0..7.0s duration, <= 20.0 CPS, <= 42 chars/line, balanced BiDi
 pub fn validate_script_caption_sync(
     spec: EpisodeSpec,
     script: ScriptSegmentsDoc,
     artifacts: SyncArtifacts,
 ) -> Vec<SyncDriftIssue> {
     let issues: Vec<SyncDriftIssue> = []
-    let ar_cues = parse_srt_cues(artifacts.ar_srt)
-    let en_cues = parse_srt_cues(artifacts.en_srt)
+    let ar_srt_cues = parse_srt_cues(artifacts.ar_srt)
+    let en_srt_cues = parse_srt_cues(artifacts.en_srt)
+    let ar_vtt_cues = parse_vtt_cues(artifacts.ar_vtt)
+    let en_vtt_cues = parse_vtt_cues(artifacts.en_vtt)
+    let ar_ttml_cues = parse_ttml_cues(artifacts.ar_ttml)
+    let en_ttml_cues = parse_ttml_cues(artifacts.en_ttml)
 
-    validate_srt_track_quality("captions/ar.srt", ar_cues, mut issues)
-    validate_srt_track_quality("captions/en.srt", en_cues, mut issues)
+    validate_caption_format_header("captions/ar.vtt", "vtt", true, artifacts.ar_vtt, mut issues)
+    validate_caption_format_header("captions/en.vtt", "vtt", false, artifacts.en_vtt, mut issues)
+    validate_caption_format_header("captions/ar.ttml", "ttml", true, artifacts.ar_ttml, mut issues)
+    validate_caption_format_header("captions/en.ttml", "ttml", false, artifacts.en_ttml, mut issues)
+
+    validate_caption_track_quality("captions/ar.srt", ar_srt_cues, true, MAX_CUE_CPS, MIN_CUE_GAP_NS, mut issues)
+    validate_caption_track_quality("captions/en.srt", en_srt_cues, false, MAX_CUE_CPS, MIN_CUE_GAP_NS, mut issues)
+    validate_caption_track_quality("captions/ar.vtt", ar_vtt_cues, true, MAX_CUE_CPS, MIN_CUE_GAP_NS, mut issues)
+    validate_caption_track_quality("captions/en.vtt", en_vtt_cues, false, MAX_CUE_CPS, MIN_CUE_GAP_NS, mut issues)
+    validate_caption_track_quality("captions/ar.ttml", ar_ttml_cues, true, MAX_CUE_CPS, MIN_CUE_GAP_NS, mut issues)
+    validate_caption_track_quality("captions/en.ttml", en_ttml_cues, false, MAX_CUE_CPS, MIN_CUE_GAP_NS, mut issues)
 
     // Verify 100% SDH cues appear in AR & EN SRT, VTT, and TTML
     let ar_srt_clean = strip_bidi_controls(artifacts.ar_srt)
@@ -339,7 +472,7 @@ pub fn validate_script_caption_sync(
         }
     }
 
-    // Verify >= 98% AR & EN narration word coverage per chapter
+    // Verify >= 98% AR & EN narration word coverage per chapter across all 6 tracks
     for ch_idx in 0..spec.chapters.len() {
         let ch = spec.chapters[ch_idx]
         let ch_num = ch_idx + 1u64
@@ -347,17 +480,17 @@ pub fn validate_script_caption_sync(
         let exp_en: Vec<str> = []
         for seg in script.segments {
             if seg.chapter == ch_num && seg.kind == "narration" {
-                for w in tokenize_caption_words(seg.ar) {
-                    exp_ar.push(w.clone())
-                }
-                for w in tokenize_caption_words(seg.en) {
-                    exp_en.push(w.clone())
-                }
+                for w in tokenize_caption_words(seg.ar) { exp_ar.push(w.clone()) }
+                for w in tokenize_caption_words(seg.en) { exp_en.push(w.clone()) }
             }
         }
         let ch_end = ch.start_ns + ch.duration_ns
-        check_chapter_word_coverage("captions/ar.srt", ch.id, exp_ar, ar_cues, ch.start_ns, ch_end, mut issues)
-        check_chapter_word_coverage("captions/en.srt", ch.id, exp_en, en_cues, ch.start_ns, ch_end, mut issues)
+        check_chapter_word_coverage("captions/ar.srt", ch.id, exp_ar, ar_srt_cues, ch.start_ns, ch_end, mut issues)
+        check_chapter_word_coverage("captions/en.srt", ch.id, exp_en, en_srt_cues, ch.start_ns, ch_end, mut issues)
+        check_chapter_word_coverage("captions/ar.vtt", ch.id, exp_ar, ar_vtt_cues, ch.start_ns, ch_end, mut issues)
+        check_chapter_word_coverage("captions/en.vtt", ch.id, exp_en, en_vtt_cues, ch.start_ns, ch_end, mut issues)
+        check_chapter_word_coverage("captions/ar.ttml", ch.id, exp_ar, ar_ttml_cues, ch.start_ns, ch_end, mut issues)
+        check_chapter_word_coverage("captions/en.ttml", ch.id, exp_en, en_ttml_cues, ch.start_ns, ch_end, mut issues)
     }
 
     issues

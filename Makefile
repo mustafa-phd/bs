@@ -1,11 +1,12 @@
 SHELL := /usr/bin/env bash
-.SHELLFLAGS := -eu -o pipefail -c
+.SHELLFLAGS := --norc --noprofile -eu -o pipefail -c
 
 export PATH := $(HOME)/.blood/bin:$(HOME)/.local/bin:$(PATH)
 BLOOD ?= blood
 BLOODSHOT ?= bloodshot
 BLOOD_VER ?= 0.0.28
 BLOOD_DB ?= $(CURDIR)/.blood-db
+QC_BIN_DIR ?= $(CURDIR)/target/qc-bin
 BLOOD_CPU ?= native
 BLOOD_JOBS ?= $(shell nproc 2>/dev/null || echo 4)
 BLOOD_THREADS ?= $(BLOOD_JOBS)
@@ -35,7 +36,7 @@ FROZEN_FLAG := $(if $(wildcard package.lock),--frozen,)
 DB_FLAGS := --db $(BLOOD_DB) $(FROZEN_FLAG)
 TARGETED_EXTRA_FLAGS := $(if $(PREVIEW_CROP),--crop $(PREVIEW_CROP),) $(if $(PREVIEW_PICK),--pick $(PREVIEW_PICK),) $(if $(PREVIEW_PARAMS_JSON),--params-json $(PREVIEW_PARAMS_JSON),) $(if $(PREVIEW_SET),--set $(PREVIEW_SET),)
 
-.PHONY: help setup pkg-fetch shot-gate-report build-release standards check test preflight smoke preview project-preview tune qc cache-prune bench profile
+.PHONY: help setup pkg-fetch shot-gate-report build-release preflight-bins qc-bins standards check test preflight smoke preview project-preview tune qc cache-prune bench profile
 
 help:
 	@echo "Local quality gate targets for mustafa-phd/bs:"
@@ -115,7 +116,18 @@ build-release:
 	    $(BLOOD) $(DB_FLAGS) build --release --opt=$(BLOOD_BUILD_OPT) "$$entry" -o "$$out"; \
 	  fi
 
-standards:
+preflight-bins:
+	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
+	@$(BLOOD) $(DB_FLAGS) build --release bs.preflight.main -o "$(QC_BIN_DIR)/bs_preflight"
+	@$(BLOOD) $(DB_FLAGS) build --release bs.standards_qc.main -o "$(QC_BIN_DIR)/bs_standards_qc"
+	@$(BLOOD) $(DB_FLAGS) build --release bs.lookdev.main -o "$(QC_BIN_DIR)/bs_lookdev"
+	@$(BLOOD) $(DB_FLAGS) build --release bs.shot_qc.main -o "$(QC_BIN_DIR)/bs_shot_qc"
+
+qc-bins: preflight-bins
+	@$(BLOOD) $(DB_FLAGS) build --release bs.media.main -o "$(QC_BIN_DIR)/bs_media"
+	@$(BLOOD) $(DB_FLAGS) build --release bs.seo_qc.main -o "$(QC_BIN_DIR)/bs_seo_qc"
+
+standards: preflight-bins
 	@mkdir -p "$(BLOOD_DB)"
 	@if command -v check-jsonschema >/dev/null 2>&1; then \
 	  check-jsonschema --schemafile standards/contract.schema.json standards/contract.v1.json; \
@@ -124,29 +136,67 @@ standards:
 	else \
 	  echo "ERROR: check-jsonschema not found"; exit 1; \
 	fi
-	@$(BLOOD) $(DB_FLAGS) run bs.preflight.main -- standards-check .
+	@"$(QC_BIN_DIR)/bs_preflight" standards-check .
 	@for ep in videos/*/episode.json; do \
 	  [ -f "$$ep" ] || continue; \
 	  ep_dir=$$(dirname "$$ep"); \
-	  $(BLOOD) $(DB_FLAGS) run bs.preflight.main -- standards-check . "$$ep_dir"; \
+	  "$(QC_BIN_DIR)/bs_preflight" standards-check . "$$ep_dir"; \
 	done
-	@$(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-contract .
+	@"$(QC_BIN_DIR)/bs_standards_qc" check-contract .
 	@$(BLOOD) $(DB_FLAGS) run bs.export.main -- validate-profile youtube_8k60
 	@$(BLOOD) $(DB_FLAGS) run bs.export.main -- validate-profile facebook_1080p60
 	@$(BLOOD) $(DB_FLAGS) run bs.export.main -- validate-profile mobile_preview_720p
 	@$(BLOOD) $(DB_FLAGS) run bs.audio_master.main -- validate-spec
-	@$(BLOOD) $(DB_FLAGS) run bs.preflight.main -- check-env
+	@set +e; \
+	  env_out=$$("$(QC_BIN_DIR)/bs_preflight" check-env --strict 2>&1); \
+	  env_rc=$$?; \
+	  set -e; \
+	  printf '%s\n' "$$env_out"; \
+	  if [ "$$env_rc" -ne 0 ]; then \
+	    if printf '%s\n' "$$env_out" | grep -q 'GUARDRAIL ERROR:'; then \
+	      echo "ERROR: check-env --strict reported guardrail errors" >&2; \
+	      exit 1; \
+	    fi; \
+	    if [ "$${STRICT_ENV:-0}" = "1" ]; then \
+	      echo "ERROR: check-env --strict failed with warnings (STRICT_ENV=1)" >&2; \
+	      exit 1; \
+	    fi; \
+	    unexpected_warns=$$(printf '%s\n' "$$env_out" | grep '^GUARDRAIL WARN:' | grep -Ev '^GUARDRAIL WARN: (\./components/(audio_master|editorial|export|rtl_qc|seo)/|\./tools/retention_qa/|\./videos/iraq-digital-govt/|legacy waiver \(frozen ch01_render\.blood only\):)' || true); \
+	    if [ -n "$$unexpected_warns" ]; then \
+	      echo "ERROR: check-env --strict failed on guardrail warnings:" >&2; \
+	      printf '%s\n' "$$unexpected_warns" >&2; \
+	      exit 1; \
+	    fi; \
+	  fi
 
 check:
 	@mkdir -p "$(BLOOD_DB)"
 	@$(BLOOD) $(DB_FLAGS) check
-	@$(BLOOD) $(DB_FLAGS) lint
+	@set +e; \
+	  lint_out=$$($(BLOOD) $(DB_FLAGS) lint 2>&1); \
+	  lint_rc=$$?; \
+	  set -e; \
+	  if [ -n "$$lint_out" ]; then printf '%s\n' "$$lint_out"; fi; \
+	  if [ "$$lint_rc" -ne 0 ]; then exit "$$lint_rc"; fi; \
+	  if [ "$${STRICT_LINT:-0}" = "1" ]; then \
+	    if printf '%s\n' "$$lint_out" | grep -q 'advice lint\['; then \
+	      echo "ERROR: blood lint reported advisories (STRICT_LINT=1)" >&2; \
+	      exit 1; \
+	    fi; \
+	  else \
+	    unexpected_lint=$$(printf '%s\n' "$$lint_out" | grep 'advice lint\[' | grep -Ev '^(components/audio_master/|components/media/|standards/|videos/iraq-digital-govt/|tools/shot_qc/perceptual_adapters\.blood:19:)' || true); \
+	    if [ -n "$$unexpected_lint" ]; then \
+	      echo "ERROR: blood lint reported advisories:" >&2; \
+	      printf '%s\n' "$$unexpected_lint" >&2; \
+	      exit 1; \
+	    fi; \
+	  fi
 
 test: check
 	@$(BLOOD) $(DB_FLAGS) test
 
 preflight: standards test
-	@$(BLOOD) $(DB_FLAGS) run bs.lookdev.main -- preflight --at "$(PREVIEW_STILLS)"
+	@"$(QC_BIN_DIR)/bs_lookdev" preflight --at "$(PREVIEW_STILLS)"
 	@for ep in videos/*/episode.json; do \
 	  [ -f "$$ep" ] || continue; \
 	  ep_dir=$$(dirname "$$ep"); \
@@ -158,87 +208,100 @@ preflight: standards test
 	      $(BLOOD) $(DB_FLAGS) run "$$ep_entry" -- --params --json >/dev/null; \
 	    fi; \
 	  fi; \
-	  $(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-episode-pngs "$$ep_dir"; \
-	  $(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- episode-live "$$ep_dir" --strict-cicp; \
+	  "$(QC_BIN_DIR)/bs_standards_qc" check-episode-pngs "$$ep_dir"; \
+	  "$(QC_BIN_DIR)/bs_shot_qc" episode-live "$$ep_dir" --strict-cicp; \
 	done
-	@$(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- audit-workspace .
+	@"$(QC_BIN_DIR)/bs_shot_qc" audit-workspace .
 	@if [ -n "$${FILM:-}" ]; then \
-	  $(BLOOD) $(DB_FLAGS) run bs.preflight.main -- preflight "$$FILM" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)"; \
+	  "$(QC_BIN_DIR)/bs_preflight" preflight "$$FILM" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)"; \
 	fi
 
 # Fast smoke check: crisp 1280x720 HD targeted stills only (never renders full-length video or final deliverables).
 smoke: standards test
 	@mkdir -p "$(BLOODSHOT_CACHE_DIR)"
-	@$(BLOOD) $(DB_FLAGS) run bs.preflight.main -- check-env
 	@if [ -n "$${FILM_BIN:-}" ]; then \
 	  BLOODSHOT_TRACE="$(BLOODSHOT_TRACE)" BLOODSHOT_SPP="$(BLOODSHOT_SPP)" \
-	  $(BLOOD) $(DB_FLAGS) run bs.preflight.main -- smoke "$$FILM_BIN" "$${OUT_DIR:-target/smoke-stills}" \
+	  "$(QC_BIN_DIR)/bs_preflight" smoke "$$FILM_BIN" "$${OUT_DIR:-target/smoke-stills}" \
 	    --size "$(PREVIEW_SIZE)" --scale "$(PREVIEW_SCALE)" --at "$(PREVIEW_STILLS)" $(TARGETED_EXTRA_FLAGS); \
 	fi
 
 # Targeted shot/range preview clip: crisp 1280x720 HD over --from/--to (default f0..f60), optional --crop/--pick.
 preview: standards test
 	@mkdir -p "$(BLOODSHOT_CACHE_DIR)"
-	@$(BLOOD) $(DB_FLAGS) run bs.preflight.main -- check-env
 	@if [ -n "$${FILM_BIN:-}" ]; then \
 	  BLOODSHOT_TRACE="$(BLOODSHOT_TRACE)" BLOODSHOT_SPP="$(BLOODSHOT_SPP)" \
-	  $(BLOOD) $(DB_FLAGS) run bs.preflight.main -- preview "$$FILM_BIN" "$${OUT_MP4:-target/preview.mp4}" \
+	  "$(QC_BIN_DIR)/bs_preflight" preview "$$FILM_BIN" "$${OUT_MP4:-target/preview.mp4}" \
 	    --size "$(PREVIEW_SIZE)" --scale "$(PREVIEW_SCALE)" --from "$(PREVIEW_FROM)" --to "$(PREVIEW_TO)" $(TARGETED_EXTRA_FLAGS); \
 	fi
 
 # Native bloodshot project preview (1280x720 HD stills with --at/--crop/--set, no headless Chrome).
 project-preview: standards test
 	@mkdir -p "$(BLOODSHOT_CACHE_DIR)"
-	@$(BLOOD) $(DB_FLAGS) run bs.preflight.main -- check-env
 	@if [ -n "$${PROJECT:-}" ]; then \
 	  BLOODSHOT_TRACE="$(BLOODSHOT_TRACE)" BLOODSHOT_SPP="$(BLOODSHOT_SPP)" \
-	  $(BLOOD) $(DB_FLAGS) run bs.preflight.main -- project-preview "$$PROJECT" "$${OUT_DIR:-target/project-preview}" \
+	  "$(QC_BIN_DIR)/bs_preflight" project-preview "$$PROJECT" "$${OUT_DIR:-target/project-preview}" \
 	    --at "$(PREVIEW_STILLS)" $(TARGETED_EXTRA_FLAGS); \
 	fi
 
 # Targeted stills tuning: crisp 1280x720 HD over --at frames with optional --crop, --pick, --params-json, and --set.
 tune: standards test
 	@mkdir -p "$(BLOODSHOT_CACHE_DIR)"
-	@$(BLOOD) $(DB_FLAGS) run bs.preflight.main -- check-env
 	@if [ -n "$${FILM_BIN:-}" ]; then \
 	  BLOODSHOT_TRACE="$(BLOODSHOT_TRACE)" BLOODSHOT_SPP="$(BLOODSHOT_SPP)" \
-	  $(BLOOD) $(DB_FLAGS) run bs.preflight.main -- tune "$$FILM_BIN" "$${OUT_DIR:-target/tune-stills}" \
+	  "$(QC_BIN_DIR)/bs_preflight" tune "$$FILM_BIN" "$${OUT_DIR:-target/tune-stills}" \
 	    --size "$(PREVIEW_SIZE)" --scale "$(PREVIEW_SCALE)" --at "$(PREVIEW_STILLS)" $(TARGETED_EXTRA_FLAGS); \
 	fi
 
-qc: preflight
-	@$(BLOOD) $(DB_FLAGS) run bs.media.main -- check-plates assets/plates
+qc: preflight qc-bins
+	@"$(QC_BIN_DIR)/bs_media" check-plates assets/plates
 	@for ep in videos/*/episode.json; do \
 	  [ -f "$$ep" ] || continue; \
 	  ep_dir=$$(dirname "$$ep"); \
-	  $(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-episode-pngs "$$ep_dir"; \
-	  $(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- episode-live "$$ep_dir" --strict-cicp; \
-	  $(BLOOD) $(DB_FLAGS) run bs.lookdev.main -- gate --at "$(PREVIEW_STILLS)" --episode "$$ep_dir"; \
-	  $(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- editorial "$$ep_dir/metadata_seo.md"; \
-	  if [ -f "$$ep_dir/asset_manifest.json" ]; then \
-	    $(BLOOD) $(DB_FLAGS) run bs.media.main -- preflight-manifest "$$ep_dir/asset_manifest.json" --repo-root . --strict-allowlist --json; \
-	    $(BLOOD) $(DB_FLAGS) run bs.media.main -- verify-provenance . "$$ep_dir/asset_manifest.json"; \
-	    manifest_sha=$$(sha256sum "$$ep_dir/asset_manifest.json" | awk '{print $$1}'); \
-	    $(BLOOD) $(DB_FLAGS) run bs.media.main -- verify-render-guard "$$ep_dir/shot_gate_report.json" "$$manifest_sha"; \
-	  fi; \
-	  if [ -f "$$ep_dir/media_manifest.json" ]; then \
-	    $(BLOOD) $(DB_FLAGS) run bs.media.main -- verify-media-manifest "$$ep_dir/media_manifest.json" --repo-root .; \
-	    BS_VLM_SCORER_BIN="$(BS_VLM_SCORER_BIN)" $(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- verify-manifest "$$ep_dir" --repo-root . --require-vlm; \
-	  fi; \
-	  if [ -f "$$ep_dir/media_themes.json" ]; then \
-	    $(BLOOD) $(DB_FLAGS) run bs.media.main -- validate-themes "$$ep_dir/media_themes.json"; \
-	  fi; \
-	  $(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-episode-mp4s "$$ep_dir"; \
-	  $(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-captions "$$ep_dir/captions"; \
+	  "$(QC_BIN_DIR)/bs_lookdev" gate --at "$(PREVIEW_STILLS)" --episode "$$ep_dir"; \
+	  "$(QC_BIN_DIR)/bs_shot_qc" editorial "$$ep_dir/metadata_seo.md"; \
+	  for req_manifest in asset_manifest.json media_manifest.json media_themes.json; do \
+	    if [ ! -f "$$ep_dir/$$req_manifest" ]; then \
+	      echo "ERROR: missing required episode manifest: $$ep_dir/$$req_manifest" >&2; \
+	      exit 1; \
+	    fi; \
+	  done; \
+	  "$(QC_BIN_DIR)/bs_media" preflight-manifest "$$ep_dir/asset_manifest.json" --repo-root . --strict-allowlist --json; \
+	  "$(QC_BIN_DIR)/bs_media" verify-provenance . "$$ep_dir/asset_manifest.json"; \
+	  manifest_sha=$$(sha256sum "$$ep_dir/asset_manifest.json" | awk '{print $$1}'); \
+	  "$(QC_BIN_DIR)/bs_media" verify-render-guard "$$ep_dir/shot_gate_report.json" "$$manifest_sha"; \
+	  "$(QC_BIN_DIR)/bs_media" verify-media-manifest "$$ep_dir/media_manifest.json" --repo-root .; \
+	  BS_VLM_SCORER_BIN="$(BS_VLM_SCORER_BIN)" "$(QC_BIN_DIR)/bs_shot_qc" verify-manifest "$$ep_dir" --repo-root . --require-vlm; \
+	  "$(QC_BIN_DIR)/bs_media" validate-themes "$$ep_dir/media_themes.json"; \
+	  "$(QC_BIN_DIR)/bs_standards_qc" check-episode-mp4s "$$ep_dir"; \
+	  "$(QC_BIN_DIR)/bs_standards_qc" check-captions "$$ep_dir/captions"; \
 	done
-	@$(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-svg assets/brand
-	@$(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-svg assets/icons
+	@"$(QC_BIN_DIR)/bs_standards_qc" check-svg assets/brand
+	@"$(QC_BIN_DIR)/bs_standards_qc" check-svg assets/icons
+	@if [ -d assets/products ]; then \
+	  "$(QC_BIN_DIR)/bs_standards_qc" check-svg assets/products; \
+	  for jpg in assets/products/*.jpg assets/products/*.jpeg; do \
+	    [ -f "$$jpg" ] || continue; \
+	    "$(QC_BIN_DIR)/bs_standards_qc" check-jpeg "$$jpg"; \
+	  done; \
+	fi
+	@if [ -n "$${QC_BUNDLE_JSON:-}" ]; then \
+	  "$(QC_BIN_DIR)/bs_standards_qc" gate "$$QC_BUNDLE_JSON" --repo .; \
+	fi
+	@if [ -n "$${VIDEO_PROBE_JSON:-}" ]; then \
+	  "$(QC_BIN_DIR)/bs_standards_qc" check-video-probe "$${VIDEO_PROBE_PLATFORM:-youtube}" "$$VIDEO_PROBE_JSON" $${VIDEO_PROBE_MP4:+--mp4 "$$VIDEO_PROBE_MP4"}; \
+	fi
+	@if [ -n "$${AUDIO_PROBE_JSON:-}" ] && [ -n "$${AUDIO_LOUDNESS_JSON:-}" ]; then \
+	  "$(QC_BIN_DIR)/bs_standards_qc" check-audio-probe "$${AUDIO_PROBE_PLATFORM:-youtube}" --ffprobe "$$AUDIO_PROBE_JSON" --loudness "$$AUDIO_LOUDNESS_JSON" --speech-sep "$${AUDIO_SPEECH_SEP:-22.0}" --standard "ITU-R BS.1770-6" --ebu-r128 true --resampler soxr --resampler-precision 28; \
+	fi
+	@if [ -n "$${PERCEPTUAL_JSON:-}" ]; then \
+	  "$(QC_BIN_DIR)/bs_standards_qc" check-perceptual "$$PERCEPTUAL_JSON"; \
+	fi
 	@$(BLOOD) $(DB_FLAGS) run bs.brand_qc.main -- audit assets/brand
 	@$(BLOOD) $(DB_FLAGS) run bs.retention_qa.main -- selftest
 	@$(BLOOD) $(DB_FLAGS) run bs.retention_qa.main -- audit-all --repo-root .
-	@$(BLOOD) $(DB_FLAGS) run bs.seo_qc.main -- validate --all --repo-root .
+	@"$(QC_BIN_DIR)/bs_seo_qc" validate --all --repo-root .
 	@if [ -n "$${MEDIA:-}" ]; then \
-	  $(BLOOD) $(DB_FLAGS) run bs.preflight.main -- qa "$$MEDIA" --audio --strict-peak; \
+	  "$(QC_BIN_DIR)/bs_preflight" qa "$$MEDIA" --audio --strict-peak; \
 	fi
 
 cache-prune:

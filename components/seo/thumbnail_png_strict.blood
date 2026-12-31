@@ -23,6 +23,8 @@ pub struct UploadJpegInfo {
     pub height: u64 = 0u64
     pub byte_size: u64 = 0u64
     pub has_c2pa: bool = false
+    pub has_icc: bool = false
+    pub icc_valid: bool = false
 }
 
 priv fn push_strict_srgb_chunks(mut out: std.bytes.Bytes) {
@@ -260,6 +262,10 @@ pub fn verify_thumbnail_png_strict(
                 errors.push("THUMB_PNG_IEND_LEN: '$filename' IEND chunk must have 0 length")
             }
             has_iend = true
+            pos += total
+            if pos < data.len() {
+                errors.push("THUMB_PNG_TRAILING_BYTES: '$filename' has ${data.len() - pos} trailing bytes after IEND chunk")
+            }
             break
         } else if bs.png.tag_eq(data, tpos, 99u8, 97u8, 66u8, 88u8)
             || bs.png.tag_eq(data, tpos, 106u8, 117u8, 109u8, 98u8)
@@ -324,9 +330,26 @@ priv fn is_jpeg_standalone_marker(marker: u8) -> bool {
     marker == 1u8 || (marker >= 208u8 && marker <= 215u8)
 }
 
+priv fn is_app2_icc_profile(data: [u8], body: u64, body_end: u64) -> bool {
+    if body + 14u64 > body_end { return false }
+    data[body] == 73u8 && data[body + 1u64] == 67u8 && data[body + 2u64] == 67u8
+        && data[body + 3u64] == 95u8 && data[body + 4u64] == 80u8 && data[body + 5u64] == 82u8
+        && data[body + 6u64] == 79u8 && data[body + 7u64] == 70u8 && data[body + 8u64] == 73u8
+        && data[body + 9u64] == 76u8 && data[body + 10u64] == 69u8 && data[body + 11u64] == 0u8
+}
+
+priv fn is_valid_srgb_icc_header(icc: [u8]) -> bool {
+    if icc.len() < 128u64 { return false }
+    let acsp = icc[36u64] == 97u8 && icc[37u64] == 99u8 && icc[38u64] == 115u8 && icc[39u64] == 112u8
+    let rgb = icc[16u64] == 82u8 && icc[17u64] == 71u8 && icc[18u64] == 66u8 && icc[19u64] == 32u8
+    let ver = icc[8u64] == 2u8 || icc[8u64] == 4u8
+    acsp && rgb && ver
+}
+
 /// Fail-closed ITU-T T.81 upload JPEG inspector:
 /// - Skips repeated `0xFF` fill bytes (§B.1.1.2) and standalone length-less markers (`TEM`, `RST0..RST7`)
 /// - Parses dimensions from all `SOF0..SOF15` markers (`0xC0..0xCF` excluding `0xC4`, `0xC8`, `0xCC`)
+/// - Detects and validates `APP2` (`0xFFE2`) `ICC_PROFILE` sRGB segments
 /// - Scans `APP11` AND calls `bs.security.has_c2pa_jumbf_marker` for C2PA/JUMBF detection
 /// - Fails closed (`valid_jpeg = false`) on non-`0xFF` framing, truncated headers/lengths, or OOB segments
 pub fn inspect_upload_jpeg_bytes(data: [u8]) -> UploadJpegInfo {
@@ -339,6 +362,8 @@ pub fn inspect_upload_jpeg_bytes(data: [u8]) -> UploadJpegInfo {
     }
     let off: u64 = 2u64
     let saw_end = false
+    let saw_valid_sof = false
+    let icc_buf = std.bytes.Bytes.new()
     while off < data.len() {
         if data[off] != 255u8 {
             return rep
@@ -373,18 +398,35 @@ pub fn inspect_upload_jpeg_bytes(data: [u8]) -> UploadJpegInfo {
         let body = off + 2u64
         let body_end = off + seg_len
         if is_jpeg_sof_marker(marker) {
-            if seg_len < 7u64 {
+            if seg_len < 8u64 {
                 return rep
             }
             rep.height = jpeg_be_u16(data, body + 1u64)
             rep.width = jpeg_be_u16(data, body + 3u64)
+            if rep.width == 0u64 || rep.height == 0u64 {
+                return rep
+            }
+            saw_valid_sof = true
         }
-        if marker == 235u8 && range_has_c2pa_ascii(data, body, body_end) {
+        if marker == 226u8 && is_app2_icc_profile(data, body, body_end) {
+            let seq = data[body + 12u64]
+            let cnt = data[body + 13u64]
+            if seq >= 1u8 && cnt >= 1u8 && seq <= cnt {
+                rep.has_icc = true
+                icc_buf.push_bytes(data[(body + 14u64)..body_end])
+            }
+        }
+        if (marker == 225u8 || marker == 235u8 || marker == 254u8)
+            && range_has_c2pa_ascii(data, body, body_end)
+        {
             rep.has_c2pa = true
         }
         off = body_end
     }
-    if saw_end {
+    if rep.has_icc && is_valid_srgb_icc_header(icc_buf.view_of()) {
+        rep.icc_valid = true
+    }
+    if saw_end && saw_valid_sof {
         rep.valid_jpeg = true
     }
     rep

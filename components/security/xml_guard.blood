@@ -3,6 +3,9 @@
 /// javascript:/vbscript: URIs, and external stylesheet/resource references.
 namespace bs.security
 
+/// Maximum allowed XML/SVG/TTML payload size (2 MiB).
+pub const XML_MAX_BYTES: u64 = 2097152u64
+
 /// Structured security error returned by all guard functions.
 pub struct SecurityError {
     pub code: str
@@ -29,124 +32,6 @@ priv fn local_xml_name(name: str) -> str {
     lower[colon + 1u64..lower.len()].clone()
 }
 
-/// Decodes decimal (`&#NNN;`), hex (`&#xHHH;`), and common named XML character entities
-/// into ASCII-normalized text for URI/scheme inspection.
-/// Strips arbitrary leading zeros on numeric character references so zero-padded entities
-/// cannot bypass URI scheme detection.
-pub fn decode_xml_entities(raw: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(raw.len())
-    let n = raw.len()
-    let i: u64 = 0u64
-    while i < n {
-        let b = raw.byte(i)
-        if b == 38u8 {
-            if i + 1u64 < n && raw.byte(i + 1u64) == 35u8 {
-                // Numeric character reference: &#...; or &#x...; / &#X...;
-                let is_hex = i + 2u64 < n && (raw.byte(i + 2u64) == 120u8 || raw.byte(i + 2u64) == 88u8)
-                let k = if is_hex { i + 3u64 } else { i + 2u64 }
-                let saw_digit = false
-                while k < n && raw.byte(k) == 48u8 {
-                    saw_digit = true
-                    k += 1u64
-                }
-                let code: u64 = 0u64
-                let ok = true
-                if is_hex {
-                    while k < n {
-                        let ch = raw.byte(k)
-                        let d: u64 = if ch >= 48u8 && ch <= 57u8 {
-                            (ch - 48u8).to_u64()
-                        } else if ch >= 97u8 && ch <= 102u8 {
-                            (ch - 97u8 + 10u8).to_u64()
-                        } else if ch >= 65u8 && ch <= 70u8 {
-                            (ch - 65u8 + 10u8).to_u64()
-                        } else {
-                            break
-                        }
-                        saw_digit = true
-                        if code > 0x10FFFFu64 {
-                            ok = false
-                        } else {
-                            code = (code << 4u64) | d
-                        }
-                        k += 1u64
-                    }
-                } else {
-                    while k < n {
-                        let ch = raw.byte(k)
-                        if ch < 48u8 || ch > 57u8 { break }
-                        saw_digit = true
-                        let d = (ch - 48u8).to_u64()
-                        if code > 0x10FFFFu64 {
-                            ok = false
-                        } else {
-                            code = code * 10u64 + d
-                        }
-                        k += 1u64
-                    }
-                }
-                if ok && saw_digit && k < n && raw.byte(k) == 59u8 && code > 0u64 && code < 128u64 {
-                    out.push_byte(code.to_u8())
-                    i = k + 1u64
-                    continue
-                }
-            } else {
-                // Named entity: scan up to 16 ASCII letters until ';'
-                let semi = n
-                let limit = if i + 16u64 < n { i + 16u64 } else { n }
-                for j in (i + 1u64)..limit {
-                    let ch = raw.byte(j)
-                    if ch == 59u8 {
-                        semi = j
-                        break
-                    }
-                    let is_alpha = (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8)
-                    if !is_alpha { break }
-                }
-                if semi < n && semi > i + 1u64 {
-                    let ent = std.text.ascii_lower_str(raw[i + 1u64..semi].clone())
-                    if ent == "colon" {
-                        out.push_byte(58u8)
-                        i = semi + 1u64
-                        continue
-                    } else if ent == "tab" {
-                        out.push_byte(9u8)
-                        i = semi + 1u64
-                        continue
-                    } else if ent == "newline" {
-                        out.push_byte(10u8)
-                        i = semi + 1u64
-                        continue
-                    } else if ent == "amp" {
-                        out.push_byte(38u8)
-                        i = semi + 1u64
-                        continue
-                    } else if ent == "lt" {
-                        out.push_byte(60u8)
-                        i = semi + 1u64
-                        continue
-                    } else if ent == "gt" {
-                        out.push_byte(62u8)
-                        i = semi + 1u64
-                        continue
-                    } else if ent == "quot" {
-                        out.push_byte(34u8)
-                        i = semi + 1u64
-                        continue
-                    } else if ent == "apos" {
-                        out.push_byte(39u8)
-                        i = semi + 1u64
-                        continue
-                    }
-                }
-            }
-        }
-        out.push_byte(b)
-        i += 1u64
-    }
-    out.to_str() catch { std.Malformed { .. } => raw.clone() }
-}
-
 priv fn compact_ascii_lower(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len())
     for i in 0..s.len() {
@@ -168,6 +53,8 @@ priv fn is_forbidden_xml_tag(local_tag: str) -> bool {
         || local_tag == "animatetransform"
         || local_tag == "animatemotion"
         || local_tag == "set"
+        || local_tag == "handler"
+        || local_tag == "discard"
         || local_tag == "iframe"
         || local_tag == "object"
         || local_tag == "embed"
@@ -193,7 +80,7 @@ priv fn has_url_ref_prefix(compact: str, prefix: str) -> bool {
 }
 
 priv fn check_attr_value(kind: str, attr_name: str, raw_val: str) fails { SecurityError } {
-    let decoded = decode_xml_entities(raw_val)
+    let decoded = decode_css_escapes(decode_xml_entities(raw_val))
     let compact = compact_ascii_lower(decoded)
     if compact.contains("javascript:")
         || compact.contains("vbscript:")
@@ -212,18 +99,27 @@ priv fn check_attr_value(kind: str, attr_name: str, raw_val: str) fails { Securi
         || has_url_ref_prefix(compact, "data:")
         || has_url_ref_prefix(compact, "file:")
         || has_url_ref_prefix(compact, "ftp:")
+        || has_url_ref_prefix(compact, "blob:")
+        || has_url_ref_prefix(compact, "filesystem:")
     {
         fail SecurityError { code: "XML_EXTERNAL_REF", message: "$kind forbids external or unsafe URL reference in $attr_name" }
     }
     let full_lower = std.text.ascii_lower_str(attr_name)
     let local_name = local_xml_name(attr_name)
     if is_link_attr(full_lower, local_name) {
-        if compact.starts_with("http:")
+        if kind == "SVG" {
+            // SVG link attributes may ONLY reference internal `#id` fragments
+            if !compact.starts_with("#") || compact.len() < 2u64 {
+                fail SecurityError { code: "XML_EXTERNAL_REF", message: "SVG link attribute '$attr_name' must reference an internal #fragment only" }
+            }
+        } else if compact.starts_with("http:")
             || compact.starts_with("https:")
             || compact.starts_with("//")
             || compact.starts_with("data:")
             || compact.starts_with("file:")
             || compact.starts_with("ftp:")
+            || compact.starts_with("blob:")
+            || compact.starts_with("filesystem:")
         {
             fail SecurityError { code: "XML_EXTERNAL_REF", message: "$kind forbids external or unsafe URI scheme in $attr_name" }
         }
@@ -231,6 +127,9 @@ priv fn check_attr_value(kind: str, attr_name: str, raw_val: str) fails { Securi
 }
 
 priv fn validate_xml_payload_root(xml: str, kind: str) -> str fails { SecurityError } {
+    if xml.len() > XML_MAX_BYTES {
+        fail SecurityError { code: "XML_TOO_LARGE", message: "$kind payload (${xml.len()} bytes) exceeds ${XML_MAX_BYTES}-byte limit" }
+    }
     if xml.trim().is_empty() {
         fail SecurityError { code: "XML_EMPTY", message: "$kind payload is empty" }
     }
@@ -254,7 +153,7 @@ priv fn validate_xml_payload_root(xml: str, kind: str) -> str fails { SecurityEr
     let n = xml.len()
     let i: u64 = 0u64
     let tag_count: u64 = 0u64
-    let depth: u64 = 0u64
+    let tag_stack: Vec<str> = []
     let first_root: str = ""
     let root_closed = false
     let in_style = false
@@ -398,12 +297,7 @@ priv fn validate_xml_payload_root(xml: str, kind: str) -> str fails { SecurityEr
                     p += 1u64
                     check_attr_value(kind, attr_name, val)?
                 } else {
-                    let val_start = p
-                    while p < n && !is_xml_ws(xml.byte(p)) && xml.byte(p) != 62u8 && xml.byte(p) != 47u8 {
-                        p += 1u64
-                    }
-                    let val = xml[val_start..p].clone()
-                    check_attr_value(kind, attr_name, val)?
+                    fail SecurityError { code: "XML_MALFORMED", message: "$kind forbids unquoted attribute value for '$attr_name'" }
                 }
             }
         }
@@ -419,16 +313,15 @@ priv fn validate_xml_payload_root(xml: str, kind: str) -> str fails { SecurityEr
             fail SecurityError { code: "XML_MALFORMED", message: "$kind has trailing element <$tag_name> after root" }
         }
         if !is_close && !is_self_close {
-            depth += 1u64
+            tag_stack.push(local_tag.clone())
         } else if is_close {
-            if depth == 0u64 {
-                fail SecurityError { code: "XML_MALFORMED", message: "$kind has unmatched closing tag </$tag_name>" }
+            let expected_tag = tag_stack.pop() catch {
+                std.NotFound => fail SecurityError { code: "XML_MALFORMED", message: "$kind has unmatched closing tag </$tag_name>" }
             }
-            depth -= 1u64
-            if depth == 0u64 {
-                if local_tag != first_root {
-                    fail SecurityError { code: "XML_MALFORMED", message: "$kind root closing tag </$tag_name> does not match <$first_root>" }
-                }
+            if local_tag != expected_tag {
+                fail SecurityError { code: "XML_MALFORMED", message: "$kind closing tag </$tag_name> does not match <$expected_tag>" }
+            }
+            if tag_stack.is_empty() {
                 root_closed = true
             }
         } else if tag_count == 1u64 {
@@ -440,7 +333,7 @@ priv fn validate_xml_payload_root(xml: str, kind: str) -> str fails { SecurityEr
     if tag_count == 0u64 || first_root.is_empty() {
         fail SecurityError { code: "XML_MALFORMED", message: "$kind contains no XML tags" }
     }
-    if depth != 0u64 || !root_closed {
+    if !tag_stack.is_empty() || !root_closed {
         fail SecurityError { code: "XML_MALFORMED", message: "$kind root element <$first_root> is not closed" }
     }
     first_root

@@ -80,3 +80,132 @@ test "seo_qc CLI fails closed on unreadable videos/ dir and rejects unknown or i
         }
     }
 }
+
+test "wave5 QC checks fail closed on over-limit Studio block, duplicate source URL, and missing FB KPIs" {
+    let spec = bs.seo.sample_episode_spec("wave5-qc-meta")
+    let md = bs.seo.generate_metadata_seo(spec)
+    let loc = std.json.encode(bs.seo.generate_localization_manifest(spec))
+
+    // 1. Over-limit Studio block (>5000 chars) + duplicated source URL before MLA:
+    let filler = ""
+    for _ in 0u64..510u64 { filler.push("0123456789") }
+    let bad_md = md
+        .replace("## YouTube Studio Paste Block\n", "## YouTube Studio Paste Block\n$filler\n")
+        .replace(
+            "- [CLM-001] United Nations E-Government Knowledgebase — MLA:",
+            "- [CLM-001] United Nations E-Government Knowledgebase: https://publicadministration.un.org/egovkb/en-us/ — MLA:",
+        )
+    let meta_issues: Vec<QcIssue> = []
+    check_metadata_seo(bad_md, loc, mut meta_issues)
+    assert wave4_has_rule(meta_issues, "SEO_STUDIO_DESC_LIMIT")
+    assert wave4_has_rule(meta_issues, "SEO_SOURCES_DUPLICATE_URL")
+
+    // 2. Missing Facebook KPIs in analytics_cadence.json
+    let cad = bs.seo.generate_analytics_cadence(spec)
+    cad.review_windows[0].facebook_kpis = bs.seo.FacebookWindowKpis {}
+    let cad_issues: Vec<QcIssue> = []
+    check_analytics_cadence(std.json.encode(cad), mut cad_issues)
+    assert wave4_has_rule(cad_issues, "CADENCE_FB_KPIS_MISSING")
+}
+
+test "wave5 engagement QC fails closed on Reels URL, duplicate hooks, >420s card gap, missing CTA, and invalid loc_json" {
+    let sec = bs.timing.NS_PER_SEC
+    let spec = bs.seo.sample_episode_spec("wave5-qc-eng")
+    let chs: Vec<bs.seo.ChapterSpec> = [
+        bs.seo.ChapterSpec { id: "ch-01", title_ar: "المقدمة", title_en: "Intro", start_ns: 0u64, duration_ns: 120u64 * sec, start_beat: 0u64, beats: 10u64 },
+        bs.seo.ChapterSpec { id: "ch-02", title_ar: "الفصل الثاني", title_en: "Ch 2", start_ns: 120u64 * sec, duration_ns: 600u64 * sec, start_beat: 10u64, beats: 10u64 },
+        bs.seo.ChapterSpec { id: "ch-03", title_ar: "الفصل الثالث", title_en: "Ch 3", start_ns: 720u64 * sec, duration_ns: 300u64 * sec, start_beat: 20u64, beats: 10u64 },
+    ]
+    spec.chapters = chs
+    let loc_json = std.json.encode(bs.seo.generate_localization_manifest(spec))
+    let kit = bs.seo.generate_engagement_kit(spec)
+
+    // Inject external URL into Facebook Reels, duplicate hook copy, strip CTA on an info card (gap 120s->720s = 600s > 420s)
+    let bad_kit = kit
+        .replace(
+            "رابط الحلقة الكاملة في أول تعليق (## Facebook First Comment)",
+            "شاهد هنا: https://www.youtube.com/@AlFarqadiAlIraqi",
+        )
+        .replace(
+            "ما الذي تكشفه الأرقام في فصل «الفصل الثاني»؟ قراءة مركزة للبيانات الرسمية بعيداً عن التهويل",
+            "هل تغير «المقدمة» واقع المعاملات فعلاً؟ خلاصة البداية بالأرقام والوثائق الرسمية",
+        )
+        .replace(" | Type: Playlist | CTA: تصفح قائمة المصادر والوثائق المرتبطة بمحور الفصل الثاني", "")
+
+    let issues: Vec<QcIssue> = []
+    check_engagement_kit(bad_kit, loc_json, mut issues)
+    assert wave4_has_rule(issues, "ENG_REELS_NO_EXTERNAL_LINK")
+    assert wave4_has_rule(issues, "ENG_HOOKS_DUPLICATE_COPY")
+    assert wave4_has_rule(issues, "ENG_INFO_CARD_MAX_GAP")
+    assert wave4_has_rule(issues, "ENG_INFO_CARD_CTA_MISSING")
+
+    // Invalid loc_json must record ENG_LOCALIZATION_JSON_INVALID instead of silently passing
+    let bad_loc_issues: Vec<QcIssue> = []
+    check_engagement_kit(kit, "{ invalid json", mut bad_loc_issues)
+    assert wave4_has_rule(bad_loc_issues, "ENG_LOCALIZATION_JSON_INVALID")
+}
+
+test "wave5 check_publishing_artifact_sync catches drift in episode.json and all 6 caption tracks" {
+    provide { std.sys.MemFs } {
+        let spec = bs.seo.sample_episode_spec("wave5-sync-all13")
+        let ep = "repo/videos/wave5-sync-all13"
+        let _ = bs.seo.scaffold_or_sync_episode(ep, spec, false)?
+
+        // Mutate episode.json and all 6 caption files
+        let orig_ep = std.sys.Fs.read_text("$ep/episode.json")?
+        std.sys.write_text("$ep/episode.json", "$orig_ep\n")?
+        for cap in ["captions/ar.srt", "captions/en.srt", "captions/ar.vtt", "captions/en.vtt", "captions/ar.ttml", "captions/en.ttml"] {
+            let orig = std.sys.Fs.read_text("$ep/$cap")?
+            std.sys.write_text("$ep/$cap", "$orig\n ")?
+        }
+
+        let issues: Vec<QcIssue> = []
+        check_publishing_artifact_sync(ep, spec, mut issues)
+        assert wave4_has_rule(issues, "SYNC_ARTIFACT_EPISODE_DRIFT")
+        assert wave4_has_rule(issues, "SYNC_ARTIFACT_AR_SRT_DRIFT")
+        assert wave4_has_rule(issues, "SYNC_ARTIFACT_EN_SRT_DRIFT")
+        assert wave4_has_rule(issues, "SYNC_ARTIFACT_AR_VTT_DRIFT")
+        assert wave4_has_rule(issues, "SYNC_ARTIFACT_EN_VTT_DRIFT")
+        assert wave4_has_rule(issues, "SYNC_ARTIFACT_AR_TTML_DRIFT")
+        assert wave4_has_rule(issues, "SYNC_ARTIFACT_EN_TTML_DRIFT")
+    }
+}
+
+test "wave5 CLI fails closed on missing --rules, non-showcase missing episode.json, thumb-check --preview-out, custom --allowlist, and bad script_segments.json" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let ep = "repo/videos/ep-cli"
+            setup_clean_episode("repo", ep, "ep-cli")?
+
+            // 1. Missing --rules must exit 1u8 for lint-editorial and validate
+            assert run_cli(["lint-editorial", ep.clone(), "--rules", "/tmp/nonexistent-rules.json"]) == 1u8
+            assert run_cli(["validate", "--episode", ep.clone(), "--repo-root", "repo", "--rules", "/tmp/nonexistent-rules.json"]) == 1u8
+
+            // 2. validate --all must fail when a non-showcase subdir lacks episode.json, while skipping .showcase dirs
+            std.sys.Fs.make_dir_all("repo/videos/demo-showcase")?
+            std.sys.write_text("repo/videos/demo-showcase/.showcase", "true")?
+            assert run_cli(["validate", "--all", "--repo-root", "repo"]) == 0u8
+            std.sys.Fs.make_dir_all("repo/videos/broken-episode")?
+            assert run_cli(["validate", "--all", "--repo-root", "repo"]) == 1u8
+
+            // 3. thumb-check --preview-out must exit 1u8 and NOT write preview PNG when episode.json is missing/invalid
+            let ep_thumb = "repo/videos/ep-thumb-bad"
+            setup_clean_episode("repo", ep_thumb, "ep-thumb-bad")?
+            std.sys.write_text("$ep_thumb/episode.json", "{ invalid json")?
+            assert run_cli(["thumb-check", ep_thumb.clone(), "--preview-out", "repo/out-preview.png"]) == 1u8
+            assert !(std.sys.Fs.exists("repo/out-preview.png") ?? false)
+
+            // 4. Custom --allowlist must be enforced against episode media_manifest.json
+            let allow_json = "{\"schema_version\":\"1.0.0\",\"require_https\":true,\"allow_redirects_to_unlisted_hosts\":false,\"max_redirects\":3,\"max_megapixels\":64,\"max_bytes\":52428800,\"allowed_hosts\":[\"upload.wikimedia.org\"],\"denied_hosts\":[\"localhost\"],\"denied_cidrs\":[\"127.0.0.0/8\"]}"
+            std.sys.write_text("repo/custom-allowlist.json", allow_json)?
+            std.sys.write_text("$ep/media_manifest.json", "{\"mappings\":[{\"shot_id\":\"s1\",\"source_url\":\"https://evil.example.com/pic.png\"}]}")?
+            assert run_cli(["validate", "--episode", ep.clone(), "--repo-root", "repo", "--allowlist", "repo/custom-allowlist.json"]) == 1u8
+            std.sys.write_text("$ep/media_manifest.json", "{\"mappings\":[{\"shot_id\":\"s1\",\"source_url\":\"https://upload.wikimedia.org/pic.png\"}]}")?
+            assert run_cli(["validate", "--episode", ep.clone(), "--repo-root", "repo", "--allowlist", "repo/custom-allowlist.json"]) == 0u8
+
+            // 5. sync must exit 1u8 when script_segments.json exists with invalid JSON
+            std.sys.write_text("$ep/script_segments.json", "{ bad json")?
+            assert run_cli(["sync", ep.clone()]) == 1u8
+        }
+    }
+}
