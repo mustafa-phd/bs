@@ -144,3 +144,84 @@ test "Wave 4: all-chunk CRC-32, duplicate IHDR, and non-13-byte IHDR fail closed
     let d_len = try decode_png_rgb(bad_len_vec.view_of())
     assert d_len is .Err(e) && e.message.contains("invalid IHDR length")
 }
+
+priv fn push_app11_jp(mut out: std.bytes.Bytes, en: u16, z: u32, payload: [u8]) {
+    let seg_len = (2u64 + 2u64 + 2u64 + 4u64 + payload.len()).to_u16()
+    out.push_bytes([0xFFu8, 0xEBu8])
+    out.push_u16_be(seg_len)
+    out.push_str("JP")
+    out.push_u16_be(en)
+    out.push_u32_be(z)
+    out.push_bytes(payload)
+}
+
+priv fn push_minimal_sof_and_eoi(mut out: std.bytes.Bytes) {
+    // SOF0 16x16
+    out.push_bytes([0xFFu8, 0xC0u8, 0x00u8, 0x0Bu8, 8u8, 0u8, 16u8, 0u8, 16u8, 1u8, 1u8, 0x11u8, 0u8])
+    out.push_bytes([0xFFu8, 0xD9u8])
+}
+
+test "Wave 5: iCCP budget exhaustion fails closed and JPEG XT multi-segment APP11 reassembly detects split C2PA and invalid Z" {
+    // 1. Oversized iCCP chunk (> 1 MiB inflated) sets valid_signature = false and fails closed
+    let base = encode_rgb_png(2u64, 1u64, [10u8, 20u8, 30u8, 40u8, 50u8, 60u8])
+    let empty: Vec<u8> = []
+    let big_icc = Vec.filled(PNG_METADATA_CHUNK_INFLATE_CAP + 4096u64, 65u8)
+    let z_icc = std.compress.deflate.deflate_zlib(big_icc.view_of())
+    let iccp_body = std.bytes.Bytes.new()
+    iccp_body.push_str("sRGB")
+    iccp_body.push_bytes([0u8, 0u8])
+    iccp_body.push_bytes(z_icc.view_of())
+    let bad_iccp_png = std.bytes.Bytes.new()
+    bad_iccp_png.push_bytes(base[0u64..(base.len() - 12u64)])
+    push_png_chunk(mut bad_iccp_png, "iCCP", iccp_body.view_of())
+    push_png_chunk(mut bad_iccp_png, "IEND", empty.view_of())
+    let m_iccp = inspect_png_metadata(std.bytes.Bytes.into_vec(move bad_iccp_png).view_of())
+    assert !m_iccp.valid_signature && !m_iccp.error.is_empty()
+
+    // 2. JPEG XT APP11 split across Z=1 and Z=2 (out of order in stream) carrying C2PA JUMBF superbox
+    let jumd = std.bytes.Bytes.new()
+    jumd.push_u32_be(30u32)
+    jumd.push_str("jumd")
+    jumd.push_bytes([
+        0x63u8, 0x32u8, 0x70u8, 0x61u8, 0x00u8, 0x11u8, 0x00u8, 0x10u8,
+        0x80u8, 0x00u8, 0x00u8, 0xaau8, 0x00u8, 0x38u8, 0x9bu8, 0x71u8,
+    ])
+    jumd.push_byte(0x03u8)
+    jumd.push_str("c2pa")
+    jumd.push_byte(0u8)
+    let jumb_hdr = std.bytes.Bytes.new()
+    jumb_hdr.push_u32_be((8u64 + jumd.len()).to_u32())
+    jumb_hdr.push_str("jumb")
+    let jv = jumd.view_of()
+    let p1 = std.bytes.Bytes.new()
+    p1.push_bytes(jumb_hdr.view_of())
+    p1.push_bytes(jv[0u64..15u64])
+    let p2 = std.bytes.Bytes.new()
+    p2.push_bytes(jumb_hdr.view_of())
+    p2.push_bytes(jv[15u64..jv.len()])
+
+    let split_jpg = std.bytes.Bytes.new()
+    split_jpg.push_bytes([0xFFu8, 0xD8u8])
+    // Emit Z=2 before Z=1 to verify ordering by Z
+    push_app11_jp(mut split_jpg, 1u16, 2u32, p2.view_of())
+    push_app11_jp(mut split_jpg, 1u16, 1u32, p1.view_of())
+    push_minimal_sof_and_eoi(mut split_jpg)
+    let r_split = inspect_jpeg_bytes(split_jpg.view_of())
+    assert r_split.valid_jpeg && r_split.has_c2pa
+
+    // 3. Invalid APP11 Z numbering (Z=0 or gap Z=1, Z=3) fails closed
+    let gap_jpg = std.bytes.Bytes.new()
+    gap_jpg.push_bytes([0xFFu8, 0xD8u8])
+    push_app11_jp(mut gap_jpg, 2u16, 1u32, p1.view_of())
+    push_app11_jp(mut gap_jpg, 2u16, 3u32, p2.view_of())
+    push_minimal_sof_and_eoi(mut gap_jpg)
+    let r_gap = inspect_jpeg_bytes(gap_jpg.view_of())
+    assert !r_gap.valid_jpeg && !r_gap.error.is_empty()
+
+    let zero_jpg = std.bytes.Bytes.new()
+    zero_jpg.push_bytes([0xFFu8, 0xD8u8])
+    push_app11_jp(mut zero_jpg, 2u16, 0u32, p1.view_of())
+    push_minimal_sof_and_eoi(mut zero_jpg)
+    let r_zero = inspect_jpeg_bytes(zero_jpg.view_of())
+    assert !r_zero.valid_jpeg && !r_zero.error.is_empty()
+}
