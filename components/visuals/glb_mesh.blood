@@ -11,55 +11,6 @@ pub struct GlbParseError {
     pub message: str
 }
 
-@derive(Copy, std.Json)
-priv struct GltfBufferView {
-    pub byteOffset: u64 = 0u64
-    pub byteLength: u64 = 0u64
-    pub byteStride: u64 = 0u64
-}
-
-@derive(std.Json)
-priv struct GltfAccessor {
-    pub bufferView: u64 = 0u64
-    pub byteOffset: u64 = 0u64
-    pub componentType: u64 = 0u64
-    pub count: u64 = 0u64
-    pub type: str = ""
-}
-
-@derive(Copy, std.Json)
-priv struct GltfAttributes {
-    pub POSITION: Option<u64> = .None
-    pub NORMAL: Option<u64> = .None
-}
-
-@derive(Copy, std.Json)
-priv struct GltfPrimitive {
-    pub attributes: GltfAttributes
-    pub indices: Option<u64> = .None
-}
-
-@derive(std.Json)
-priv struct GltfMeshJson {
-    pub primitives: Vec<GltfPrimitive> = []
-}
-
-@derive(std.Json)
-priv struct GltfNode {
-    pub mesh: Option<u64> = .None
-    pub translation: Vec<f64> = []
-    pub rotation: Vec<f64> = []
-    pub scale: Vec<f64> = []
-}
-
-@derive(std.Json)
-priv struct GltfDoc {
-    pub bufferViews: Vec<GltfBufferView> = []
-    pub accessors: Vec<GltfAccessor> = []
-    pub meshes: Vec<GltfMeshJson> = []
-    pub nodes: Vec<GltfNode> = []
-}
-
 priv fn quat_rotate(v: V3, qx: f64, qy: f64, qz: f64, qw: f64) -> V3 {
     let tx = 2.0 * (qy * v.z - qz * v.y)
     let ty = 2.0 * (qz * v.x - qx * v.z)
@@ -235,20 +186,23 @@ pub fn parse_glb_mesh(name: str, raw: [u8]) -> GlbMesh fails { GlbParseError } {
     }
     let json_len = read_u32_le(raw, 12u64)
     let json_type = read_u32_le(raw, 16u64)
-    if json_type != 0x4E4F534Au64 || 20u64 + json_len + 8u64 > raw.len() {
+    let json_end = checked_add_u64(20u64, json_len, "GLB_BAD_JSON_CHUNK", "GLB '$name' JSON chunk length overflows u64")?
+    let bin_start_hdr = checked_add_u64(json_end, 8u64, "GLB_BAD_JSON_CHUNK", "GLB '$name' BIN header offset overflows u64")?
+    if json_type != 0x4E4F534Au64 || bin_start_hdr > raw.len() {
         fail GlbParseError { code: "GLB_BAD_JSON_CHUNK", message: "GLB '$name' missing valid JSON chunk" }
     }
-    let json_str = std.text.from_utf8_slice(raw[20u64..(20u64 + json_len)]) catch {
+    let json_str = std.text.from_utf8_slice(raw[20u64..json_end]) catch {
         _ => fail GlbParseError { code: "GLB_JSON_UTF8", message: "GLB '$name' JSON chunk is not valid UTF-8" }
     }
     let doc = std.json.decode<GltfDoc>(json_str) catch {
         std.json.Bad { .. } => fail GlbParseError { code: "GLB_JSON_DECODE", message: "GLB '$name' JSON decode failed" }
     }
-    let bin_hdr = 20u64 + json_len
+    let bin_hdr = json_end
     let bin_len = read_u32_le(raw, bin_hdr)
     let bin_type = read_u32_le(raw, bin_hdr + 4u64)
-    let bin_start = bin_hdr + 8u64
-    if bin_type != 0x004E4942u64 || bin_start + bin_len > raw.len() {
+    let bin_start = bin_start_hdr
+    let bin_end = checked_add_u64(bin_start, bin_len, "GLB_BAD_BIN_CHUNK", "GLB '$name' BIN chunk end overflows u64")?
+    if bin_type != 0x004E4942u64 || bin_end > raw.len() {
         fail GlbParseError { code: "GLB_BAD_BIN_CHUNK", message: "GLB '$name' missing valid BIN chunk" }
     }
     if doc.meshes.is_empty() {
@@ -277,6 +231,10 @@ pub fn parse_glb_mesh(name: str, raw: [u8]) -> GlbMesh fails { GlbParseError } {
         }
     }
 
+    let prim_count = 0u64
+    let total_verts = 0u64
+    let total_indices = 0u64
+
     for nd in load_nodes {
         let mi = match nd.mesh {
             .Some(i) => i,
@@ -298,28 +256,50 @@ pub fn parse_glb_mesh(name: str, raw: [u8]) -> GlbMesh fails { GlbParseError } {
         let sz = if has_s { nd.scale[2] } else { 1.0 }
 
         for prim in doc.meshes[mi].primitives {
+            prim_count += 1u64
+            if prim_count > MAX_GLB_PRIMITIVES {
+                fail GlbParseError {
+                    code: "GLB_PRIMITIVE_LIMIT",
+                    message: "GLB '$name' exceeds maximum primitive count ($MAX_GLB_PRIMITIVES)",
+                }
+            }
             let pos_idx = match prim.attributes.POSITION {
                 .Some(i) => i,
                 .None => continue,
             }
-            let pos_acc = doc.accessors[pos_idx]
-            let pos_bv = doc.bufferViews[pos_acc.bufferView]
-            let pos_stride = if pos_bv.byteStride >= 12u64 { pos_bv.byteStride } else { 12u64 }
-            let pos_base = bin_start + pos_bv.byteOffset + pos_acc.byteOffset
+            let pos_span = validate_vec3_accessor(name, "POSITION", pos_idx, doc, bin_start, bin_len, raw.len())?
+            total_verts = checked_add_u64(
+                total_verts,
+                pos_span.count,
+                "GLB_VERTEX_LIMIT",
+                "GLB '$name' total vertex count overflows u64",
+            )?
+            if total_verts > MAX_GLB_VERTICES {
+                fail GlbParseError {
+                    code: "GLB_VERTEX_LIMIT",
+                    message: "GLB '$name' total vertices $total_verts exceeds cap ($MAX_GLB_VERTICES)",
+                }
+            }
             let v_base = v_x.len()
 
-            let has_norm = prim.attributes.NORMAL is .Some(_)
+            let has_norm = false
             let norm_stride = 12u64
             let norm_base = 0u64
             if prim.attributes.NORMAL is .Some(ni) {
-                let na = doc.accessors[ni]
-                let nbv = doc.bufferViews[na.bufferView]
-                norm_stride = if nbv.byteStride >= 12u64 { nbv.byteStride } else { 12u64 }
-                norm_base = bin_start + nbv.byteOffset + na.byteOffset
+                let norm_span = validate_vec3_accessor(name, "NORMAL", ni, doc, bin_start, bin_len, raw.len())?
+                if norm_span.count < pos_span.count {
+                    fail GlbParseError {
+                        code: "GLB_SHORT_NORMALS",
+                        message: "GLB '$name' NORMAL count ${norm_span.count} < POSITION count ${pos_span.count}",
+                    }
+                }
+                has_norm = true
+                norm_stride = norm_span.stride
+                norm_base = norm_span.base
             }
 
-            for vi in 0..pos_acc.count {
-                let po = pos_base + vi * pos_stride
+            for vi in 0..pos_span.count {
+                let po = pos_span.base + vi * pos_span.stride
                 let pv = v3(read_f32_le(raw, po) * sx, read_f32_le(raw, po + 4u64) * sy, read_f32_le(raw, po + 8u64) * sz)
                 let pr = if has_r { quat_rotate(pv, qx, qy, qz, qw) } else { pv }
                 v_x.push(pr.x + tx)
@@ -341,23 +321,51 @@ pub fn parse_glb_mesh(name: str, raw: [u8]) -> GlbMesh fails { GlbParseError } {
             }
 
             if prim.indices is .Some(ii) {
-                let ia = doc.accessors[ii]
-                let ibv = doc.bufferViews[ia.bufferView]
-                let ibase = bin_start + ibv.byteOffset + ia.byteOffset
-                let n_tris = ia.count / 3u64
-                let is_u16 = ia.componentType == 5123u64
-                let step = if is_u16 { 2u64 } else { 4u64 }
+                let idx_span = validate_index_accessor(name, ii, doc, bin_start, bin_len, raw.len())?
+                total_indices = checked_add_u64(
+                    total_indices,
+                    idx_span.count,
+                    "GLB_INDEX_LIMIT",
+                    "GLB '$name' total index count overflows u64",
+                )?
+                if total_indices > MAX_GLB_INDICES {
+                    fail GlbParseError {
+                        code: "GLB_INDEX_LIMIT",
+                        message: "GLB '$name' total indices $total_indices exceeds cap ($MAX_GLB_INDICES)",
+                    }
+                }
+                let n_tris = idx_span.count / 3u64
+                let is_u16 = idx_span.component_type == 5123u64
+                let step = idx_span.stride
                 for ti in 0..n_tris {
-                    let o0 = ibase + (ti * 3u64) * step
+                    let o0 = idx_span.base + (ti * 3u64) * step
                     let i0 = if is_u16 { read_u16_le(raw, o0) } else { read_u32_le(raw, o0) }
                     let i1 = if is_u16 { read_u16_le(raw, o0 + step) } else { read_u32_le(raw, o0 + step) }
                     let i2 = if is_u16 { read_u16_le(raw, o0 + 2u64 * step) } else { read_u32_le(raw, o0 + 2u64 * step) }
+                    if i0 >= pos_span.count || i1 >= pos_span.count || i2 >= pos_span.count {
+                        fail GlbParseError {
+                            code: "GLB_INDEX_OOB",
+                            message: "GLB '$name' triangle index ($i0,$i1,$i2) out of range (verts=${pos_span.count})",
+                        }
+                    }
                     tri_i0.push(v_base + i0)
                     tri_i1.push(v_base + i1)
                     tri_i2.push(v_base + i2)
                 }
             } else {
-                let n_tris = pos_acc.count / 3u64
+                total_indices = checked_add_u64(
+                    total_indices,
+                    pos_span.count,
+                    "GLB_INDEX_LIMIT",
+                    "GLB '$name' total non-indexed count overflows u64",
+                )?
+                if total_indices > MAX_GLB_INDICES {
+                    fail GlbParseError {
+                        code: "GLB_INDEX_LIMIT",
+                        message: "GLB '$name' total indices $total_indices exceeds cap ($MAX_GLB_INDICES)",
+                    }
+                }
+                let n_tris = pos_span.count / 3u64
                 for ti in 0..n_tris {
                     tri_i0.push(v_base + ti * 3u64)
                     tri_i1.push(v_base + ti * 3u64 + 1u64)

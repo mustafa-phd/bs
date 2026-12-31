@@ -15,8 +15,44 @@ pub fn eval_bridge_scene_sdf(p: bs.visuals.V3, nod_rad: f64) -> bs.visuals.SdfHi
     bs.visuals.hit_min(floor, bs.visuals.hit_min(col, bs.visuals.hit_min(ceil, bs.visuals.hit_min(rack, pump))))
 }
 
-/// Renders a deterministic RGB24 PNG still (`width x height`, e.g. `1280x720` HD or fast preview)
-/// using native `materials`, `color`, `noise`, `bs.visuals` shared builders, and canonical `bs.png`.
+priv fn eval_authored_meshes_sdf(p: bs.visuals.V3, meshes: Vec<bs.scene.Mesh3D>) -> bs.visuals.SdfHit {
+    let best = bs.visuals.SdfHit { d: 1e6, mat: 104u64 }
+    let slot = 0u64
+    for m in meshes {
+        let sc = if m.scale_m > 0.05 { m.scale_m } else { 1.0 }
+        let half = sc * 0.5
+        let cx = slot.to_f64() * (sc + 1.5)
+        let cz = -4.0
+        let dx = std.f64.abs(p.x - cx) - half
+        let dy = std.f64.abs(p.y - half) - half
+        let dz = std.f64.abs(p.z - cz) - half
+        let ox = std.num.max(dx, 0.0)
+        let oy = std.num.max(dy, 0.0)
+        let oz = std.num.max(dz, 0.0)
+        let d = std.f64.sqrt(ox * ox + oy * oy + oz * oz) + std.num.min(std.num.max(dx, std.num.max(dy, dz)), 0.0) - 0.015
+        if d < best.d {
+            best = bs.visuals.SdfHit { d, mat: 104u64 }
+        }
+        slot += 1u64
+    }
+    best
+}
+
+priv fn agx_channel_to_u16(lin: f64) -> u16 {
+    let x = std.num.max(lin, 0.0)
+    let mapped = x / (1.0 + x)
+    let enc = if mapped <= 0.0031308 {
+        12.92 * mapped
+    } else {
+        1.055 * std.f64.pow(mapped, 1.0 / 2.4) - 0.055
+    }
+    std.f64.round(std.num.clamp(enc, 0.0, 1.0) * 65535.0).to_u16()
+}
+
+/// Renders a deterministic PNG still (`width x height`, e.g. `1280x720` HD or fast preview)
+/// using native `materials`, `color`, `noise`, `bs.visuals` shared builders, authored
+/// `desc.scene.meshes`, `CinemaGrade` AgX tone mapping, and canonical `bs.png`
+/// (16-bit RGB48 when `desc.canvas.deep` is `true`, otherwise 8-bit RGB24).
 pub fn render_native_still_png(
     desc: NativeFilmDescriptor,
     t_ns: u64,
@@ -42,10 +78,13 @@ pub fn render_native_still_png(
     let cfg = bs.visuals.RaymarchConfig.studio_default()
     let basis = bs.visuals.build_camera_basis(cam)
     let mctrl = bs.visuals.MaterialLookControls {}
-    let lctrl = bs.visuals.LightingLookControls { exposure_ev: desc.controls.exposure_ev }
+    let lctrl = bs.visuals.LightingLookControls { exposure_ev: desc.grade.exposure_ev }
     let ngen = noise.Noise { seed: desc.controls.seed.to_u32() }
+    let grade_gain = std.f64.pow(2.0, desc.grade.exposure_ev)
 
-    let rgb = Vec.filled(width * height * 3u64, 0u8)
+    let use_deep = desc.canvas.deep
+    let rgb = if use_deep { [] } else { Vec.filled(width * height * 3u64, 0u8) }
+    let rgb16 = if use_deep { Vec.filled(width * height * 3u64, 0u16) } else { [] }
     let aspect = width.to_f64() / (if height > 0u64 { height.to_f64() } else { 1.0 })
 
     for y in 0u64..height {
@@ -60,7 +99,12 @@ pub fn render_native_still_png(
             let hit = false
             for _ in 0u64..cfg.max_steps {
                 let p = bs.visuals.v3_add(basis.eye, bs.visuals.v3_scale(rd, t))
-                let h = eval_bridge_scene_sdf(p, tele.pumpjack_nod_rad)
+                let h_arch = eval_bridge_scene_sdf(p, tele.pumpjack_nod_rad)
+                let h = if desc.scene.meshes.is_empty() {
+                    h_arch
+                } else {
+                    bs.visuals.hit_min(h_arch, eval_authored_meshes_sdf(p, desc.scene.meshes))
+                }
                 if h.d < cfg.hit_eps {
                     hit_mat = h.mat
                     hit = true
@@ -85,18 +129,27 @@ pub fn render_native_still_png(
                 let cloud = bs.visuals.cloud_fbm_4(u * 1.4 + tele.ease_weight * 0.2, v * 1.8)
                 let cell = ngen.worley2(u.to_f32() * 2.0f32, v.to_f32() * 2.0f32)
                 let sky_boost = 0.04 + 0.14 * cloud + 0.03 * cell.f1.value.to_f64()
-                let ev_gain = std.f64.pow(2.0, desc.controls.exposure_ev)
-                bs.visuals.v3((0.02 + sky_boost * 0.6) * ev_gain, (0.04 + sky_boost * 0.8) * ev_gain, (0.11 + sky_boost * 1.4) * ev_gain)
+                bs.visuals.v3((0.02 + sky_boost * 0.6) * grade_gain, (0.04 + sky_boost * 0.8) * grade_gain, (0.11 + sky_boost * 1.4) * grade_gain)
             }
 
-            let srgb = bs.visuals.agx_tonemap_to_srgb(lin_col)
-            let crgb = color.Rgb.from_srgb_u8(srgb.r, srgb.g, srgb.b)
-            let out_u8 = crgb.to_srgb_u8()
             let idx = row_off + x * 3u64
-            rgb[idx] = out_u8[0]
-            rgb[idx + 1u64] = out_u8[1]
-            rgb[idx + 2u64] = out_u8[2]
+            if use_deep {
+                rgb16[idx] = agx_channel_to_u16(lin_col.x)
+                rgb16[idx + 1u64] = agx_channel_to_u16(lin_col.y)
+                rgb16[idx + 2u64] = agx_channel_to_u16(lin_col.z)
+            } else {
+                let srgb = bs.visuals.agx_tonemap_to_srgb(lin_col)
+                let crgb = color.Rgb.from_srgb_u8(srgb.r, srgb.g, srgb.b)
+                let out_u8 = crgb.to_srgb_u8()
+                rgb[idx] = out_u8[0]
+                rgb[idx + 1u64] = out_u8[1]
+                rgb[idx + 2u64] = out_u8[2]
+            }
         }
     }
-    bs.png.encode_rgb_png(width, height, rgb)
+    if use_deep {
+        bs.png.encode_rgb16_png(width, height, rgb16)
+    } else {
+        bs.png.encode_rgb_png(width, height, rgb)
+    }
 }
