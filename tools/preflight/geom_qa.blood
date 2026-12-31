@@ -2,73 +2,185 @@
 /// CLI subcommand handlers (`bs.preflight`).
 namespace bs.preflight
 
-/// Builds a studio `Scene3D` for pre-render `.glb` export and geometry QA, optionally tagged with `scene_id`.
+/// Builds the explicit `studio_preflight` self-test `Scene3D` for pre-render `.glb` export and geometry QA.
 pub fn build_preflight_scene3d(scene_id: str) -> bs.scene.Scene3D {
     let id = if scene_id.trim().is_empty() { "studio_preflight" } else { scene_id }
     let desc = bs.engine_bridge.build_studio_film_descriptor(id, bs.params.FilmParams.defaults().controls)
     let sc = desc.scene
+    if !sc.meshes.is_empty() {
+        sc.meshes[0u64].position = bs.scene.Vec3.new(0.0, 0.6, -2.5)
+    }
     sc.add_dynamic_mesh(
         bs.scene.DynamicMesh3D.new("studio_flag", 25u64, 32u64, 1.0)
-            .at(bs.scene.Vec3.new(-3.0, 0.0, -4.0))
+            .at(bs.scene.Vec3.new(-4.2, 0.0, -3.2))
             .subdivided(1u64),
     )
     sc.add_quad_mesh(
         bs.scene.QuadMesh.box_quads("studio_pedestal", 1.0)
-            .at(bs.scene.Vec3.new(3.0, 0.0, -4.0))
+            .at(bs.scene.Vec3.new(4.2, 0.0, -3.2))
             .subdivided(1u64),
     )
     sc
 }
 
 /// Runs pre-render geometry QA on `scene` (bounds, AABB overlaps, floor clipping, ground contact,
-/// camera clipping, and `.glb` round-trip parse).
+/// camera clipping, `SdfGrid` clearance, and `.glb` round-trip parse).
 pub fn run_preflight_geom_qa(scene_id: str, scene: bs.scene.Scene3D) -> bs.visuals.GlbQaReport {
     bs.visuals.qa_scene3d(scene_id, scene, 0.0, bs.visuals.v3(0.0, 2.0, 6.0), 0.05)
 }
 
-/// Exports `scene` to a `.glb` file on disk after validating round-trip parse via `parse_glb_mesh`.
+/// Exports `scene` to a `.glb` file on disk after validating containment and round-trip parse.
 pub fn export_preflight_glb_file(
     scene_id: str,
     scene: bs.scene.Scene3D,
     out_path: str,
-) -> bs.visuals.GlbQaReport needs { std.sys.Fs } fails { std.sys.IoError } {
+) -> bs.visuals.GlbQaReport needs { std.sys.Fs } fails { std.sys.IoError, bs.security.SecurityError } {
+    let safe_out = bs.security.check_contained_path(".", out_path)?
     let report = run_preflight_geom_qa(scene_id, scene)
     let bytes = bs.visuals.export_scene3d_to_glb_bytes(scene)
-    if (try std.path.parent(out_path)) is .Ok(parent) {
+    if (try std.path.parent(safe_out)) is .Ok(parent) {
         if !parent.is_empty() && parent != "." {
             std.sys.Fs.make_dir_all(parent)?
         }
     }
-    std.sys.Fs.write(out_path, bytes)?
+    std.sys.Fs.write(safe_out, bytes)?
     report
 }
 
-/// Runs `glb-export <out.glb> [scene_id]` CLI subcommand.
-pub fn handle_glb_export_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn parse_package_entry(pkg_text: str) -> str {
+    for raw_line in pkg_text.lines() {
+        let line = raw_line.trim()
+        if line.starts_with("entry:") {
+            let parts = line.split("\"")
+            if parts.len() >= 2u64 {
+                return parts[1].trim().clone()
+            }
+        }
+    }
+    ""
+}
+
+priv fn episode_bin_filename(entry: str) -> str {
+    let sanitized = entry.replace(".", "_").replace("-", "_")
+    "ep_$sanitized"
+}
+
+priv fn parse_chapter_flag(args: Vec<str>) -> str {
+    for i in 0u64..args.len() {
+        if args[i] == "--chapter" && i + 1u64 < args.len() {
+            return args[i + 1u64].clone()
+        }
+    }
+    ""
+}
+
+priv fn resolve_episode_geom_binary(
+    slug: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { bs.security.SecurityError, bs.security.GuardedReadError } {
+    let pkg_path = bs.security.check_contained_path("videos", "$slug/package.blood")?
+    if !(std.sys.Fs.exists(pkg_path) ?? false) {
+        return .None
+    }
+    let pkg_text = bs.security.read_text_guarded(pkg_path)?
+    let entry = parse_package_entry(pkg_text)
+    if entry.is_empty() {
+        return .None
+    }
+    let qc_bin_dir = std.sys.Env.var("QC_BIN_DIR") ?? "target/qc-bin"
+    .Some(std.path.join(qc_bin_dir, episode_bin_filename(entry)))
+}
+
+/// Runs `glb-export <out_path> [scene_id|episode_slug] [--chapter <id|all>]` CLI subcommand.
+pub fn handle_glb_export_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     if args.len() < 2u64 {
-        std.sys.Stdio.eprintln("Usage: bs.preflight glb-export <out.glb> [scene_id]")
+        std.sys.Stdio.eprintln("Usage: bs.preflight glb-export <out.glb|out_dir> [studio_preflight|episode_slug] [--chapter <id|all>]")
         return 2u8
     }
-    let out_path = args[1]
-    let scene_id = if args.len() > 2u64 { args[2] } else { "studio_preflight" }
-    let sc = build_preflight_scene3d(scene_id)
-    let rep = export_preflight_glb_file(scene_id, sc, out_path) catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("glb-export FAIL: unable to write $out_path")
+    let safe_out = bs.security.check_contained_path(".", args[1]) catch {
+        e => {
+            std.sys.Stdio.eprintln("glb-export BLOCKED: [${e.code}] ${e.message}")
+            return 2u8
+        }
+    }
+    let scene_id = if args.len() > 2u64 && !args[2].starts_with("--") { args[2] } else { "studio_preflight" }
+    let chapter = parse_chapter_flag(args)
+    if scene_id == "studio_preflight" {
+        let sc = build_preflight_scene3d("studio_preflight")
+        let rep = export_preflight_glb_file("studio_preflight", sc, safe_out) catch {
+            std.sys.IoError { .. } | bs.security.SecurityError { .. } => {
+                std.sys.Stdio.eprintln("glb-export FAIL: unable to write $safe_out")
+                return 1u8
+            }
+        }
+        bs.cli_runtime.write_line(std.json.encode(rep))
+        return if rep.status == "CLEAN" && rep.roundtrip_ok { 0u8 } else { 1u8 }
+    }
+    let resolved = resolve_episode_geom_binary(scene_id) catch {
+        bs.security.SecurityError { code, message } => {
+            std.sys.Stdio.eprintln("glb-export BLOCKED: [$code] $message")
+            return 2u8
+        }
+        bs.security.GuardedReadError { .. } => {
+            std.sys.Stdio.eprintln("glb-export FAIL: unable to read videos/$scene_id/package.blood")
             return 1u8
         }
     }
-    bs.cli_runtime.write_line(std.json.encode(rep))
-    if rep.status == "CLEAN" && rep.roundtrip_ok { 0u8 } else { 1u8 }
+    if resolved is .Some(ep_bin) {
+        if !(std.sys.Fs.exists(ep_bin) ?? false) {
+            std.sys.Stdio.eprintln("glb-export FAIL: compiled episode binary missing at '$ep_bin' (run 'make preflight-bins')")
+            return 1u8
+        }
+        let cmd = bs.cli_guard.build_episode_export_glb_cmd(ep_bin, safe_out, chapter)
+        let out = exec_command(cmd) catch {
+            std.sys.IoError { .. } | std.sys.Nonzero { .. } => {
+                std.sys.Stdio.eprintln("glb-export FAIL: episode '$scene_id' export-glb failed")
+                return 1u8
+            }
+        }
+        bs.cli_runtime.write_line(out)
+        return 0u8
+    }
+    std.sys.Stdio.eprintln("glb-export FAIL: unknown target '$scene_id' (expected 'studio_preflight' or episode slug with videos/<slug>/package.blood)")
+    1u8
 }
 
-/// Runs `geom-qa [scene_id]` CLI subcommand.
-pub fn handle_geom_qa_cmd(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
-    let scene_id = if args.len() > 1u64 { args[1] } else { "studio_preflight" }
-    let sc = build_preflight_scene3d(scene_id)
-    let rep = run_preflight_geom_qa(scene_id, sc)
-    bs.cli_runtime.write_line(std.json.encode(rep))
-    if rep.status == "CLEAN" && rep.roundtrip_ok { 0u8 } else { 1u8 }
+/// Runs `geom-qa [studio_preflight|episode_slug] [--chapter <id|all>]` CLI subcommand.
+pub fn handle_geom_qa_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let scene_id = if args.len() > 1u64 && !args[1].starts_with("--") { args[1] } else { "studio_preflight" }
+    let chapter = parse_chapter_flag(args)
+    if scene_id == "studio_preflight" {
+        let sc = build_preflight_scene3d("studio_preflight")
+        let rep = run_preflight_geom_qa("studio_preflight", sc)
+        bs.cli_runtime.write_line(std.json.encode(rep))
+        return if rep.status == "CLEAN" && rep.roundtrip_ok { 0u8 } else { 1u8 }
+    }
+    let resolved = resolve_episode_geom_binary(scene_id) catch {
+        bs.security.SecurityError { code, message } => {
+            std.sys.Stdio.eprintln("geom-qa BLOCKED: [$code] $message")
+            return 2u8
+        }
+        bs.security.GuardedReadError { .. } => {
+            std.sys.Stdio.eprintln("geom-qa FAIL: unable to read videos/$scene_id/package.blood")
+            return 1u8
+        }
+    }
+    if resolved is .Some(ep_bin) {
+        if !(std.sys.Fs.exists(ep_bin) ?? false) {
+            std.sys.Stdio.eprintln("geom-qa FAIL: compiled episode binary missing at '$ep_bin' (run 'make preflight-bins')")
+            return 1u8
+        }
+        let cmd = bs.cli_guard.build_episode_qa_glb_cmd(ep_bin, chapter)
+        let out = exec_command(cmd) catch {
+            std.sys.IoError { .. } | std.sys.Nonzero { .. } => {
+                std.sys.Stdio.eprintln("geom-qa FAIL: episode '$scene_id' qa-glb failed")
+                return 1u8
+            }
+        }
+        bs.cli_runtime.write_line(out)
+        return 0u8
+    }
+    std.sys.Stdio.eprintln("geom-qa FAIL: unknown target '$scene_id' (expected 'studio_preflight' or episode slug with videos/<slug>/package.blood)")
+    1u8
 }
 
 /// Runs `sheet <stills_dir> <out_png>` CLI subcommand backed by `bs.cli_guard.build_sheet_cmd`.
@@ -141,4 +253,22 @@ test "geom-qa returns CLEAN on valid studio scene and FAIL on overlap, float, an
     assert(bad_rep.overlap_count >= 1u64)
     assert(bad_rep.clipping_count >= 1u64)
     assert(bad_rep.defects.len() >= 3u64)
+}
+
+test "preflight geom-qa resolves episode package entries and fails closed on unknown targets" {
+    let pkg = "Package {\n    name: \"bs.iraq_digital_govt\"\n    entry: \"bs.iraq_digital_govt.main\"\n}\n"
+    let entry = parse_package_entry(pkg)
+    assert(entry == "bs.iraq_digital_govt.main")
+    assert(episode_bin_filename(entry) == "ep_bs_iraq_digital_govt_main")
+    let qa_cmd = bs.cli_guard.build_episode_qa_glb_cmd("target/qc-bin/ep_bs_iraq_digital_govt_main", "ch-02")
+    assert(qa_cmd.args.len() == 3u64 && qa_cmd.args[0] == "qa-glb" && qa_cmd.args[2] == "ch-02")
+    let exp_cmd = bs.cli_guard.build_episode_export_glb_cmd("target/qc-bin/ep_bs_iraq_digital_govt_main", "target/glb", "all")
+    assert(exp_cmd.args.len() == 4u64 && exp_cmd.args[0] == "export-glb" && exp_cmd.args[1] == "target/glb")
+
+    provide { std.sys.Host } {
+        let rc_unknown = handle_geom_qa_cmd(["geom-qa", "nonexistent_episode_slug"])
+        assert(rc_unknown == 1u8)
+        let rc_escape = handle_glb_export_cmd(["glb-export", "../outside.glb", "studio_preflight"])
+        assert(rc_escape == 2u8)
+    }
 }

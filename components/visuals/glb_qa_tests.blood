@@ -62,7 +62,7 @@ test "qa_glb_scene fails closed on overlap, floor clipping, camera clipping, and
 
 test "qa_scene3d exports valid GLB, passes clean Scene3D, and flags ground-plane float" {
     let sc = bs.scene.Scene3D.new("studio_scene3d")
-    sc.add_mesh(bs.scene.Mesh3D.hero_box("plinth_a", 1.0))
+    sc.add_mesh(bs.scene.Mesh3D.hero_box("plinth_a", 1.0).placed(bs.scene.Vec3.new(0.0, 0.5, -4.0), 2u64))
     sc.add_dynamic_mesh(bs.scene.DynamicMesh3D.new("dyn_b", 16u64, 24u64, 1.0).at(bs.scene.Vec3.new(-3.0, 0.0, -4.0)))
     sc.add_quad_mesh(bs.scene.QuadMesh.box_quads("quad_c", 1.0).at(bs.scene.Vec3.new(3.0, 0.0, -4.0)))
 
@@ -73,12 +73,79 @@ test "qa_scene3d exports valid GLB, passes clean Scene3D, and flags ground-plane
     let clean = qa_scene3d("studio_clean", sc, 0.0, v3(0.0, 2.0, 6.0), 0.05)
     assert(clean.status == "CLEAN")
     assert(clean.roundtrip_ok)
+    assert(clean.measure.instances[0].mat_id == 2u64)
+    assert(std.f64.abs(clean.measure.instances[0].min_y - 0.0) < 0.001)
+    assert(std.f64.abs(clean.measure.instances[0].min_z - (-4.5)) < 0.001)
 
     let floating = bs.scene.Scene3D.new("studio_float")
     floating.add_quad_mesh(bs.scene.QuadMesh.box_quads("floating_box", 1.0).at(bs.scene.Vec3.new(0.0, 0.75, -4.0)))
     let bad = qa_scene3d("studio_float", floating, 0.0, v3(0.0, 2.0, 6.0), 0.05)
     assert(bad.status == "FAIL")
     assert(!bad.defects.is_empty())
+}
+
+test "export_scene3d_to_glb_bytes preserves exact Mesh3D triangle counts and world positions" {
+    let sc = bs.scene.Scene3D.new("exact_mesh_scene")
+    let col = bs.scene.Mesh3D.pillar("temple_pillar", 0.4, 2.4, 10u64, bs.scene.Vec3.new(2.25, 1.2, -3.5), 7u64)
+    let expected_tris = col.indices.len() / 3u64
+    assert(expected_tris == 30u64)
+    sc.add_mesh(col)
+
+    let glb_sc = scene3d_to_glb_scene(sc)
+    assert(glb_sc.instances.len() == 1u64)
+    assert(glb_sc.instances[0].mat == 7u64)
+    let measure = measure_glb_scene("exact_mesh_scene", glb_sc, v3(0.0, 2.0, 6.0))
+    assert(measure.total_triangles == expected_tris)
+    assert(std.f64.abs(measure.instances[0].min_x - 1.85) < 0.02)
+    assert(std.f64.abs(measure.instances[0].max_x - 2.65) < 0.02)
+    assert(std.f64.abs(measure.instances[0].min_y - 0.0) < 0.01)
+    assert(std.f64.abs(measure.instances[0].max_y - 2.4) < 0.01)
+    assert(std.f64.abs(measure.instances[0].min_z - (-3.9)) < 0.02)
+
+    let exported = export_scene3d_to_glb_bytes(sc)
+    let parsed = try parse_glb_mesh("exact_mesh_scene", exported.view_of())
+    assert(parsed is .Ok(m) && m.tri_i0.len() == expected_tris)
+}
+
+test "qa_scene3d detects real Mesh3D overlaps, floor clipping, negative SdfGrid clearances, and invalid buffers" {
+    // 1. Overlapping Mesh3D instances + floor clipping
+    let overlap_sc = bs.scene.Scene3D.new("mesh_overlap_clip")
+    overlap_sc.add_mesh(bs.scene.Mesh3D.box_sized("box_a", 1.0, 1.0, 1.0, bs.scene.Vec3.new(0.0, 0.2, -3.0), 0u64))
+    overlap_sc.add_mesh(bs.scene.Mesh3D.box_sized("box_b", 1.0, 1.0, 1.0, bs.scene.Vec3.new(0.25, 0.5, -3.0), 1u64))
+    let rep_ov = qa_scene3d("mesh_overlap_clip", overlap_sc, 0.0, v3(0.0, 2.0, 6.0), -1.0)
+    assert(rep_ov.status == "FAIL")
+    assert(rep_ov.overlap_count >= 1u64)
+    assert(rep_ov.clipping_count >= 1u64)
+
+    // 2. Negative SdfGrid clearance sampled via SdfGrid.sample
+    let sdf_sc = bs.scene.Scene3D.new("mesh_sdf_clip")
+    sdf_sc.add_mesh(bs.scene.Mesh3D.box_sized("clipped_box", 0.8, 0.8, 0.8, bs.scene.Vec3.new(1.0, 0.4, -3.0), 0u64))
+    sdf_sc.add_sdf(bs.scene.SdfGrid.bake_sphere(16u64, 16u64, 16u64, 0.1, bs.scene.Vec3.new(1.0, 0.4, -3.0), 0.5, 2u64))
+    let clearances = compute_scene3d_sdf_clearances(sdf_sc, scene3d_to_glb_scene(sdf_sc))
+    assert(clearances.len() == 1u64 && clearances[0] < -0.08)
+    let rep_sdf = qa_scene3d("mesh_sdf_clip", sdf_sc, 0.0, v3(0.0, 2.0, 6.0), 0.05)
+    assert(rep_sdf.status == "FAIL")
+    assert(rep_sdf.clipping_count >= 1u64)
+
+    // 3. External architectural SDF clearance via qa_scene3d_with_sdf_clearances
+    let ext_sc = bs.scene.Scene3D.new("mesh_ext_sdf")
+    ext_sc.add_mesh(bs.scene.Mesh3D.box_sized("clean_box", 0.8, 0.8, 0.8, bs.scene.Vec3.new(0.0, 0.4, -3.0), 0u64))
+    let rep_ext_ok = qa_scene3d_with_sdf_clearances("mesh_ext_ok", ext_sc, 0.0, v3(0.0, 2.0, 6.0), 0.05, [0.45])
+    assert(rep_ext_ok.status == "CLEAN")
+    let rep_ext_bad = qa_scene3d_with_sdf_clearances("mesh_ext_bad", ext_sc, 0.0, v3(0.0, 2.0, 6.0), 0.05, [-0.30])
+    assert(rep_ext_bad.status == "FAIL")
+    assert(rep_ext_bad.clipping_count >= 1u64)
+
+    // 4. Empty / malformed Mesh3D buffers fail closed
+    let empty_sc = bs.scene.Scene3D.new("mesh_empty_buf")
+    empty_sc.add_mesh(bs.scene.Mesh3D { name: "broken_mesh", triangles: 12u64 })
+    let rep_bad_buf = qa_scene3d("mesh_empty_buf", empty_sc, 0.0, v3(0.0, 2.0, 6.0), -1.0)
+    assert(rep_bad_buf.status == "FAIL")
+    let has_buf_defect = false
+    for d in rep_bad_buf.defects {
+        if d.contains("MESH3D_INVALID_BUFFER") { has_buf_defect = true }
+    }
+    assert(has_buf_defect)
 }
 
 test "openpbr materials use procedural masks with zero missing tex/*.png paths" {

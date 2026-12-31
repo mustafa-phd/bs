@@ -68,21 +68,125 @@ pub fn make_unit_box_glb_mesh(name: str) -> GlbMesh {
     }
 }
 
-/// Converts a `bs.scene.Scene3D` (`meshes`, `dynamic_meshes`, `quad_meshes`) into a `GlbScene`
-/// with non-overlapping deterministic placement for meshes without explicit coordinates.
+priv fn is_finite_f64(v: f64) -> bool {
+    v == v && std.f64.abs(v) < 1e300
+}
+
+priv fn mesh3d_buffers_valid(m: bs.scene.Mesh3D) -> bool {
+    if !m.has_active_buffers() {
+        return false
+    }
+    if !is_finite_f64(m.position.x) || !is_finite_f64(m.position.y) || !is_finite_f64(m.position.z) {
+        return false
+    }
+    for v in m.vertices {
+        if !is_finite_f64(v.x) || !is_finite_f64(v.y) || !is_finite_f64(v.z) {
+            return false
+        }
+    }
+    for n in m.normals {
+        if !is_finite_f64(n.x) || !is_finite_f64(n.y) || !is_finite_f64(n.z) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn empty_glb_mesh(name: str) -> GlbMesh {
+    GlbMesh {
+        name: name.clone(),
+        v_x: [], v_y: [], v_z: [],
+        n_x: [], n_y: [], n_z: [],
+        tri_i0: [], tri_i1: [], tri_i2: [],
+        bvh: [],
+        min_x: 0.0, min_y: 0.0, min_z: 0.0,
+        max_x: 0.0, max_y: 0.0, max_z: 0.0,
+    }
+}
+
+/// Converts a single `bs.scene.Mesh3D` into a `GlbMesh` preserving real vertices, normals,
+/// and triangle indices. Returns an empty `GlbMesh` (failing closed downstream) if buffers
+/// are empty or malformed.
+priv fn mesh3d_to_glb_mesh(m: bs.scene.Mesh3D) -> GlbMesh {
+    if !mesh3d_buffers_valid(m) {
+        return empty_glb_mesh(m.name)
+    }
+    let vc = m.vertices.len()
+    let tc = m.indices.len() / 3u64
+    let v_x: Vec<f64> = Vec.with_capacity(vc)
+    let v_y: Vec<f64> = Vec.with_capacity(vc)
+    let v_z: Vec<f64> = Vec.with_capacity(vc)
+    let n_x: Vec<f64> = Vec.with_capacity(vc)
+    let n_y: Vec<f64> = Vec.with_capacity(vc)
+    let n_z: Vec<f64> = Vec.with_capacity(vc)
+    let min_x = 1e9
+    let min_y = 1e9
+    let min_z = 1e9
+    let max_x = -1e9
+    let max_y = -1e9
+    let max_z = -1e9
+    for i in 0u64..vc {
+        let v = m.vertices[i]
+        let n = m.normals[i]
+        v_x.push(v.x)
+        v_y.push(v.y)
+        v_z.push(v.z)
+        n_x.push(n.x)
+        n_y.push(n.y)
+        n_z.push(n.z)
+        min_x = std.num.min(min_x, v.x)
+        min_y = std.num.min(min_y, v.y)
+        min_z = std.num.min(min_z, v.z)
+        max_x = std.num.max(max_x, v.x)
+        max_y = std.num.max(max_y, v.y)
+        max_z = std.num.max(max_z, v.z)
+    }
+    let tri_i0: Vec<u64> = Vec.with_capacity(tc)
+    let tri_i1: Vec<u64> = Vec.with_capacity(tc)
+    let tri_i2: Vec<u64> = Vec.with_capacity(tc)
+    for ti in 0u64..tc {
+        let base = ti * 3u64
+        tri_i0.push(m.indices[base])
+        tri_i1.push(m.indices[base + 1u64])
+        tri_i2.push(m.indices[base + 2u64])
+    }
+    let bvh: Vec<GlbBvhNode> = [GlbBvhNode {
+        min_x, min_y, min_z,
+        max_x, max_y, max_z,
+        left: 0u64, right: 0u64, count: tc,
+    }]
+    GlbMesh {
+        name: m.name.clone(),
+        v_x, v_y, v_z,
+        n_x, n_y, n_z,
+        tri_i0, tri_i1, tri_i2,
+        bvh,
+        min_x, min_y, min_z,
+        max_x, max_y, max_z,
+    }
+}
+
+/// Converts a `bs.scene.Scene3D` (`meshes`, `dynamic_meshes`, `quad_meshes`) into a `GlbScene`,
+/// preserving real `Mesh3D` vertex/normal/index buffers, world positions, and material slots.
 pub fn scene3d_to_glb_scene(scene: bs.scene.Scene3D) -> GlbScene {
     let meshes: Vec<GlbMesh> = []
     let instances: Vec<GlbInstance> = []
-    let slot = 0u64
     for m in scene.meshes {
-        let gm = make_unit_box_glb_mesh(m.name)
-        let scale = if m.scale_m > 0.05 { m.scale_m } else { 1.0 }
-        let x_off = slot.to_f64() * (scale + 1.5)
+        let gm = mesh3d_to_glb_mesh(m)
         let idx = meshes.len()
-        let inst = make_glb_instance(idx, gm, v3(x_off, 0.0, -4.0), scale, 0.0, 104u64)
+        let pos = v3(m.position.x, m.position.y, m.position.z)
+        let inst = GlbInstance {
+            mesh_idx: idx,
+            pos,
+            scale: 1.0,
+            cos_y: 1.0,
+            sin_y: 0.0,
+            mat: m.material_index,
+            w_min: v3(pos.x + gm.min_x - 0.02, pos.y + gm.min_y - 0.02, pos.z + gm.min_z - 0.02),
+            w_max: v3(pos.x + gm.max_x + 0.02, pos.y + gm.max_y + 0.02, pos.z + gm.max_z + 0.02),
+        }
         meshes.push(gm)
         instances.push(inst)
-        slot += 1u64
     }
     for dm in scene.dynamic_meshes {
         let gm = make_unit_box_glb_mesh(dm.name)
@@ -111,18 +215,78 @@ pub fn export_scene3d_to_glb_bytes(scene: bs.scene.Scene3D) -> Vec<u8> {
     export_glb_scene_bytes(scene.name, glb_scene)
 }
 
-/// Runs pre-render geometry QA on a `bs.scene.Scene3D`, checking bounds, AABB overlaps,
-/// floor clipping, ground-plane float contact (`max_ground_gap_m`), camera near-plane clipping,
-/// and `.glb` round-trip parse.
-pub fn qa_scene3d(
+/// Samples every `SdfGrid` in `scene.sdf_grids` at each `GlbInstance`'s world mid-body centroid
+/// using `SdfGrid.sample`, returning the minimum signed clearance per instance (empty if no grids).
+pub fn compute_scene3d_sdf_clearances(scene: bs.scene.Scene3D, glb_scene: GlbScene) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if scene.sdf_grids.is_empty() {
+        return out
+    }
+    for inst in glb_scene.instances {
+        if inst.mesh_idx >= glb_scene.meshes.len() {
+            out.push(1e6)
+            continue
+        }
+        let mesh = glb_scene.meshes[inst.mesh_idx]
+        let (bmin, bmax) = compute_instance_world_bounds(inst, mesh)
+        let probe = bs.scene.Vec3.new(
+            0.5 * (bmin.x + bmax.x),
+            0.5 * (bmin.y + bmax.y),
+            0.5 * (bmin.z + bmax.z),
+        )
+        let min_d = 1e6
+        for g in scene.sdf_grids {
+            let d = g.sample(probe)
+            min_d = std.num.min(min_d, d)
+        }
+        out.push(min_d)
+    }
+    out
+}
+
+priv fn merge_sdf_clearances(internal: Vec<f64>, external: Vec<f64>) -> Vec<f64> {
+    if internal.is_empty() {
+        return external.clone()
+    }
+    if external.is_empty() {
+        return internal.clone()
+    }
+    let n = std.num.max(internal.len(), external.len())
+    let merged: Vec<f64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        if i < internal.len() && i < external.len() {
+            merged.push(std.num.min(internal[i], external[i]))
+        } else if i < internal.len() {
+            merged.push(internal[i])
+        } else {
+            merged.push(external[i])
+        }
+    }
+    merged
+}
+
+/// Runs pre-render geometry QA on a `bs.scene.Scene3D`, validating `Mesh3D` buffers, bounds,
+/// AABB overlaps, floor clipping, ground-plane float contact (`max_ground_gap_m`), camera
+/// near-plane clipping, `.glb` round-trip parse, internal `scene.sdf_grids` clearances, and
+/// optional external architectural SDF clearances (`external_sdf_clearances_m`).
+pub fn qa_scene3d_with_sdf_clearances(
     shot_id: str,
     scene: bs.scene.Scene3D,
     floor_y_m: f64,
     camera_eye: V3,
     max_ground_gap_m: f64,
+    external_sdf_clearances_m: Vec<f64>,
 ) -> GlbQaReport {
     let glb_scene = scene3d_to_glb_scene(scene)
-    let report = qa_glb_scene(shot_id, glb_scene, floor_y_m, camera_eye, [])
+    let internal_sdf = compute_scene3d_sdf_clearances(scene, glb_scene)
+    let combined_sdf = merge_sdf_clearances(internal_sdf, external_sdf_clearances_m)
+    let report = qa_glb_scene(shot_id, glb_scene, floor_y_m, camera_eye, combined_sdf)
+    for i in 0u64..scene.meshes.len() {
+        let m = scene.meshes[i]
+        if !mesh3d_buffers_valid(m) {
+            report.defects.push("[MESH3D_INVALID_BUFFER] $shot_id[$i] ${m.name}: empty or malformed vertex/normal/index buffers")
+        }
+    }
     if max_ground_gap_m >= 0.0 {
         for m in report.measure.instances {
             let gap = m.min_y - floor_y_m
@@ -133,4 +297,17 @@ pub fn qa_scene3d(
     }
     report.status = if report.defects.is_empty() { "CLEAN" } else { "FAIL" }
     report
+}
+
+/// Runs pre-render geometry QA on a `bs.scene.Scene3D`, checking buffers, bounds, AABB overlaps,
+/// floor clipping, ground-plane float contact (`max_ground_gap_m`), camera near-plane clipping,
+/// internal `scene.sdf_grids` clearances, and `.glb` round-trip parse.
+pub fn qa_scene3d(
+    shot_id: str,
+    scene: bs.scene.Scene3D,
+    floor_y_m: f64,
+    camera_eye: V3,
+    max_ground_gap_m: f64,
+) -> GlbQaReport {
+    qa_scene3d_with_sdf_clearances(shot_id, scene, floor_y_m, camera_eye, max_ground_gap_m, [])
 }
