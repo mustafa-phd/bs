@@ -230,34 +230,115 @@ pub fn validate_svg_content(path: str, content: str) -> SvgCheckResult {
     }
 }
 
-priv fn read_and_validate_svg_file(path: str, max_bytes: u64) -> SvgCheckResult needs { std.sys.Fs } {
-    let st = std.sys.Fs.stat(path) catch {
-        std.sys.IoError { .. } => {
-            return SvgCheckResult {
-                path: path.clone(),
-                passed: false,
-                errors: ["failed to stat SVG file"],
+priv const SVG_CACHE_HEADER: str = "#svg-cache-v1"
+
+@derive(Copy)
+priv struct SvgCacheMeta {
+    pub byte_size: u64
+    pub mtime_ns: i64
+}
+
+priv fn svg_proc_has_token(raw: [u8], needle: str) -> bool {
+    let nb = std.bytes.of_str(needle); let nlen = nb.len(); let start: u64 = 0u64; let rlen = raw.len()
+    for i in 0u64..=rlen {
+        if i == rlen || raw[i] == 0u8 {
+            if i - start == nlen {
+                let eq = for j in 0u64..nlen { if raw[start + j] != nb[j] { break false } } else { true }
+                if eq { return true }
             }
+            start = i + 1u64
         }
+    }
+    false
+}
+
+priv fn is_svg_cache_bypassed() -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.read("/proc/self/environ")) is .Ok(e) && svg_proc_has_token(e.view_of(), "STRICT_MEDIA=1") { return true }
+    (try std.sys.Fs.read("/proc/self/cmdline")) is .Ok(a) && svg_proc_has_token(a.view_of(), "--no-cache")
+}
+
+priv fn sanitize_svg_cache_key(root: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(root.len())
+    for i in 0u64..root.len() {
+        let b = root.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 95u8
+        out.push_byte(if ok { b } else { 95u8 })
+    }
+    out.to_str() catch { std.Malformed { .. } => "root" }
+}
+
+priv fn svg_cache_file_path(root: str) -> str {
+    let norm = if root.starts_with("./") { root[2..root.len()].clone() } else { root.clone() }
+    let key = sanitize_svg_cache_key(norm)
+    if norm.starts_with("/") {
+        let base = std.path.parent(norm) catch { NotFound => norm.clone() }
+        std.path.join(std.path.join(base, ".blood-cache"), "svg_cache_v1_$key.tsv")
+    } else { ".blood-cache/svg_cache_v1_$key.tsv" }
+}
+
+priv fn load_svg_disk_cache(cache_path: str) -> Map<str, SvgCacheMeta> needs { std.sys.Fs } {
+    let out = Map.new<str, SvgCacheMeta>()
+    let cache_dir = std.path.parent(cache_path) catch { NotFound => "." }
+    if (try bs.security.check_symlink_target(cache_dir, cache_path)) is .Err(_) { return out }
+    let raw = std.sys.Fs.read_text(cache_path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return out }
+    let lines = raw.lines()
+    if lines.is_empty() || lines[0].trim() != SVG_CACHE_HEADER { return out }
+    for i in 1u64..lines.len() {
+        let parts = lines[i].split("\t")
+        if parts.len() != 3u64 { continue }
+        let sz = std.num.parse_u64(parts[1]) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+        let mt = std.num.parse_i64(parts[2]) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+        if !parts[0].is_empty() && mt != 0i64 { out.insert(parts[0].clone(), SvgCacheMeta { byte_size: sz, mtime_ns: mt }) }
+    }
+    out
+}
+
+priv fn save_svg_disk_cache(cache_path: str, entries: Vec<(str, SvgCacheMeta)>) needs { std.sys.Fs } {
+    if entries.is_empty() { return }
+    let cache_dir = std.path.parent(cache_path) catch { NotFound => ".blood-cache" }
+    std.sys.Fs.make_dir_all(cache_dir) catch { std.sys.IoError { .. } => return }
+    if (try bs.security.check_symlink_target(cache_dir, cache_path)) is .Err(_) { return }
+    let buf = std.bytes.Bytes.with_capacity(entries.len() * 64u64 + 32u64)
+    buf.push_str(SVG_CACHE_HEADER); buf.push_byte(10u8)
+    for (p, m) in entries {
+        buf.push_str(p); buf.push_byte(9u8); buf.push_u64(m.byte_size); buf.push_byte(9u8); buf.push_i64(m.mtime_ns); buf.push_byte(10u8)
+    }
+    std.sys.Fs.write(cache_path, std.bytes.Bytes.into_vec(move buf)) catch { std.sys.IoError { .. } => return }
+}
+
+priv fn normalize_svg_cache_entry_path(path: str) -> str {
+    if path.starts_with("./") { path[2..path.len()].clone() } else { path.clone() }
+}
+
+priv fn read_and_validate_svg_file_cached(
+    root_dir: str, path: str, max_bytes: u64, use_cache: bool,
+    disk_cache: Map<str, SvgCacheMeta>, mut next_cache: Vec<(str, SvgCacheMeta)>, mut cache_dirty: bool,
+) -> SvgCheckResult needs { std.sys.Fs } {
+    if (try bs.security.check_symlink_target(root_dir, path)) is .Err(e) {
+        return SvgCheckResult { path: path.clone(), passed: false, errors: ["[${e.code}] ${e.message}"] }
+    }
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { .. } => return SvgCheckResult { path: path.clone(), passed: false, errors: ["failed to stat SVG file"] }
     }
     if st.kind != std.sys.FileKind.File {
-        return SvgCheckResult {
-            path: path.clone(),
-            passed: false,
-            errors: ["SVG path is not a regular file"],
-        }
+        return SvgCheckResult { path: path.clone(), passed: false, errors: ["SVG path is not a regular file"] }
     }
     if st.len > max_bytes {
-        return SvgCheckResult {
-            path: path.clone(),
-            passed: false,
-            errors: ["SVG file size ${st.len} bytes exceeds size limit of $max_bytes bytes"],
+        return SvgCheckResult { path: path.clone(), passed: false, errors: ["SVG file size ${st.len} bytes exceeds size limit of $max_bytes bytes"] }
+    }
+    let cache_key = normalize_svg_cache_entry_path(path)
+    if use_cache && st.modified.ns != 0i64 {
+        if disk_cache.lookup(cache_key) is .Some(meta) {
+            if meta.byte_size == st.len && meta.mtime_ns == st.modified.ns {
+                next_cache.push((cache_key, meta))
+                return SvgCheckResult { path: path.clone(), passed: true, errors: [] }
+            }
         }
     }
     let txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
         std.sys.IoError { .. } | std.Malformed { .. } => .None
     }
-    match txt_opt {
+    let res = match txt_opt {
         .Some(txt) => validate_svg_content(path, txt),
         .None => SvgCheckResult {
             path: path.clone(),
@@ -265,12 +346,22 @@ priv fn read_and_validate_svg_file(path: str, max_bytes: u64) -> SvgCheckResult 
             errors: ["failed to read SVG file as UTF-8"],
         },
     }
+    if res.passed && st.modified.ns != 0i64 {
+        next_cache.push((cache_key, SvgCacheMeta { byte_size: st.len, mtime_ns: st.modified.ns }))
+        cache_dirty = true
+    }
+    res
 }
 
 priv fn walk_svg_dir_readonly(
+    root_dir: str,
     dir: str,
     depth: u64,
     max_bytes: u64,
+    use_cache: bool,
+    disk_cache: Map<str, SvgCacheMeta>,
+    mut next_cache: Vec<(str, SvgCacheMeta)>,
+    mut cache_dirty: bool,
     mut checked: u64,
     mut failed: Vec<SvgCheckResult>,
 ) needs { std.sys.Fs } {
@@ -288,42 +379,74 @@ priv fn walk_svg_dir_readonly(
         }
     }
     for e in entries {
-        let full = std.path.join(dir, e.name)
+        let full = bs.security.check_contained_path(dir, e.name) catch {
+            err => {
+                failed.push(SvgCheckResult {
+                    path: std.path.join(dir, e.name),
+                    passed: false,
+                    errors: ["[${err.code}] ${err.message}"],
+                })
+                continue
+            }
+        }
         let lower = std.text.ascii_lower_str(e.name)
         if lower.ends_with(".svg") {
             checked += 1u64
-            let res = read_and_validate_svg_file(full, max_bytes)
+            let res = read_and_validate_svg_file_cached(root_dir, full, max_bytes, use_cache, disk_cache, mut next_cache, mut cache_dirty)
             if !res.passed {
                 failed.push(res)
             }
         } else if e.kind == std.sys.FileKind.Dir && !e.name.starts_with(".") {
-            walk_svg_dir_readonly(full, depth + 1u64, max_bytes, mut checked, mut failed)
+            if (try bs.security.check_symlink_target(root_dir, full)) is .Err(err) {
+                failed.push(SvgCheckResult {
+                    path: full,
+                    passed: false,
+                    errors: ["[${err.code}] ${err.message}"],
+                })
+                continue
+            }
+            walk_svg_dir_readonly(root_dir, full, depth + 1u64, max_bytes, use_cache, disk_cache, mut next_cache, mut cache_dirty, mut checked, mut failed)
         }
+    }
+}
+
+/// Strictly read-only audit of an SVG file or directory tree enforcing a pre-read byte-size cap,
+/// with optional mtime+size+schema-version local cache under `.blood-cache/`.
+pub fn audit_svg_path_with_cap_opts(root: str, max_bytes: u64, use_cache: bool) -> SvgAuditReport needs { std.sys.Fs } {
+    let checked: u64 = 0u64
+    let failed: Vec<SvgCheckResult> = []
+    let cache_path = svg_cache_file_path(root)
+    let disk_cache = if use_cache { load_svg_disk_cache(cache_path) } else { Map.new<str, SvgCacheMeta>() }
+    let next_cache: Vec<(str, SvgCacheMeta)> = []
+    let cache_dirty = false
+    let lower = std.text.ascii_lower_str(root)
+    if lower.ends_with(".svg") {
+        checked = 1u64
+        let parent_dir = std.path.parent(root) catch { NotFound => "." }
+        let res = read_and_validate_svg_file_cached(parent_dir, root, max_bytes, use_cache, disk_cache, mut next_cache, mut cache_dirty)
+        if !res.passed {
+            failed.push(res)
+        }
+    } else {
+        walk_svg_dir_readonly(root, root, 0u64, max_bytes, use_cache, disk_cache, mut next_cache, mut cache_dirty, mut checked, mut failed)
+    }
+    let fail_count = failed.len()
+    let passed = checked > 0u64 && fail_count == 0u64
+    if use_cache && passed && (cache_dirty || next_cache.len() != disk_cache.len()) {
+        save_svg_disk_cache(cache_path, next_cache)
+    }
+    SvgAuditReport {
+        root: root.clone(),
+        files_checked: checked,
+        failures: fail_count,
+        passed,
+        failed_results: failed,
     }
 }
 
 /// Strictly read-only audit of an SVG file or directory tree enforcing a pre-read byte-size cap.
 pub fn audit_svg_path_with_cap(root: str, max_bytes: u64) -> SvgAuditReport needs { std.sys.Fs } {
-    let checked: u64 = 0u64
-    let failed: Vec<SvgCheckResult> = []
-    let lower = std.text.ascii_lower_str(root)
-    if lower.ends_with(".svg") {
-        checked = 1u64
-        let res = read_and_validate_svg_file(root, max_bytes)
-        if !res.passed {
-            failed.push(res)
-        }
-    } else {
-        walk_svg_dir_readonly(root, 0u64, max_bytes, mut checked, mut failed)
-    }
-    let fail_count = failed.len()
-    SvgAuditReport {
-        root: root.clone(),
-        files_checked: checked,
-        failures: fail_count,
-        passed: checked > 0u64 && fail_count == 0u64,
-        failed_results: failed,
-    }
+    audit_svg_path_with_cap_opts(root, max_bytes, !is_svg_cache_bypassed())
 }
 
 /// Strictly read-only audit of an SVG file or directory tree (e.g. `assets/brand`, `assets/icons`),

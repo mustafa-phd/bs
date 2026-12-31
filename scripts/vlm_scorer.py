@@ -218,6 +218,7 @@ def get_or_encode(
     model_version: str,
     mem_cache: dict[tuple[str, str], dict[str, Any]],
     repo_root: str | None = None,
+    sha_cache: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     if repo_root is not None:
         resolved_image = _resolve_contained_path(image_path, repo_root, label="image")
@@ -232,7 +233,13 @@ def get_or_encode(
         resolved_image = image_path
         resolved_cache = cache_dir
 
-    actual_sha = compute_file_sha256(resolved_image)
+    canonical_key = os.path.realpath(resolved_image)
+    if sha_cache is not None and canonical_key in sha_cache:
+        actual_sha = sha_cache[canonical_key]
+    else:
+        actual_sha = compute_file_sha256(resolved_image)
+        if sha_cache is not None:
+            sha_cache[canonical_key] = actual_sha
     hint = sha256_hint.strip().lower() if sha256_hint else ""
     if hint and hint != actual_sha:
         raise ValueError(
@@ -348,6 +355,7 @@ def run_batch(args: argparse.Namespace) -> int:
         return 1
 
     mem_cache: dict[tuple[str, str], dict[str, Any]] = {}
+    sha_cache: dict[str, str] = {}
     results: list[dict[str, Any]] = []
     unique_encoded = 0
     cache_hits = 0
@@ -384,6 +392,7 @@ def run_batch(args: argparse.Namespace) -> int:
                 model_version,
                 mem_cache,
                 repo_root=repo_root,
+                sha_cache=sha_cache,
             )
             if was_cached:
                 cache_hits += 1
