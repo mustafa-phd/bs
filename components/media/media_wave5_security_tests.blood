@@ -115,7 +115,7 @@ test "read_capped_http_headers enforces 64 KiB header cap and fails closed when 
     }
 }
 
-test "Pillow scripts enforce MAX_UNTRUSTED_PIXELS and ffprobe/ffmpeg pass -protocol_whitelist file and --" {
+test "Pillow scripts enforce MAX_UNTRUSTED_PIXELS and ffprobe/ffmpeg enforce -protocol_whitelist file, path validation, and zero --" {
     let probe_py = build_pillow_probe_script()
     let norm_py = build_pillow_normalize_script()
     assert(probe_py.contains("Image.MAX_IMAGE_PIXELS=64000000"))
@@ -123,33 +123,60 @@ test "Pillow scripts enforce MAX_UNTRUSTED_PIXELS and ffprobe/ffmpeg pass -proto
     assert(norm_py.contains("Image.MAX_IMAGE_PIXELS=64000000"))
     assert(!norm_py.contains("MAX_IMAGE_PIXELS=None"))
 
-    let ffprobe_cmd = build_ffprobe_dimensions_cmd("/tmp/-weird-input.png")
-    let saw_wl = false
-    let saw_sep_before_input = false
-    for i in 0..ffprobe_cmd.args.len() {
-        if ffprobe_cmd.args[i] == "-protocol_whitelist" && i + 1u64 < ffprobe_cmd.args.len() && ffprobe_cmd.args[i + 1u64] == "file" {
-            saw_wl = true
-        }
-        if ffprobe_cmd.args[i] == "--" && i + 1u64 < ffprobe_cmd.args.len() && ffprobe_cmd.args[i + 1u64] == "/tmp/-weird-input.png" {
-            saw_sep_before_input = true
-        }
-    }
-    assert(saw_wl)
-    assert(saw_sep_before_input)
+    let ffprobe_cmd = build_ffprobe_dimensions_cmd("/tmp/-weird-input.png")?
+    assert(ffprobe_cmd.args.contains("-protocol_whitelist") && ffprobe_cmd.args.contains("file"))
+    assert(!ffprobe_cmd.args.contains("--"))
+    assert(ffprobe_cmd.args[ffprobe_cmd.args.len() - 1u64] == "/tmp/-weird-input.png")
+    bs.security.verify_ffmpeg_arg_invariants(ffprobe_cmd.args)?
 
-    let ffmpeg_cmd = build_ffmpeg_normalize_cmd("/tmp/in.png", "/tmp/-out.png", 3840u64, 2160u64)
-    let saw_ff_wl = false
-    let saw_ff_sep = false
-    for i in 0..ffmpeg_cmd.args.len() {
-        if ffmpeg_cmd.args[i] == "-protocol_whitelist" && i + 1u64 < ffmpeg_cmd.args.len() && ffmpeg_cmd.args[i + 1u64] == "file" {
-            saw_ff_wl = true
+    let ffmpeg_cmd = build_ffmpeg_normalize_cmd("/tmp/in.png", "/tmp/-out.png", 3840u64, 2160u64)?
+    assert(ffmpeg_cmd.args.contains("-protocol_whitelist") && ffmpeg_cmd.args.contains("file"))
+    assert(!ffmpeg_cmd.args.contains("--"))
+    assert(ffmpeg_cmd.args[ffmpeg_cmd.args.len() - 1u64] == "/tmp/-out.png")
+    bs.security.verify_ffmpeg_arg_invariants(ffmpeg_cmd.args)?
+
+    // Reject leading '-', ':', and NUL bytes at builder boundary
+    let nul_bytes = std.bytes.Bytes.new()
+    nul_bytes.push_str("/tmp/a")
+    nul_bytes.push_byte(0u8)
+    nul_bytes.push_str(".png")
+    let nul_path = nul_bytes.to_str()?
+    assert((try build_ffprobe_dimensions_cmd("-evil.png")) is .Err(e) && e.code == "PATH_LEADING_DASH")
+    assert((try build_ffprobe_dimensions_cmd("http://evil.example/a.png")) is .Err(e) && e.code == "PATH_PROTOCOL")
+    assert((try build_ffprobe_dimensions_cmd(nul_path)) is .Err(e) && e.code == "PATH_NUL")
+    assert((try build_ffmpeg_normalize_cmd("-evil.png", "/tmp/out.png", 3840u64, 2160u64)) is .Err(e) && e.code == "PATH_LEADING_DASH")
+    assert((try build_ffmpeg_normalize_cmd("/tmp/in.png", "-out.png", 3840u64, 2160u64)) is .Err(e) && e.code == "PATH_LEADING_DASH")
+    assert((try build_ffmpeg_normalize_cmd("concat:a.png|b.png", "/tmp/out.png", 3840u64, 2160u64)) is .Err(e) && e.code == "PATH_PROTOCOL")
+    assert((try build_ffmpeg_normalize_cmd("/tmp/in.png", nul_path, 3840u64, 2160u64)) is .Err(e) && e.code == "PATH_NUL")
+
+    // Real ffprobe + ffmpeg CLI parsing smoke test when installed on PATH
+    provide { std.sys.Host } {
+        let ver_ff = std.sys.command("ffmpeg")
+        ver_ff.args.push("-version")
+        let ver_fp = std.sys.command("ffprobe")
+        ver_fp.args.push("-version")
+        let ff_ok: Option<std.sys.Output> = try std.sys.Process.run(ver_ff)
+        let fp_ok: Option<std.sys.Output> = try std.sys.Process.run(ver_fp)
+        if ff_ok.is_none() || fp_ok.is_none() {
+            return
         }
-        if ffmpeg_cmd.args[i] == "--" && i + 1u64 < ffmpeg_cmd.args.len() && ffmpeg_cmd.args[i + 1u64] == "/tmp/-out.png" {
-            saw_ff_sep = true
+        let tmp = std.r#test.TempDir.new_in("/tmp", "bs_media_ff_smoke_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let src_png = std.path.join(tmp.path(), "src.png")
+        let norm_png = std.path.join(tmp.path(), "norm.png")
+        let raw_png = bs.png.encode_rgb_png(16u64, 16u64, Vec.filled(16u64 * 16u64 * 3u64, 110u8))
+        std.sys.Fs.write(src_png, raw_png)?
+
+        let fp_out = std.sys.Process.run(build_ffprobe_dimensions_cmd(src_png)?)?
+        let .Some(dims) = parse_ffprobe_dimensions(fp_out.stdout) else {
+            assert(false)
+            return
         }
+        assert(dims.width == 16u64 && dims.height == 16u64)
+
+        let _ = std.sys.Process.run(build_ffmpeg_normalize_cmd(src_png, norm_png, 32u64, 18u64)?)?
+        assert(std.sys.Fs.stat(norm_png)?.len > 0u64)
     }
-    assert(saw_ff_wl)
-    assert(saw_ff_sep)
 }
 
 test "validate_asset_entry_secure enforces tiered editorial/brand allowlists even when non-strict" {
