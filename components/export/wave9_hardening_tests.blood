@@ -1,0 +1,98 @@
+/// Wave 9 regression tests for `bs.export`: MP4 conflict rejection in `verify_export_mp4_boxes`,
+/// flat `FfprobeVideoInfo` CABAC override from `avcC`, `tag_png_file_in_place` path validation,
+/// and strict FPS/GOP/bitrate parsing.
+namespace bs.export
+
+priv fn w9_export_box(fourcc: str, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be((8u64 + body.len()).to_u32())
+    b.push_str(fourcc)
+    b.push_bytes(body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn w9_export_colr(prim: u16, trc: u16, mat: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("nclx")
+    b.push_u16_be(prim)
+    b.push_u16_be(trc)
+    b.push_u16_be(mat)
+    b.push_byte(0u8)
+    w9_export_box("colr", b.view_of())
+}
+
+priv fn w9_export_avc1(children: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for _ in 0..78 { b.push_byte(0u8) }
+    b.push_bytes(children)
+    w9_export_box("avc1", b.view_of())
+}
+
+test "Wave 9 export: verify_export_mp4_boxes rejects colr and avcC conflicts" {
+    let c709 = w9_export_colr(1u16, 1u16, 1u16)
+    let c601 = w9_export_colr(5u16, 6u16, 5u16)
+    let mdhd_body = std.bytes.Bytes.new()
+    for _ in 0..20 { mdhd_body.push_byte(0u8) }
+    mdhd_body.push_u16_be(1601u16)
+    mdhd_body.push_u16_be(0u16)
+
+    let moov = std.bytes.Bytes.new()
+    moov.push_bytes(w9_export_box("mdhd", mdhd_body.view_of()).view_of())
+    moov.push_bytes(w9_export_box("trak", w9_export_avc1(c709.view_of()).view_of()).view_of())
+    moov.push_bytes(w9_export_box("trak", w9_export_avc1(c601.view_of()).view_of()).view_of())
+
+    let mp4 = std.bytes.Bytes.new()
+    mp4.push_u32_be(12u32)
+    mp4.push_str("ftyp")
+    mp4.push_str("isom")
+    mp4.push_bytes(w9_export_box("moov", moov.view_of()).view_of())
+    mp4.push_u32_be(16u32)
+    mp4.push_str("mdat")
+    mp4.push_str("12345678")
+
+    let boxes = inspect_mp4_boxes_bytes(mp4.view_of())
+    assert(boxes.colr_conflict)
+    assert((try verify_export_mp4_boxes(boxes)).is_err())
+}
+
+test "Wave 9 export: flat FfprobeVideoInfo decode respects MP4 avcC CABAC override" {
+    let flat_json = "{\"codec_name\":\"h264\",\"codec_tag_string\":\"avc1\",\"profile\":\"High\",\"level\":42,\"width\":1920,\"height\":1080,\"r_frame_rate\":\"60/1\",\"pix_fmt\":\"yuv420p\",\"color_range\":\"tv\",\"color_primaries\":\"bt709\",\"color_transfer\":\"bt709\",\"color_space\":\"bt709\",\"bit_rate_bps\":9200000,\"gop_frames\":120,\"closed_gop\":true,\"cabac_enabled\":true,\"moov_before_mdat\":true,\"elst_count\":0}"
+    let boxes_cavlc = ExportMp4Boxes {
+        has_ftyp: true,
+        has_moov: true,
+        has_mdat: true,
+        moov_before_mdat: true,
+        has_colr_nclx: true,
+        colr_primaries: 1u64,
+        colr_transfer: 1u64,
+        colr_matrix: 1u64,
+        colr_full_range: 0u64,
+        mdhd_language: "ara",
+        mdhd_languages: ["ara"],
+        avcc_cabac_enabled: .Some(false),
+    }
+    let info = decode_video_probe_input_with_mp4(flat_json, .Some(boxes_cavlc))?
+    assert(!info.cabac_enabled)
+    assert((try verify_ffprobe_against_profile(facebook_1080p60(), info)).is_err())
+}
+
+test "Wave 9 export: tag_png_file_in_place enforces validate_safe_media_path" {
+    provide { std.sys.Host } {
+        assert((try tag_png_file_in_place("./assets/brand/logo.png", true)).is_err())
+        assert((try tag_png_file_in_place("../outside.png", true)).is_err())
+        assert((try tag_png_file_in_place("/tmp/absolute.png", true)).is_err())
+        assert((try tag_png_file_in_place("dist/output.png", true)).is_err())
+        assert((try tag_png_file_in_place("videos/iraq-digital-govt/clips/ch01_001.png", true)).is_err())
+    }
+}
+
+test "Wave 9 export: ffprobe parser rejects fractional FPS, format.bit_rate fallback, and frames-only GOP" {
+    let j_ntsc = "{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"hevc\",\"codec_tag_string\":\"hvc1\",\"profile\":\"Main\",\"level\":186,\"width\":7680,\"height\":4320,\"r_frame_rate\":\"60000/1001\",\"pix_fmt\":\"yuv420p\",\"color_range\":\"tv\",\"color_primaries\":\"bt709\",\"color_transfer\":\"bt709\",\"color_space\":\"bt709\",\"bit_rate\":\"60000000\",\"gop_frames\":120,\"closed_gop\":true,\"moov_before_mdat\":true,\"elst_count\":0}]}"
+    assert((try parse_ffprobe_video_json_with_mp4(j_ntsc, .None)).is_err())
+
+    let j_fmt_br = "{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"hevc\",\"codec_tag_string\":\"hvc1\",\"profile\":\"Main\",\"level\":186,\"width\":7680,\"height\":4320,\"r_frame_rate\":\"60/1\",\"pix_fmt\":\"yuv420p\",\"color_range\":\"tv\",\"color_primaries\":\"bt709\",\"color_transfer\":\"bt709\",\"color_space\":\"bt709\",\"gop_frames\":120,\"closed_gop\":true,\"moov_before_mdat\":true,\"elst_count\":0}],\"format\":{\"bit_rate\":\"60000000\"}}"
+    assert((try parse_ffprobe_video_json_with_mp4(j_fmt_br, .None)).is_err())
+
+    let j_frames = "{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"hevc\",\"codec_tag_string\":\"hvc1\",\"profile\":\"Main\",\"level\":186,\"width\":7680,\"height\":4320,\"r_frame_rate\":\"60/1\",\"pix_fmt\":\"yuv420p\",\"color_range\":\"tv\",\"color_primaries\":\"bt709\",\"color_transfer\":\"bt709\",\"color_space\":\"bt709\",\"bit_rate\":\"60000000\",\"moov_before_mdat\":true,\"elst_count\":0}],\"frames\":[{\"media_type\":\"video\",\"key_frame\":1,\"pts\":0}]}"
+    assert((try parse_ffprobe_video_json_with_mp4(j_frames, .None)).is_err())
+}
