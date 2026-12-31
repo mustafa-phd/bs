@@ -363,11 +363,11 @@ qc: qc-bins preflight
 	@"$(QC_BIN_DIR)/bs_standards_qc" check-svg assets/icons
 	@if [ -d assets/products ]; then \
 	  "$(QC_BIN_DIR)/bs_standards_qc" check-svg assets/products; \
-	  for jpg in assets/products/*.jpg assets/products/*.jpeg; do \
-	    [ -f "$$jpg" ] || continue; \
-	    "$(QC_BIN_DIR)/bs_standards_qc" check-jpeg "$$jpg"; \
-	  done; \
 	fi
+	@for jpg in assets/products/*.jpg assets/products/*.jpeg assets/emblems/*.jpg assets/emblems/*.jpeg videos/*/exports/*.jpg videos/*/exports/*.jpeg; do \
+	  [ -f "$$jpg" ] || continue; \
+	  "$(QC_BIN_DIR)/bs_standards_qc" check-jpeg "$$jpg"; \
+	done
 	@if [ -n "$${QC_BUNDLE_JSON:-}" ]; then \
 	  "$(QC_BIN_DIR)/bs_standards_qc" gate "$$QC_BUNDLE_JSON" --repo .; \
 	fi
@@ -420,8 +420,31 @@ qc: qc-bins preflight
 	  fi; \
 	  "$(QC_BIN_DIR)/bs_standards_qc" check-audio-probe "$${AUDIO_PROBE_PLATFORM:-youtube}" --ffprobe "$$AUDIO_PROBE_JSON" --loudness "$$AUDIO_LOUDNESS_JSON" "$${sep_flags[@]}" --pre-aac-tp "$$audio_pre_tp" --standard "$$audio_std" --ebu-r128 "$$audio_ebu" --resampler "$$audio_resamp" --resampler-precision "$$audio_prec" $${AUDIO_LOUDNESS_MODE:+--loudness-mode "$$AUDIO_LOUDNESS_MODE"} $${AUDIO_STEM_WAV:+--stem-wav "$$AUDIO_STEM_WAV"}; \
 	fi
-	@if [ -n "$${PERCEPTUAL_JSON:-}" ]; then \
-	  "$(QC_BIN_DIR)/bs_standards_qc" check-perceptual "$$PERCEPTUAL_JSON"; \
+	@if [ -n "$${PERCEPTUAL_JSON:-}" ] || [ -n "$${VMAF_JSON:-}" ] || [ -n "$${XPSNR_LOG:-}" ] || [ -n "$${SSIMULACRA2_OUT:-}" ] || [ -n "$${OCR_LEGIBILITY:-}" ]; then \
+	  if [ -n "$${PERCEPTUAL_JSON:-}" ]; then \
+	    if [ -n "$${VMAF_JSON:-}" ] || [ -n "$${XPSNR_LOG:-}" ] || [ -n "$${SSIMULACRA2_OUT:-}" ] || [ -n "$${OCR_LEGIBILITY:-}" ]; then \
+	      echo "ERROR [PERCEPTUAL_CONFLICT]: PERCEPTUAL_JSON cannot be combined with VMAF_JSON/XPSNR_LOG/SSIMULACRA2_OUT/OCR_LEGIBILITY" >&2; \
+	      exit 2; \
+	    fi; \
+	    "$(QC_BIN_DIR)/bs_standards_qc" check-perceptual "$$PERCEPTUAL_JSON"; \
+	  elif [ -n "$${VMAF_JSON:-}" ] && [ -n "$${XPSNR_LOG:-}" ] && [ -n "$${SSIMULACRA2_OUT:-}" ] && [ -n "$${OCR_LEGIBILITY:-}" ]; then \
+	    "$(QC_BIN_DIR)/bs_standards_qc" check-perceptual --vmaf-json "$$VMAF_JSON" --xpsnr-log "$$XPSNR_LOG" --ssimulacra2-out "$$SSIMULACRA2_OUT" --ocr-legibility "$$OCR_LEGIBILITY"; \
+	  elif { [ -n "$${VMAF_JSON:-}" ] || [ -n "$${XPSNR_LOG:-}" ]; } && [ -z "$${SSIMULACRA2_OUT:-}" ] && [ -z "$${OCR_LEGIBILITY:-}" ]; then \
+	    if [ -z "$${VMAF_JSON:-}" ] || [ -z "$${XPSNR_LOG:-}" ]; then \
+	      echo "ERROR [PERCEPTUAL_VIDEO_ARGS]: VMAF_JSON and XPSNR_LOG must both be set for video-only perceptual QC" >&2; \
+	      exit 2; \
+	    fi; \
+	    "$(QC_BIN_DIR)/bs_standards_qc" check-perceptual --video-only --vmaf-json "$$VMAF_JSON" --xpsnr-log "$$XPSNR_LOG"; \
+	  elif { [ -n "$${SSIMULACRA2_OUT:-}" ] || [ -n "$${OCR_LEGIBILITY:-}" ]; } && [ -z "$${VMAF_JSON:-}" ] && [ -z "$${XPSNR_LOG:-}" ]; then \
+	    if [ -z "$${SSIMULACRA2_OUT:-}" ] || [ -z "$${OCR_LEGIBILITY:-}" ]; then \
+	      echo "ERROR [PERCEPTUAL_STILLS_ARGS]: SSIMULACRA2_OUT and OCR_LEGIBILITY must both be set for stills-only perceptual QC" >&2; \
+	      exit 2; \
+	    fi; \
+	    "$(QC_BIN_DIR)/bs_standards_qc" check-perceptual --stills-only --ssimulacra2-out "$$SSIMULACRA2_OUT" --ocr-legibility "$$OCR_LEGIBILITY"; \
+	  else \
+	    echo "ERROR [PERCEPTUAL_ARGS]: provide all four perceptual vars (VMAF_JSON, XPSNR_LOG, SSIMULACRA2_OUT, OCR_LEGIBILITY), or video-only (VMAF_JSON + XPSNR_LOG), or stills-only (SSIMULACRA2_OUT + OCR_LEGIBILITY)" >&2; \
+	    exit 2; \
+	  fi; \
 	fi
 	@"$(QC_BIN_DIR)/bs_brand_qc" audit assets/brand
 	@"$(QC_BIN_DIR)/bs_retention_qa" selftest
