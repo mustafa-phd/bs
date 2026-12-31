@@ -27,6 +27,7 @@ pub struct BeatGridManifest {
     pub silence_windows: Vec<SampleWindowSpec> = []
     pub loop_windows: Vec<SampleWindowSpec> = []
     pub max_loop_step_delta: f64 = 0.01
+    pub check_whole_file_loop: bool = true
 }
 
 /// Verification report emitted by `bs.audio_master beat-grid`.
@@ -36,40 +37,6 @@ pub struct BeatGridVerificationReport {
     pub wav_checked: bool
     pub silence_windows_checked: u64
     pub loop_windows_checked: u64
-}
-
-priv fn read_u32_le(data: [u8], off: u64) -> u64 {
-    data[off].to_u64()
-        | (data[off + 1u64].to_u64() << 8u64)
-        | (data[off + 2u64].to_u64() << 16u64)
-        | (data[off + 3u64].to_u64() << 24u64)
-}
-
-priv fn find_wav_data_chunk(data: [u8]) -> (u64, u64) fails { AudioError } {
-    if data.len() < 12u64 {
-        fail AudioError { code: "WAV_DATA", message: "WAV buffer too short to contain data chunk" }
-    }
-    let pos: u64 = 12u64
-    while pos + 8u64 <= data.len() {
-        let is_data = data[pos] == 100u8
-            && data[pos + 1u64] == 97u8
-            && data[pos + 2u64] == 116u8
-            && data[pos + 3u64] == 97u8
-        let chunk_len = read_u32_le(data, pos + 4u64)
-        let body_start = pos + 8u64
-        if is_data {
-            if body_start + chunk_len > data.len() {
-                fail AudioError { code: "WAV_DATA", message: "WAV data chunk truncated" }
-            }
-            return (body_start, chunk_len)
-        }
-        let step = chunk_len + (chunk_len & 1u64)
-        if body_start + step > data.len() {
-            break
-        }
-        pos = body_start + step
-    }
-    fail AudioError { code: "WAV_DATA", message: "WAV file missing 'data' chunk" }
 }
 
 /// Decoded PCM audio channels alongside the WAV header sample rate.
@@ -101,7 +68,11 @@ pub fn decode_wav_pcm_channels(data: [u8]) -> DecodedWavPcm fails { AudioError }
             message: "unsupported WAV PCM format (expected 16-bit, 24-bit, or 24-in-32-bit PCM, got fmt=${info.audio_format}, bits=${info.bits_per_sample}, container=${container_bits})",
         }
     }
-    let (data_off, data_len) = find_wav_data_chunk(data)?
+    let data_off = info.data_offset
+    let data_len = info.data_bytes
+    if data_off == 0u64 || data_len > data.len() || data_off > data.len() - data_len {
+        fail AudioError { code: "WAV_DATA", message: "validated WAV data chunk offset/length out of bounds" }
+    }
     let container_bytes = container_bits / 8u64
     let expected_frame_bytes = container_bytes * info.channels
     let frame_bytes = if info.block_align > 0u64 { info.block_align } else { expected_frame_bytes }
@@ -170,6 +141,9 @@ priv struct EpisodeChapterStub {
     pub chapter_id: str = ""
     pub start_s: f64 = 0.0
     pub start_ns: u64 = 0u64
+    pub duration_ns: Option<u64> = .None
+    pub start_beat: Option<u64> = .None
+    pub beats: Option<u64> = .None
 }
 
 @derive(std.Json)
@@ -180,10 +154,22 @@ priv struct EpisodeBeatFallback {
 }
 
 /// Decodes a `BeatGridManifest` from either a dedicated cue manifest JSON or an episode
-/// manifest JSON (`beat_grid_bpm` + `chapters`).
-pub fn parse_beat_grid_manifest_json(json_text: str) -> BeatGridManifest fails { AudioError } {
+/// manifest JSON (`bpm`/`beat_grid_bpm` + `chapters`), applying `bpm_override` before deriving
+/// chapter beat indices and checking explicit `start_beat`/`beats` drift against `start_ns`/`duration_ns`.
+pub fn parse_beat_grid_manifest_json_with_bpm(
+    json_text: str,
+    bpm_override: Option<f64>,
+) -> BeatGridManifest fails { AudioError } {
+    if bpm_override is .Some(b) {
+        if !std.f64.is_finite(b) || b <= 0.0 {
+            fail AudioError { code: "BPM", message: "beat-grid bpm override must be finite and > 0" }
+        }
+    }
     if (try std.json.decode<BeatGridManifest>(json_text)) is .Ok(m) {
         if !m.cues.is_empty() || !m.silence_windows.is_empty() || !m.loop_windows.is_empty() {
+            if bpm_override is .Some(b) {
+                m.bpm = b
+            }
             if !std.f64.is_finite(m.bpm) || m.bpm <= 0.0 {
                 fail AudioError { code: "BPM", message: "beat-grid manifest bpm must be finite and > 0" }
             }
@@ -199,28 +185,67 @@ pub fn parse_beat_grid_manifest_json(json_text: str) -> BeatGridManifest fails {
     if !std.f64.is_finite(ep.beat_grid_bpm) || ep.beat_grid_bpm < 0.0 {
         fail AudioError { code: "BPM", message: "beat-grid fallback beat_grid_bpm must be finite and >= 0" }
     }
-    let bpm = if ep.bpm > 0.0 {
+    let file_bpm = if ep.bpm > 0.0 {
         ep.bpm
     } else if ep.beat_grid_bpm > 0.0 {
         ep.beat_grid_bpm
     } else {
         120.0
     }
+    let bpm = match bpm_override {
+        .Some(b) => b
+        .None => file_bpm
+    }
     let cues: Vec<BeatGridCueSpec> = []
-    let period_s = 60.0 / bpm
+    let file_period_s = 60.0 / file_bpm
+    let effective_period_s = 60.0 / bpm
     for ch in ep.chapters {
         let name = if !ch.id.is_empty() { ch.id.clone() } else if !ch.chapter_id.is_empty() { ch.chapter_id.clone() } else { "chapter" }
         if !std.f64.is_finite(ch.start_s) || ch.start_s < 0.0 {
             fail AudioError { code: "BEAT_GRID_JSON", message: "chapter '$name' start_s must be finite and >= 0" }
         }
         let start_s = if ch.start_s > 0.0 { ch.start_s } else if ch.start_ns > 0u64 { ch.start_ns.to_f64() / 1000000000.0 } else { 0.0 }
-        let beat = std.f64.round(start_s / period_s).to_u64()
+        if ch.start_beat is .Some(sb) {
+            let drift = std.f64.abs(start_s / file_period_s - sb.to_f64())
+            if !std.f64.is_finite(drift) || drift > 0.5 {
+                fail AudioError {
+                    code: "BEAT_GRID_DRIFT",
+                    message: "chapter '$name' start_beat=$sb disagrees with start_ns=${ch.start_ns} at ${file_bpm} BPM",
+                }
+            }
+        }
+        if ch.beats is .Some(b) {
+            if ch.duration_ns is .Some(dur_ns) {
+                let dur_s = dur_ns.to_f64() / 1000000000.0
+                let dur_drift = std.f64.abs(dur_s / file_period_s - b.to_f64())
+                if !std.f64.is_finite(dur_drift) || dur_drift > 0.5 {
+                    fail AudioError {
+                        code: "BEAT_GRID_DRIFT",
+                        message: "chapter '$name' beats=$b disagrees with duration_ns=$dur_ns at ${file_bpm} BPM",
+                    }
+                }
+            }
+        }
+        let beat_f = std.f64.round(start_s / effective_period_s)
+        let beat = if !std.f64.is_finite(beat_f) || beat_f <= 0.0 {
+            0u64
+        } else if beat_f >= 18446744073709549568.0 {
+            std.u64.MAX
+        } else {
+            beat_f.to_u64()
+        }
         cues.push(BeatGridCueSpec { name, bus: "music", beat, gain_db: -12.0 })
     }
     if cues.is_empty() {
         fail AudioError { code: "BEAT_GRID_EMPTY", message: "beat-grid manifest contains no cues or chapters" }
     }
     BeatGridManifest { bpm, sample_rate_hz: 48000u64, cues }
+}
+
+/// Decodes a `BeatGridManifest` from either a dedicated cue manifest JSON or an episode
+/// manifest JSON (`beat_grid_bpm` + `chapters`).
+pub fn parse_beat_grid_manifest_json(json_text: str) -> BeatGridManifest fails { AudioError } {
+    parse_beat_grid_manifest_json_with_bpm(json_text, .None)?
 }
 
 priv fn checked_window_end(
@@ -290,13 +315,15 @@ pub fn verify_beat_grid_manifest(
             }
             sil_checked += 1u64
         }
-        if manifest.loop_windows.is_empty() && manifest.silence_windows.is_empty() {
-            for ch in channels {
-                if !is_seamless_loop(ch, manifest.max_loop_step_delta) {
-                    fail AudioError { code: "BEAT_GRID_LOOP", message: "WAV stem loop boundary discontinuity exceeds ${manifest.max_loop_step_delta}" }
+        if manifest.loop_windows.is_empty() {
+            if manifest.check_whole_file_loop {
+                for ch in channels {
+                    if !is_seamless_loop(ch, manifest.max_loop_step_delta) {
+                        fail AudioError { code: "BEAT_GRID_LOOP", message: "WAV stem loop boundary discontinuity exceeds ${manifest.max_loop_step_delta}" }
+                    }
                 }
+                loop_checked = 1u64
             }
-            loop_checked = 1u64
         } else {
             for win in manifest.loop_windows {
                 let end_s = checked_window_end(win.start_sample, win.length_samples, "BEAT_GRID_LOOP", "loop")?
@@ -368,10 +395,14 @@ pub fn run_beat_grid_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio
             return 1u8
         }
     }
-    let manifest = parse_beat_grid_manifest_json(raw_json) catch {
-        e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
+    let manifest = match bpm_override {
+        .Some(b) => parse_beat_grid_manifest_json_with_bpm(raw_json, .Some(b)) catch {
+            e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
+        }
+        .None => parse_beat_grid_manifest_json(raw_json) catch {
+            e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
+        }
     }
-    if bpm_override is .Some(b) { manifest.bpm = b }
     if tol_override is .Some(t) { manifest.max_loop_step_delta = t }
     let wav_opt: Option<Vec<u8>> = if wav_path.is_empty() {
         .None

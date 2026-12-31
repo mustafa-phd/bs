@@ -30,6 +30,137 @@ pub struct AudioMasterRunTelemetry {
     pub mean_background_lufs: f64
 }
 
+priv fn validate_post_aac_metrics(
+    spec: AudioMasterSpec,
+    label: str,
+    pm: PlatformPostAacMetrics,
+) fails { AudioError } {
+    if !std.f64.is_finite(pm.integrated_lufs) {
+        fail AudioError {
+            code: "Q7_LOUDNESS",
+            message: "$label post-AAC integrated loudness must be finite",
+        }
+    }
+    let diff = std.f64.abs(pm.integrated_lufs - spec.target_lufs)
+    if !std.f64.is_finite(diff) || diff > spec.qc_tolerance_lu {
+        fail AudioError {
+            code: "Q7_LOUDNESS",
+            message: "$label post-AAC integrated loudness ${pm.integrated_lufs} LUFS exceeds ${spec.target_lufs} +/- ${spec.qc_tolerance_lu} LU",
+        }
+    }
+    if !std.f64.is_finite(pm.true_peak_dbtp) || pm.true_peak_dbtp > spec.master_ceiling_dbtp {
+        fail AudioError {
+            code: "Q7_TRUE_PEAK",
+            message: "$label post-AAC true peak ${pm.true_peak_dbtp} dBTP exceeds ${spec.master_ceiling_dbtp} dBTP ceiling",
+        }
+    }
+}
+
+/// Validates an `AudioMasterRunTelemetry` payload emitted by `bs.audio_master execute --execute`
+/// against `AudioMasterSpec`, checking provenance, pass-2 loudness, pre-AAC true peak headroom,
+/// WCAG 2.2 SC 1.4.7 speech separation, and all present platform post-AAC metrics.
+pub fn validate_run_telemetry(
+    spec: AudioMasterSpec,
+    t: AudioMasterRunTelemetry,
+    target_platform: str,
+) fails { AudioError } {
+    validate_master_spec(spec)?
+    if t.standard != "ITU-R BS.1770-6" {
+        fail AudioError {
+            code: "A2_STANDARD",
+            message: "expected ITU-R BS.1770-6 telemetry, got '${t.standard}'",
+        }
+    }
+    if !t.ebu_r128_compliant {
+        fail AudioError {
+            code: "A2_EBU_R128",
+            message: "audio run telemetry must be EBU R128 compliant",
+        }
+    }
+    if t.resampler != "soxr" || t.resampler_precision < 28u64 {
+        fail AudioError {
+            code: "A2_SOXR",
+            message: "audio run telemetry must verify soxr resampler precision >= 28, got ${t.resampler} precision=${t.resampler_precision}",
+        }
+    }
+    if !std.f64.is_finite(t.pass2_integrated_lufs) {
+        fail AudioError {
+            code: "Q7_LOUDNESS",
+            message: "pass2_integrated_lufs must be finite",
+        }
+    }
+    let p2_diff = std.f64.abs(t.pass2_integrated_lufs - spec.target_lufs)
+    if !std.f64.is_finite(p2_diff) || p2_diff > spec.qc_tolerance_lu {
+        fail AudioError {
+            code: "Q7_LOUDNESS",
+            message: "pass2_integrated_lufs ${t.pass2_integrated_lufs} LUFS exceeds ${spec.target_lufs} +/- ${spec.qc_tolerance_lu} LU",
+        }
+    }
+    if !std.f64.is_finite(t.pre_aac_true_peak_dbtp) || t.pre_aac_true_peak_dbtp > spec.aac_headroom_dbtp {
+        fail AudioError {
+            code: "Q7_AAC_HEADROOM",
+            message: "pre_aac_true_peak_dbtp ${t.pre_aac_true_peak_dbtp} dBTP exceeds ${spec.aac_headroom_dbtp} dBTP headroom",
+        }
+    }
+    if t.active_speech_frames == 0u64 {
+        fail AudioError {
+            code: "SPEECH_WINDOW_EMPTY",
+            message: "run telemetry must record at least one active speech frame",
+        }
+    }
+    if !std.f64.is_finite(t.speech_separation_db)
+        || !std.f64.is_finite(t.mean_dialogue_lufs)
+        || !std.f64.is_finite(t.mean_background_lufs)
+        || t.speech_separation_db < spec.min_speech_separation_db
+    {
+        fail AudioError {
+            code: "Q8_SPEECH_SEPARATION",
+            message: "speech separation ${t.speech_separation_db} dB is below ${spec.min_speech_separation_db} dB (WCAG 2.2 SC 1.4.7)",
+        }
+    }
+    if target_platform != "youtube"
+        && target_platform != "facebook"
+        && target_platform != "mla"
+        && target_platform != "mobile"
+        && target_platform != "all"
+    {
+        fail AudioError {
+            code: "Q7_PLATFORM",
+            message: "unrecognized target_platform '$target_platform' (expected youtube, facebook, mla, mobile, or all)",
+        }
+    }
+    let any_present = false
+    if t.youtube_post_aac is .Some(pm) {
+        validate_post_aac_metrics(spec, "youtube", pm)?
+        any_present = true
+    }
+    if t.facebook_post_aac is .Some(pm) {
+        validate_post_aac_metrics(spec, "facebook", pm)?
+        any_present = true
+    }
+    if t.mla_post_aac is .Some(pm) {
+        validate_post_aac_metrics(spec, "mla", pm)?
+        any_present = true
+    }
+    if t.mobile_post_aac is .Some(pm) {
+        validate_post_aac_metrics(spec, "mobile", pm)?
+        any_present = true
+    }
+    let target_present = match target_platform {
+        "youtube" => t.youtube_post_aac.is_some()
+        "facebook" => t.facebook_post_aac.is_some()
+        "mla" => t.mla_post_aac.is_some()
+        "mobile" => t.mobile_post_aac.is_some()
+        _ => any_present
+    }
+    if !target_present {
+        fail AudioError {
+            code: "Q7_PLATFORM",
+            message: "run telemetry missing post-AAC metrics for target_platform '$target_platform'",
+        }
+    }
+}
+
 /// Returns the temporary `/tmp` path for the ducked-background audit tap WAV so `videos/<ep>/stems/`
 /// contains only intentional deliverables.
 pub fn temp_ducked_bg_tap_path(episode: str) -> str {

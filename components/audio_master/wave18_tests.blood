@@ -1,0 +1,251 @@
+/// Wave 18 unit tests for `bs.audio_master`:
+/// - M&E pre-attenuated gain staging (0 dB on --use-me-stem vs -12 dB on 3-stem)
+/// - `verify-telemetry` fallback for `AudioMasterRunTelemetry` (valid and non-compliant)
+/// - `--bpm` override preserving chapter timestamps and `start_beat`/`beats` drift detection
+/// - Whole-file loop verification decoupled from `silence_windows`
+/// - Duplicate WAV `data` chunk rejection in `decode_wav_pcm_channels` and `JUNK`-shifted decoding
+/// - `BeatClock` finite and `u64` upper-bound safety guards
+namespace bs.audio_master
+
+priv fn w18_make_pcm24_stereo_wav(
+    samples_l: [i64],
+    samples_r: [i64],
+    include_junk: bool,
+    duplicate_data: bool,
+) -> Vec<u8> {
+    let n = samples_l.len()
+    let data_bytes = (n * 6u64).to_u32()
+    let junk_total: u32 = if include_junk { 12u32 } else { 0u32 }
+    let dup_total: u32 = if duplicate_data { 8u32 + 6u32 } else { 0u32 }
+    let riff_size = 36u32 + junk_total + data_bytes + dup_total
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le(riff_size)
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    b.push_u32_le(16u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(2u16)
+    b.push_u32_le(48000u32)
+    b.push_u32_le(288000u32)
+    b.push_u16_le(6u16)
+    b.push_u16_le(24u16)
+    if include_junk {
+        b.push_str("JUNK")
+        b.push_u32_le(4u32)
+        b.push_u32_le(0u32)
+    }
+    b.push_str("data")
+    b.push_u32_le(data_bytes)
+    for i in 0u64..n {
+        let l = if samples_l[i] < 0i64 { (samples_l[i] + 16777216i64).to_u64() } else { samples_l[i].to_u64() }
+        let r = if samples_r[i] < 0i64 { (samples_r[i] + 16777216i64).to_u64() } else { samples_r[i].to_u64() }
+        b.push_byte((l & 0xFFu64).to_u8())
+        b.push_byte(((l >> 8u64) & 0xFFu64).to_u8())
+        b.push_byte(((l >> 16u64) & 0xFFu64).to_u8())
+        b.push_byte((r & 0xFFu64).to_u8())
+        b.push_byte(((r >> 8u64) & 0xFFu64).to_u8())
+        b.push_byte(((r >> 16u64) & 0xFFu64).to_u8())
+    }
+    if duplicate_data {
+        b.push_str("data")
+        b.push_u32_le(6u32)
+        for _ in 0u32..6u32 { b.push_byte(0u8) }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "Wave 18 audio_master: --use-me-stem applies 0 dB idle gain while 3-stem and M&E bounce keep -12 dB" {
+    let duck = DuckingConfig.wcag_default()
+    let spec = AudioMasterSpec.canonical()
+    let stems = StemSet.for_episode("ep18")?
+
+    // Raw 3-stem paths apply -12 dB idle gain
+    let raw_paths = DuckMixPaths {
+        dialogue_wav: stems.dialogue_wav.clone(),
+        music_wav: stems.music_bed_wav.clone(),
+        sfx_wav: stems.sfx_bus_wav.clone(),
+        out_mix_wav: "mix.wav",
+    }
+    let raw_mix = build_ducking_mix_cmd("ffmpeg", raw_paths, duck)
+    let raw_bg = build_ducked_bg_bus_cmd("ffmpeg", raw_paths, duck, "bg.wav")
+    let raw_mix_has_m12 = for a in raw_mix.args { if a.contains("[1:a]") && a.contains("volume=${duck.music_idle_db}dB[bed]") { break true } } else { false }
+    let raw_bg_has_m12 = for a in raw_bg.args { if a.contains("[1:a]") && a.contains("volume=${duck.music_idle_db}dB[bed]") { break true } } else { false }
+    assert(raw_mix_has_m12 && raw_bg_has_m12)
+
+    // Pre-attenuated M&E stem applies 0.0 dB idle gain and keeps same sidechain ratio=8.0
+    let me_paths = DuckMixPaths {
+        dialogue_wav: stems.dialogue_wav.clone(),
+        music_wav: stems.me_stem_wav.clone(),
+        sfx_wav: "",
+        out_mix_wav: "mix.wav",
+        music_is_pre_attenuated: true,
+    }
+    let me_mix = build_ducking_mix_cmd("ffmpeg", me_paths, duck)
+    let me_bg = build_ducked_bg_bus_cmd("ffmpeg", me_paths, duck, "bg.wav")
+    let zero_db: f64 = 0.0
+    let ratio_eight: f64 = 8.0
+    let me_mix_has_0 = for a in me_mix.args { if a.contains("volume=${zero_db}dB[bed]") && !a.contains("volume=${duck.music_idle_db}dB") && a.contains("ratio=${ratio_eight}:") { break true } } else { false }
+    let me_bg_has_0 = for a in me_bg.args { if a.contains("volume=${zero_db}dB[bed]") && !a.contains("volume=${duck.music_idle_db}dB") && a.contains("ratio=${ratio_eight}:") { break true } } else { false }
+    assert(me_mix_has_0 && me_bg_has_0)
+
+    // M&E stem bounce still applies -12 dB to raw music and SFX
+    let bounce = build_me_stem_bounce_cmd("ffmpeg", stems, duck, spec)
+    let bounce_has_m12 = for a in bounce.args { if a.contains("volume=${duck.music_idle_db}dB[mus]") && a.contains("volume=${duck.sfx_idle_db}dB[sfx]") { break true } } else { false }
+    assert(bounce_has_m12)
+}
+
+test "Wave 18 audio_master: verify-telemetry accepts AudioMasterRunTelemetry and rejects non-compliant payloads" {
+    let ok_telem = AudioMasterRunTelemetry {
+        episode: "ep18",
+        standard: "ITU-R BS.1770-6",
+        ebu_r128_compliant: true,
+        resampler: "soxr",
+        resampler_precision: 28u64,
+        master_wav: "videos/ep18/stems/master_bs1770_6.wav",
+        pass2_integrated_lufs: -14.0,
+        pre_aac_true_peak_dbtp: -1.6,
+        youtube_post_aac: .Some(PlatformPostAacMetrics { integrated_lufs: -14.05, true_peak_dbtp: -1.2 }),
+        facebook_post_aac: .Some(PlatformPostAacMetrics { integrated_lufs: -14.1, true_peak_dbtp: -1.1 }),
+        speech_separation_db: 22.5,
+        active_speech_frames: 50u64,
+        mean_dialogue_lufs: -15.0,
+        mean_background_lufs: -37.5,
+    }
+    let ok_json = std.json.encode(ok_telem)
+
+    // Non-compliant: hot post-AAC true peak (-0.5 > -1.0 dBTP)
+    let bad_tp_telem = AudioMasterRunTelemetry {
+        episode: "ep18",
+        standard: "ITU-R BS.1770-6",
+        ebu_r128_compliant: true,
+        resampler: "soxr",
+        resampler_precision: 28u64,
+        master_wav: "videos/ep18/stems/master_bs1770_6.wav",
+        pass2_integrated_lufs: -14.0,
+        pre_aac_true_peak_dbtp: -1.6,
+        youtube_post_aac: .Some(PlatformPostAacMetrics { integrated_lufs: -14.0, true_peak_dbtp: -0.5 }),
+        speech_separation_db: 22.5,
+        active_speech_frames: 50u64,
+        mean_dialogue_lufs: -15.0,
+        mean_background_lufs: -37.5,
+    }
+    let bad_tp_json = std.json.encode(bad_tp_telem)
+
+    // Non-compliant: speech separation below 20 dB
+    let bad_sep_telem = AudioMasterRunTelemetry {
+        episode: "ep18",
+        standard: "ITU-R BS.1770-6",
+        ebu_r128_compliant: true,
+        resampler: "soxr",
+        resampler_precision: 28u64,
+        master_wav: "videos/ep18/stems/master_bs1770_6.wav",
+        pass2_integrated_lufs: -14.0,
+        pre_aac_true_peak_dbtp: -1.6,
+        youtube_post_aac: .Some(PlatformPostAacMetrics { integrated_lufs: -14.0, true_peak_dbtp: -1.2 }),
+        speech_separation_db: 18.0,
+        active_speech_frames: 50u64,
+        mean_dialogue_lufs: -15.0,
+        mean_background_lufs: -33.0,
+    }
+    let bad_sep_json = std.json.encode(bad_sep_telem)
+
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/tmp/w18")?
+            std.sys.write_text("/tmp/w18/audio_telemetry.json", ok_json)?
+
+            // Inline JSON passes for youtube and facebook
+            assert(run_verify_telemetry_cli(["verify-telemetry", "youtube", ok_json.clone()]) == 0u8)
+            assert(run_verify_telemetry_cli(["verify-telemetry", "facebook", ok_json.clone()]) == 0u8)
+            // File path passes
+            assert(run_verify_telemetry_cli(["verify-telemetry", "youtube", "/tmp/w18/audio_telemetry.json"]) == 0u8)
+            // Missing mla platform metrics fails with exit 1
+            assert(run_verify_telemetry_cli(["verify-telemetry", "mla", ok_json]) == 1u8)
+            // Non-compliant payloads fail with exit 1
+            assert(run_verify_telemetry_cli(["verify-telemetry", "youtube", bad_tp_json]) == 1u8)
+            assert(run_verify_telemetry_cli(["verify-telemetry", "youtube", bad_sep_json]) == 1u8)
+            // Invalid JSON fails with exit 2
+            assert(run_verify_telemetry_cli(["verify-telemetry", "youtube", "{not-json"]) == 2u8)
+        }
+    }
+}
+
+test "Wave 18 audio_master: --bpm override preserves episode timestamps and rejects start_beat/beats drift" {
+    let ep_json = "{\"bpm\":120.0,\"chapters\":[{\"id\":\"ch-01\",\"start_ns\":0,\"duration_ns\":120000000000,\"start_beat\":0,\"beats\":240},{\"id\":\"ch-02\",\"start_ns\":120000000000,\"duration_ns\":95000000000,\"start_beat\":240,\"beats\":190}]}"
+
+    // With --bpm 90 override, ch-02 at 120s must land on beat 180 -> start_ns == 120_000_000_000 (no 1.333x shift)
+    let m_90 = parse_beat_grid_manifest_json_with_bpm(ep_json, .Some(90.0))?
+    assert(m_90.bpm == 90.0 && m_90.cues.len() == 2u64)
+    assert(m_90.cues[0].beat == 0u64 && m_90.cues[1].beat == 180u64)
+    let rep_90 = verify_beat_grid_manifest(m_90, .None)?
+    assert(rep_90.graph.cues[1].start_ns == 120000000000u64)
+
+    // Mismatched start_beat fails with BEAT_GRID_DRIFT
+    let bad_sb = "{\"bpm\":120.0,\"chapters\":[{\"id\":\"ch-02\",\"start_ns\":120000000000,\"duration_ns\":95000000000,\"start_beat\":245,\"beats\":190}]}"
+    let sb_err = try { let _ = parse_beat_grid_manifest_json(bad_sb)?; false } catch { e => e.code == "BEAT_GRID_DRIFT" }
+    assert(sb_err)
+
+    // Mismatched beats vs duration_ns fails with BEAT_GRID_DRIFT
+    let bad_dur = "{\"bpm\":120.0,\"chapters\":[{\"id\":\"ch-02\",\"start_ns\":120000000000,\"duration_ns\":95000000000,\"start_beat\":240,\"beats\":200}]}"
+    let dur_err = try { let _ = parse_beat_grid_manifest_json(bad_dur)?; false } catch { e => e.code == "BEAT_GRID_DRIFT" }
+    assert(dur_err)
+}
+
+test "Wave 18 audio_master: silence_windows with empty loop_windows runs whole-file loop check unless disabled" {
+    let seamless_wav = w18_make_pcm24_stereo_wav([0i64, 0i64, 100000i64, 0i64], [0i64, 0i64, -100000i64, 0i64], false, false)
+    let click_wav = w18_make_pcm24_stereo_wav([0i64, 0i64, 100000i64, 3000000i64], [0i64, 0i64, 0i64, 0i64], false, false)
+
+    let m_default = BeatGridManifest {
+        bpm: 120.0,
+        sample_rate_hz: 48000u64,
+        cues: [],
+        silence_windows: [SampleWindowSpec { start_sample: 0u64, length_samples: 2u64 }],
+        loop_windows: [],
+        max_loop_step_delta: 0.01,
+    }
+    let rep = verify_beat_grid_manifest(m_default, .Some(seamless_wav))?
+    assert(rep.silence_windows_checked == 1u64 && rep.loop_windows_checked == 1u64)
+
+    // Discontinuous whole-file loop fails with BEAT_GRID_LOOP even when silence_windows is non-empty
+    let loop_err = try { let _ = verify_beat_grid_manifest(m_default, .Some(click_wav.clone()))?; false } catch { e => e.code == "BEAT_GRID_LOOP" }
+    assert(loop_err)
+
+    // Explicit opt-out skips whole-file loop check
+    let m_no_loop = BeatGridManifest {
+        bpm: 120.0,
+        sample_rate_hz: 48000u64,
+        cues: [],
+        silence_windows: [SampleWindowSpec { start_sample: 0u64, length_samples: 2u64 }],
+        loop_windows: [],
+        max_loop_step_delta: 0.01,
+        check_whole_file_loop: false,
+    }
+    let rep_no_loop = verify_beat_grid_manifest(m_no_loop, .Some(click_wav))?
+    assert(rep_no_loop.silence_windows_checked == 1u64 && rep_no_loop.loop_windows_checked == 0u64)
+}
+
+test "Wave 18 audio_master: decode_wav_pcm_channels rejects duplicate data chunks and uses validated data_offset" {
+    let dup_wav = w18_make_pcm24_stereo_wav([0i64, 1000i64], [0i64, -1000i64], false, true)
+    let dup_err = try { let _ = decode_wav_pcm_channels(dup_wav.view_of())?; false } catch { e => e.code == "WAV_DUPLICATE_DATA" }
+    assert(dup_err)
+
+    let junk_wav = w18_make_pcm24_stereo_wav([0i64, 100000i64], [0i64, -100000i64], true, false)
+    let dec = decode_wav_pcm_channels(junk_wav.view_of())?
+    assert(dec.sample_rate_hz == 48000u64 && dec.channels.len() == 2u64 && dec.channels[0].len() == 2u64)
+    assert(dec.channels[0][0] == 0.0 && dec.channels[0][1] > 0.0 && dec.channels[1][1] < 0.0)
+}
+
+test "Wave 18 audio_master: BeatClock guards NaN, +Inf, negative phase_s, and u64 overflow" {
+    let c_nan = BeatClock { bpm: 120.0, phase_s: std.f64.NAN, sample_rate_hz: 48000u64 }
+    assert(c_nan.beat_ns(4u64) == 0u64 && c_nan.beat_sample(4u64) == 0u64)
+
+    let c_inf = BeatClock { bpm: 120.0, phase_s: std.f64.INFINITY, sample_rate_hz: 48000u64 }
+    assert(c_inf.beat_ns(4u64) == 0u64 && c_inf.beat_sample(4u64) == 0u64)
+
+    let c_neg = BeatClock { bpm: 120.0, phase_s: -5.0, sample_rate_hz: 48000u64 }
+    assert(c_neg.beat_ns(0u64) == 0u64 && c_neg.beat_sample(0u64) == 0u64)
+
+    let c_huge = BeatClock { bpm: 120.0, phase_s: 1.0e20, sample_rate_hz: 48000u64 }
+    assert(c_huge.beat_ns(0u64) == std.u64.MAX && c_huge.beat_sample(0u64) == std.u64.MAX)
+}
