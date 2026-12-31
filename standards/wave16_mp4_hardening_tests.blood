@@ -1,0 +1,128 @@
+/// Wave 16 unit tests for `bs.standards` MP4 scanner & binary cross-check hardening:
+/// - In-memory and streaming `inspect_mp4_file` parse VisualSampleEntry dims and mdhd+stts fps
+/// - `verify_mp4_probe_crosscheck` & `verify_mp4_probe_dims` fail closed on vp09/av01/mp4v,
+///   missing hvcC/avcC/stss, empty FourCC, or missing/mismatched dimensions.
+namespace bs.standards
+
+priv fn w16_std_box(tag: str, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be((8u64 + body.len()).to_u32())
+    b.push_str(tag)
+    b.push_bytes(body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn w16_std_synth_mp4(fourcc: str, w: u16, h: u16, timescale: u32, sample_delta: u32, mdat_pad: u64) -> Vec<u8> {
+    let mdhd = std.bytes.Bytes.new()
+    for _ in 0..12 { mdhd.push_byte(0u8) }
+    mdhd.push_u32_be(timescale)
+    mdhd.push_u32_be(sample_delta * 60u32)
+    mdhd.push_u16_be(1601u16)
+    mdhd.push_u16_be(0u16)
+
+    let stts = std.bytes.Bytes.new()
+    stts.push_u32_be(0u32)
+    stts.push_u32_be(1u32)
+    stts.push_u32_be(60u32)
+    stts.push_u32_be(sample_delta)
+
+    let stss = std.bytes.Bytes.new()
+    stss.push_u32_be(0u32)
+    stss.push_u32_be(1u32)
+    stss.push_u32_be(1u32)
+
+    let entry = std.bytes.Bytes.new()
+    for _ in 0..24 { entry.push_byte(0u8) }
+    entry.push_u16_be(w)
+    entry.push_u16_be(h)
+    for _ in 0..50 { entry.push_byte(0u8) }
+    if fourcc == "hvc1" {
+        let hvcc = std.bytes.Bytes.new()
+        hvcc.push_byte(1u8)
+        hvcc.push_byte(1u8)
+        for _ in 0..10 { hvcc.push_byte(0u8) }
+        hvcc.push_byte(186u8)
+        for _ in 0..10 { hvcc.push_byte(0u8) }
+        entry.push_bytes(w16_std_box("hvcC", hvcc.view_of()).view_of())
+    }
+
+    let trak = std.bytes.Bytes.new()
+    trak.push_bytes(w16_std_box("mdhd", mdhd.view_of()).view_of())
+    trak.push_bytes(w16_std_box(fourcc, entry.view_of()).view_of())
+    trak.push_bytes(w16_std_box("stts", stts.view_of()).view_of())
+    trak.push_bytes(w16_std_box("stss", stss.view_of()).view_of())
+
+    let mp4 = std.bytes.Bytes.new()
+    mp4.push_bytes(w16_std_box("ftyp", std.bytes.of_str("isom")).view_of())
+    mp4.push_bytes(w16_std_box("moov", w16_std_box("trak", trak.view_of()).view_of()).view_of())
+    mp4.push_bytes(w16_std_box("mdat", Vec.filled(mdat_pad, 0u8).view_of()).view_of())
+    std.bytes.Bytes.into_vec(move mp4)
+}
+
+test "Wave 16 standards: in-memory and streaming MP4 scanners parse VisualSampleEntry dims and stts fps" {
+    let mp4 = w16_std_synth_mp4("hvc1", 7680u16, 4320u16, 60000u32, 1000u32, 70000u64)
+    let r_mem = inspect_mp4_bytes(mp4.view_of())
+    assert(!r_mem.scan_error)
+    assert(r_mem.video_width == 7680u64 && r_mem.video_height == 4320u64 && r_mem.video_fps == 60u64)
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("w16_mp4")?
+        std.sys.Fs.write("w16_mp4/yt.mp4", mp4)?
+        let (r_fd, _) = inspect_mp4_file("w16_mp4/yt.mp4")?
+        assert(!r_fd.scan_error)
+        assert(r_fd.video_width == 7680u64 && r_fd.video_height == 4320u64 && r_fd.video_fps == 60u64)
+    }
+}
+
+test "Wave 16 standards: verify_mp4_probe_crosscheck and dims fail closed on missing boxes or vp09/av01/mp4v" {
+    let ok = SharedMp4Boxes {
+        has_ftyp: true,
+        has_moov: true,
+        has_mdat: true,
+        moov_before_mdat: true,
+        has_codec_config: true,
+        video_codec: "hevc",
+        video_sample_entry_fourcc: "hvc1",
+        codec_profile_idc: 1u64,
+        codec_level_idc: 186u64,
+        has_stss: true,
+        max_gop_frames: 120u64,
+        video_width: 7680u64,
+        video_height: 4320u64,
+        video_fps: 60u64,
+    }
+    verify_mp4_probe_crosscheck(ok.clone(), "hevc", "hvc1", "Main", 186u64, 120u64)?
+    verify_mp4_probe_dims(ok.clone(), 7680u64, 4320u64)?
+
+    // Missing hvcC / avcC (has_codec_config == false)
+    let no_cfg = ok.clone()
+    no_cfg.has_codec_config = false
+    assert((try verify_mp4_probe_crosscheck(no_cfg, "hevc", "hvc1", "Main", 186u64, 120u64)).is_err())
+
+    // Empty FourCC or non-standard FourCC (vp09, av01, mp4v)
+    for bad_cc in ["", "vp09", "av01", "mp4v"] {
+        let b = ok.clone()
+        b.video_sample_entry_fourcc = bad_cc.clone()
+        assert((try verify_mp4_probe_crosscheck(b, "hevc", "hvc1", "Main", 186u64, 120u64)).is_err())
+    }
+
+    // Missing stss
+    let no_stss = ok.clone()
+    no_stss.has_stss = false
+    assert((try verify_mp4_probe_crosscheck(no_stss, "hevc", "hvc1", "Main", 186u64, 120u64)).is_err())
+
+    // Missing or mismatched dimensions
+    let zero_dim = ok.clone()
+    zero_dim.video_width = 0u64
+    assert((try verify_mp4_probe_crosscheck(zero_dim, "hevc", "hvc1", "Main", 186u64, 120u64)).is_err())
+    assert((try verify_mp4_probe_dims(zero_dim, 7680u64, 4320u64)).is_err())
+    assert((try verify_mp4_probe_dims(ok.clone(), 3840u64, 2160u64)).is_err())
+
+    // End-to-end: MP4 containing vp09/av01/mp4v without hvcC fails HEVC ffprobe cross-check
+    let hevc_json = "{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"hevc\",\"codec_tag_string\":\"hvc1\",\"profile\":\"Main\",\"level\":186,\"width\":7680,\"height\":4320,\"r_frame_rate\":\"60/1\",\"pix_fmt\":\"yuv420p\",\"color_range\":\"tv\",\"color_primaries\":\"bt709\",\"color_transfer\":\"bt709\",\"color_space\":\"bt709\",\"bit_rate\":\"60000000\",\"gop_frames\":120,\"closed_gop\":true}]}"
+    for bad_tag in ["vp09", "av01", "mp4v"] {
+        let bad_mp4 = w16_std_synth_mp4(bad_tag, 7680u16, 4320u16, 60000u32, 1000u32, 16u64)
+        let boxes = inspect_mp4_bytes(bad_mp4.view_of())
+        assert((try parse_ffprobe_video_core(hevc_json, .Some(boxes), true)).is_err())
+    }
+}
