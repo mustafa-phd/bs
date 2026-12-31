@@ -1,0 +1,314 @@
+/// Declarative `DiegeticMount` 3D Surface System & Generic `Texture2D` SSAA Sampler (`bs.visuals`).
+/// Combines framed vertical wall plaques (`sdf_wall_plaque_3d`, `uv_wall_plaque_3d`),
+/// horizontal 3D paper sheets (`sdf_horizontal_paper_sheet`, `uv_horizontal_paper_sheet`),
+/// 4-tap rotated-grid SSAA `Texture2D` sampling, and OpenPBR surface evaluation.
+///
+/// Follow-up retirement note:
+///   Promotes the proven diegetic wall plaque and physical 3D paper UV helpers from
+///   `videos/iraq-digital-govt/chapters/ch01_diegetic3d.blood` and `ch01_world3d_hero.blood`
+///   without modifying frozen Chapter 1 sources.
+namespace bs.visuals
+
+pub const MAT_DIEGETIC_PAPER: u64 = 131u64
+
+/// Generic decoded RGB24 2D texture buffer for SSAA-sampled diegetic surfaces and paper sheets.
+pub struct Texture2D {
+    pub width: u64
+    pub height: u64
+    pub rgb: Vec<u8>
+}
+
+/// Returns an empty `Texture2D` (pure-CPU fallback without filesystem/Chrome).
+pub fn empty_texture_2d() -> Texture2D {
+    Texture2D { width: 0u64, height: 0u64, rgb: [] }
+}
+
+priv fn srgb_u8_to_lin_245(v: u8) -> f64 {
+    let x = v.to_f64() / 255.0
+    std.f64.pow(x, 2.45)
+}
+
+/// Bilinearly samples a `Texture2D` at normalized `(u, v)` in `[0.0, 1.0]` into linear RGB.
+pub fn sample_texture_2d_bilinear(tex: Texture2D, u: f64, v: f64) -> Option<V3> {
+    if tex.width < 2u64 || tex.height < 2u64 || tex.rgb.len() < tex.width * tex.height * 3u64 {
+        return .None
+    }
+    let cu = std.num.clamp(u, 0.0, 1.0)
+    let cv = std.num.clamp(v, 0.0, 1.0)
+    let fx = cu * (tex.width - 1u64).to_f64()
+    let fy = cv * (tex.height - 1u64).to_f64()
+    let x0 = std.f64.floor(fx).to_u64()
+    let y0 = std.f64.floor(fy).to_u64()
+    let x1 = if x0 + 1u64 < tex.width { x0 + 1u64 } else { tex.width - 1u64 }
+    let y1 = if y0 + 1u64 < tex.height { y0 + 1u64 } else { tex.height - 1u64 }
+    let tx = fx - x0.to_f64()
+    let ty = fy - y0.to_f64()
+
+    let i00 = (y0 * tex.width + x0) * 3u64
+    let i10 = (y0 * tex.width + x1) * 3u64
+    let i01 = (y1 * tex.width + x0) * 3u64
+    let i11 = (y1 * tex.width + x1) * 3u64
+
+    let w00 = (1.0 - tx) * (1.0 - ty)
+    let w10 = tx * (1.0 - ty)
+    let w01 = (1.0 - tx) * ty
+    let w11 = tx * ty
+
+    let r = srgb_u8_to_lin_245(tex.rgb[i00]) * w00
+        + srgb_u8_to_lin_245(tex.rgb[i10]) * w10
+        + srgb_u8_to_lin_245(tex.rgb[i01]) * w01
+        + srgb_u8_to_lin_245(tex.rgb[i11]) * w11
+    let g = srgb_u8_to_lin_245(tex.rgb[i00 + 1u64]) * w00
+        + srgb_u8_to_lin_245(tex.rgb[i10 + 1u64]) * w10
+        + srgb_u8_to_lin_245(tex.rgb[i01 + 1u64]) * w01
+        + srgb_u8_to_lin_245(tex.rgb[i11 + 1u64]) * w11
+    let b = srgb_u8_to_lin_245(tex.rgb[i00 + 2u64]) * w00
+        + srgb_u8_to_lin_245(tex.rgb[i10 + 2u64]) * w10
+        + srgb_u8_to_lin_245(tex.rgb[i01 + 2u64]) * w01
+        + srgb_u8_to_lin_245(tex.rgb[i11 + 2u64]) * w11
+    .Some(v3(r, g, b))
+}
+
+/// 4-tap rotated-grid supersampled bilinear `Texture2D` lookup (`du`, `dv` = UV footprint).
+pub fn sample_texture_2d_ssaa(tex: Texture2D, u: f64, v: f64, du: f64, dv: f64) -> Option<V3> {
+    let .Some(c0) = sample_texture_2d_bilinear(tex, u - 0.30 * du, v - 0.15 * dv) else { return .None }
+    let .Some(c1) = sample_texture_2d_bilinear(tex, u + 0.30 * du, v + 0.15 * dv) else { return .None }
+    let .Some(c2) = sample_texture_2d_bilinear(tex, u - 0.15 * du, v + 0.30 * dv) else { return .None }
+    let .Some(c3) = sample_texture_2d_bilinear(tex, u + 0.15 * du, v - 0.30 * dv) else { return .None }
+    .Some(v3_scale(v3_add(v3_add(c0, c1), v3_add(c2, c3)), 0.25))
+}
+
+/// Physical framed vertical wall plaque/emblem/display facing `+Z` (rotated by `yaw_rad` around Y).
+/// Returns beveled brushed-brass/aluminum frame (`frame_mat`) + corner standoffs + UV face (`face_mat`).
+pub fn sdf_wall_plaque_3d(
+    p: V3,
+    center: V3,
+    yaw_rad: f64,
+    half_w: f64,
+    half_h: f64,
+    depth: f64,
+    frame_mat: u64,
+    face_mat: u64,
+) -> SdfHit {
+    let q = v3_rot_y(v3_sub(p, center), -yaw_rad)
+    let bound = std.num.max(half_w, half_h) + 0.45
+    let dist_c = v3_len(q)
+    if dist_c > bound + 0.25 {
+        return SdfHit { d: dist_c - bound, mat: frame_mat }
+    }
+    let frame_raw = SdfHit {
+        d: sd_round_box(q, v3(half_w + 0.065, half_h + 0.065, depth), 0.016),
+        mat: frame_mat,
+    }
+    let recess = sd_round_box(
+        v3(q.x, q.y, q.z - depth * 0.55),
+        v3(half_w, half_h, depth * 0.65),
+        0.010,
+    )
+    let frame = hit_sub(frame_raw, recess)
+    let sx = std.f64.abs(q.x) - (half_w + 0.032)
+    let sy = std.f64.abs(q.y) - (half_h + 0.032)
+    let bolts = SdfHit {
+        d: sd_cylinder(v3_rot_x(v3(sx, sy, q.z - depth - 0.012), 1.5707963), 0.022, 0.018),
+        mat: 104u64,
+    }
+    let face = SdfHit {
+        d: sd_round_box(v3(q.x, q.y, q.z - depth * 0.62), v3(half_w - 0.004, half_h - 0.004, 0.014), 0.004),
+        mat: face_mat,
+    }
+    hit_min(hit_min(frame, bolts), face)
+}
+
+/// Evaluates exact `(u, v)` on a vertical wall plaque facing `+Z` (with optional `yaw_rad` around Y).
+pub fn uv_wall_plaque_3d(
+    p: V3,
+    center: V3,
+    yaw_rad: f64,
+    half_w: f64,
+    half_h: f64,
+) -> DiegeticUvHit {
+    let q = v3_rot_y(v3_sub(p, center), -yaw_rad)
+    let on_face = q.z > 0.0 && std.f64.abs(q.x) <= half_w + 0.01 && std.f64.abs(q.y) <= half_h + 0.01
+    let u = std.num.clamp((q.x + half_w) / (2.0 * half_w), 0.0, 1.0)
+    let v = std.num.clamp(1.0 - (q.y + half_h) / (2.0 * half_h), 0.0, 1.0)
+    DiegeticUvHit { on_face, u, v }
+}
+
+/// Evaluates a flat physical 3D paper sheet resting on a horizontal desk (`mat_id`).
+pub fn sdf_horizontal_paper_sheet(
+    p: V3,
+    center: V3,
+    yaw_rad: f64,
+    half_w: f64,
+    half_d: f64,
+    mat_id: u64,
+) -> SdfHit {
+    let q = v3_rot_y(v3_sub(p, center), -yaw_rad)
+    SdfHit {
+        d: sd_round_box(q, v3(half_w, 0.008, half_d), 0.003),
+        mat: mat_id,
+    }
+}
+
+/// Evaluates `(u, v)` on a horizontal physical 3D paper sheet using the exact inverse SDF transform.
+pub fn uv_horizontal_paper_sheet(
+    p: V3,
+    center: V3,
+    yaw_rad: f64,
+    half_w: f64,
+    half_d: f64,
+) -> DiegeticUvHit {
+    let q = v3_rot_y(v3_sub(p, center), -yaw_rad)
+    let on_face = q.y > 0.003 && std.f64.abs(q.x) <= half_w + 0.005 && std.f64.abs(q.z) <= half_d + 0.005
+    let u = std.num.clamp((q.x + half_w) / (2.0 * half_w), 0.0, 1.0)
+    let v = std.num.clamp((q.z + half_d) / (2.0 * half_d), 0.0, 1.0)
+    DiegeticUvHit { on_face, u, v }
+}
+
+/// Typed kind of a declarative 3D diegetic mount.
+@derive(Copy, Eq, std.Json)
+pub enum DiegeticMountKind {
+    WallEmblem
+    WallScreen
+    WallPlaque
+    WallBrand
+    HorizontalPaper
+}
+
+/// Declarative 3D placement for a wall-mounted plaque/emblem/screen or horizontal paper sheet.
+pub struct DiegeticMount {
+    pub kind: DiegeticMountKind
+    pub mat_id: u64
+    pub frame_mat: u64 = 104u64
+    pub center: V3
+    pub yaw_rad: f64 = 0.0
+    pub half_w: f64
+    pub half_h_or_d: f64
+    pub depth: f64 = 0.055
+}
+
+/// Bundle of `Texture2D` assets bound to a declarative `DiegeticMount` list.
+pub struct DiegeticMountTextures {
+    pub emblem: Texture2D
+    pub screen: Texture2D
+    pub plaque: Texture2D
+    pub brand: Texture2D
+    pub paper: Texture2D
+}
+
+/// Returns an empty `DiegeticMountTextures` bundle with procedural fallbacks.
+pub fn empty_diegetic_mount_textures() -> DiegeticMountTextures {
+    DiegeticMountTextures {
+        emblem: empty_texture_2d(),
+        screen: empty_texture_2d(),
+        plaque: empty_texture_2d(),
+        brand: empty_texture_2d(),
+        paper: empty_texture_2d(),
+    }
+}
+
+/// Evaluates the SDF for one declarative `DiegeticMount`.
+pub fn sdf_diegetic_mount(p: V3, m: DiegeticMount) -> SdfHit {
+    match m.kind {
+        .HorizontalPaper => sdf_horizontal_paper_sheet(p, m.center, m.yaw_rad, m.half_w, m.half_h_or_d, m.mat_id),
+        _ => sdf_wall_plaque_3d(p, m.center, m.yaw_rad, m.half_w, m.half_h_or_d, m.depth, m.frame_mat, m.mat_id),
+    }
+}
+
+/// Evaluates the union SDF of a declarative list of `DiegeticMount` entries.
+pub fn sdf_diegetic_mounts(p: V3, mounts: Vec<DiegeticMount>) -> SdfHit {
+    let best = SdfHit { d: 1e6, mat: 0u64 }
+    for m in mounts {
+        best = hit_min(best, sdf_diegetic_mount(p, m))
+    }
+    best
+}
+
+/// Evaluates `(u, v)` on one declarative `DiegeticMount`.
+pub fn uv_diegetic_mount(p: V3, m: DiegeticMount) -> DiegeticUvHit {
+    match m.kind {
+        .HorizontalPaper => uv_horizontal_paper_sheet(p, m.center, m.yaw_rad, m.half_w, m.half_h_or_d),
+        _ => uv_wall_plaque_3d(p, m.center, m.yaw_rad, m.half_w, m.half_h_or_d),
+    }
+}
+
+/// Evaluates SSAA-sampled OpenPBR surface properties for a declarative `DiegeticMount` list.
+pub fn eval_diegetic_mount_pbr(
+    mat_id: u64,
+    mounts: Vec<DiegeticMount>,
+    p: V3,
+    textures: DiegeticMountTextures,
+    accent_lin: V3,
+) -> PbrSurface {
+    let uv = DiegeticUvHit { on_face: false, u: 0.5, v: 0.5 }
+    let matched_kind = DiegeticMountKind.WallPlaque
+    for m in mounts {
+        if m.mat_id == mat_id {
+            let cand = uv_diegetic_mount(p, m)
+            if cand.on_face {
+                uv = cand
+                matched_kind = m.kind
+                break
+            }
+        }
+    }
+    let du = 0.0018
+    let dv = 0.0018
+    match matched_kind {
+        .HorizontalPaper => {
+            let sampled: Option<V3> = if uv.on_face { sample_texture_2d_ssaa(textures.paper, uv.u, uv.v, du, dv) } else { .None }
+            let alb = sampled ?? v3(0.86, 0.81, 0.70)
+            PbrSurface {
+                albedo: alb,
+                metallic: 0.0,
+                roughness: 0.78,
+                emissive: v3(0.0, 0.0, 0.0),
+                coat: 0.04,
+            }
+        }
+        .WallEmblem => {
+            let sampled: Option<V3> = if uv.on_face { sample_texture_2d_ssaa(textures.emblem, uv.u, uv.v, du, dv) } else { .None }
+            let alb = sampled ?? v3(0.84, 0.78, 0.62)
+            PbrSurface {
+                albedo: v3_scale(alb, 0.78),
+                metallic: 0.04,
+                roughness: 0.46,
+                emissive: v3_scale(alb, 0.08),
+                coat: 0.35,
+            }
+        }
+        .WallScreen => {
+            let sampled: Option<V3> = if uv.on_face { sample_texture_2d_ssaa(textures.screen, uv.u, uv.v, du, dv) } else { .None }
+            let col = sampled ?? v3_mix(v3(0.06, 0.16, 0.24), accent_lin, 0.45)
+            PbrSurface {
+                albedo: v3_scale(col, 0.35),
+                metallic: 0.0,
+                roughness: 0.14,
+                emissive: v3_scale(col, 1.35),
+                coat: 0.90,
+            }
+        }
+        .WallBrand => {
+            let sampled: Option<V3> = if uv.on_face { sample_texture_2d_ssaa(textures.brand, uv.u, uv.v, du, dv) } else { .None }
+            let alb = sampled ?? v3(0.76, 0.62, 0.30)
+            PbrSurface {
+                albedo: alb,
+                metallic: 0.32,
+                roughness: 0.36,
+                emissive: v3_scale(alb, 0.14),
+                coat: 0.45,
+            }
+        }
+        .WallPlaque => {
+            let sampled: Option<V3> = if uv.on_face { sample_texture_2d_ssaa(textures.plaque, uv.u, uv.v, du, dv) } else { .None }
+            let alb = sampled ?? v3(0.68, 0.54, 0.28)
+            PbrSurface {
+                albedo: alb,
+                metallic: 0.22,
+                roughness: 0.42,
+                emissive: v3_scale(alb, 0.16),
+                coat: 0.35,
+            }
+        }
+    }
+}
