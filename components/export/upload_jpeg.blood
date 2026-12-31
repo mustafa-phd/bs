@@ -5,12 +5,11 @@ namespace bs.export
 /// Maximum YouTube thumbnail upload JPEG size in bytes (2,000,000 bytes).
 pub const MAX_UPLOAD_JPEG_BYTES: u64 = 2000000u64
 
-/// Validates that an upload JPEG output path is strictly outside protected thumbnail and brand directories.
+/// Validates that an upload JPEG output path is a safe relative media path strictly outside
+/// protected thumbnail, brand, icon, dist, and frozen Chapter 1 directories.
 pub fn validate_upload_jpeg_output_path(out_path: str) fails { ExportError } {
-    let lower = std.text.ascii_lower_str(out_path)
-    if lower.is_empty() {
-        fail ExportError { code: "UPLOAD_JPEG_PATH", message: "upload JPEG output path must not be empty" }
-    }
+    let safe = validate_safe_media_path(out_path)?
+    let lower = std.text.ascii_lower_str(safe)
     if !lower.ends_with(".jpg") && !lower.ends_with(".jpeg") {
         fail ExportError { code: "UPLOAD_JPEG_EXT", message: "upload JPEG path '$out_path' must end with .jpg or .jpeg" }
     }
@@ -20,14 +19,17 @@ pub fn validate_upload_jpeg_output_path(out_path: str) fails { ExportError } {
             message: "upload JPEG '$out_path' must stay strictly outside thumbnails/ (keep canonical PNGs there)",
         }
     }
-    if lower.contains("/assets/brand/") || lower.starts_with("assets/brand/")
-        || lower.contains("/assets/icons/") || lower.starts_with("assets/icons/")
-    {
+}
+
+priv fn validate_upload_jpeg_source_path(source_png: str) -> str fails { ExportError } {
+    let p = normalize_rel_path(source_png)
+    if p.is_empty() || p.contains("..") || p.starts_with("/") || p.contains("\\") {
         fail ExportError {
-            code: "UPLOAD_JPEG_PROTECTED",
-            message: "upload JPEG '$out_path' must not write into assets/brand/ or assets/icons/",
+            code: "PATH_TRAVERSAL",
+            message: "upload JPEG source path must be relative without '..': '$source_png'",
         }
     }
+    p
 }
 
 /// Builds a deterministic FFmpeg command to transcode a canonical 4K sRGB PNG into a <= 2,000,000 B
@@ -42,6 +44,8 @@ pub fn build_upload_jpeg_cmd_sized(
     height: u64,
 ) -> Vec<str> fails { ExportError } {
     validate_upload_jpeg_output_path(out_jpeg)?
+    let safe_src = validate_upload_jpeg_source_path(source_png)?
+    let safe_out = normalize_rel_path(out_jpeg)
     if qscale < 2u64 || qscale > 31u64 {
         fail ExportError { code: "UPLOAD_JPEG_QSCALE", message: "qscale must be in 2..=31, got $qscale" }
     }
@@ -54,7 +58,7 @@ pub fn build_upload_jpeg_cmd_sized(
     [
         ffmpeg_bin.clone(),
         "-y",
-        "-i", source_png.clone(),
+        "-i", safe_src,
         "-frames:v", "1",
         "-vf", "scale=${width}:${height}:flags=lanczos",
         "-color_primaries", "bt709",
@@ -62,7 +66,7 @@ pub fn build_upload_jpeg_cmd_sized(
         "-colorspace", "bt709",
         "-q:v", "$qscale",
         "-fflags", "+bitexact",
-        out_jpeg.clone(),
+        safe_out,
     ]
 }
 
@@ -207,14 +211,16 @@ pub fn execute_make_upload_jpeg_sized(
     height: u64,
 ) -> CommandExecResult needs { std.sys.Fs, std.sys.Process } fails { ExportError } {
     validate_upload_jpeg_output_path(out_jpeg)?
+    let safe_src = validate_upload_jpeg_source_path(source_png)?
+    let safe_out = normalize_rel_path(out_jpeg)
     if !is_valid_upload_jpeg_dimensions(width, height) {
         fail ExportError {
             code: "UPLOAD_JPEG_DIM",
             message: "upload JPEG dimensions must be 16:9 within 1280x720..3840x2160, got ${width}x${height}",
         }
     }
-    let staging_jpeg = "${out_jpeg}.staging.jpg"
-    let tmp_jpeg = "${out_jpeg}.tmp.jpg"
+    let staging_jpeg = "${safe_out}.staging.jpg"
+    let tmp_jpeg = "${safe_out}.tmp.jpg"
     defer {
         let _ = try std.sys.Fs.remove(staging_jpeg)
         let _ = try std.sys.Fs.remove(tmp_jpeg)
@@ -234,7 +240,7 @@ pub fn execute_make_upload_jpeg_sized(
         for qi in 0u64..cand_q.len() {
             let cq = cand_q[qi]
             if qi > 0u64 && cq <= qscale { continue }
-            let cmd = build_upload_jpeg_cmd_sized(ffmpeg_bin, source_png, staging_jpeg, cq, cw, ch)?
+            let cmd = build_upload_jpeg_cmd_sized(ffmpeg_bin, safe_src, staging_jpeg, cq, cw, ch)?
             let res = execute_export_command(
                 ExportCommand {
                     stage: "ffmpeg_upload_jpeg",
@@ -260,21 +266,21 @@ pub fn execute_make_upload_jpeg_sized(
     let .Some(res) = last_res else {
         fail ExportError { code: "UPLOAD_JPEG_FAILED", message: "no upload JPEG candidate executed" }
     }
-    let _ = verify_upload_jpeg_bytes(out_jpeg, tagged.view_of())?
+    let _ = verify_upload_jpeg_bytes(safe_out, tagged.view_of())?
     std.sys.Fs.write(tmp_jpeg, tagged) catch {
         _ => fail ExportError { code: "WRITE", message: "unable to write temp ICC-tagged JPEG $tmp_jpeg" }
     }
-    std.sys.Fs.rename(tmp_jpeg, out_jpeg) catch {
-        _ => fail ExportError { code: "WRITE", message: "unable to atomically move temp JPEG $tmp_jpeg to $out_jpeg" }
+    std.sys.Fs.rename(tmp_jpeg, safe_out) catch {
+        _ => fail ExportError { code: "WRITE", message: "unable to atomically move temp JPEG $tmp_jpeg to $safe_out" }
     }
-    let persisted = std.sys.Fs.read(out_jpeg) catch {
-        _ => fail ExportError { code: "READ", message: "unable to read back persisted JPEG $out_jpeg" }
+    let persisted = std.sys.Fs.read(safe_out) catch {
+        _ => fail ExportError { code: "READ", message: "unable to read back persisted JPEG $safe_out" }
     }
-    let _ = verify_upload_jpeg_bytes(out_jpeg, persisted.view_of())?
+    let _ = verify_upload_jpeg_bytes(safe_out, persisted.view_of())?
     if persisted != tagged {
         fail ExportError {
             code: "WRITE_VERIFY",
-            message: "persisted JPEG $out_jpeg bytes did not match verified ICC-tagged buffer",
+            message: "persisted JPEG $safe_out bytes did not match verified ICC-tagged buffer",
         }
     }
     res
