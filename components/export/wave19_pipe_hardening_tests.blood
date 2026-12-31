@@ -1,0 +1,181 @@
+/// Wave 19 hardening regression tests for `bs.export`:
+/// - Bounded `SIGKILL` escalation in `direct_pipe_fifo_script(false)` with a `SIGTERM`-ignoring producer
+/// - Preview PNG stage separation (`bloodshot_direct_png_*`, `ffmpeg_preview_png_*`) + Q5 sRGB tagging in `execute_export_plan`
+/// - Regular-file `input_format` demuxer allowlist in `validate_video_input`
+/// - `film` path validation and `--` option termination in direct-pipe, mezzanine, and plan builders
+namespace bs.export
+
+priv fn w19_now_ms() -> u64 needs { std.sys.Process } fails { ExportError } {
+    let res = execute_export_command(
+        ExportCommand { stage: "clock", program: "date", args: ["+%s%3N"] },
+        true,
+    )?
+    std.num.parse_u64(res.stdout.trim()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail ExportError {
+            code: "CLOCK",
+            message: "invalid date +%s%3N output",
+        }
+    }
+}
+
+priv fn w19_minimal_untagged_png() -> Vec<u8> {
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8])
+    let ihdr: Vec<u8> = [0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 8u8, 2u8, 0u8, 0u8, 0u8]
+    raw.push_u32_be(13u32)
+    raw.push_str("IHDR")
+    raw.push_bytes(ihdr.view_of())
+    raw.push_u32_be(bs.png.png_crc32_parts(std.bytes.of_str("IHDR").view_of(), ihdr.view_of()))
+    let idat: Vec<u8> = [0x78u8, 0x9Cu8, 0x63u8, 0x60u8, 0x60u8, 0x60u8, 0x00u8, 0x00u8, 0x00u8, 0x04u8, 0x00u8, 0x01u8]
+    raw.push_u32_be(idat.len().to_u32())
+    raw.push_str("IDAT")
+    raw.push_bytes(idat.view_of())
+    raw.push_u32_be(bs.png.png_crc32_parts(std.bytes.of_str("IDAT").view_of(), idat.view_of()))
+    raw.push_u32_be(0u32)
+    raw.push_str("IEND")
+    raw.push_u32_be(bs.png.png_crc32_parts(std.bytes.of_str("IEND").view_of(), []))
+    std.bytes.Bytes.into_vec(move raw)
+}
+
+test "Wave 19 export: direct FIFO video export escalates to SIGKILL under 0.5s when producer ignores SIGTERM" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_w19_sigkill_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let out_dir = "target/bs_test_w19_sigkill"
+        defer { cleanup_rel_dir(out_dir) }
+
+        let stub_bs = tmp.join("ignore_term_bs.sh")?
+        let fail_ff = tmp.join("fail_ff.sh")?
+        let dir_marker = tmp.join("fifo_dir.txt")?
+        let pid_marker = tmp.join("bs_pid.txt")?
+
+        std.sys.write_text(
+            stub_bs,
+            "#!/usr/bin/env bash\ntrap '' TERM\nfifo=\"$${@: -1}\"\nprintf '%s' \"$$(dirname \"$$fifo\")\" > \"${dir_marker}\"\nprintf '%s' \"$$$$\" > \"${pid_marker}\"\nwhile true; do sleep 0.2; done\n",
+        )?
+        std.sys.write_text(fail_ff, "#!/usr/bin/env bash\nsleep 0.03\nexit 1\n")?
+        let _ = execute_export_command(
+            ExportCommand { stage: "chmod", program: "chmod", args: ["+x", stub_bs.clone(), fail_ff.clone()] },
+            true,
+        )?
+
+        let cmd = build_direct_bloodshot_ffmpeg_cmd(
+            ToolchainBins { bloodshot_bin: stub_bs, ffmpeg_bin: fail_ff, ffprobe_bin: "ffprobe", ssimulacra2_bin: "ssimulacra2" },
+            preview_360p15(),
+            DirectPipeRequest { film: "ep01_film", audio_path: "", output_path: "$out_dir/sigkill.mp4" },
+        )?
+        let t0 = w19_now_ms()?
+        let res = try execute_export_command(cmd, true)
+        let elapsed_ms = w19_now_ms()? - t0
+        assert(res is .Err(e) && e.code == "EXEC_NONZERO")
+        assert(elapsed_ms < 500u64)
+
+        let used_dir = std.sys.Fs.read_text(dir_marker)?
+        assert(!used_dir.is_empty() && !(std.sys.Fs.exists(used_dir) ?? true))
+        let prod_pid = std.sys.Fs.read_text(pid_marker)?
+        let alive = try execute_export_command(
+            ExportCommand { stage: "kill0", program: "kill", args: ["-0", prod_pid] },
+            true,
+        )
+        assert(alive.is_err())
+    }
+}
+
+test "Wave 19 export: execute_export_plan creates dirs, preserves active_profile, and Q5-tags executed preview PNGs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_w19_plan_png_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let out_dir = "target/bs_test_w19_plan_png"
+        defer { cleanup_rel_dir(out_dir) }
+
+        let src_png = tmp.join("raw_untagged.png")?
+        std.sys.Fs.write(src_png, w19_minimal_untagged_png())?
+        let writer_sh = tmp.join("write_png.sh")?
+        std.sys.write_text(writer_sh, "#!/usr/bin/env bash\nset -euo pipefail\ncp \"${src_png}\" \"$${@: -1}\"\n")?
+        let _ = execute_export_command(
+            ExportCommand { stage: "chmod", program: "chmod", args: ["+x", writer_sh.clone()] },
+            true,
+        )?
+
+        let png1 = "$out_dir/direct_nested/shot01.png"
+        let png2 = "$out_dir/ffmpeg_nested/shot02.png"
+        let plan = ExportPlan {
+            episode: "ep01",
+            clean_rebuild: true,
+            direct_pipe: true,
+            mezzanine_path: "",
+            commands: [
+                ExportCommand {
+                    stage: "bloodshot_direct_png_mobile_preview_720p",
+                    program: writer_sh.clone(),
+                    args: [png1.clone()],
+                },
+                ExportCommand {
+                    stage: "ffmpeg_preview_png_preview_360p15",
+                    program: writer_sh,
+                    args: [png2.clone()],
+                },
+            ],
+        }
+        let results = execute_export_plan(plan, true)?
+        assert(results.len() == 2u64 && results[0].executed && results[1].executed)
+
+        for out_p in [png1, png2] {
+            let bytes = std.sys.Fs.read(out_p)?
+            let info = bs.png.inspect_png_metadata(bytes.view_of())
+            assert(info.valid_signature && info.has_cicp && info.cicp_srgb_bt709 && info.has_iccp && info.iccp_valid && !info.has_srgb)
+            assert(info.cicp_primaries == 1u8 && info.cicp_transfer == 13u8 && info.cicp_matrix == 0u8 && info.cicp_full_range == 1u8)
+        }
+    }
+}
+
+test "Wave 19 export: validate_video_input rejects disallowed file input_format demuxers" {
+    let pv = mobile_preview_720p()
+    let bad_fmts: Vec<str> = ["lavfi", "concat", "hls", "rtsp", "subfile"]
+    for fmt in bad_fmts {
+        let r1 = try build_ffmpeg_encode_args(
+            pv,
+            FfmpegEncodeInput { video_input: "videos/ep01/in.mp4", input_format: fmt.clone(), output_path: "videos/ep01/out.mp4" },
+        )
+        assert(r1 is .Err(e) && e.code == "UNSAFE_INPUT_FORMAT")
+
+        let r2 = try build_preview_png_encode_args(
+            pv,
+            FfmpegEncodeInput { video_input: "videos/ep01/in.mp4", input_format: fmt.clone(), output_path: "videos/ep01/out.png" },
+        )
+        assert(r2 is .Err(e) && e.code == "UNSAFE_INPUT_FORMAT")
+    }
+    let ok_args = build_ffmpeg_encode_args(
+        pv,
+        FfmpegEncodeInput { video_input: "videos/ep01/in.y4m", input_format: "yuv4mpegpipe", output_path: "videos/ep01/out.mp4" },
+    )?
+    assert(ok_args.contains("-f") && ok_args.contains("yuv4mpegpipe"))
+}
+
+test "Wave 19 export: film validation and -- termination enforced across direct-pipe, mezzanine, and plan builders" {
+    let pv = preview_360p15()
+    let bins = ToolchainBins {}
+    let bad_films: Vec<(str, str)> = [
+        ("../escape.blood", "PATH_TRAVERSAL"),
+        ("-flag", "PATH_LEADING_DASH"),
+        ("/abs/film.blood", "PATH_TRAVERSAL"),
+        ("file:film.blood", "PATH_PROTOCOL"),
+    ]
+    for pair in bad_films {
+        let bf = pair.0
+        let want = pair.1
+        assert((try { build_direct_bloodshot_ffmpeg_cmd(bins, pv, DirectPipeRequest { film: bf.clone(), output_path: "videos/ep01/out.mp4" })?; false } catch { e => e.code == want }))
+        assert((try { build_direct_bloodshot_preview_png_cmd(bins, pv, DirectPipeRequest { film: bf.clone(), output_path: "videos/ep01/out.png" })?; false } catch { e => e.code == want }))
+        assert((try { build_bloodshot_mezzanine_cmd("bloodshot", bf, "videos/ep01/mezz.mkv", pv.deep_render)?; false } catch { e => e.code == want }))
+        assert((try { build_episode_export_plan("ep01", bf, ["preview_360p15"], "", false)?; false } catch { e => e.code == want }))
+    }
+
+    let mezz = build_bloodshot_mezzanine_cmd("bloodshot", "videos/ep01/film.blood", "videos/ep01/mezz.mkv", pv.deep_render)?
+    assert(mezz.args.contains("--"))
+    let n = mezz.args.len()
+    assert(mezz.args[n - 3u64] == "--" && mezz.args[n - 2u64] == "videos/ep01/film.blood" && mezz.args[n - 1u64] == "videos/ep01/mezz.mkv")
+
+    let plan = build_episode_export_plan("ep01", "videos/ep01/film.blood", ["preview_360p15"], "", false)?
+    assert(plan.commands[0].args == ["verify", "--", "videos/ep01/film.blood"])
+    assert(plan.commands[1].args[3].contains("-- \"$$film\" \"$$fifo\""))
+}
