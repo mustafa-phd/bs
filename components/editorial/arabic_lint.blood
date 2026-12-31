@@ -291,32 +291,96 @@ priv fn is_scannable_file(name: str) -> bool {
         || lower.ends_with(".txt")
 }
 
-priv fn collect_scannable_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
-    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+pub const EDITORIAL_MAX_TEXT_READ_BYTES: u64 = 10485760u64
+
+priv fn collect_scannable_files(
+    dir: str,
+    mut out: Vec<str>,
+    mut violations: Vec<EditorialViolation>,
+) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => {
+            violations.push(EditorialViolation {
+                file: dir.clone(),
+                line: 1u64,
+                rule_id: "EDITORIAL_DIR_UNREADABLE",
+                matched: dir.clone(),
+                message: "failed to list episode directory '$dir'",
+                hint: "ensure directory exists and is readable",
+            })
+            return
+        }
+    }
     for e in entries {
         if e.name == ".git" || e.name == "icons" || e.name == "brand" || e.name == "assets" {
             continue
         }
         let full = std.path.join(dir, e.name)
-        if is_scannable_file(e.name) {
-            out.push(full)
+        let st_res = try std.sys.Fs.stat(full)
+        if st_res is .Ok(st) {
+            if st.kind == std.sys.FileKind.Dir {
+                collect_scannable_files(full, mut out, mut violations)
+            } else if is_scannable_file(e.name) {
+                out.push(full)
+            }
         } else {
-            let sub = std.sys.Fs.list(full) catch { std.sys.IoError { .. } => continue }
-            let _ = sub
-            collect_scannable_files(full, mut out)
+            violations.push(EditorialViolation {
+                file: full.clone(),
+                line: 1u64,
+                rule_id: "EDITORIAL_DIR_UNREADABLE",
+                matched: full.clone(),
+                message: "failed to stat entry '$full' during editorial scan",
+                hint: "ensure all episode entries are accessible",
+            })
         }
     }
 }
 
 /// Read-only recursive editorial scan of an episode directory (`videos/<video-name>/`).
 /// Skips `assets/`, `icons/`, and `brand/`. Makes zero filesystem writes.
-/// Fails closed by recording a violation when a scannable file is unreadable or has invalid UTF-8.
+/// Fails closed by recording violations when directories are unreadable, zero files are scanned,
+/// or a scannable file is non-regular, oversized (> 10 MiB), unreadable, or invalid UTF-8.
 pub fn lint_episode_dir(episode_dir: str, rules: EditorialRules) -> EditorialReport needs { std.sys.Fs } {
     let files: Vec<str> = []
-    collect_scannable_files(episode_dir, mut files)
     let all_violations: Vec<EditorialViolation> = []
+    collect_scannable_files(episode_dir, mut files, mut all_violations)
     let scanned: u64 = 0u64
     for f in files {
+        let st = std.sys.Fs.stat(f) catch {
+            std.sys.IoError { .. } => {
+                all_violations.push(EditorialViolation {
+                    file: f.clone(),
+                    line: 1u64,
+                    rule_id: "EDITORIAL_FILE_UNREADABLE",
+                    matched: f.clone(),
+                    message: "failed to stat scannable file '$f'",
+                    hint: "ensure file is readable and accessible",
+                })
+                continue
+            }
+        }
+        if st.kind != std.sys.FileKind.File {
+            all_violations.push(EditorialViolation {
+                file: f.clone(),
+                line: 1u64,
+                rule_id: "EDITORIAL_FILE_UNREADABLE",
+                matched: f.clone(),
+                message: "scannable path '$f' is not a regular file",
+                hint: "replace non-regular file with a regular UTF-8 text file",
+            })
+            continue
+        }
+        if st.len > EDITORIAL_MAX_TEXT_READ_BYTES {
+            all_violations.push(EditorialViolation {
+                file: f.clone(),
+                line: 1u64,
+                rule_id: "EDITORIAL_FILE_TOO_LARGE",
+                matched: f.clone(),
+                message: "scannable file '$f' is ${st.len} bytes (exceeds ${EDITORIAL_MAX_TEXT_READ_BYTES}-byte limit)",
+                hint: "reduce file size to <= 10 MiB before running editorial validation",
+            })
+            continue
+        }
         let content = std.sys.Fs.read_text(f) catch {
             std.sys.IoError { .. } => {
                 all_violations.push(EditorialViolation {
@@ -358,10 +422,20 @@ pub fn lint_episode_dir(episode_dir: str, rules: EditorialRules) -> EditorialRep
             })
         }
     }
+    if scanned == 0u64 {
+        all_violations.push(EditorialViolation {
+            file: episode_dir.clone(),
+            line: 1u64,
+            rule_id: "EDITORIAL_NO_FILES_SCANNED",
+            matched: episode_dir.clone(),
+            message: "zero scannable files were scanned in '$episode_dir'",
+            hint: "ensure episode directory contains readable .md, .json, .blood, or caption files",
+        })
+    }
     let score = compute_editorial_score(all_violations.len())
     EditorialReport {
         score,
-        passed: score == 100u64 && all_violations.is_empty(),
+        passed: score == 100u64 && all_violations.is_empty() && scanned > 0u64,
         files_scanned: scanned,
         violations: all_violations,
     }

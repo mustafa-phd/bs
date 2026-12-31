@@ -19,6 +19,7 @@ Iraq's Digital Economy Ministry: will Iraq Pass end paperwork or add delivery ap
 
 ## Thumbnail Specification
 - YouTube Master: `thumbnails/youtube_4k.png` (3840x2160 PNG sRGB, no channel logo)
+- YouTube Challenger (48h A/B): `thumbnails/youtube_4k_challenger.png` (3840x2160 PNG sRGB, no channel logo)
 - Facebook Master: `thumbnails/facebook_1080p.png` (1920x1080 PNG sRGB, no channel logo)
 - YouTube Headline (AR): عراق باس أم رسوم تطبيقات؟
 - YouTube Subtitle (AR): اختبار أرقام وزارة الاقتصاد الرقمي
@@ -90,29 +91,31 @@ Iraq's Digital Economy Ministry: will Iraq Pass end paperwork or add delivery ap
 27:11 الاختبارات الثلاثة
 
 المصادر الموثقة:
-- [CLM-001] World Bank GovTech Maturity Index (GTMI 2025): https://www.worldbank.org/en/programs/govtech/gtmi
-- [CLM-002] Ministry of Digital Economy Official Website: https://modeg.gov.iq/ar/articles/31982b09-a7d1-493c-960b-6aa1a7731abb
-- [CLM-003] Iraqi News Agency (INA) — Iraq Pass Launch Announcement: https://ina.iq/en/53583-iraqs-digital-economy-minister-announces-the-upcoming-launch-of-iraq-pass-to-unify-government-institutions-through-one-platform.html
-- [CLM-004] Al Arabiya — Iraq National Cloud and Data Centers Talks: https://www.alarabiya.net/aswaq/iraq-economy/2026/12/14/%D8%A7%D9%84%D8%B9%D8%B1%D8%A7%D9%82-%D9%8A%D8%B3%D8%B9%D9%89-%D9%84%D8%A7%D9%86%D8%B4%D8%A7%D8%A1-%D9%85%D8%B1%D8%A7%D9%83%D8%B2-%D8%A8%D9%8A%D8%A7%D9%86%D8%A7%D8%AA-%D8%A8%D8%A7%D9%84%D8%AA%D8%B9%D8%A7%D9%88%D9%86-%D9%85%D8%B9-%D8%BA%D9%88%D8%BA%D9%84
-- [CLM-005] Al-Sabaah Official Newspaper — Currency Outside Banks: https://alsabaah.iq/uploads/public_files/2026-11/6526.pdf
-- [CLM-006] Deloitte — Iraq Tax Highlights 2026: https://www.deloitte.com/content/dam/assets-shared/docs/services/tax/2026/dttl-tax-iraqhighlights-2026.pdf
-- [CLM-007] Shafaq News — Iraq 2025 Budget Oil Share: https://shafaq.com/en/Economy/Oil-revenues-anchor-88-of-Iraq-s-2025-budget
-- [CLM-008] Iraqi News Agency (INA) — Digital Economy Ministry Statements: https://ina.iq/ar/economie/278346-.html
-- [CLM-009] Al-Sabaah — Digital Economy Ministry Naming and App Fees: https://alsabaah.iq/140528-.html
-- [CLM-010] Ministry of Justice — Iraqi Gazette Issue 4847: https://moj.gov.iq/upload/pdf/461362d071946ab0_4847.pdf
-- [CLM-011] Tareeq Al-Shaab — Scientific Research Authority Staff Protests: https://www.tareeqashaab.com/index.php/newspaper-articles/37254-al-dd-36-alsnt-92-alkhmys-29-tshryn-alawl-2026
-- [CLM-012] Baidar Center — Ur Electronic Services Portal: https://www.baidarcenter.org/en/wp-content/uploads/2025/06/124.pdf
-- [CLM-013] Al Jazeera Net — Iraq Electronic Dinar Jurisdiction: https://www.aljazeera.net/ebusiness/2026/11/18/%D8%A7%D9%84%D8%AF%D9%8A%D9%86%D8%A7%D8%B1-%D8%A7%D9%84%D8%A5%D9%84%D9%83%D8%AA%D8%B1%D9%88%D9%86%D9%8A-%D9%81%D9%8A-%D8%A7%D9%84%D8%B9%D8%B1%D8%A7%D9%82-%D8%AA%D8%AD%D8%AF%D9%8A%D8%AB
-- [CLM-014] Al-Mamlaka TV — Jordan Ministry of Digital Economy and Entrepreneurship (2019): https://almamlakatv.com/ar/news/19030-%D9%88%D8%B2%D8%A7%D8%B1%D8%A9-%D8%A7%D9%84%D8%A7%D9%82%D8%AA%D8%B5%D8%A7%D8%AF-%D8%A7%D9%84%D8%B1%D9%82%D9%85%D9%8A-%D8%AA%D9%87%D8%AF%D9%81-%D9%84%D9%80-%D9%85%D8%A3%D8%B3%D8%B3%D8%A9-%D8%AF%D8%B9%D9%85-%D8%A7%D9%84%D8%B1%D9%8A%D8%A7%D8%AF%D8%A9
-- [CLM-015] Central Bank of Iraq (CBI) — Official Exchange Rate Bulletin 2026: https://cbi.iq/static/uploads/up/file-179845377962146.xlsx
-- [CLM-016] Legal 500 — Iraq's New E-Commerce Regulation (No. 4 of 2025): https://www.legal500.com/intelligence/iraq/corporate-commercial-law/iraq%27s-new-e-commerce-regulation
-- [CLM-017] Al-Masalah — Iraq E-Commerce Volume Estimate ($5.6B): https://almasalah.com/archives/145291
-- [CLM-018] Al-Bayan Center — Non-Oil Revenues in Iraq 2023-2025: https://www.bayancenter.org/wp-content/uploads/2026/08/%D8%AA%D8%AD%D8%AF%D9%8A-%D8%A7%D9%84%D8%AA%D9%86%D9%88%D9%8A%D8%B9-%D8%A7%D9%84%D9%85%D8%A7%D9%84%D9%8A-%D9%81%D9%8A-%D8%A7%D9%84%D8%B9%D8%B1%D8%A7%D9%82-%D9%82%D8%B1%D8%A7%D8%A1%D8%A9-%D9%81%D9%8A-%D9%88%D8%A7%D9%82%D8%B9-%D9%88%D9%85%D8%B3%D8%AA%D9%82%D8%A8%D9%84-%D8%A7%D9%84%D8%A5%D9%8A%D8%B1%D8%A7%D8%AF%D8%A7%D8%AA-%D8%BA%D9%8A%D8%B1-%D8%A7%D9%84%D9%86%D9%81%D8%B7%D9%8A%D8%A9-2023-2025.pdf
-- [CLM-019] Economy News — Iraq Customs Revenues 2025: https://www.economy-news.net/content.php?id=64038
-- [CLM-020] Lloyds Bank Trade — Iraq Tax Framework: https://www.lloydsbanktrade.com/en/market-potential/iraq/taxes
-- [CLM-021] NINA News — Ministry Restructuring and Draft Law Discussions: https://ninanews.com/website/News/Details?Key=1329934
-- [CLM-022] Al-Mada Newspaper — 2015 Merger of Science and Technology Ministry: https://www.almadapaper.net/file/archiveto2615/3695/Issue%201091.pdf
-المصادر الكاملة بصيغة MLA متوفرة في sources_manifest.json.
+- [CLM-001] World Bank GovTech Maturi...: https://www.worldbank.org/en/programs/govtech/gtmi
+- [CLM-002] Ministry of Digital Econo...: https://modeg.gov.iq/ar/articles/31982b09-a7d1-493c-960b-6aa1a7731abb
+- [CLM-003] Iraqi News Agency (INA) —...: https://ina.iq/en/53583-iraqs-digital-economy-minister-announces-the-upcoming-launch-of-iraq-pass-to-unify-government-institutions-through-one-platform.html
+- [CLM-004] Al Arabiya — Iraq Nationa...: https://www.alarabiya.net/aswaq/iraq-economy/2026/12/14/%D8%A7%D9%84%D8%B9%D8%B1%D8%A7%D9%82-%D9%8A%D8%B3%D8%B9%D9%89-%D9%84%D8%A7%D9%86%D8%B4%D8%A7%D8%A1-%D9%85%D8%B1%D8%A7%D9%83%D8%B2-%D8%A8%D9%8A%D8%A7%D9%86%D8%A7%D8%AA-%D8%A8%D8%A7%D9%84%D8%AA%D8%B9%D8%A7%D9%88%D9%86-%D9%85%D8%B9-%D8%BA%D9%88%D8%BA%D9%84
+- [CLM-005] Al-Sabaah Official Newspa...: https://alsabaah.iq/uploads/public_files/2026-11/6526.pdf
+- [CLM-006] Deloitte — Iraq Tax Highl...: https://www.deloitte.com/content/dam/assets-shared/docs/services/tax/2026/dttl-tax-iraqhighlights-2026.pdf
+- [CLM-007] Shafaq News — Iraq 2025 B...: https://shafaq.com/en/Economy/Oil-revenues-anchor-88-of-Iraq-s-2025-budget
+- [CLM-008] Iraqi News Agency (INA) —...: https://ina.iq/ar/economie/278346-.html
+- [CLM-009] Al-Sabaah — Digital Econo...: https://alsabaah.iq/140528-.html
+- [CLM-010] Ministry of Justice — Ira...: https://moj.gov.iq/upload/pdf/461362d071946ab0_4847.pdf
+- [CLM-011] Tareeq Al-Shaab — Scienti...: https://www.tareeqashaab.com/index.php/newspaper-articles/37254-al-dd-36-alsnt-92-alkhmys-29-tshryn-alawl-2026
+- [CLM-012] Baidar Center — Ur Electr...: https://www.baidarcenter.org/en/wp-content/uploads/2025/06/124.pdf
+- [CLM-013] Al Jazeera Net — Iraq Ele...: https://www.aljazeera.net/ebusiness/2026/11/18/%D8%A7%D9%84%D8%AF%D9%8A%D9%86%D8%A7%D8%B1-%D8%A7%D9%84%D8%A5%D9%84%D9%83%D8%AA%D8%B1%D9%88%D9%86%D9%8A-%D9%81%D9%8A-%D8%A7%D9%84%D8%B9%D8%B1%D8%A7%D9%82-%D8%AA%D8%AD%D8%AF%D9%8A%D8%AB
+- [CLM-014] Al-Mamlaka TV — Jordan Mi...: https://almamlakatv.com/ar/news/19030-%D9%88%D8%B2%D8%A7%D8%B1%D8%A9-%D8%A7%D9%84%D8%A7%D9%82%D8%AA%D8%B5%D8%A7%D8%AF-%D8%A7%D9%84%D8%B1%D9%82%D9%85%D9%8A-%D8%AA%D9%87%D8%AF%D9%81-%D9%84%D9%80-%D9%85%D8%A3%D8%B3%D8%B3%D8%A9-%D8%AF%D8%B9%D9%85-%D8%A7%D9%84%D8%B1%D9%8A%D8%A7%D8%AF%D8%A9
+- [CLM-015] Central Bank of Iraq (CBI...: https://cbi.iq/static/uploads/up/file-179845377962146.xlsx
+- [CLM-016] Legal 500 — Iraq's New E-...: https://www.legal500.com/intelligence/iraq/corporate-commercial-law/iraq%27s-new-e-commerce-regulation
+- [CLM-017] Al-Masalah — Iraq E-Comme...: https://almasalah.com/archives/145291
+- [CLM-018] Al-Bayan Center — Non-Oil...: https://www.bayancenter.org/wp-content/uploads/2026/08/%D8%AA%D8%AD%D8%AF%D9%8A-%D8%A7%D9%84%D8%AA%D9%86%D9%88%D9%8A%D8%B9-%D8%A7%D9%84%D9%85%D8%A7%D9%84%D9%8A-%D9%81%D9%8A-%D8%A7%D9%84%D8%B9%D8%B1%D8%A7%D9%82-%D9%82%D8%B1%D8%A7%D8%A1%D8%A9-%D9%81%D9%8A-%D9%88%D8%A7%D9%82%D8%B9-%D9%88%D9%85%D8%B3%D8%AA%D9%82%D8%A8%D9%84-%D8%A7%D9%84%D8%A5%D9%8A%D8%B1%D8%A7%D8%AF%D8%A7%D8%AA-%D8%BA%D9%8A%D8%B1-%D8%A7%D9%84%D9%86%D9%81%D8%B7%D9%8A%D8%A9-2023-2025.pdf
+- [CLM-019] Economy News — Iraq Custo...: https://www.economy-news.net/content.php?id=64038
+- [CLM-020] Lloyds Bank Trade — Iraq...: https://www.lloydsbanktrade.com/en/market-potential/iraq/taxes
+- [CLM-021] NINA News — Ministry Rest...: https://ninanews.com/website/News/Details?Key=1329934
+- [CLM-022] Al-Mada Newspaper — 2015...: https://www.almadapaper.net/file/archiveto2615/3695/Issue%201091.pdf
+- [CLM-023] Stripe — Global Supported...: https://stripe.com/global
+- [CLM-024] QiCard / SuperQi — Terms...: https://www.qi.iq/arabic/terms-conditions
+- [CLM-025] Al-Maghza Legal — Iraq E-...: https://almaghza.com/law/iraq/
 
 #وزارة_الاقتصاد_الرقمي #التحول_الرقمي_العراق #عراق_باس #ضريبة_التجارة_الإلكترونية #السحابة_الوطنية
 
