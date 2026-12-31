@@ -98,3 +98,122 @@ test "wave11 verify_cover_pixels fails closed on empty rendered_boxes" {
     }
     assert saw_empty
 }
+
+test "wave14 validate_thumbnail_manifest rejects tampered canonical boxes and non-AAA contrast" {
+    let rules = bs.editorial.EditorialRules.defaults()
+    let spec = sample_episode_spec("wave14-thumb")
+    let base = generate_thumbnail_manifest(spec.slug, spec.thumbnail)
+    assert validate_thumbnail_manifest(base, rules).passed
+
+    // 1. Tampered safe_box (> 0.5px drift) rejected
+    let bad_safe = base.clone()
+    bad_safe.platform_covers[0].safe_box = bs.tokens.Rect { x: 0.0, y: 0.0, w: 3840.0, h: 2160.0 }
+    let rep_safe = validate_thumbnail_manifest(bad_safe, rules)
+    assert !rep_safe.passed
+    let saw_safe = false
+    for e in rep_safe.errors {
+        if e.contains("THUMB_SAFE_MARGIN") { saw_safe = true }
+    }
+    assert saw_safe
+
+    // 2. Tampered timestamp_exclusion_box (> 0.5px drift) rejected
+    let bad_ts = base.clone()
+    bad_ts.platform_covers[0].timestamp_exclusion_box = bs.tokens.Rect { x: 3839.0, y: 2159.0, w: 1.0, h: 1.0 }
+    let rep_ts = validate_thumbnail_manifest(bad_ts, rules)
+    assert !rep_ts.passed
+    let saw_ts = false
+    for e in rep_ts.errors {
+        if e.contains("THUMB_TIMESTAMP_ZONE") { saw_ts = true }
+    }
+    assert saw_ts
+
+    // 3. Non-AAA contrast (~5.82:1, passes AA 4.5:1 but fails AAA 7.0:1) rejected
+    let non_aaa = base.clone()
+    let mid_fg = bs.tokens.Srgb.rgb(142u8, 142u8, 142u8)
+    let dark_bg = bs.tokens.Srgb.rgb(18u8, 0u8, 43u8)
+    let r_mid = evaluate_region_contrast(mid_fg, dark_bg, dark_bg)
+    assert r_mid.pass_aa_normal && !r_mid.pass_aaa_normal
+    non_aaa.platform_covers[0].rendered_boxes[0].fg = mid_fg
+    non_aaa.platform_covers[0].rendered_boxes[0].bg_mean = dark_bg
+    non_aaa.platform_covers[0].rendered_boxes[0].bg_worst = dark_bg
+    non_aaa.platform_covers[0].rendered_boxes[0].wcag_contrast = r_mid.wcag_ratio
+    non_aaa.platform_covers[0].rendered_boxes[0].pass_wcag_aa = true
+    non_aaa.platform_covers[0].rendered_boxes[0].pass_wcag_aaa = true
+    let rep_aaa = validate_thumbnail_manifest(non_aaa, rules)
+    assert !rep_aaa.passed
+    let saw_wcag = false
+    for e in rep_aaa.errors {
+        if e.contains("THUMB_WCAG_FAIL") { saw_wcag = true }
+    }
+    assert saw_wcag
+
+    // 4. Spoofed pass_wcag_aaa=false on otherwise high-contrast box rejected
+    let flag_false = base.clone()
+    flag_false.platform_covers[0].rendered_boxes[0].pass_wcag_aaa = false
+    let rep_flag = validate_thumbnail_manifest(flag_false, rules)
+    assert !rep_flag.passed
+    let saw_flag = false
+    for e in rep_flag.errors {
+        if e.contains("THUMB_WCAG_FAIL") { saw_flag = true }
+    }
+    assert saw_flag
+}
+
+test "wave14 verify_cover_pixels rejects tampered boxes, non-AAA pixels, and erased card/badge glyphs" {
+    let spec = sample_episode_spec("wave14-px")
+    let cov = build_platform_cover("youtube", "youtube_4k.png", 320u64, 180u64, spec.thumbnail)
+    let card_box = cov.rendered_boxes[1].clone()
+    card_box.role = "card_stat_1_val"
+    card_box.bounds = bs.tokens.Rect { x: 40.0, y: 120.0, w: 100.0, h: 24.0 }
+    cov.rendered_boxes.push(card_box)
+
+    let rgb = Vec.filled(320u64 * 180u64 * 3u64, 0u8)
+    let bg = bs.tokens.Srgb.rgb(18u8, 0u8, 43u8)
+    let hb = cov.rendered_boxes[0].bounds
+    let sb = cov.rendered_boxes[1].bounds
+    for y in 0u64..180u64 {
+        let fy = y.to_f64()
+        for x in 0u64..320u64 {
+            let fx = x.to_f64()
+            let px = bg
+            // Headline: mid-gray (~5.82:1, passes AA 4.5:1, fails AAA 7.0:1)
+            if fx >= hb.x && fx < hb.right() && fy >= hb.y && fy < hb.bottom() && (y % 3u64 == 0u64) {
+                px = bs.tokens.Srgb.rgb(142u8, 142u8, 142u8)
+            }
+            // Subtitle: high contrast white
+            if fx >= sb.x && fx < sb.right() && fy >= sb.y && fy < sb.bottom() && (y % 3u64 == 0u64) {
+                px = bs.tokens.Srgb.rgb(255u8, 255u8, 255u8)
+            }
+            // card_stat_1_val: bright outer border stroke only, erased interior glyphs
+            if x >= 40u64 && x < 140u64 && y >= 120u64 && y < 144u64 {
+                if x == 40u64 || x == 139u64 || y == 120u64 || y == 143u64 {
+                    px = bs.tokens.Srgb.rgb(255u8, 255u8, 255u8)
+                }
+            }
+            let idx = (y * 320u64 + x) * 3u64
+            rgb[idx] = px.r
+            rgb[idx + 1u64] = px.g
+            rgb[idx + 2u64] = px.b
+        }
+    }
+    let png = bs.png.encode_rgb_png(320u64, 180u64, rgb)
+    cov.sha256 = bs.security.sha256_bytes(png.view_of())
+    cov.safe_box = bs.tokens.Rect { x: 0.0, y: 0.0, w: 320.0, h: 180.0 }
+    cov.timestamp_exclusion_box = bs.tokens.Rect { x: 319.0, y: 179.0, w: 1.0, h: 1.0 }
+
+    let errs = verify_cover_pixels(png.view_of(), cov, true)
+    let saw_aaa = false
+    let saw_glyph = false
+    let saw_safe = false
+    let saw_ts = false
+    for e in errs {
+        if e.contains("THUMB_PIXEL_CONTRAST") && e.contains("headline") { saw_aaa = true }
+        if e.contains("THUMB_PIXEL_GLYPH_HEIGHT") && e.contains("card_stat_1_val") { saw_glyph = true }
+        if e.contains("THUMB_PIXEL_SAFE_MARGIN") { saw_safe = true }
+        if e.contains("THUMB_PIXEL_TIMESTAMP_ZONE") { saw_ts = true }
+    }
+    assert saw_aaa
+    assert saw_glyph
+    assert saw_safe
+    assert saw_ts
+}
