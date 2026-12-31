@@ -69,6 +69,12 @@ priv fn is_pinned_legacy_product_jpeg(path: str, byte_len: u64) -> bool needs { 
     digest == "6d30339a4a7a8bf5a0f7747a98768e4bf2607ba945098058f0defa5c659770ac"
 }
 
+/// Returns true for ministry emblem JPEGs under `assets/emblems/` (square emblems, not 16:9 YouTube upload JPEGs).
+priv fn is_emblem_jpeg_path(path: str) -> bool {
+    let lower = std.text.ascii_lower_str(path)
+    lower.starts_with("assets/emblems/") || lower.contains("/assets/emblems/")
+}
+
 /// Runs `check-jpeg <file.jpg>` with a pre-read `std.sys.Fs.stat()` byte-size cap.
 pub fn run_check_jpeg_with_cap(args: Vec<str>, max_bytes: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if args.len() < 2 {
@@ -97,8 +103,12 @@ pub fn run_check_jpeg_with_cap(args: Vec<str>, max_bytes: u64) -> u8 needs { std
     }
     let jpg = inspect_jpeg_bytes(raw)
     write_line(std.json.encode(jpg))
-    let icc_ok = (jpg.has_icc && jpg.icc_valid) || is_pinned_legacy_product_jpeg(args[1], raw.len())
-    if jpg.valid_jpeg && jpg.byte_size <= max_bytes && !jpg.has_c2pa && icc_ok { 0u8 } else { 1u8 }
+    let legacy_ok = is_pinned_legacy_product_jpeg(args[1], raw.len())
+    let icc_ok = (jpg.has_icc && jpg.icc_valid) || legacy_ok
+    let dims_ok = bs.seo.is_valid_upload_jpeg_dimensions(jpg.width, jpg.height)
+        || legacy_ok
+        || is_emblem_jpeg_path(args[1])
+    if jpg.valid_jpeg && jpg.byte_size <= max_bytes && !jpg.has_c2pa && icc_ok && dims_ok { 0u8 } else { 1u8 }
 }
 
 /// Runs `check-jpeg <file.jpg>` using the canonical `MAX_JPEG_BYTES` (`2,000,000` bytes) cap.
@@ -211,198 +221,197 @@ pub fn main() -> u8 {
                 write_line(std.json.encode(rep))
                 if rep.passed { 0u8 } else { 1u8 }
             }
-            "check-perceptual" => {
-                if args.len() < 2 {
-                    std.sys.Stdio.eprintln("Usage: bs.standards_qc check-perceptual <json_or_path> | --vmaf-json <file> --xpsnr-log <file> --ssimulacra2-out <file> --ocr-legibility <pct>")
-                    return 2u8
-                }
-                let inp = if args[1].starts_with("--") {
-                    let vmaf_path = ""
-                    let xpsnr_path = ""
-                    let ssim_path = ""
-                    let ocr_arg = ""
-                    let i: u64 = 1u64
-                    while i < args.len() {
-                        if args[i] == "--vmaf-json" && i + 1u64 < args.len() {
-                            vmaf_path = args[i + 1u64].clone()
-                            i += 1u64
-                        } else if args[i] == "--xpsnr-log" && i + 1u64 < args.len() {
-                            xpsnr_path = args[i + 1u64].clone()
-                            i += 1u64
-                        } else if args[i] == "--ssimulacra2-out" && i + 1u64 < args.len() {
-                            ssim_path = args[i + 1u64].clone()
-                            i += 1u64
-                        } else if (args[i] == "--ocr-legibility" || args[i] == "--ocr-pct") && i + 1u64 < args.len() {
-                            ocr_arg = args[i + 1u64].clone()
-                            i += 1u64
-                        } else {
-                            std.sys.Stdio.eprintln("unknown or incomplete flag: ${args[i]}")
-                            return 2u8
-                        }
-                        i += 1u64
-                    }
-                    if vmaf_path.is_empty() || xpsnr_path.is_empty() || ssim_path.is_empty() || ocr_arg.is_empty() {
-                        std.sys.Stdio.eprintln("FAIL: --vmaf-json, --xpsnr-log, --ssimulacra2-out, and --ocr-legibility are all required")
-                        return 2u8
-                    }
-                    let ocr_pct = std.num.parse_f64(ocr_arg) catch {
-                        std.Malformed { .. } => {
-                            std.sys.Stdio.eprintln("FAIL: invalid --ocr-legibility value '$ocr_arg'")
-                            return 2u8
-                        }
-                    }
-                    let v_txt = std.sys.Fs.read_text(vmaf_path) catch { _ => { std.sys.Stdio.eprintln("FAIL: cannot read $vmaf_path"); return 1u8 } }
-                    let x_txt = std.sys.Fs.read_text(xpsnr_path) catch { _ => { std.sys.Stdio.eprintln("FAIL: cannot read $xpsnr_path"); return 1u8 } }
-                    let s_txt = std.sys.Fs.read_text(ssim_path) catch { _ => { std.sys.Stdio.eprintln("FAIL: cannot read $ssim_path"); return 1u8 } }
-                    let v_score = bs.standards.parse_vmaf_json(v_txt) catch {
-                        _ => bs.standards.parse_vmaf_stderr(v_txt) catch {
-                            e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
-                        }
-                    }
-                    let x_score = bs.standards.parse_xpsnr_stderr(x_txt) catch {
-                        e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
-                    }
-                    let s_score = bs.standards.parse_ssimulacra2_stdout(s_txt) catch {
-                        e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
-                    }
-                    PerceptualQcInput {
-                        vmaf_score: v_score,
-                        xpsnr_db: x_score,
-                        ssimulacra2_score: s_score,
-                        ocr_legibility_pct: ocr_pct,
-                    }
-                } else {
-                    let raw = if args[1].trim().starts_with("{") {
-                        args[1].clone()
-                    } else {
-                        std.sys.Fs.read_text(args[1]) catch {
-                            std.sys.IoError { .. } | std.Malformed { .. } => {
-                                std.sys.Stdio.eprintln("FAIL: cannot read perceptual JSON ${args[1]}")
-                                return 1u8
-                            }
-                        }
-                    }
-                    std.json.decode<PerceptualQcInput>(raw) catch {
-                        std.json.Bad { .. } => {
-                            std.sys.Stdio.eprintln("FAIL: invalid PerceptualQcInput JSON")
-                            return 2u8
-                        }
-                    }
-                }
-                let g = eval_gate_perceptual(inp)
-                write_line(std.json.encode(g))
-                if g.passed { 0u8 } else { 1u8 }
-            }
+            "check-perceptual" => run_check_perceptual(args)
             "check-jpeg" => run_check_jpeg(args)
-            "gate" => {
-                if args.len() < 2 {
-                    std.sys.Stdio.eprintln("Usage: bs.standards_qc gate <bundle.json> [--gate Q1..Q10] [--json] [--repo <root>]")
-                    return 2u8
-                }
-                let raw = std.sys.Fs.read_text(args[1]) catch {
-                    std.sys.IoError { .. } | std.Malformed { .. } => {
-                        std.sys.Stdio.eprintln("FAIL: cannot read bundle ${args[1]}")
-                        return 1u8
-                    }
-                }
-                let bundle = std.json.decode<QcGateBundle>(raw) catch {
-                    std.json.Bad { .. } => {
-                        std.sys.Stdio.eprintln("FAIL: invalid QcGateBundle JSON")
-                        return 2u8
-                    }
-                }
-                let gate_filter = ""
-                let as_json = false
-                let repo_root = "."
-                let perceptual_arg = ""
-                let episode_pngs_root = ""
-                let episode_mp4s_root = ""
-                let captions_dir = ""
-                let svg_root = ""
-                let flash_media = ""
-                let i: u64 = 2u64
-                while i < args.len() {
-                    if args[i] == "--json" {
-                        as_json = true
-                    } else if args[i] == "--gate" && i + 1u64 < args.len() {
-                        gate_filter = args[i + 1u64].clone()
-                        i += 1u64
-                    } else if args[i] == "--repo" && i + 1u64 < args.len() {
-                        repo_root = args[i + 1u64].clone()
-                        i += 1u64
-                    } else if args[i] == "--perceptual" && i + 1u64 < args.len() {
-                        perceptual_arg = args[i + 1u64].clone()
-                        i += 1u64
-                    } else if args[i] == "--episode-pngs" && i + 1u64 < args.len() {
-                        episode_pngs_root = args[i + 1u64].clone()
-                        i += 1u64
-                    } else if args[i] == "--episode-mp4s" && i + 1u64 < args.len() {
-                        episode_mp4s_root = args[i + 1u64].clone()
-                        i += 1u64
-                    } else if args[i] == "--captions" && i + 1u64 < args.len() {
-                        captions_dir = args[i + 1u64].clone()
-                        i += 1u64
-                    } else if args[i] == "--svg" && i + 1u64 < args.len() {
-                        svg_root = args[i + 1u64].clone()
-                        i += 1u64
-                    } else if args[i] == "--flash-media" && i + 1u64 < args.len() {
-                        flash_media = args[i + 1u64].clone()
-                        i += 1u64
-                    } else {
-                        std.sys.Stdio.eprintln("unknown or incomplete flag: ${args[i]}")
-                        return 2u8
-                    }
-                    i += 1u64
-                }
-                if !flash_media.is_empty() {
-                    let bs_bin = std.sys.Env.var_non_empty("BLOODSHOT_BIN")
-                        ?? (std.sys.Env.var_non_empty("BLOODSHOT") ?? "bloodshot")
-                    bundle.bloodshot = run_q10_flash_limit(bs_bin, flash_media, bundle.bloodshot)
-                }
-                let cver = read_standards_contract_version(repo_root)
-                let rep = if !perceptual_arg.is_empty() || !episode_pngs_root.is_empty() || !episode_mp4s_root.is_empty() || !captions_dir.is_empty() || !svg_root.is_empty() {
-                    let perc_opt: Option<PerceptualQcInput> = if !perceptual_arg.is_empty() {
-                        let p_raw = if perceptual_arg.trim().starts_with("{") {
-                            perceptual_arg.clone()
-                        } else {
-                            std.sys.Fs.read_text(perceptual_arg) catch {
-                                std.sys.IoError { .. } | std.Malformed { .. } => {
-                                    std.sys.Stdio.eprintln("FAIL: cannot read perceptual JSON $perceptual_arg")
-                                    return 1u8
-                                }
-                            }
-                        }
-                        let p_val = std.json.decode<PerceptualQcInput>(p_raw) catch {
-                            std.json.Bad { .. } => {
-                                std.sys.Stdio.eprintln("FAIL: invalid PerceptualQcInput JSON")
-                                return 2u8
-                            }
-                        }
-                        .Some(p_val)
-                    } else {
-                        .None
-                    }
-                    run_extended_qc_gates(
-                        bundle,
-                        perc_opt,
-                        ExtendedQcPaths { episode_pngs_root, episode_mp4s_root, captions_dir, svg_root },
-                        gate_filter,
-                        cver,
-                    )
-                } else {
-                    run_qc_gates(bundle, gate_filter, cver)
-                }
-                if as_json {
-                    write_line(std.json.encode(rep))
-                } else {
-                    write_line(format_report_text(rep))
-                }
-                if rep.passed { 0u8 } else { 1u8 }
-            }
+            "gate" => run_gate_cli(args)
             _ => {
                 std.sys.Stdio.eprintln("unknown subcommand: ${args[0]}")
                 2u8
             }
         }
     }
+}
+
+/// Runs `bs.standards_qc gate <bundle.json>` with optional raw perceptual logs and EBU R128 speech separation logs.
+pub fn run_gate_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    if args.len() < 2u64 {
+        std.sys.Stdio.eprintln("Usage: bs.standards_qc gate <bundle.json> [--gate Q1..Q10|PERCEPTUAL] [--json] [--repo <root>] [--perceptual <json_or_path>] [--vmaf-json <file> --xpsnr-log <file>] [--ssimulacra2-out <file> --ocr-legibility <pct>] [--dialogue-ebur128 <file> --bg-ebur128 <file>]")
+        return 2u8
+    }
+    let raw = bs.security.read_text_guarded(args[1]) catch {
+        bs.security.GuardedReadError { message, .. } => {
+            std.sys.Stdio.eprintln("FAIL: cannot read bundle ${args[1]}: $message")
+            return 1u8
+        }
+    }
+    let bundle = std.json.decode<QcGateBundle>(raw) catch {
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("FAIL: invalid QcGateBundle JSON")
+            return 2u8
+        }
+    }
+    let gate_filter = ""
+    let as_json = false
+    let repo_root = "."
+    let perceptual_arg = ""
+    let vmaf_path = ""
+    let xpsnr_path = ""
+    let ssim_path = ""
+    let ocr_arg = ""
+    let dlg_ebur_arg = ""
+    let bg_ebur_arg = ""
+    let episode_pngs_root = ""
+    let episode_mp4s_root = ""
+    let captions_dir = ""
+    let svg_root = ""
+    let flash_media = ""
+    let i: u64 = 2u64
+    while i < args.len() {
+        if args[i] == "--json" {
+            as_json = true
+        } else if args[i] == "--gate" && i + 1u64 < args.len() {
+            gate_filter = args[i + 1u64].clone()
+            i += 1u64
+        } else if args[i] == "--repo" && i + 1u64 < args.len() {
+            repo_root = args[i + 1u64].clone()
+            i += 1u64
+        } else if args[i] == "--perceptual" && i + 1u64 < args.len() {
+            perceptual_arg = args[i + 1u64].clone()
+            i += 1u64
+        } else if args[i] == "--vmaf-json" && i + 1u64 < args.len() {
+            vmaf_path = args[i + 1u64].clone()
+            i += 1u64
+        } else if args[i] == "--xpsnr-log" && i + 1u64 < args.len() {
+            xpsnr_path = args[i + 1u64].clone()
+            i += 1u64
+        } else if args[i] == "--ssimulacra2-out" && i + 1u64 < args.len() {
+            ssim_path = args[i + 1u64].clone()
+            i += 1u64
+        } else if (args[i] == "--ocr-legibility" || args[i] == "--ocr-pct") && i + 1u64 < args.len() {
+            ocr_arg = args[i + 1u64].clone()
+            i += 1u64
+        } else if args[i] == "--dialogue-ebur128" && i + 1u64 < args.len() {
+            dlg_ebur_arg = args[i + 1u64].clone()
+            i += 1u64
+        } else if args[i] == "--bg-ebur128" && i + 1u64 < args.len() {
+            bg_ebur_arg = args[i + 1u64].clone()
+            i += 1u64
+        } else if args[i] == "--episode-pngs" && i + 1u64 < args.len() {
+            episode_pngs_root = args[i + 1u64].clone()
+            i += 1u64
+        } else if args[i] == "--episode-mp4s" && i + 1u64 < args.len() {
+            episode_mp4s_root = args[i + 1u64].clone()
+            i += 1u64
+        } else if args[i] == "--captions" && i + 1u64 < args.len() {
+            captions_dir = args[i + 1u64].clone()
+            i += 1u64
+        } else if args[i] == "--svg" && i + 1u64 < args.len() {
+            svg_root = args[i + 1u64].clone()
+            i += 1u64
+        } else if args[i] == "--flash-media" && i + 1u64 < args.len() {
+            flash_media = args[i + 1u64].clone()
+            i += 1u64
+        } else {
+            std.sys.Stdio.eprintln("unknown or incomplete flag: ${args[i]}")
+            return 2u8
+        }
+        i += 1u64
+    }
+
+    let has_raw_perc = !vmaf_path.is_empty() || !xpsnr_path.is_empty() || !ssim_path.is_empty() || !ocr_arg.is_empty()
+    if !perceptual_arg.is_empty() && has_raw_perc {
+        std.sys.Stdio.eprintln("FAIL: --perceptual cannot be combined with raw perceptual log flags")
+        return 2u8
+    }
+    let has_dlg = !dlg_ebur_arg.is_empty()
+    let has_bg = !bg_ebur_arg.is_empty()
+    if has_dlg != has_bg {
+        std.sys.Stdio.eprintln("FAIL [ARGS_PARTIAL_EBUR128]: --dialogue-ebur128 and --bg-ebur128 must both be provided")
+        return 2u8
+    }
+    if has_dlg && has_bg {
+        let d_txt = bs.security.read_text_guarded(dlg_ebur_arg) catch {
+            bs.security.GuardedReadError { message, .. } => {
+                std.sys.Stdio.eprintln("FAIL: cannot read $dlg_ebur_arg: $message")
+                return 1u8
+            }
+        }
+        let b_txt = bs.security.read_text_guarded(bg_ebur_arg) catch {
+            bs.security.GuardedReadError { message, .. } => {
+                std.sys.Stdio.eprintln("FAIL: cannot read $bg_ebur_arg: $message")
+                return 1u8
+            }
+        }
+        let srep = bs.audio_qc_core.measure_speech_separation_ebur128(d_txt, b_txt, -36.0) catch {
+            e => {
+                std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
+                return 1u8
+            }
+        }
+        bundle.audio.speech_separation_db = srep.speech_separation_db
+    }
+    if !flash_media.is_empty() {
+        let bs_bin = std.sys.Env.var_non_empty("BLOODSHOT_BIN")
+            ?? (std.sys.Env.var_non_empty("BLOODSHOT") ?? "bloodshot")
+        bundle.bloodshot = run_q10_flash_limit(bs_bin, flash_media, bundle.bloodshot)
+    }
+
+    let perc_opt: Option<PerceptualGateInput> = if !perceptual_arg.is_empty() {
+        let p_raw = if perceptual_arg.trim().starts_with("{") {
+            perceptual_arg.clone()
+        } else {
+            bs.security.read_text_guarded(perceptual_arg) catch {
+                bs.security.GuardedReadError { message, .. } => {
+                    std.sys.Stdio.eprintln("FAIL: cannot read perceptual JSON $perceptual_arg: $message")
+                    return 1u8
+                }
+            }
+        }
+        let p_val = std.json.decode<PerceptualQcInput>(p_raw) catch {
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("FAIL: invalid PerceptualQcInput JSON")
+                return 2u8
+            }
+        }
+        .Some(PerceptualGateInput.Full(p_val))
+    } else if has_raw_perc {
+        match load_raw_perceptual_logs(RawPerceptualLogArgs {
+            vmaf_path,
+            xpsnr_path,
+            ssim_path,
+            ocr_arg,
+            video_only: false,
+            stills_only: false,
+        }) {
+            .Ok(v) => .Some(v),
+            .Err((code, msg)) => {
+                std.sys.Stdio.eprintln(msg)
+                return code
+            }
+        }
+    } else {
+        .None
+    }
+
+    let cver = read_standards_contract_version(repo_root)
+    let ext_paths = ExtendedQcPaths { episode_pngs_root, episode_mp4s_root, captions_dir, svg_root }
+    let has_ext_paths = !ext_paths.episode_pngs_root.is_empty()
+        || !ext_paths.episode_mp4s_root.is_empty()
+        || !ext_paths.captions_dir.is_empty()
+        || !ext_paths.svg_root.is_empty()
+    let rep = if perc_opt is .Some(.Full(p)) {
+        run_extended_qc_gates(bundle, .Some(p), ext_paths, gate_filter, cver)
+    } else if perc_opt.is_some() {
+        run_extended_qc_gates_mode(bundle, perc_opt, ext_paths, gate_filter, cver)
+    } else if has_ext_paths {
+        run_extended_qc_gates(bundle, .None, ext_paths, gate_filter, cver)
+    } else {
+        run_qc_gates(bundle, gate_filter, cver)
+    }
+    if as_json {
+        write_line(std.json.encode(rep))
+    } else {
+        write_line(format_report_text(rep))
+    }
+    if rep.passed { 0u8 } else { 1u8 }
 }

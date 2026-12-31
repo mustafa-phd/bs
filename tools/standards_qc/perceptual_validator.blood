@@ -82,6 +82,28 @@ pub fn eval_ocr_legibility(ocr_legibility_pct: f64) -> GateResult {
     }
 }
 
+/// Measured local perceptual quality scores for video-only checks (`VMAF`, `XPSNR`).
+@derive(Copy, std.Json)
+pub struct PerceptualVideoInput {
+    pub vmaf_score: f64
+    pub xpsnr_db: f64
+}
+
+/// Measured local perceptual quality scores for stills-only checks (`SSIMULACRA2`, OCR legibility).
+@derive(Copy, std.Json)
+pub struct PerceptualStillsInput {
+    pub ssimulacra2_score: f64
+    pub ocr_legibility_pct: f64
+}
+
+/// Tagged perceptual gate input supporting full, video-only, or stills-only evaluation.
+@derive(Copy)
+pub enum PerceptualGateInput {
+    Full(PerceptualQcInput)
+    VideoOnly(PerceptualVideoInput)
+    StillsOnly(PerceptualStillsInput)
+}
+
 /// Evaluates `VMAF`, `XPSNR`, `SSIMULACRA2`, and OCR legibility against `standards/contract.v1.json` thresholds.
 pub fn eval_gate_perceptual(p: PerceptualQcInput) -> GateResult {
     let v = eval_vmaf(p.vmaf_score)
@@ -100,4 +122,234 @@ pub fn eval_gate_perceptual(p: PerceptualQcInput) -> GateResult {
         threshold: "vmaf>=93.0 xpsnr>=42.0dB ssimulacra2>=80.0 ocr>=95.0%",
         remediation: if ok { "" } else { "Inspect compression artifacts via bs.export VMAF/XPSNR/SSIMULACRA2 command builders and adjust rate control within contract bounds" },
     }
+}
+
+/// Evaluates video-only perceptual quality (`VMAF` + `XPSNR`) without requiring still metrics.
+pub fn eval_gate_perceptual_video(p: PerceptualVideoInput) -> GateResult {
+    let v = eval_vmaf(p.vmaf_score)
+    let x = eval_xpsnr(p.xpsnr_db)
+    let ok = v.passed && x.passed
+
+    GateResult {
+        gate_id: "PERCEPTUAL_VIDEO",
+        name: "Perceptual Video Quality Gate (VMAF & XPSNR)",
+        passed: ok,
+        points: if ok { 10u64 } else { 0u64 },
+        max_points: 10u64,
+        measured: "vmaf=${p.vmaf_score} xpsnr=${p.xpsnr_db}dB",
+        threshold: "vmaf>=93.0 xpsnr>=42.0dB",
+        remediation: if ok { "" } else { "Run bs.export perceptual-cmd vmaf/xpsnr and adjust bitrate tier within platform bounds" },
+    }
+}
+
+/// Evaluates stills-only perceptual quality (`SSIMULACRA2` + OCR legibility) without requiring video metrics.
+pub fn eval_gate_perceptual_stills(p: PerceptualStillsInput) -> GateResult {
+    let s = eval_ssimulacra2(p.ssimulacra2_score)
+    let o = eval_ocr_legibility(p.ocr_legibility_pct)
+    let ok = s.passed && o.passed
+
+    GateResult {
+        gate_id: "PERCEPTUAL_STILLS",
+        name: "Perceptual Stills Quality Gate (SSIMULACRA2 & OCR)",
+        passed: ok,
+        points: if ok { 10u64 } else { 0u64 },
+        max_points: 10u64,
+        measured: "ssimulacra2=${p.ssimulacra2_score} ocr=${p.ocr_legibility_pct}%",
+        threshold: "ssimulacra2>=80.0 ocr>=95.0%",
+        remediation: if ok { "" } else { "Inspect PNG/JPEG compression via ssimulacra2 and increase Arabic/Latin text contrast/size" },
+    }
+}
+
+/// Evaluates a tagged `PerceptualGateInput` (full, video-only, or stills-only).
+pub fn eval_gate_perceptual_mode(inp: PerceptualGateInput) -> GateResult {
+    match inp {
+        .Full(p) => eval_gate_perceptual(p)
+        .VideoOnly(p) => eval_gate_perceptual_video(p)
+        .StillsOnly(p) => eval_gate_perceptual_stills(p)
+    }
+}
+
+priv fn write_perc_line(msg: str) needs { std.sys.Stdio } {
+    let line = "$msg\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line)) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout write failed")
+    }
+}
+
+/// CLI argument bundle for loading raw perceptual metric logs.
+pub struct RawPerceptualLogArgs {
+    pub vmaf_path: str = ""
+    pub xpsnr_path: str = ""
+    pub ssim_path: str = ""
+    pub ocr_arg: str = ""
+    pub video_only: bool = false
+    pub stills_only: bool = false
+}
+
+/// Parses raw perceptual log files into a `PerceptualGateInput` using 10 MiB guarded text reads.
+/// Returns `Result.Ok(input)` or `Result.Err((exit_code, error_message))`.
+pub fn load_raw_perceptual_logs(
+    cfg: RawPerceptualLogArgs,
+) -> Result<PerceptualGateInput, (u8, str)> needs { std.sys.Fs } {
+    if cfg.video_only && cfg.stills_only {
+        return .Err((2u8, "FAIL: --video-only and --stills-only cannot be combined"))
+    }
+    let is_video_only = cfg.video_only
+    let is_stills_only = cfg.stills_only
+    let has_v = !cfg.vmaf_path.is_empty()
+    let has_x = !cfg.xpsnr_path.is_empty()
+    let has_s = !cfg.ssim_path.is_empty()
+    let has_o = !cfg.ocr_arg.is_empty()
+
+    if is_video_only {
+        if has_s || has_o {
+            return .Err((2u8, "FAIL: --video-only cannot be combined with --ssimulacra2-out or --ocr-legibility"))
+        }
+        if !has_v || !has_x {
+            return .Err((2u8, "FAIL: --video-only requires both --vmaf-json and --xpsnr-log"))
+        }
+    } else if is_stills_only {
+        if has_v || has_x {
+            return .Err((2u8, "FAIL: --stills-only cannot be combined with --vmaf-json or --xpsnr-log"))
+        }
+        if !has_s || !has_o {
+            return .Err((2u8, "FAIL: --stills-only requires both --ssimulacra2-out and --ocr-legibility"))
+        }
+    } else if has_v && has_x && !has_s && !has_o {
+        is_video_only = true
+    } else if !has_v && !has_x && has_s && has_o {
+        is_stills_only = true
+    } else if !(has_v && has_x && has_s && has_o) {
+        return .Err((2u8, "FAIL: provide all four perceptual flags, or --video-only (--vmaf-json + --xpsnr-log), or --stills-only (--ssimulacra2-out + --ocr-legibility)"))
+    }
+
+    let v_score: f64 = 0.0
+    let x_score: f64 = 0.0
+    if !is_stills_only {
+        let v_txt = bs.security.read_text_guarded(cfg.vmaf_path) catch {
+            bs.security.GuardedReadError { message, .. } => return .Err((1u8, "FAIL: cannot read ${cfg.vmaf_path}: $message"))
+        }
+        let x_txt = bs.security.read_text_guarded(cfg.xpsnr_path) catch {
+            bs.security.GuardedReadError { message, .. } => return .Err((1u8, "FAIL: cannot read ${cfg.xpsnr_path}: $message"))
+        }
+        v_score = bs.standards.parse_vmaf_json(v_txt) catch {
+            _ => bs.standards.parse_vmaf_stderr(v_txt) catch {
+                e => return .Err((1u8, "FAIL [${e.code}]: ${e.message}"))
+            }
+        }
+        x_score = bs.standards.parse_xpsnr_stderr(x_txt) catch {
+            e => return .Err((1u8, "FAIL [${e.code}]: ${e.message}"))
+        }
+    }
+
+    let s_score: f64 = 0.0
+    let ocr_pct: f64 = 0.0
+    if !is_video_only {
+        ocr_pct = std.num.parse_f64(cfg.ocr_arg) catch {
+            std.Malformed { .. } => return .Err((2u8, "FAIL: invalid --ocr-legibility value '${cfg.ocr_arg}'"))
+        }
+        let s_txt = bs.security.read_text_guarded(cfg.ssim_path) catch {
+            bs.security.GuardedReadError { message, .. } => return .Err((1u8, "FAIL: cannot read ${cfg.ssim_path}: $message"))
+        }
+        s_score = bs.standards.parse_ssimulacra2_stdout(s_txt) catch {
+            e => return .Err((1u8, "FAIL [${e.code}]: ${e.message}"))
+        }
+    }
+
+    if is_video_only {
+        .Ok(PerceptualGateInput.VideoOnly(PerceptualVideoInput { vmaf_score: v_score, xpsnr_db: x_score }))
+    } else if is_stills_only {
+        .Ok(PerceptualGateInput.StillsOnly(PerceptualStillsInput { ssimulacra2_score: s_score, ocr_legibility_pct: ocr_pct }))
+    } else {
+        .Ok(PerceptualGateInput.Full(PerceptualQcInput {
+            vmaf_score: v_score,
+            xpsnr_db: x_score,
+            ssimulacra2_score: s_score,
+            ocr_legibility_pct: ocr_pct,
+        }))
+    }
+}
+
+/// Runs `bs.standards_qc check-perceptual` supporting positional JSON/file, full raw flags,
+/// `--video-only` (`--vmaf-json` + `--xpsnr-log`), and `--stills-only` (`--ssimulacra2-out` + `--ocr-legibility`).
+pub fn run_check_perceptual(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        std.sys.Stdio.eprintln("Usage: bs.standards_qc check-perceptual <json_or_path> | [--video-only|--stills-only] --vmaf-json <file> --xpsnr-log <file> --ssimulacra2-out <file> --ocr-legibility <pct>")
+        return 2u8
+    }
+    let inp = if args[1].starts_with("--") {
+        let vmaf_path = ""
+        let xpsnr_path = ""
+        let ssim_path = ""
+        let ocr_arg = ""
+        let video_only = false
+        let stills_only = false
+        let i: u64 = 1u64
+        while i < args.len() {
+            if args[i] == "--video-only" {
+                video_only = true
+            } else if args[i] == "--stills-only" {
+                stills_only = true
+            } else if args[i] == "--vmaf-json" && i + 1u64 < args.len() {
+                vmaf_path = args[i + 1u64].clone()
+                i += 1u64
+            } else if args[i] == "--xpsnr-log" && i + 1u64 < args.len() {
+                xpsnr_path = args[i + 1u64].clone()
+                i += 1u64
+            } else if args[i] == "--ssimulacra2-out" && i + 1u64 < args.len() {
+                ssim_path = args[i + 1u64].clone()
+                i += 1u64
+            } else if (args[i] == "--ocr-legibility" || args[i] == "--ocr-pct") && i + 1u64 < args.len() {
+                ocr_arg = args[i + 1u64].clone()
+                i += 1u64
+            } else {
+                std.sys.Stdio.eprintln("unknown or incomplete flag: ${args[i]}")
+                return 2u8
+            }
+            i += 1u64
+        }
+        if !video_only && !stills_only && (vmaf_path.is_empty() || xpsnr_path.is_empty() || ssim_path.is_empty() || ocr_arg.is_empty()) {
+            std.sys.Stdio.eprintln("FAIL: --vmaf-json, --xpsnr-log, --ssimulacra2-out, and --ocr-legibility are all required unless --video-only or --stills-only is specified")
+            return 2u8
+        }
+        match load_raw_perceptual_logs(RawPerceptualLogArgs {
+            vmaf_path,
+            xpsnr_path,
+            ssim_path,
+            ocr_arg,
+            video_only,
+            stills_only,
+        }) {
+            .Ok(v) => v,
+            .Err((code, msg)) => {
+                std.sys.Stdio.eprintln(msg)
+                return code
+            }
+        }
+    } else {
+        if args.len() > 2u64 {
+            std.sys.Stdio.eprintln("unknown extra argument for check-perceptual: ${args[2]}")
+            return 2u8
+        }
+        let raw = if args[1].trim().starts_with("{") {
+            args[1].clone()
+        } else {
+            bs.security.read_text_guarded(args[1]) catch {
+                bs.security.GuardedReadError { message, .. } => {
+                    std.sys.Stdio.eprintln("FAIL: cannot read perceptual JSON ${args[1]}: $message")
+                    return 1u8
+                }
+            }
+        }
+        let parsed = std.json.decode<PerceptualQcInput>(raw) catch {
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("FAIL: invalid PerceptualQcInput JSON")
+                return 2u8
+            }
+        }
+        PerceptualGateInput.Full(parsed)
+    }
+    let g = eval_gate_perceptual_mode(inp)
+    write_perc_line(std.json.encode(g))
+    if g.passed { 0u8 } else { 1u8 }
 }

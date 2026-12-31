@@ -149,3 +149,87 @@ test "Wave 13 standards_qc: eval_xpsnr accepts finite scores up to 150.0 dB and 
     assert(!eval_xpsnr(std.f64.INFINITY).passed)
     assert(!eval_xpsnr(std.f64.NAN).passed)
 }
+
+priv fn w15_qc_synth_hevc(fourcc: str) -> Vec<u8> {
+    let mvhd = std.bytes.Bytes.new()
+    for _ in 0..12 { mvhd.push_byte(0u8) }
+    mvhd.push_u32_be(1000u32)
+    mvhd.push_u32_be(1000u32)
+
+    let mdhd = std.bytes.Bytes.new()
+    for _ in 0..20 { mdhd.push_byte(0u8) }
+    mdhd.push_u16_be(1601u16) // "ara"
+    mdhd.push_u16_be(0u16)
+
+    let stss = std.bytes.Bytes.new()
+    stss.push_u32_be(0u32)
+    stss.push_u32_be(1u32)
+    stss.push_u32_be(1u32)
+
+    let hvcc = std.bytes.Bytes.new()
+    hvcc.push_byte(1u8)   // configurationVersion
+    hvcc.push_byte(1u8)   // general_profile_idc = 1 (Main)
+    for _ in 0..10 { hvcc.push_byte(0u8) }
+    hvcc.push_byte(186u8) // general_level_idc = 186 (L6.2)
+    for _ in 0..10 { hvcc.push_byte(0u8) }
+
+    let entry = std.bytes.Bytes.new()
+    for _ in 0..78 { entry.push_byte(0u8) }
+    entry.push_bytes(w13_qc_box("hvcC", hvcc.view_of()).view_of())
+    entry.push_bytes(w13_qc_colr(1u16, 1u16, 1u16, 0u8).view_of())
+
+    let moov = std.bytes.Bytes.new()
+    moov.push_bytes(w13_qc_box("mvhd", mvhd.view_of()).view_of())
+    moov.push_bytes(w13_qc_box("mdhd", mdhd.view_of()).view_of())
+    moov.push_bytes(w13_qc_box(fourcc, entry.view_of()).view_of())
+    moov.push_bytes(w13_qc_box("stss", stss.view_of()).view_of())
+
+    let mp4 = std.bytes.Bytes.new()
+    mp4.push_bytes(w13_qc_box("ftyp", std.bytes.of_str("isom")).view_of())
+    mp4.push_bytes(w13_qc_box("moov", moov.view_of()).view_of())
+    mp4.push_bytes(w13_qc_box("mdat", [0u8, 0u8, 0u8, 0u8]).view_of())
+    std.bytes.Bytes.into_vec(move mp4)
+}
+
+test "Wave 15 standards_qc: Mp4BoxReport propagates FourCC and check-video-probe --mp4 rejects hev1/avc3" {
+    // 1. Mp4BoxReport round-trip preserves video_sample_entry_fourcc
+    let orig = Mp4BoxReport { video_sample_entry_fourcc: "hev1" }
+    let rt = from_shared_mp4_report(to_shared_mp4_report(orig))
+    assert(rt.video_sample_entry_fourcc == "hev1")
+
+    // 2. parse_ffprobe_video_spec_with_mp4 fails with PROBE_MP4_MISMATCH on hev1 vs hvc1 and avc3 vs avc1
+    let hevc_json = "{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"hevc\",\"codec_tag_string\":\"hvc1\",\"profile\":\"Main\",\"level\":186,\"width\":7680,\"height\":4320,\"r_frame_rate\":\"60/1\",\"pix_fmt\":\"yuv420p\",\"color_range\":\"tv\",\"color_primaries\":\"bt709\",\"color_transfer\":\"bt709\",\"color_space\":\"bt709\",\"bit_rate\":\"80000000\",\"gop_frames\":120,\"closed_gop\":true}]}"
+    let box_hev1 = inspect_mp4_bytes(w15_qc_synth_hevc("hev1").view_of())
+    assert(box_hev1.video_sample_entry_fourcc == "hev1")
+    assert((try { parse_ffprobe_video_spec_with_mp4(hevc_json, "youtube", .Some(box_hev1))?; false } catch { e => e.code == "PROBE_MP4_MISMATCH" }))
+
+    let box_hvc1 = inspect_mp4_bytes(w15_qc_synth_hevc("hvc1").view_of())
+    assert(box_hvc1.video_sample_entry_fourcc == "hvc1")
+    let ok_hevc_spec = parse_ffprobe_video_spec_with_mp4(hevc_json, "youtube", .Some(box_hvc1))?
+    assert(ok_hevc_spec.codec_tag == "hvc1")
+
+    let h264_json = "{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"h264\",\"codec_tag_string\":\"avc1\",\"profile\":\"High\",\"level\":32,\"width\":1280,\"height\":720,\"r_frame_rate\":\"60/1\",\"pix_fmt\":\"yuv420p\",\"color_range\":\"tv\",\"color_primaries\":\"bt709\",\"color_transfer\":\"bt709\",\"color_space\":\"bt709\",\"bit_rate\":\"4500000\",\"gop_frames\":120,\"closed_gop\":true}]}"
+    let box_avc3 = inspect_mp4_bytes(w13_qc_synth_h264("avc3", 32u8, true, true, 1u16, 16u64).view_of())
+    assert(box_avc3.video_sample_entry_fourcc == "avc3")
+    assert((try { parse_ffprobe_video_spec_with_mp4(h264_json, "mobile_preview", .Some(box_avc3))?; false } catch { e => e.code == "PROBE_MP4_MISMATCH" }))
+
+    // 3. End-to-end check-video-probe --mp4 rejects hev1 and avc3 binaries while accepting hvc1 and avc1
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_probe_fourcc_w15_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let p_hev1 = tmp.join("bad_hev1.mp4")?
+        let p_hvc1 = tmp.join("ok_hvc1.mp4")?
+        let p_avc3 = tmp.join("bad_avc3.mp4")?
+        let p_avc1 = tmp.join("ok_avc1.mp4")?
+        std.sys.Fs.write(p_hev1, w15_qc_synth_hevc("hev1"))?
+        std.sys.Fs.write(p_hvc1, w15_qc_synth_hevc("hvc1"))?
+        std.sys.Fs.write(p_avc3, w13_qc_synth_h264("avc3", 32u8, true, true, 1u16, 16u64))?
+        std.sys.Fs.write(p_avc1, w13_qc_synth_h264("avc1", 32u8, true, true, 1u16, 16u64))?
+
+        assert(run_check_video_probe(["check-video-probe", "youtube", hevc_json.clone(), "--mp4", p_hev1]) != 0u8)
+        assert(run_check_video_probe(["check-video-probe", "youtube", hevc_json.clone(), "--mp4", p_hvc1]) == 0u8)
+        assert(run_check_video_probe(["check-video-probe", "mobile_preview", h264_json.clone(), "--mp4", p_avc3]) != 0u8)
+        assert(run_check_video_probe(["check-video-probe", "mobile_preview", h264_json.clone(), "--mp4", p_avc1]) == 0u8)
+    }
+}

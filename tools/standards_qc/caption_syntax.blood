@@ -8,65 +8,140 @@ priv fn is_valid_vtt_entity_at(line: str, amp_pos: u64) -> bool {
         || rest.starts_with("&lrm;") || rest.starts_with("&rlm;") || rest.starts_with("&nbsp;")
 }
 
-/// Validates WebVTT cue body escaping, rejecting unescaped `&`, `<`, `>`, and disallowed
-/// or nested-`<` inline span tags via shared `bs.editorial_core.is_allowed_vtt_span_tag`.
+priv fn is_vtt_non_cue_block_header(line: str) -> bool {
+    line == "NOTE" || line.starts_with("NOTE ") || line.starts_with("NOTE\t")
+        || line == "STYLE" || line.starts_with("STYLE ") || line.starts_with("STYLE\t")
+        || line == "REGION" || line.starts_with("REGION ") || line.starts_with("REGION\t")
+}
+
+priv fn vtt_span_open_name(inner: str) -> str {
+    let t = inner.trim()
+    let end_idx = t.len()
+    for i in 0u64..t.len() {
+        let b = t.byte(i)
+        if b == 46u8 || b == 32u8 || b == 9u8 {
+            end_idx = i
+            break
+        }
+    }
+    std.text.ascii_lower_str(t[0u64..end_idx].clone())
+}
+
+/// Validates WebVTT cue body escaping with a block-aware scanner that skips `NOTE`, `STYLE`,
+/// and `REGION` blocks, rejects `-->` inside cue payloads, rejects unescaped `&`/`<`/`>`,
+/// and enforces balanced inline span tags (`b`, `i`, `u`, `c`, `v`, `lang`, `ruby`, `rt`)
+/// while keeping inline timestamp tags valid without closing tags.
 pub fn validate_vtt_cue_escaping(content: str, mut errors: Vec<str>) {
     let lines: Vec<str> = []
     for l in content.lines() { lines.push(l.clone()) }
-    let in_header = true
     let idx: u64 = 0u64
+    let n_lines = lines.len()
     let escape_errs: u64 = 0u64
-    while idx < lines.len() {
-        let line_no = idx + 1u64
+
+    // Skip initial WebVTT header block until first blank line
+    while idx < n_lines {
         let trimmed = lines[idx].trim()
-        let is_cue_id = idx + 1u64 < lines.len() && lines[idx + 1u64].contains("-->")
         idx += 1u64
-        if in_header {
-            if trimmed.is_empty() { in_header = false }
+        if trimmed.is_empty() { break }
+    }
+
+    while idx < n_lines {
+        while idx < n_lines && lines[idx].trim().is_empty() {
+            idx += 1u64
+        }
+        if idx >= n_lines { break }
+        let block_start = idx
+        while idx < n_lines && !lines[idx].trim().is_empty() {
+            idx += 1u64
+        }
+        let block_end = idx
+        let first_trimmed = lines[block_start].trim()
+        if is_vtt_non_cue_block_header(first_trimmed) {
             continue
         }
-        if trimmed.is_empty() || is_cue_id || trimmed.contains("-->") { continue }
-        let i: u64 = 0u64
-        let n = trimmed.len()
-        while i < n {
-            let b = trimmed.byte(i)
-            if b == 38u8 {
-                if !is_valid_vtt_entity_at(trimmed, i) {
-                    if escape_errs < 20u64 {
-                        errors.push("WebVTT cue line $line_no contains unescaped '&' (use &amp;)")
-                        escape_errs += 1u64
-                    }
-                    break
+        let body_start = if first_trimmed.contains("-->") {
+            block_start + 1u64
+        } else if block_start + 1u64 < block_end && lines[block_start + 1u64].trim().contains("-->") {
+            block_start + 2u64
+        } else {
+            block_end
+        }
+        if body_start >= block_end { continue }
+
+        let tag_stack: Vec<str> = []
+        let line_idx = body_start
+        while line_idx < block_end {
+            let line_no = line_idx + 1u64
+            let trimmed = lines[line_idx].trim()
+            line_idx += 1u64
+            if trimmed.contains("-->") {
+                if escape_errs < 20u64 {
+                    errors.push("WebVTT cue line $line_no contains forbidden '-->' inside cue body")
+                    escape_errs += 1u64
                 }
-                i += 1u64
-            } else if b == 60u8 {
-                let close_gt = trimmed.find_from(">", i + 1u64) catch {
-                    NotFound => {
+                continue
+            }
+            let i: u64 = 0u64
+            let n = trimmed.len()
+            while i < n {
+                let b = trimmed.byte(i)
+                if b == 38u8 {
+                    if !is_valid_vtt_entity_at(trimmed, i) {
                         if escape_errs < 20u64 {
-                            errors.push("WebVTT cue line $line_no contains unescaped '<' (use &lt;)")
+                            errors.push("WebVTT cue line $line_no contains unescaped '&' (use &amp;)")
                             escape_errs += 1u64
                         }
                         break
                     }
-                }
-                let inner = trimmed[(i + 1u64)..close_gt].clone()
-                if !bs.editorial_core.is_allowed_vtt_span_tag(inner) {
+                    i += 1u64
+                } else if b == 60u8 {
+                    let close_gt = trimmed.find_from(">", i + 1u64) catch {
+                        NotFound => {
+                            if escape_errs < 20u64 {
+                                errors.push("WebVTT cue line $line_no contains unescaped '<' (use &lt;)")
+                                escape_errs += 1u64
+                            }
+                            break
+                        }
+                    }
+                    let inner = trimmed[(i + 1u64)..close_gt].clone()
+                    if !bs.editorial_core.is_allowed_vtt_span_tag(inner) {
+                        if escape_errs < 20u64 {
+                            errors.push("WebVTT cue line $line_no contains disallowed or unescaped '<$inner>' (use &lt;/&gt; or valid WebVTT span)")
+                            escape_errs += 1u64
+                        }
+                        break
+                    }
+                    let t_inner = inner.trim()
+                    if t_inner.starts_with("/") {
+                        let close_name = std.text.ascii_lower_str(t_inner[1u64..t_inner.len()].trim().clone())
+                        let popped = tag_stack.pop() catch { std.NotFound => "<unmatched>" }
+                        if popped != close_name {
+                            if escape_errs < 20u64 {
+                                errors.push("WebVTT cue line $line_no has unmatched or misnested closing tag '</$close_name>'")
+                                escape_errs += 1u64
+                            }
+                            break
+                        }
+                    } else if t_inner.len() > 0u64 && !(t_inner.byte(0u64) >= 48u8 && t_inner.byte(0u64) <= 57u8) {
+                        tag_stack.push(vtt_span_open_name(t_inner))
+                    }
+                    i = close_gt + 1u64
+                } else if b == 62u8 {
                     if escape_errs < 20u64 {
-                        errors.push("WebVTT cue line $line_no contains disallowed or unescaped '<$inner>' (use &lt;/&gt; or valid WebVTT span)")
+                        errors.push("WebVTT cue line $line_no contains unescaped '>' (use &gt;)")
                         escape_errs += 1u64
                     }
                     break
+                } else {
+                    i += 1u64
                 }
-                i = close_gt + 1u64
-            } else if b == 62u8 {
-                if escape_errs < 20u64 {
-                    errors.push("WebVTT cue line $line_no contains unescaped '>' (use &gt;)")
-                    escape_errs += 1u64
-                }
-                break
-            } else {
-                i += 1u64
             }
+        }
+        if !tag_stack.is_empty() && escape_errs < 20u64 {
+            let unclosed = tag_stack[tag_stack.len() - 1u64].clone()
+            errors.push("WebVTT cue starting at line ${block_start + 1u64} has unclosed inline span tag '<$unclosed>'")
+            escape_errs += 1u64
         }
     }
 }

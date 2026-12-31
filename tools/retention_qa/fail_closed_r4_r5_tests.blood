@@ -7,7 +7,10 @@ priv fn make_minimal_cadence_json(slug: str) -> str {
     b.video_slug = slug.clone()
     b.timeline.video_slug = slug.clone()
     let tl_json = std.json.encode(b.timeline)
-    "{\"schema_version\":\"1.0.0\",\"video_slug\":\"$slug\",\"duration_ns\":180000000000,\"fps\":60,\"beat_grid_bpm\":120.0,\"timeline\":$tl_json,\"ending_guard_s\":8}"
+    let ol_json = std.json.encode(b.open_loops)
+    let mc_json = std.json.encode(b.motion_cues)
+    let cs_json = std.json.encode(b.camera_lighting_shifts)
+    "{\"schema_version\":\"1.0.0\",\"video_slug\":\"$slug\",\"duration_ns\":180000000000,\"fps\":60,\"beat_grid_bpm\":120.0,\"timeline\":$tl_json,\"open_loops\":$ol_json,\"motion_cues\":$mc_json,\"camera_lighting_shifts\":$cs_json,\"ending_guard_s\":8}"
 }
 
 priv fn has_error_containing(errs: Vec<str>, needle: str) -> bool {
@@ -237,4 +240,124 @@ test "R5 catches Iraqi-dialect closing cues and enforces mid-roll subscribe exem
     let r5_bypass = eval_gate_r5_no_early_ending(tl_late_bypass, 8u64)
     assert(!r5_bypass.passed)
     assert(r5_bypass.points == 0u64)
+}
+
+test "R5 rejects ending_guard_s out of 1..=10s range with ENDING_GUARD_OUT_OF_RANGE" {
+    let b = make_compliant_bundle()
+    for bad_guard in [0u64, 11u64, 32u64, 1771u64] {
+        let r5 = eval_gate_r5_no_early_ending(b.timeline, bad_guard)
+        assert(!r5.passed)
+        assert(r5.points == 0u64)
+        assert(r5.detail.contains("ENDING_GUARD_OUT_OF_RANGE"))
+    }
+    let r5_lo = eval_gate_r5_no_early_ending(b.timeline, 1u64)
+    let r5_hi = eval_gate_r5_no_early_ending(b.timeline, 10u64)
+    assert(!r5_lo.detail.contains("ENDING_GUARD_OUT_OF_RANGE"))
+    assert(r5_hi.passed)
+}
+
+test "R5 segment-scoped editorial waivers require concrete segment_id and documented reason" {
+    let dur = 1771u64 * NS_PER_SEC
+    let tl_unwaived = DumpLayoutTimeline {
+        video_slug: "ep_r5_waiver",
+        duration_ns: dur,
+        fps: 60u64,
+        beat_grid_bpm: 120.0,
+        events: [],
+        script_cues: [
+            ScriptNarrationCue { segment_id: "seg_0392", t_ns: 1739344000000u64, text_ar: "الحسم: الدفع عليك إذا انتقلت رسوم الطلبات لأسعارك" },
+            ScriptNarrationCue { segment_id: "seg_0397", t_ns: 1760145000000u64, text_ar: "وبالفيديو الجاي نفتح ملف بوابة أور" },
+        ],
+    }
+    let r5_fail = eval_gate_r5_no_early_ending(tl_unwaived, 8u64)
+    assert(!r5_fail.passed)
+    assert(r5_fail.detail.contains("seg_0392"))
+    assert(r5_fail.detail.contains("1739.344s"))
+    assert(r5_fail.detail.contains("31.656s"))
+    assert(r5_fail.detail.contains("seg_0397"))
+    assert(r5_fail.detail.contains("1760.145s"))
+    assert(r5_fail.detail.contains("10.855s"))
+
+    // Wildcard or empty-reason waiver must be rejected
+    let tl_bad_waiver = tl_unwaived.clone()
+    tl_bad_waiver.r5_editorial_waivers = [
+        R5EditorialWaiver { segment_id: "*", reason: "blanket bypass" },
+    ]
+    let r5_wild = eval_gate_r5_no_early_ending(tl_bad_waiver, 8u64)
+    assert(!r5_wild.passed)
+    assert(r5_wild.detail.contains("INVALID_R5_WAIVER"))
+
+    let tl_empty_reason = tl_unwaived.clone()
+    tl_empty_reason.r5_editorial_waivers = [
+        R5EditorialWaiver { segment_id: "seg_0392", reason: "   " },
+        R5EditorialWaiver { segment_id: "seg_0397", reason: "documented reason" },
+    ]
+    let r5_no_reason = eval_gate_r5_no_early_ending(tl_empty_reason, 8u64)
+    assert(!r5_no_reason.passed)
+
+    // Valid segment-scoped waivers pass R5
+    let tl_waived = tl_unwaived.clone()
+    tl_waived.r5_editorial_waivers = [
+        R5EditorialWaiver { segment_id: "seg_0392", reason: "Awaiting explicit user approval before editing script_segments.json" },
+        R5EditorialWaiver { segment_id: "seg_0397", reason: "Awaiting explicit user approval before editing script_segments.json" },
+    ]
+    let r5_ok = eval_gate_r5_no_early_ending(tl_waived, 8u64)
+    assert(r5_ok.passed)
+    assert(r5_ok.points == 20u64)
+}
+
+test "load_episode_bundle aligns narration cues to captions/ar.srt and emits SRT_FALLBACK_USED when absent" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/ep_srt/captions")?
+        std.sys.write_text("/ep_srt/retention_cadence.json", make_minimal_cadence_json("ep_srt"))?
+        std.sys.write_text("/ep_srt/lint_report.json", "{\"status\":\"CLEAN\",\"frames_checked\":30,\"defects\":[]}")?
+        std.sys.write_text("/ep_srt/audio_qa.json", "{\"integrated_lufs\":-14.0,\"true_peak_dbtp\":-1.5,\"sample_rate_hz\":48000,\"codec\":\"AAC-LC\"}")?
+        std.sys.write_text("/ep_srt/contrast_qa.json", "{\"min_wcag22_ratio\":12.0,\"min_apca_abs_lc\":95.0,\"require_aaa\":true}")?
+        std.sys.write_text("/ep_srt/episode.json", "{\"slug\":\"ep_srt\",\"bpm\":120.0,\"fps\":60,\"chapters\":[{\"id\":\"ch-01\",\"start_ns\":0,\"duration_ns\":180000000000}]}")?
+        std.sys.write_text("/ep_srt/script_segments.json", "{\"segments\":[{\"segment_id\":\"seg_0001\",\"kind\":\"narration\",\"chapter\":1,\"ar\":\"اختبار البداية\"},{\"segment_id\":\"seg_0002\",\"kind\":\"narration\",\"chapter\":1,\"ar\":\"الخلاصة النهائية\"}]}")?
+        std.sys.write_text("/ep_srt/captions/ar.srt", "1\n00:00:01,250 --> 00:00:04,000\n\u{2067}اختبار البداية\u{2069}\n\n2\n00:02:54,500 --> 00:02:59,000\n\u{2067}الخلاصة النهائية\u{2069}\n")?
+
+        let b_srt = load_episode_bundle("/ep_srt")?
+        assert(b_srt.timeline.script_cues.len() == 2u64)
+        assert(b_srt.timeline.script_cues[0].t_ns == 1250000000u64)
+        assert(b_srt.timeline.script_cues[1].t_ns == 174500000000u64)
+        assert(!has_error_containing(b_srt.warnings, "SRT_FALLBACK_USED"))
+        let rep_srt = run_retention_qa_gate(b_srt)
+        assert(rep_srt.passed)
+
+        // Without captions/ar.srt, uniform interpolation fallback emits SRT_FALLBACK_USED warning
+        std.sys.Fs.make_dir_all("/ep_nosrt")?
+        std.sys.write_text("/ep_nosrt/retention_cadence.json", make_minimal_cadence_json("ep_nosrt"))?
+        std.sys.write_text("/ep_nosrt/lint_report.json", "{\"status\":\"CLEAN\",\"frames_checked\":30,\"defects\":[]}")?
+        std.sys.write_text("/ep_nosrt/audio_qa.json", "{\"integrated_lufs\":-14.0,\"true_peak_dbtp\":-1.5,\"sample_rate_hz\":48000,\"codec\":\"AAC-LC\"}")?
+        std.sys.write_text("/ep_nosrt/contrast_qa.json", "{\"min_wcag22_ratio\":12.0,\"min_apca_abs_lc\":95.0,\"require_aaa\":true}")?
+        std.sys.write_text("/ep_nosrt/episode.json", "{\"slug\":\"ep_nosrt\",\"bpm\":120.0,\"fps\":60,\"chapters\":[{\"id\":\"ch-01\",\"start_ns\":0,\"duration_ns\":180000000000}]}")?
+        std.sys.write_text("/ep_nosrt/script_segments.json", "{\"segments\":[{\"segment_id\":\"seg_0001\",\"kind\":\"narration\",\"chapter\":1,\"ar\":\"اختبار البداية\"}]}")?
+
+        let b_no = load_episode_bundle("/ep_nosrt")?
+        assert(has_error_containing(b_no.warnings, "SRT_FALLBACK_USED"))
+        let rep_no = run_retention_qa_gate(b_no)
+        assert(has_error_containing(rep_no.warnings, "SRT_FALLBACK_USED"))
+    }
+}
+
+test "real videos/iraq-digital-govt aligns seg_0392 and seg_0397 to captions/ar.srt timestamps" {
+    provide { std.sys.Host } {
+        let bundle = load_episode_bundle("videos/iraq-digital-govt")?
+        assert(bundle.ending_guard_s == 8u64)
+        assert(!has_error_containing(bundle.warnings, "SRT_FALLBACK_USED"))
+        let found_392 = false
+        let found_397 = false
+        for c in bundle.timeline.script_cues {
+            if c.segment_id == "seg_0392" {
+                assert(c.t_ns == 1739344000000u64)
+                found_392 = true
+            }
+            if c.segment_id == "seg_0397" {
+                assert(c.t_ns == 1760145000000u64)
+                found_397 = true
+            }
+        }
+        assert(found_392 && found_397)
+    }
 }

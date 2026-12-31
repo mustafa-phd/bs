@@ -15,6 +15,60 @@ pub fn resolve_episode_repo_root() -> str needs { std.sys.Fs } {
     "."
 }
 
+priv fn verify_guarded_media_path(
+    root: str,
+    rel_path: str,
+    max_bytes: u64,
+) -> str needs { std.sys.Fs } fails { bs.visuals.AssetLayoutError } {
+    let full_path = bs.security.check_contained_path(root, rel_path) catch {
+        e => fail bs.visuals.AssetLayoutError {
+            code: e.code,
+            message: e.message,
+        }
+    }
+    bs.security.check_symlink_target(root, full_path) catch {
+        e => fail bs.visuals.AssetLayoutError {
+            code: e.code,
+            message: e.message,
+        }
+    }
+    let st = std.sys.Fs.stat(full_path) catch {
+        std.sys.IoError { .. } => fail bs.visuals.AssetLayoutError {
+            code: "ASSET_MISSING_ON_DISK",
+            message: "unable to stat media path '$full_path'",
+        }
+    }
+    if st.kind != std.sys.FileKind.File {
+        fail bs.visuals.AssetLayoutError {
+            code: "MEDIA_NOT_REGULAR_FILE",
+            message: "media path '$full_path' is not a regular file",
+        }
+    }
+    if max_bytes > 0u64 && st.len > max_bytes {
+        fail bs.visuals.AssetLayoutError {
+            code: "MEDIA_TOO_LARGE_BYTES",
+            message: "media file '$full_path' is ${st.len} bytes (exceeds ${max_bytes}-byte cap)",
+        }
+    }
+    full_path
+}
+
+priv fn read_guarded_media_bytes(
+    root: str,
+    rel_path: str,
+    max_bytes: u64,
+    io_err_code: str,
+    io_err_ctx: str,
+) -> Vec<u8> needs { std.sys.Fs } fails { bs.visuals.AssetLayoutError } {
+    let full_path = verify_guarded_media_path(root, rel_path, max_bytes)?
+    std.sys.Fs.read(full_path) catch {
+        std.sys.IoError { .. } => fail bs.visuals.AssetLayoutError {
+            code: io_err_code.clone(),
+            message: "$io_err_ctx '$full_path'",
+        }
+    }
+}
+
 priv fn push_unique_existing(root: str, rel_path: str, mut out: Vec<str>) needs { std.sys.Fs } {
     if rel_path.is_empty() {
         return
@@ -24,8 +78,7 @@ priv fn push_unique_existing(root: str, rel_path: str, mut out: Vec<str>) needs 
             return
         }
     }
-    let full = std.path.join(root, rel_path)
-    if (std.sys.Fs.exists(full) ?? false) {
+    if (try verify_guarded_media_path(root, rel_path, bs.security.DEFAULT_MAX_IMAGE_BYTES)) is .Ok(_) {
         out.push(rel_path.clone())
     }
 }
@@ -91,13 +144,13 @@ pub fn load_resolved_plate_rgb_with_resolver(
     height: u64,
 ) -> Vec<u8> needs { std.sys.Fs } fails { bs.visuals.AssetLayoutError } {
     let plate = resolver.resolve_plate_for_shot(shot_id, plate_id)?
-    let full_path = std.path.join(root, plate.source_path)
-    let png_bytes = std.sys.Fs.read(full_path) catch {
-        std.sys.IoError { .. } => fail bs.visuals.AssetLayoutError {
-            code: "PLATE_IO_ERROR",
-            message: "failed to read resolved plate '$full_path' for shot '$shot_id'",
-        }
-    }
+    let png_bytes = read_guarded_media_bytes(
+        root,
+        plate.source_path,
+        bs.security.DEFAULT_MAX_IMAGE_BYTES,
+        "PLATE_IO_ERROR",
+        "failed to read resolved plate for shot '$shot_id':",
+    )?
     let loaded = bs.visuals.decode_and_downsample_plate_png(
         plate.id,
         plate.source_path,
@@ -147,13 +200,13 @@ pub fn load_resolved_studio_hdri_with_resolver(
             message: "Iraq map path '$hdri_rel' is forbidden as studio HDRI",
         }
     }
-    let full_path = std.path.join(root, hdri_rel)
-    let raw = std.sys.Fs.read(full_path) catch {
-        std.sys.IoError { .. } => fail bs.visuals.AssetLayoutError {
-            code: "HDRI_IO_ERROR",
-            message: "failed to read studio HDRI '$full_path'",
-        }
-    }
+    let raw = read_guarded_media_bytes(
+        root,
+        hdri_rel,
+        bs.security.DEFAULT_MAX_IMAGE_BYTES,
+        "HDRI_IO_ERROR",
+        "failed to read studio HDRI",
+    )?
     let env = bs.visuals.decode_radiance_hdr_downsampled(raw.view_of(), 256u64, 128u64) catch {
         e => fail bs.visuals.AssetLayoutError {
             code: e.code,
@@ -203,13 +256,7 @@ pub fn load_ch01_shot_media_with_resolver(
     let pid = ch01_plate_id_for_shot(spec)
     let plate_spec = resolver.resolve_plate_for_shot(spec.shot_id, pid)?
     let (hdri_path, hdri) = load_resolved_studio_hdri_with_resolver(resolver, root)?
-    let plate_full = std.path.join(root, plate_spec.source_path)
-    if !(std.sys.Fs.exists(plate_full) ?? false) {
-        fail bs.visuals.AssetLayoutError {
-            code: "ASSET_MISSING_ON_DISK",
-            message: "resolved plate '$plate_full' for Chapter 1 shot '${spec.shot_id}' does not exist on disk",
-        }
-    }
+    let _ = verify_guarded_media_path(root, plate_spec.source_path, bs.security.DEFAULT_MAX_IMAGE_BYTES)?
     let (pw, ph, prgb): (u64, u64, Vec<u8>) = if spec.backdrop_mode == .HybridPlateAndHdri {
         let rgb = load_resolved_plate_rgb_with_resolver(resolver, root, spec.shot_id, pid, width, height)?
         (width, height, rgb)
