@@ -161,20 +161,24 @@ pub fn validate_run_telemetry(
     }
 }
 
-/// Returns the temporary `/tmp` path for the ducked-background audit tap WAV so `videos/<ep>/stems/`
-/// contains only intentional deliverables.
-pub fn temp_ducked_bg_tap_path(episode: str) -> str {
-    "/tmp/bs_audio_master_${episode}_ducked_bg_tap_48khz.wav"
+/// Returns a non-creating placeholder path for dry-run planning so `build_audio_master_plan_cmds`
+/// remains side-effect free and never invokes `mktemp -d`.
+pub fn plan_ducked_bg_tap_placeholder() -> str {
+    "/tmp/bs_audio_master_XXXXXX/ducked_bg_tap_48khz.wav"
 }
 
-/// Removes a temporary audit file if present, returning `true` if removed and `false` otherwise.
-pub fn cleanup_temp_file(path: str) -> bool needs { std.sys.Fs } {
-    try {
-        std.sys.Fs.remove(path)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
+/// Allocates a unique private `0700` temp directory via `bs.security.create_private_temp_dir`
+/// and returns `(temp_dir, ducked_bg_tap_wav_path)` for live `execute --execute` runs.
+pub fn allocate_ducked_bg_tap_temp() -> (str, str) needs { std.sys.Process } fails { AudioError } {
+    let dir = bs.security.create_private_temp_dir("bs_audio_master") catch {
+        e => fail AudioError { code: e.code, message: e.message }
     }
+    (dir.clone(), std.path.join(dir, "ducked_bg_tap_48khz.wav"))
+}
+
+/// Recursively removes a private temporary audit directory and any staged WAV tap inside it.
+pub fn cleanup_temp_dir(dir: str) -> bool needs { std.sys.Fs } {
+    bs.security.remove_private_temp_dir(dir)
 }
 
 /// Builds FFmpeg `ebur128=framelog=verbose` measurement command for the processed 48 kHz stereo
@@ -184,11 +188,12 @@ pub fn build_processed_dialogue_ebur128_cmd(
     ffmpeg_bin: str,
     dialogue_wav: str,
     duck: DuckingConfig,
-) -> AudioCommand {
+) -> AudioCommand fails { AudioError } {
+    let safe_dlg = validate_audio_media_path(dialogue_wav)?
     let speech_db = if std.f64.is_finite(duck.speech_bus_db) { duck.speech_bus_db } else { 0.0 }
     let filt = "aresample=48000:resampler=soxr:precision=28,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=${speech_db}dB,ebur128=framelog=verbose"
     let args: Vec<str> = ["-hide_banner"]
-    bs.security.push_ffmpeg_input_path(mut args, dialogue_wav, false)
+    bs.security.push_ffmpeg_input_path(mut args, safe_dlg, false)
     args.push("-af")
     args.push(filt)
     args.push("-f")
@@ -236,16 +241,16 @@ pub fn execute_ducking_separation_audit(
     bg_tap_wav: str,
     mut results: Vec<AudioExecResult>,
 ) -> bs.audio_qc_core.SpeechSeparationReport needs { std.sys.Process } fails { AudioError } {
-    let r_bg = execute_audio_command(build_ducked_bg_bus_cmd(ffmpeg_bin, mix_paths, duck, bg_tap_wav), true)?
+    let r_bg = execute_audio_command(build_ducked_bg_bus_cmd(ffmpeg_bin, mix_paths, duck, bg_tap_wav)?, true)?
     results.push(r_bg)
     let r_dlg = execute_audio_command(
-        build_processed_dialogue_ebur128_cmd(ffmpeg_bin, mix_paths.dialogue_wav, duck),
+        build_processed_dialogue_ebur128_cmd(ffmpeg_bin, mix_paths.dialogue_wav, duck)?,
         true,
     )?
     let dlg_stderr = r_dlg.stderr.clone()
     results.push(r_dlg)
     let r_bg_m = execute_audio_command(
-        build_ebur128_measure_cmd(ffmpeg_bin, bg_tap_wav, "ffmpeg_ebur128_ducked_bg"),
+        build_ebur128_measure_cmd(ffmpeg_bin, bg_tap_wav, "ffmpeg_ebur128_ducked_bg")?,
         true,
     )?
     let bg_stderr = r_bg_m.stderr.clone()
@@ -292,7 +297,7 @@ pub fn build_audio_master_plan_cmds(
     let fb_m4a = "videos/$ep/stems/audio_facebook_256k.m4a"
     let mla_m4a = "videos/$ep/stems/audio_mla_256k.m4a"
     let mob_m4a = "videos/$ep/stems/audio_mobile_256k.m4a"
-    let bg_tap_wav = temp_ducked_bg_tap_path(ep)
+    let bg_tap_wav = plan_ducked_bg_tap_placeholder()
     let want_yt = platform == "all" || platform == "youtube"
     let want_fb = platform == "all" || platform == "facebook"
     let want_mla = platform == "all" || platform == "mla"
@@ -306,30 +311,30 @@ pub fn build_audio_master_plan_cmds(
             sfx_bus_wav: mix_paths.sfx_wav.clone(),
             me_stem_wav: "videos/$ep/stems/me_stem_48khz.wav",
         }
-        cmds.push(build_me_stem_bounce_cmd(bins.ffmpeg_bin, me_stems, duck, spec))
+        cmds.push(build_me_stem_bounce_cmd(bins.ffmpeg_bin, me_stems, duck, spec)?)
     }
-    cmds.push(build_ducking_mix_cmd(bins.ffmpeg_bin, mix_paths, duck))
-    cmds.push(build_ducked_bg_bus_cmd(bins.ffmpeg_bin, mix_paths, duck, bg_tap_wav))
-    cmds.push(build_processed_dialogue_ebur128_cmd(bins.ffmpeg_bin, mix_paths.dialogue_wav, duck))
-    cmds.push(build_ebur128_measure_cmd(bins.ffmpeg_bin, bg_tap_wav, "ffmpeg_ebur128_ducked_bg"))
-    cmds.push(build_loudnorm_pass1_cmd(bins.ffmpeg_bin, mix_wav, spec))
-    cmds.push(build_loudnorm_pass2_cmd(bins.ffmpeg_bin, mix_wav, master_wav, spec, pass1_m))
-    cmds.push(build_post_resample_master_audit_cmd(bins.ffmpeg_bin, master_wav, spec))
+    cmds.push(build_ducking_mix_cmd(bins.ffmpeg_bin, mix_paths, duck)?)
+    cmds.push(build_ducked_bg_bus_cmd(bins.ffmpeg_bin, mix_paths, duck, bg_tap_wav)?)
+    cmds.push(build_processed_dialogue_ebur128_cmd(bins.ffmpeg_bin, mix_paths.dialogue_wav, duck)?)
+    cmds.push(build_ebur128_measure_cmd(bins.ffmpeg_bin, bg_tap_wav, "ffmpeg_ebur128_ducked_bg")?)
+    cmds.push(build_loudnorm_pass1_cmd(bins.ffmpeg_bin, mix_wav, spec)?)
+    cmds.push(build_loudnorm_pass2_cmd(bins.ffmpeg_bin, mix_wav, master_wav, spec, pass1_m)?)
+    cmds.push(build_post_resample_master_audit_cmd(bins.ffmpeg_bin, master_wav, spec)?)
     if want_yt {
-        cmds.push(build_aac_encode_cmd(bins.ffmpeg_bin, AacEncodePaths { master_wav: master_wav.clone(), out_m4a: yt_m4a.clone(), bitrate: spec.youtube_bitrate.clone() }))
-        cmds.push(build_post_aac_audit_cmd(bins.ffmpeg_bin, yt_m4a, spec))
+        cmds.push(build_aac_encode_cmd(bins.ffmpeg_bin, AacEncodePaths { master_wav: master_wav.clone(), out_m4a: yt_m4a.clone(), bitrate: spec.youtube_bitrate.clone() })?)
+        cmds.push(build_post_aac_audit_cmd(bins.ffmpeg_bin, yt_m4a, spec)?)
     }
     if want_fb {
-        cmds.push(build_aac_encode_cmd(bins.ffmpeg_bin, AacEncodePaths { master_wav: master_wav.clone(), out_m4a: fb_m4a.clone(), bitrate: spec.facebook_bitrate.clone() }))
-        cmds.push(build_post_aac_audit_cmd(bins.ffmpeg_bin, fb_m4a, spec))
+        cmds.push(build_aac_encode_cmd(bins.ffmpeg_bin, AacEncodePaths { master_wav: master_wav.clone(), out_m4a: fb_m4a.clone(), bitrate: spec.facebook_bitrate.clone() })?)
+        cmds.push(build_post_aac_audit_cmd(bins.ffmpeg_bin, fb_m4a, spec)?)
     }
     if want_mla {
-        cmds.push(build_aac_encode_cmd(bins.ffmpeg_bin, AacEncodePaths { master_wav: master_wav.clone(), out_m4a: mla_m4a.clone(), bitrate: spec.mla_bitrate.clone() }))
-        cmds.push(build_post_aac_audit_cmd(bins.ffmpeg_bin, mla_m4a, spec))
+        cmds.push(build_aac_encode_cmd(bins.ffmpeg_bin, AacEncodePaths { master_wav: master_wav.clone(), out_m4a: mla_m4a.clone(), bitrate: spec.mla_bitrate.clone() })?)
+        cmds.push(build_post_aac_audit_cmd(bins.ffmpeg_bin, mla_m4a, spec)?)
     }
     if want_mob {
-        cmds.push(build_aac_encode_cmd(bins.ffmpeg_bin, AacEncodePaths { master_wav: master_wav.clone(), out_m4a: mob_m4a.clone(), bitrate: spec.mla_bitrate.clone() }))
-        cmds.push(build_post_aac_audit_cmd(bins.ffmpeg_bin, mob_m4a, spec))
+        cmds.push(build_aac_encode_cmd(bins.ffmpeg_bin, AacEncodePaths { master_wav: master_wav.clone(), out_m4a: mob_m4a.clone(), bitrate: spec.mla_bitrate.clone() })?)
+        cmds.push(build_post_aac_audit_cmd(bins.ffmpeg_bin, mob_m4a, spec)?)
     }
     if !mux_video_arg.is_empty() {
         let mux_m4a = match platform {
@@ -340,7 +345,7 @@ pub fn build_audio_master_plan_cmds(
         }
         cmds.push(build_audio_copy_mux_cmd(bins.ffmpeg_bin, MuxCopyPaths { video_mp4: mux_video_arg.clone(), aac_m4a: mux_m4a, out_mp4: mux_out_arg.clone() })?)
     }
-    cmds.push(build_bloodshot_audio_qa_cmd(bins.bloodshot_bin, master_wav, AudioQaMode {}))
+    cmds.push(build_bloodshot_audio_qa_cmd(bins.bloodshot_bin, master_wav, AudioQaMode {})?)
     cmds
 }
 
