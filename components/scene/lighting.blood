@@ -152,7 +152,89 @@ pub fn CanvasSpec.mobile_720p_preview() -> CanvasSpec {
     }
 }
 
-/// Post-render AgX / OCIO grading mirroring `bloodshot.gpu.CinemaGrade`.
+/// 16-bit unsigned linear RGB grading buffer (`0..65535` mapped across `[0.0, peak_linear]`).
+pub struct LinearFrame16 {
+    pub width: u64
+    pub height: u64
+    pub peak_linear: f64
+    pub samples_u16: Vec<u16>
+}
+
+/// Allocates a zeroed 16-bit linear RGB frame buffer (`width * height * 3` `u16` samples).
+pub fn LinearFrame16.new(width: u64, height: u64, peak_linear: f64) -> LinearFrame16 {
+    let peak = if peak_linear > 0.0 { peak_linear } else { 4.0 }
+    LinearFrame16 {
+        width,
+        height,
+        peak_linear: peak,
+        samples_u16: Vec.filled(width * height * 3u64, 0u16),
+    }
+}
+
+/// Encodes a linear HDR RGB triplet into 16-bit unsigned linear fixed-point storage at `(x, y)`.
+pub fn LinearFrame16.set_rgb_linear(mut buf: LinearFrame16, x: u64, y: u64, r: f64, g: f64, b: f64) {
+    if x >= buf.width || y >= buf.height { return }
+    let inv = 65535.0 / buf.peak_linear
+    let idx = (y * buf.width + x) * 3u64
+    buf.samples_u16[idx] = std.f64.round(std.num.clamp(r * inv, 0.0, 65535.0)).to_u16()
+    buf.samples_u16[idx + 1u64] = std.f64.round(std.num.clamp(g * inv, 0.0, 65535.0)).to_u16()
+    buf.samples_u16[idx + 2u64] = std.f64.round(std.num.clamp(b * inv, 0.0, 65535.0)).to_u16()
+}
+
+/// Decodes a 16-bit linear pixel at `(x, y)` back to linear HDR floating-point RGB.
+pub fn LinearFrame16.get_rgb_linear(buf: LinearFrame16, x: u64, y: u64) -> Vec3 {
+    if x >= buf.width || y >= buf.height { return Vec3.zero() }
+    let scale = buf.peak_linear / 65535.0
+    let idx = (y * buf.width + x) * 3u64
+    Vec3 {
+        x: buf.samples_u16[idx].to_f64() * scale,
+        y: buf.samples_u16[idx + 1u64].to_f64() * scale,
+        z: buf.samples_u16[idx + 2u64].to_f64() * scale,
+    }
+}
+
+/// Verifies that `buf` holds a valid allocated 16-bit linear pixel buffer.
+pub fn LinearFrame16.has_active_buffer(buf: LinearFrame16) -> bool {
+    buf.width > 0u64 && buf.height > 0u64 && buf.samples_u16.len() == buf.width * buf.height * 3u64
+}
+
+priv fn agx_curve_eval(x: f64) -> f64 {
+    let v = std.num.max(x, 0.0)
+    let a = v * (2.51 * v + 0.03)
+    let b = v * (2.43 * v + 0.59) + 0.14
+    std.num.clamp(a / b, 0.0, 1.0)
+}
+
+priv fn bt709_oetf(linear: f64) -> f64 {
+    let c = std.num.clamp(linear, 0.0, 1.0)
+    if c <= 0.0031308 { 12.92 * c } else { 1.055 * std.f64.pow(c, 1.0 / 2.4) - 0.055 }
+}
+
+priv fn build_agx_bt709_lut_u16(size: u64, peak_linear: f64) -> Vec<u16> {
+    let n = if size < 16u64 { 16u64 } else { size }
+    let lut: Vec<u16> = Vec.with_capacity(n)
+    let denom = (n - 1u64).to_f64()
+    for i in 0u64..n {
+        let lin = (i.to_f64() / denom) * peak_linear
+        let display = bt709_oetf(agx_curve_eval(lin))
+        lut.push(std.f64.round(std.num.clamp(display * 65535.0, 0.0, 65535.0)).to_u16())
+    }
+    lut
+}
+
+priv fn sample_lut_u16(lut: Vec<u16>, x: f64, peak_linear: f64) -> f64 {
+    let n = lut.len()
+    if n < 2u64 { return bt709_oetf(agx_curve_eval(x)) }
+    let t = std.num.clamp(x / peak_linear, 0.0, 1.0) * (n - 1u64).to_f64()
+    let i0 = std.num.min(std.f64.floor(t).to_u64(), n - 2u64)
+    let frac = std.num.clamp(t - i0.to_f64(), 0.0, 1.0)
+    let v0 = lut[i0].to_f64() / 65535.0
+    let v1 = lut[i0 + 1u64].to_f64() / 65535.0
+    v0 * (1.0 - frac) + v1 * frac
+}
+
+/// Post-render AgX / OCIO grading mirroring `bloodshot.gpu.CinemaGrade`,
+/// backed by an executable 16-bit linear tone-mapping LUT.
 @derive(std.Json)
 pub struct CinemaGrade {
     pub preset: str
@@ -164,10 +246,16 @@ pub struct CinemaGrade {
     pub bloom_threshold: f64 = 0.55
     pub bloom_intensity: f64 = 0.08
     pub halation_intensity: f64 = 0.0
+    pub lut_size: u64 = 0u64
+    pub lut_peak_linear: f64 = 4.0
+    pub tone_lut_u16: Vec<u16> = []
 }
 
-/// Studio neutral AgX + OCIO Base Rec.1886 grade for SDR ITU-R BT.709 delivery.
+/// Studio neutral AgX + OCIO Base Rec.1886 grade for SDR ITU-R BT.709 delivery
+/// with an allocated 65-entry 16-bit linear tone-mapping LUT.
 pub fn CinemaGrade.studio_neutral_bt709(exposure_ev: f64) -> CinemaGrade {
+    let sz = 65u64
+    let peak = 4.0
     CinemaGrade {
         preset: "studio_neutral",
         exposure_ev,
@@ -178,5 +266,47 @@ pub fn CinemaGrade.studio_neutral_bt709(exposure_ev: f64) -> CinemaGrade {
         bloom_threshold: 0.55,
         bloom_intensity: 0.08,
         halation_intensity: 0.0,
+        lut_size: sz,
+        lut_peak_linear: peak,
+        tone_lut_u16: build_agx_bt709_lut_u16(sz, peak),
     }
+}
+
+/// Verifies that `g` carries a real allocated 16-bit linear grading LUT.
+pub fn CinemaGrade.has_active_lut(g: CinemaGrade) -> bool {
+    g.lut_size >= 16u64 && g.tone_lut_u16.len() == g.lut_size
+}
+
+/// Grades a 16-bit linear `LinearFrame16` through exposure EV, AgX inset/compression LUT,
+/// highlight bloom lift, and BT.709 OETF into an 8-bit sRGB RGB24 buffer.
+pub fn CinemaGrade.grade_linear_buffer(g: CinemaGrade, buf: LinearFrame16) -> Vec<u8> {
+    let n_pix = buf.width * buf.height
+    let out = Vec.filled(n_pix * 3u64, 0u8)
+    let ev_gain = std.f64.pow(2.0, g.exposure_ev)
+    let scale = buf.peak_linear / 65535.0
+    let lut_peak = if g.lut_peak_linear > 0.0 { g.lut_peak_linear } else { 4.0 }
+    let use_lut = g.has_active_lut()
+    for p in 0u64..n_pix {
+        let idx = p * 3u64
+        let lr = buf.samples_u16[idx].to_f64() * scale * ev_gain
+        let lg = buf.samples_u16[idx + 1u64].to_f64() * scale * ev_gain
+        let lb = buf.samples_u16[idx + 2u64].to_f64() * scale * ev_gain
+        // Soft bloom lift above bloom_threshold
+        let luma = 0.2126 * lr + 0.7152 * lg + 0.0722 * lb
+        let bloom = if luma > g.bloom_threshold { (luma - g.bloom_threshold) * g.bloom_intensity } else { 0.0 }
+        let br = lr + bloom
+        let bg = lg + bloom
+        let bb = lb + bloom
+        // AgX inset matrix for gentle highlight desaturation
+        let ar = 0.842479 * br + 0.078433 * bg + 0.079223 * bb
+        let ag = 0.042328 * br + 0.878468 * bg + 0.079166 * bb
+        let ab = 0.042375 * br + 0.078433 * bg + 0.879142 * bb
+        let sr = if use_lut { sample_lut_u16(g.tone_lut_u16, ar, lut_peak) } else { bt709_oetf(agx_curve_eval(ar)) }
+        let sg = if use_lut { sample_lut_u16(g.tone_lut_u16, ag, lut_peak) } else { bt709_oetf(agx_curve_eval(ag)) }
+        let sb = if use_lut { sample_lut_u16(g.tone_lut_u16, ab, lut_peak) } else { bt709_oetf(agx_curve_eval(ab)) }
+        out[idx] = std.f64.round(std.num.clamp(sr * 255.0, 0.0, 255.0)).to_u8()
+        out[idx + 1u64] = std.f64.round(std.num.clamp(sg * 255.0, 0.0, 255.0)).to_u8()
+        out[idx + 2u64] = std.f64.round(std.num.clamp(sb * 255.0, 0.0, 255.0)).to_u8()
+    }
+    out
 }
