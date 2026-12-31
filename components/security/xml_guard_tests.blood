@@ -53,3 +53,92 @@ test "wave6 xml_guard strips CSS comments, fails closed on unclosed /*, and bloc
     validate_svg("<svg xmlns=\"http://www.w3.org/2000/svg\"><rect style=\"background-image:image-set(url('#local') 1x type('image/png'))\"/></svg>")?
     validate_svg("<svg xmlns=\"http://www.w3.org/2000/svg\"><g mask=\"url(#orbitKnockoutMask)\"><g mask=\"url(#satelliteKnockoutMask)\"/></g></svg>")?
 }
+
+test "wave8 strip_css_comments tracks quoted strings, backslash escapes, and unescaped newlines per CSS Syntax L3" {
+    // Preserves /* and */ verbatim inside double-quoted and single-quoted strings
+    assert strip_css_comments("a { content: \"/*\"; background: url(https://evil.example/a.png); content: \"*/\"; }")?
+        == "a { content: \"/*\"; background: url(https://evil.example/a.png); content: \"*/\"; }"
+    assert strip_css_comments("a { content: '/*'; background: url(https://evil.example/a.png); content: '*/'; }")?
+        == "a { content: '/*'; background: url(https://evil.example/a.png); content: '*/'; }"
+
+    // Benign /* inside a quoted string without a later */ succeeds
+    assert strip_css_comments("a { content: \"/* benign\"; }")? == "a { content: \"/* benign\"; }"
+    assert strip_css_comments("a { content: '/* benign'; }")? == "a { content: '/* benign'; }"
+
+    // Escaped quotes (\", \') and escaped backslashes (\\) inside strings
+    assert strip_css_comments("a { content: \"foo\\\"/*\"; color: red; content: \"*/\"; }")?
+        == "a { content: \"foo\\\"/*\"; color: red; content: \"*/\"; }"
+    assert strip_css_comments("a { content: 'foo\\'/*'; color: red; content: '*/'; }")?
+        == "a { content: 'foo\\'/*'; color: red; content: '*/'; }"
+    assert strip_css_comments("a { content: \"foo\\\\\"/*real*/; }")? == "a { content: \"foo\\\\\"; }"
+    assert strip_css_comments("a { content: 'foo\\\\'/*real*/; }")? == "a { content: 'foo\\\\'; }"
+
+    // Escaped newlines (\n, \r, \f, \r\n) keep string mode active
+    assert strip_css_comments("a { content: \"line1\\\n/*\"; }")? == "a { content: \"line1\\\n/*\"; }"
+    assert strip_css_comments("a { content: \"line1\\\r/*\"; }")? == "a { content: \"line1\\\r/*\"; }"
+    assert strip_css_comments("a { content: \"line1\\\r\n/*\"; }")? == "a { content: \"line1\\\r\n/*\"; }"
+    assert strip_css_comments("a { content: \"line1\\\u{000C}/*\"; }")? == "a { content: \"line1\\\u{000C}/*\"; }"
+
+    // Unescaped newlines (\n, \r, \f) exit string mode (bad-string token) so subsequent comments are stripped
+    assert strip_css_comments("a { content: \"unclosed\n/*c*/color: red; }")? == "a { content: \"unclosed\ncolor: red; }"
+    assert strip_css_comments("a { content: \"unclosed\r/*c*/color: red; }")? == "a { content: \"unclosed\rcolor: red; }"
+    assert strip_css_comments("a { content: \"unclosed\u{000C}/*c*/color: red; }")? == "a { content: \"unclosed\u{000C}color: red; }"
+
+    // Unclosed /* after unescaped newline exits string mode and fails closed with XML_MALFORMED
+    let unclosed_after_nl = try strip_css_comments("a { content: \"unclosed\n/* trailing")
+    assert unclosed_after_nl is .Err(e) && e.code == "XML_MALFORMED"
+
+    // Backslash escapes outside strings: escaped quotes do not start string mode, \\\" does
+    assert strip_css_comments("a { content: \\\"/*real*/; }")? == "a { content: \\\"; }"
+    assert strip_css_comments("a { content: \\'/*real*/; }")? == "a { content: \\'; }"
+    assert strip_css_comments("a { content: \\\\\"/*literal*/\"; }")? == "a { content: \\\\\"/*literal*/\"; }"
+    let unclosed_after_esc_quote = try strip_css_comments("a { content: \\\"/* unclosed")
+    assert unclosed_after_esc_quote is .Err(e) && e.code == "XML_MALFORMED"
+}
+
+test "wave8 xml_guard blocks quote-smuggled CSS hazards in SVG and TTML while allowing benign /* strings" {
+    // SVG <style> quote-smuggled url(), image-set(), @\69mport, javascript:, and data:text/html
+    let svg_style_attacks: Vec<str> = [
+        "<svg><style>.a{content:\"/*\";background:url(https://evil.example/a.png);content:\"*/\";}</style></svg>",
+        "<svg><style>.a{content:'/*';background:url(https://evil.example/a.png);content:'*/';}</style></svg>",
+        "<svg><style>.a{content:\"/*\";background-image:image-set('https://evil.example/a.png' 1x);content:\"*/\";}</style></svg>",
+        "<svg><style>.a{content:'/*';}@\\69mport 'https://evil.example/a.css';.b{content:'*/';}</style></svg>",
+        "<svg><style>.a{content:\"/*\";background:url(javascript:alert(1));content:\"*/\";}</style></svg>",
+        "<svg><style>.a{content:\"/*\";background:url(data:text/html,<script>alert(1)</script>);content:\"*/\";}</style></svg>",
+        "<svg><style>.a{content:\"foo\\\"/*\";background:url(https://evil.example/a.png);content:\"*/\";}</style></svg>",
+    ]
+    for payload in svg_style_attacks {
+        assert (try validate_svg(payload)).is_err()
+    }
+
+    // SVG inline style attribute quote-smuggled payloads (single quotes and XML-entity double quotes)
+    let svg_inline_attacks: Vec<str> = [
+        "<svg><rect style=\"content:'/*';background:url(https://evil.example/a.png);content:'*/'\"/></svg>",
+        "<svg><rect style=\"content:&quot;/*&quot;;background:url(https://evil.example/a.png);content:&quot;*/&quot;\"/></svg>",
+        "<svg><rect style=\"content:'/*';background-image:image-set('https://evil.example/a.png' 1x);content:'*/'\"/></svg>",
+        "<svg><rect style=\"content:'/*';@\\69mport 'https://evil.example/a.css';content:'*/'\"/></svg>",
+        "<svg><rect style=\"content:'/*';background:url(javascript:alert(1));content:'*/'\"/></svg>",
+        "<svg><rect style=\"content:'/*';background:url(data:text/html,evil);content:'*/'\"/></svg>",
+    ]
+    for payload in svg_inline_attacks {
+        assert (try validate_svg(payload)).is_err()
+    }
+
+    // TTML <style> and inline style quote-smuggled payloads
+    let ttml_attacks: Vec<str> = [
+        "<tt><head><style>.a{content:\"/*\";background:url(https://evil.example/a.png);content:\"*/\";}</style></head></tt>",
+        "<tt><head><style>.a{content:'/*';background-image:image-set('https://evil.example/a.png' 1x);content:'*/';}</style></head></tt>",
+        "<tt><head><style>.a{content:\"/*\";}@\\69mport 'https://evil.example/a.css';.b{content:\"*/\";}</style></head></tt>",
+        "<tt><head><style>.a{content:\"/*\";background:url(javascript:alert(1));content:\"*/\";}</style></head></tt>",
+        "<tt><head><style>.a{content:\"/*\";background:url(data:text/html,evil);content:\"*/\";}</style></head></tt>",
+        "<tt><body><div><p style=\"content:'/*';background:url(https://evil.example/a.png);content:'*/'\">x</p></div></body></tt>",
+        "<tt><body><div><p style=\"content:&quot;/*&quot;;background-image:image-set('https://evil.example/a.png' 1x);content:&quot;*/&quot;\">x</p></div></body></tt>",
+    ]
+    for payload in ttml_attacks {
+        assert (try validate_ttml(payload)).is_err()
+    }
+
+    // Benign SVG and TTML with /* inside CSS strings and #fragment references pass cleanly
+    validate_svg("<svg xmlns=\"http://www.w3.org/2000/svg\"><defs><mask id=\"orbitKnockoutMask\"/></defs><style>.a { content: \"/* literal\"; mask: url(#orbitKnockoutMask); }</style><rect class=\"a\" style=\"content: '/* also literal'\"/></svg>")?
+    validate_ttml("<tt xml:lang=\"ar\"><head><style>.cap { content: \"/* safe caption note\"; }</style></head><body><div><p style=\"content: '/* safe'\">مرحبا</p></div></body></tt>")?
+}
