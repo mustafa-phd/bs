@@ -35,12 +35,98 @@ priv fn hits_youtube_timestamp_px(x: f64, y: f64, w: f64, h: f64) -> bool {
 
 priv fn chapter_css_is_framed_card(html: str, sel: str) -> bool {
     match find_css_rule_block(html, sel) {
-        .Some(blk) => blk.contains("background: rgba(") && blk.contains("border-radius:") && !blk.contains("border-radius: 0"),
+        .Some(blk) => (blk.contains("background: rgba(") || blk.contains("border:"))
+            && blk.contains("border-radius:")
+            && !blk.contains("border-radius: 0"),
         .None => false,
     }
 }
 
-/// Counts framed card containers rendered in a `ch-02`..`ch-14` overlay HTML `<body>`.
+/// Minimum allowed horizontal `scaleX` factor for Arabic titles and subtitles.
+pub const MIN_OVERLAY_SCALE_X: f64 = 0.90
+
+/// Audits all `scaleX(...)` directives in CSS and inline JS, failing closed if any value falls below `0.90`.
+priv fn audit_overlay_scale_x(shot_id: str, html: str, mut errs: Vec<str>) {
+    let script_pos = html.find("<script>") catch { NotFound => html.len() }
+    let css_part = html[0u64..script_pos]
+    let pos: u64 = 0u64
+    while pos + 7u64 <= css_part.len() {
+        let found = css_part.find_from("scaleX(", pos) catch { NotFound => break }
+        let after = found + 7u64
+        let close = css_part.find_from(")", after) catch { NotFound => break }
+        let expr = css_part[after..close].trim()
+        let val_opt: Option<f64> = if expr.starts_with("calc(") {
+            let inner = expr[5u64..expr.len()].trim()
+            let slash = inner.find("/") catch { NotFound => inner.len() }
+            let num_str = inner[0u64..slash].trim()
+            let pct = std.num.parse_f64(num_str) catch { std.Malformed { .. } => -1.0 }
+            if pct >= 0.0 { .Some(pct / 100.0) } else { .None }
+        } else {
+            let parsed = std.num.parse_f64(expr) catch { std.Malformed { .. } => -1.0 }
+            if parsed >= 0.0 { .Some(parsed) } else { .None }
+        }
+        match val_opt {
+            .Some(sx) => {
+                if sx < MIN_OVERLAY_SCALE_X - 0.0001 {
+                    errs.push("$shot_id: CSS scaleX($sx) falls below minimum legibility floor $MIN_OVERLAY_SCALE_X")
+                }
+            }
+            .None => errs.push("$shot_id: unparseable CSS scaleX($expr) directive"),
+        }
+        pos = close + 1u64
+    }
+    if script_pos < html.len() {
+        let js_part = html[script_pos..html.len()]
+        if js_part.contains("scaleX(") && !js_part.contains("Math.max(0.90") && !js_part.contains("Math.max(0.9,") {
+            errs.push("$shot_id: inline JS scaleX() lacks >= 0.90 legibility floor")
+        }
+    }
+}
+
+/// Evaluates WCAG 2.2 AA/AAA and APCA body (`>= 75.0 Lc`) contrast for Ch02–Ch14 dark card overlays.
+pub fn eval_chapter_overlay_contrasts(
+    shot_id: str,
+    accent_kind: str,
+) -> (bs.tokens.ContrastReport, bs.tokens.ContrastReport, Vec<str>) {
+    let card_bg = bs.tokens.Srgb.rgb(6u8, 4u8, 16u8)
+    let title_fg = bs.tokens.Srgb.rgb(255u8, 255u8, 255u8)
+    let body_fg = bs.tokens.Srgb.rgb(245u8, 240u8, 255u8)
+    let title_c = bs.tokens.evaluate_contrast(title_fg, card_bg)
+    let body_c = bs.tokens.evaluate_contrast(body_fg, card_bg)
+    let defects: Vec<str> = []
+    if !title_c.pass_aaa_normal || !title_c.pass_apca_body {
+        defects.push("[CONTRAST_TITLE] $shot_id: title contrast failed WCAG AAA / APCA body")
+    }
+    if !body_c.pass_aaa_normal || !body_c.pass_apca_body {
+        defects.push("[CONTRAST_BODY] $shot_id: body contrast failed WCAG AAA / APCA body")
+    }
+    let acc_hex = chapter_accent_hex(accent_kind)
+    let acc_res = try bs.tokens.parse_hex_srgb(acc_hex)
+    match acc_res {
+        .Ok(acc_rgb) => {
+            let acc_c = bs.tokens.evaluate_contrast(acc_rgb, card_bg)
+            if !acc_c.pass_aaa_normal || !acc_c.pass_apca_body {
+                defects.push("[CONTRAST_ACCENT] $shot_id: accent $acc_hex failed WCAG AAA (${acc_c.wcag_ratio}) or APCA body (${acc_c.apca_lc})")
+            }
+        }
+        .Err(err) => defects.push("[CONTRAST_ACCENT_HEX] $shot_id: ${err.message}"),
+    }
+    let sub_hex = chapter_sub_hex(accent_kind)
+    let sub_res = try bs.tokens.parse_hex_srgb(sub_hex)
+    match sub_res {
+        .Ok(sub_rgb) => {
+            let sub_c = bs.tokens.evaluate_contrast(sub_rgb, card_bg)
+            if !sub_c.pass_aaa_normal || !sub_c.pass_apca_body {
+                defects.push("[CONTRAST_SUB] $shot_id: subtitle $sub_hex failed WCAG AAA / APCA body")
+            }
+        }
+        .Err(err) => defects.push("[CONTRAST_SUB_HEX] $shot_id: ${err.message}"),
+    }
+    (title_c, body_c, defects)
+}
+
+/// Counts framed card containers rendered in a `ch-02`..`ch-14` overlay HTML `<body>`,
+/// including bordered `.portrait-card` frames.
 pub fn count_chapter_overlay_cards(html: str) -> u64 {
     let body_start = html.find("<body>") catch { NotFound => 0u64 }
     let body = html[body_start..html.len()]
@@ -48,6 +134,7 @@ pub fn count_chapter_overlay_cards(html: str) -> u64 {
     let checks: Vec<(str, str)> = [
         (".hdr", "class=\"hdr\""),
         (".analysis-card", "class=\"analysis-card\""),
+        (".portrait-card", "class=\"portrait-card\""),
         (".primary-card", "class=\"primary-card\""),
         (".bullets-card", "class=\"bullets-card\""),
         (".hero-panel", "class=\"hero-panel\""),
@@ -64,7 +151,9 @@ pub fn count_chapter_overlay_cards(html: str) -> u64 {
 
 /// Audits real generated HTML/CSS for `ch-02`..`ch-14` overlays:
 /// - Exclusive `Kufam` font, `dir="rtl"`, zero bottom bars, zero flag/map paths
-/// - `<= 2` merged cards (`data-card=` and framed CSS card containers)
+/// - `<= 2` framed cards total (including `.portrait-card`), merged title inside `.analysis-card`
+/// - `bullet_3_ar` rendered whenever non-empty in `spec`
+/// - `scaleX >= 0.90` floor in CSS and inline JS
 /// - Title `64..72px` (`48..54pt`), single-line `white-space: nowrap`, top-right alignment
 /// - Every `font-size` in CSS `>= 32px` (`24pt`) and non-title text `<= title * 2/3`
 /// - 10% safe margins (`[128..1152, 72..648]`) and zero YouTube timestamp intrusion
@@ -90,6 +179,13 @@ pub fn audit_chapter_overlay_html(spec: ChapterShotSpec, html: str) -> Vec<str> 
     if !html.contains("right: 128px; top: 72px;") || !html.contains("text-align: right;") {
         errs.push("${spec.shot_id}: missing top-right alignment (right: 128px; top: 72px; text-align: right;)")
     }
+    if !spec.bullet_3_ar.is_empty() {
+        let shaped_b3 = shape_rtl_html(spec.bullet_3_ar)
+        if !html.contains(shaped_b3) && !html.contains(spec.bullet_3_ar) {
+            errs.push("${spec.shot_id}: non-empty bullet_3_ar missing from overlay HTML")
+        }
+    }
+    audit_overlay_scale_x(spec.shot_id, html, mut errs)
     let card_count = count_chapter_overlay_cards(html)
     if card_count == 0u64 || card_count > 2u64 {
         errs.push("${spec.shot_id}: card count $card_count violates 1..2 merged-card ceiling")
@@ -131,18 +227,19 @@ pub fn audit_chapter_overlay_html(spec: ChapterShotSpec, html: str) -> Vec<str> 
             errs.push("${spec.shot_id}: body/metric font-size ${fs}px exceeds 2/3 of title (${max_body_px}px)")
         }
     }
-    for sel in [".hdr", ".analysis-card"] {
-        match parse_box_px_from_rule(html, sel) {
-            .Some((x, y, w, h)) => {
-                if x < 127.9 || (x + w) > 1152.1 || y < 71.9 || (y + h) > 648.1 {
-                    errs.push("${spec.shot_id}: $sel box (${x},${y},${w}x${h}) violates 10% safe margins")
-                }
-                if hits_youtube_timestamp_px(x, y, w, h) {
-                    errs.push("${spec.shot_id}: $sel box intrudes into YouTube bottom-right timestamp zone")
-                }
+    if html.contains("class=\"hdr\"") && html.contains("class=\"analysis-card\"") {
+        errs.push("${spec.shot_id}: detached .hdr card must be merged into .analysis-card")
+    }
+    match parse_box_px_from_rule(html, ".analysis-card") {
+        .Some((x, y, w, h)) => {
+            if x < 127.9 || (x + w) > 1152.1 || y < 71.9 || (y + h) > 648.1 {
+                errs.push("${spec.shot_id}: .analysis-card box (${x},${y},${w}x${h}) violates 10% safe margins")
             }
-            .None => errs.push("${spec.shot_id}: unable to parse CSS bounding box for $sel")
+            if hits_youtube_timestamp_px(x, y, w, h) {
+                errs.push("${spec.shot_id}: .analysis-card box intrudes into YouTube bottom-right timestamp zone")
+            }
         }
+        .None => errs.push("${spec.shot_id}: unable to parse CSS bounding box for .analysis-card")
     }
     if !spec.portrait_path.is_empty() {
         if !html.contains(spec.portrait_path) {
@@ -157,6 +254,9 @@ pub fn audit_chapter_overlay_html(spec: ChapterShotSpec, html: str) -> Vec<str> 
                 if px < 700.0 {
                     errs.push("${spec.shot_id}: .portrait-card must be right-side (x=$px)")
                 }
+                if px < 127.9 || (px + pw) > 1152.1 || py < 71.9 || (py + ph) > 648.1 {
+                    errs.push("${spec.shot_id}: .portrait-card box violates 10% safe margins")
+                }
                 if hits_youtube_timestamp_px(px, py, pw, ph) {
                     errs.push("${spec.shot_id}: .portrait-card intrudes into YouTube timestamp zone")
                 }
@@ -169,7 +269,7 @@ pub fn audit_chapter_overlay_html(spec: ChapterShotSpec, html: str) -> Vec<str> 
 
 /// Parses real CSS bounding boxes and font sizes from `html` (`1280x720` px) and converts them
 /// via `0.75` px-to-pt scaling into a truthful `bs.rtl_qc.DumpLayoutFrame` (`960x540` pt)
-/// with real `frame_box` card rectangles and `framed` flags.
+/// with real `frame_box` card rectangles and `framed` flags (including bordered `.portrait-card`).
 pub fn parse_chapter_overlay_layout(
     spec: ChapterShotSpec,
     html: str,
@@ -188,111 +288,89 @@ pub fn parse_chapter_overlay_layout(
         .Some(b) => parse_css_px_value(b, "font-size") ?? 32.0
         .None => 32.0
     }
-    let (hx, hy, hw, hh) = parse_box_px_from_rule(html, ".hdr") ?? (128.0, 72.0, 1024.0, 148.0)
-    let (ax, ay, aw, ah) = parse_box_px_from_rule(html, ".analysis-card") ?? (128.0, 236.0, 540.0, 340.0)
-    let title_h = std.num.min(82.0, hh * 0.56)
-    let sub_y = hy + title_h + 6.0
-    let sub_h = std.num.max(36.0, hh - title_h - 10.0)
+    let (ax, ay, aw, ah) = parse_box_px_from_rule(html, ".analysis-card") ?? (128.0, 72.0, 1024.0, 508.0)
+    let hdr_opt: Option<(f64, f64, f64, f64)> = if html.contains("class=\"hdr\"") { parse_box_px_from_rule(html, ".hdr") } else { .None }
+    let portrait_opt = parse_box_px_from_rule(html, ".portrait-card")
 
-    let elements: Vec<bs.rtl_qc.DumpLayoutElement> = [
-        bs.rtl_qc.DumpLayoutElement {
-            id: "${spec.shot_id}_hdr_card_frame",
-            role: "frame_box",
-            x: hx * s,
-            y: hy * s,
-            w: hw * s,
-            h: hh * s,
-            font_size_pt: 0.0,
-            font_weight: 400u16,
-            bold: false,
-            line_count: 1u64,
-            framed: true,
-        },
-        bs.rtl_qc.DumpLayoutElement {
-            id: "${spec.shot_id}_analysis_card_frame",
-            role: "frame_box",
-            x: ax * s,
-            y: ay * s,
-            w: aw * s,
-            h: ah * s,
-            font_size_pt: 0.0,
-            font_weight: 400u16,
-            bold: false,
-            line_count: 1u64,
-            framed: true,
-        },
-        bs.rtl_qc.DumpLayoutElement {
-            id: "${spec.shot_id}_title",
-            role: "title",
-            x: hx * s,
-            y: hy * s,
-            w: hw * s,
-            h: title_h * s,
-            font_size_pt: title_px * s,
-            font_weight: 800u16,
-            bold: true,
-            line_count: 1u64,
-            framed: true,
-        },
-        bs.rtl_qc.DumpLayoutElement {
-            id: "${spec.shot_id}_subtitle",
-            role: "body",
-            x: hx * s,
-            y: sub_y * s,
-            w: hw * s,
-            h: sub_h * s,
-            font_size_pt: sub_px * s,
-            font_weight: 600u16,
-            bold: false,
-            line_count: 1u64,
-            framed: false,
-        },
-        bs.rtl_qc.DumpLayoutElement {
-            id: "${spec.shot_id}_analysis",
-            role: "body",
-            x: ax * s,
-            y: ay * s,
-            w: aw * s,
-            h: ah * s,
-            font_size_pt: body_px * s,
-            font_weight: 600u16,
-            bold: false,
-            line_count: 3u64,
-            framed: true,
-        },
-    ]
-
-    match parse_box_px_from_rule(html, ".portrait-card") {
-        .Some((px, py, pw, ph)) => {
+    let elements: Vec<bs.rtl_qc.DumpLayoutElement> = []
+    match hdr_opt {
+        .Some((hx, hy, hw, hh)) => {
+            let title_h = std.num.min(82.0, hh * 0.56)
+            let sub_y = hy + title_h + 6.0
+            let sub_h = std.num.max(36.0, hh - title_h - 10.0)
             elements.push(bs.rtl_qc.DumpLayoutElement {
-                id: "${spec.shot_id}_portrait_primary",
-                role: "primary_visual",
-                x: px * s,
-                y: py * s,
-                w: pw * s,
-                h: ph * s,
-                font_size_pt: 0.0,
-                font_weight: 400u16,
-                bold: false,
-                line_count: 1u64,
-                framed: false,
+                id: "${spec.shot_id}_hdr_card_frame", role: "frame_box",
+                x: hx * s, y: hy * s, w: hw * s, h: hh * s, framed: true,
+            })
+            elements.push(bs.rtl_qc.DumpLayoutElement {
+                id: "${spec.shot_id}_analysis_card_frame", role: "frame_box",
+                x: ax * s, y: ay * s, w: aw * s, h: ah * s, framed: true,
+            })
+            elements.push(bs.rtl_qc.DumpLayoutElement {
+                id: "${spec.shot_id}_title", role: "title",
+                x: hx * s, y: hy * s, w: hw * s, h: title_h * s,
+                font_size_pt: title_px * s, font_weight: 800u16, bold: true, line_count: 1u64, framed: true,
+            })
+            elements.push(bs.rtl_qc.DumpLayoutElement {
+                id: "${spec.shot_id}_subtitle", role: "body",
+                x: hx * s, y: sub_y * s, w: hw * s, h: sub_h * s,
+                font_size_pt: sub_px * s, font_weight: 600u16, bold: false, line_count: 1u64, framed: false,
+            })
+            elements.push(bs.rtl_qc.DumpLayoutElement {
+                id: "${spec.shot_id}_analysis", role: "body",
+                x: ax * s, y: ay * s, w: aw * s, h: ah * s,
+                font_size_pt: body_px * s, font_weight: 600u16, bold: false, line_count: 3u64, framed: true,
             })
         }
         .None => {
-            let vx = ax + aw + 24.0
+            let inner_x = ax + 22.0
+            let inner_w = std.num.max(200.0, aw - 44.0)
+            let title_y = ay + 14.0
+            let title_h = 74.0
+            let sub_y = title_y + title_h + 4.0
+            let sub_h = 42.0
+            let body_y = sub_y + sub_h + 14.0
+            let body_h = std.num.max(120.0, (ay + ah) - body_y - 14.0)
+            let body_w = match portrait_opt {
+                .Some((px, _, _, _)) => std.num.max(240.0, px - inner_x - 20.0)
+                .None => inner_w
+            }
+            elements.push(bs.rtl_qc.DumpLayoutElement {
+                id: "${spec.shot_id}_analysis_card_frame", role: "frame_box",
+                x: ax * s, y: ay * s, w: aw * s, h: ah * s, framed: true,
+            })
+            elements.push(bs.rtl_qc.DumpLayoutElement {
+                id: "${spec.shot_id}_title", role: "title",
+                x: inner_x * s, y: title_y * s, w: inner_w * s, h: title_h * s,
+                font_size_pt: title_px * s, font_weight: 800u16, bold: true, line_count: 1u64, framed: true,
+            })
+            elements.push(bs.rtl_qc.DumpLayoutElement {
+                id: "${spec.shot_id}_subtitle", role: "body",
+                x: inner_x * s, y: sub_y * s, w: inner_w * s, h: sub_h * s,
+                font_size_pt: sub_px * s, font_weight: 600u16, bold: false, line_count: 1u64, framed: false,
+            })
+            elements.push(bs.rtl_qc.DumpLayoutElement {
+                id: "${spec.shot_id}_analysis", role: "body",
+                x: inner_x * s, y: body_y * s, w: body_w * s, h: body_h * s,
+                font_size_pt: body_px * s, font_weight: 600u16, bold: false, line_count: 3u64, framed: false,
+            })
+        }
+    }
+
+    match portrait_opt {
+        .Some((px, py, pw, ph)) => {
+            let is_framed = chapter_css_is_framed_card(html, ".portrait-card")
+            elements.push(bs.rtl_qc.DumpLayoutElement {
+                id: "${spec.shot_id}_portrait_primary", role: "primary_visual",
+                x: px * s, y: py * s, w: pw * s, h: ph * s, framed: is_framed,
+            })
+        }
+        .None => {
+            let vx = std.num.max(640.0, ax + aw * 0.5)
             let vw = std.num.max(200.0, 1152.0 - vx)
             elements.push(bs.rtl_qc.DumpLayoutElement {
-                id: "${spec.shot_id}_hero_3d",
-                role: "primary_visual",
-                x: vx * s,
-                y: ay * s,
-                w: vw * s,
-                h: ah * s,
-                font_size_pt: 0.0,
-                font_weight: 400u16,
-                bold: false,
-                line_count: 1u64,
-                framed: false,
+                id: "${spec.shot_id}_hero_3d", role: "primary_visual",
+                x: vx * s, y: ay * s, w: vw * s, h: ah * s, framed: false,
             })
         }
     }
