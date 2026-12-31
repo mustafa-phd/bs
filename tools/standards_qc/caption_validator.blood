@@ -1,8 +1,8 @@
-/// Local SRT, WebVTT, and TTML 1.0 caption validator: verifies headers/namespaces,
-/// BCP 47 language tags (`ar`, `en`) for WebVTT/TTML 1.0, WebVTT entity escaping, balanced UAX #9
-/// `RTL BiDi Isolates` (`LRI`/`RLI`/`FSI`/`PDI`), standard Arabic letters + `كوكل` spelling,
-/// `bs.security.validate_ttml`, cue timing/duration bounds (1.0..7.0s, zero overlaps), SDH cue
-/// preservation, and >= 98% Arabic & English script word coverage against `script_segments.json`.
+/// Local SRT, WebVTT, and TTML 1.0 caption validator unified on `bs.seo` and `bs.editorial_core`:
+/// enforces 6 canonical tracks (`ar`/`en` SRT, WebVTT, TTML 1.0) + `script_segments.json`,
+/// cross-format cue parity, strict headers, W3C TTML 1.0 timestamps, <= 20.0 CPS, >= 100ms gaps,
+/// 1.0..7.0s cue bounds, balanced UAX #9 BiDi isolates, decoded Arabic editorial + tone checks,
+/// `bs.security.validate_ttml`, 100% SDH preservation, and >= 98% per-chapter script word coverage.
 namespace bs.standards_qc
 
 @derive(std.Json)
@@ -46,12 +46,49 @@ priv fn format_display_name(format: str) -> str {
     if format == "srt" { "SRT" } else if format == "vtt" { "WebVTT" } else { "TTML" }
 }
 
-priv fn append_parse_errors(parse_errors: Vec<str>, mut errors: Vec<str>) {
-    let added: u64 = 0u64
-    for err in parse_errors {
-        if added < 20u64 {
-            errors.push(err.clone())
-            added += 1u64
+priv fn resolve_and_check_lang(
+    path: str,
+    explicit_lang: str,
+    mut errors: Vec<str>,
+    header_lang: str,
+    content: str,
+) -> str {
+    let exp_norm: Option<str> = if explicit_lang.trim().is_empty() {
+        .None
+    } else {
+        let n = bs.seo.normalize_caption_lang(explicit_lang)
+        if n.is_none() {
+            errors.push("unrecognized explicit caption language '$explicit_lang' for '$path' (expected ar/ara or en/eng)")
+        }
+        n
+    }
+    let hdr_norm: Option<str> = if header_lang.trim().is_empty() {
+        .None
+    } else {
+        bs.seo.normalize_caption_lang(header_lang)
+    }
+    let file_norm = filename_lang_hint(path)
+
+    if exp_norm is .Some(e) {
+        if hdr_norm is .Some(h) && h != e {
+            errors.push("caption language mismatch for '$path': explicit '$e' != document header '$h'")
+        }
+        if file_norm is .Some(f) && f != e {
+            errors.push("caption language mismatch for '$path': explicit '$e' != filename '$f'")
+        }
+        return e
+    }
+    if hdr_norm is .Some(h) {
+        if file_norm is .Some(f) && f != h {
+            errors.push("caption language mismatch for '$path': document header '$h' != filename '$f'")
+        }
+        return h
+    }
+    match bs.seo.resolve_caption_lang(explicit_lang, path, content) {
+        .Ok(code) => code,
+        .Err(msg) => {
+            errors.push(msg)
+            ""
         }
     }
 }
@@ -61,26 +98,28 @@ priv fn validate_parsed_cues(format: str, is_arabic: bool, cues: Vec<bs.seo.Pars
         errors.push("no valid timed cues parsed from $format")
         return
     }
+    let label = format_display_name(format)
+    if is_arabic {
+        let saw_editorial = false
+        for c in cues {
+            if !saw_editorial && has_forbidden_arabic_spelling(c.text) {
+                errors.push("Arabic $label contains non-standard letters, forbidden Google transliteration (use كوكل), or sensationalist tone")
+                saw_editorial = true
+            }
+        }
+    }
     let issues: Vec<bs.seo.SyncDriftIssue> = []
     bs.seo.validate_cue_list_quality(
         format,
         format,
         cues,
-        bs.seo.CueValidationConfig {
-            max_cps: 22.0,
-            min_gap_ns: bs.seo.MIN_CUE_GAP_NS,
-            is_arabic,
-            require_pure_arabic_isolates: false,
-            check_srt_seq: true,
-            check_dangling_punct: false,
-        },
+        bs.seo.CueValidationConfig.standard(is_arabic),
         mut issues,
     )
     let added: u64 = 0u64
     let bidi_summary_added = false
     for iss in issues {
         if iss.rule_id == "SYNC_CAPTION_BIDI" && !bidi_summary_added {
-            let label = format_display_name(format)
             errors.push("Arabic $label mixes LTR tokens without UAX #9 BiDi isolates (LRI/RLI/PDI)")
             bidi_summary_added = true
         }
@@ -93,49 +132,35 @@ priv fn validate_parsed_cues(format: str, is_arabic: bool, cues: Vec<bs.seo.Pars
 
 priv fn validate_srt_content_with_lang(path: str, explicit_lang: str, content: str) -> CaptionCheckResult {
     let errors: Vec<str> = []
-    validate_cue_timestamp_lines("srt", content, 44u8, false, mut errors)
     if !has_balanced_bidi_isolates(content) {
         errors.push("unbalanced UAX #9 BiDi isolate controls (LRI/RLI/FSI/PDI)")
     }
-    let is_arabic = match bs.seo.resolve_caption_lang(explicit_lang, path, content) {
-        .Ok(lang) => lang == "ara",
-        .Err(msg) => {
-            errors.push(msg)
-            false
-        }
-    }
-    if is_arabic && has_forbidden_arabic_spelling(content) {
-        errors.push("Arabic SRT contains non-standard letters or forbidden Google transliteration (use كوكل)")
-    }
+    let lang = resolve_and_check_lang(path, explicit_lang, mut errors, "", content)
+    let is_arabic = lang == "ara"
     let parsed = bs.seo.parse_srt_cues_with_errors(content)
     append_parse_errors(parsed.errors, mut errors)
     validate_parsed_cues("srt", is_arabic, parsed.cues, mut errors)
     CaptionCheckResult { path: path.clone(), format: "srt", passed: errors.is_empty(), errors }
 }
 
-/// Validates an SRT caption string (strict comma-decimal timestamps, monotonic sequence numbers,
-/// cue timing/duration bounds 1.0..7.0s, >= 100ms gaps, <= 42 chars/line, <= 22 CPS, per-cue BiDi isolates, Arabic spelling).
+/// Validates an SRT caption string using canonical `bs.seo` parsing, quality, BiDi, and editorial rules.
 pub fn validate_srt_content(path: str, content: str) -> CaptionCheckResult {
     validate_srt_content_with_lang(path, "", content)
 }
 
-/// Validates a WebVTT caption string (`WEBVTT` header, BCP 47 `ar`/`en` tag, strict dot-decimal timestamps,
-/// cue entity escaping with valid WebVTT inline spans, timing/duration/gap/line/CPS bounds, per-cue BiDi isolates).
-pub fn validate_vtt_content(path: str, content: str) -> CaptionCheckResult {
+priv fn validate_vtt_content_with_lang(path: str, explicit_lang: str, content: str) -> CaptionCheckResult {
     let errors: Vec<str> = []
-    if !content.starts_with("WEBVTT") { errors.push("missing WEBVTT header") }
     let vtt_lang = bs.seo.extract_vtt_language_header(content)
-    if vtt_lang != "ar" && vtt_lang != "en" {
-        errors.push("missing or non-BCP-47 WebVTT Language header (expected 'Language: ar' or 'Language: en', got '$vtt_lang')")
+    let lang = resolve_and_check_lang(path, explicit_lang, mut errors, vtt_lang, content)
+    let is_arabic = lang == "ara"
+    let hdr_issues: Vec<bs.seo.SyncDriftIssue> = []
+    bs.seo.validate_caption_format_header(path, "vtt", is_arabic, content, mut hdr_issues)
+    for iss in hdr_issues {
+        errors.push(iss.message.clone())
     }
-    validate_cue_timestamp_lines("vtt", content, 46u8, true, mut errors)
     validate_vtt_cue_escaping(content, mut errors)
     if !has_balanced_bidi_isolates(content) {
         errors.push("unbalanced UAX #9 BiDi isolate controls (LRI/RLI/FSI/PDI)")
-    }
-    let is_arabic = vtt_lang == "ar"
-    if is_arabic && has_forbidden_arabic_spelling(content) {
-        errors.push("Arabic WebVTT contains non-standard letters or forbidden Google transliteration (use كوكل)")
     }
     let parsed = bs.seo.parse_vtt_cues_with_errors(content)
     append_parse_errors(parsed.errors, mut errors)
@@ -143,9 +168,12 @@ pub fn validate_vtt_content(path: str, content: str) -> CaptionCheckResult {
     CaptionCheckResult { path: path.clone(), format: "vtt", passed: errors.is_empty(), errors }
 }
 
-/// Validates a TTML 1.0 caption string (`bs.security.validate_ttml`, root `<tt>` `xmlns` & BCP 47
-/// `xml:lang="ar"|"en"`, numeric `begin`/`end` timestamps, cue timing/duration/gap/line/CPS bounds, per-cue BiDi isolates).
-pub fn validate_ttml_content(path: str, content: str) -> CaptionCheckResult {
+/// Validates a WebVTT caption string using canonical `bs.seo` header, parsing, escaping, BiDi, and editorial rules.
+pub fn validate_vtt_content(path: str, content: str) -> CaptionCheckResult {
+    validate_vtt_content_with_lang(path, "", content)
+}
+
+priv fn validate_ttml_content_with_lang(path: str, explicit_lang: str, content: str) -> CaptionCheckResult {
     let errors: Vec<str> = []
     let sec_ok = try { bs.security.validate_ttml(content)?; true } catch {
         e => {
@@ -154,20 +182,16 @@ pub fn validate_ttml_content(path: str, content: str) -> CaptionCheckResult {
         }
     }
     if sec_ok {
-        let root_tag = extract_ttml_root_open_tag(content)
-        if !root_tag.contains("xmlns=\"http://www.w3.org/ns/ttml\"") {
-            errors.push("root <tt> element missing TTML 1.0 namespace xmlns=\"http://www.w3.org/ns/ttml\"")
+        let ttml_lang = bs.seo.extract_ttml_xml_lang(content)
+        let lang = resolve_and_check_lang(path, explicit_lang, mut errors, ttml_lang, content)
+        let is_arabic = lang == "ara"
+        let hdr_issues: Vec<bs.seo.SyncDriftIssue> = []
+        bs.seo.validate_caption_format_header(path, "ttml", is_arabic, content, mut hdr_issues)
+        for iss in hdr_issues {
+            errors.push(iss.message.clone())
         }
-        if !(root_tag.contains("xml:lang=\"ar\"") || root_tag.contains("xml:lang=\"en\"")) {
-            errors.push("root <tt> element missing BCP 47 xml:lang attribute (expected xml:lang=\"ar\" or xml:lang=\"en\")")
-        }
-        validate_ttml_cue_timestamps(content, mut errors)
         if !has_balanced_bidi_isolates(content) {
             errors.push("unbalanced UAX #9 BiDi isolate controls (LRI/RLI/FSI/PDI)")
-        }
-        let is_arabic = root_tag.contains("xml:lang=\"ar\"")
-        if is_arabic && has_forbidden_arabic_spelling(content) {
-            errors.push("Arabic TTML contains non-standard letters or forbidden Google transliteration (use كوكل)")
         }
         let parsed = bs.seo.parse_ttml_cues_with_errors(content)
         append_parse_errors(parsed.errors, mut errors)
@@ -176,17 +200,20 @@ pub fn validate_ttml_content(path: str, content: str) -> CaptionCheckResult {
     CaptionCheckResult { path: path.clone(), format: "ttml", passed: errors.is_empty(), errors }
 }
 
-/// Validates an SRT, WebVTT, or TTML caption file against `script_segments.json`:
-/// enforces format/timing/duration bounds (1.0..7.0s), >= 98% Arabic/English narration word coverage,
-/// explicit fail-closed language resolution, and 100% SDH cue preservation.
-pub fn validate_caption_against_script(
+/// Validates a TTML 1.0 caption string using `bs.security.validate_ttml` and canonical `bs.seo` rules.
+pub fn validate_ttml_content(path: str, content: str) -> CaptionCheckResult {
+    validate_ttml_content_with_lang(path, "", content)
+}
+
+priv fn validate_caption_against_script_with_windows(
     file: CaptionFileInput,
     script: bs.seo.ScriptSegmentsDoc,
-) -> CaptionCheckResult {
+    chapter_windows: Vec<(u64, u64, u64)>,
+) -> (CaptionCheckResult, Vec<bs.seo.ParsedSrtCue>) {
     let base = match file.format {
         "srt" => validate_srt_content_with_lang(file.path, file.lang, file.content),
-        "vtt" => validate_vtt_content(file.path, file.content),
-        "ttml" => validate_ttml_content(file.path, file.content),
+        "vtt" => validate_vtt_content_with_lang(file.path, file.lang, file.content),
+        "ttml" => validate_ttml_content_with_lang(file.path, file.lang, file.content),
         _ => CaptionCheckResult {
             path: file.path.clone(),
             format: file.format.clone(),
@@ -211,44 +238,18 @@ pub fn validate_caption_against_script(
         }
     }
     if lang == "ara" || lang == "eng" {
-        let expected_words: Vec<str> = []
-        for seg in script.segments {
-            if seg.kind == "narration" {
-                let raw_seg = if lang == "ara" { seg.ar } else { seg.en }
-                for w in bs.seo.tokenize_caption_words(raw_seg) { expected_words.push(w.clone()) }
-            }
-        }
-        if !expected_words.is_empty() {
-            let actual_counts: Map<str, u64> = Map.new()
-            for c in cues {
-                for w in bs.seo.tokenize_caption_words(c.text) {
-                    actual_counts.insert(w.clone(), (actual_counts.lookup(w) ?? 0u64) + 1u64)
-                }
-            }
-            let covered: u64 = 0u64
-            for w in expected_words {
-                let rem = actual_counts.lookup(w) ?? 0u64
-                if rem > 0u64 {
-                    covered += 1u64
-                    actual_counts.insert(w.clone(), rem - 1u64)
-                }
-            }
-            let total = expected_words.len()
-            if covered * 100u64 < total * 98u64 {
-                let pct = (covered * 100u64) / total
-                errors.push("${file.format} ($lang) script word coverage is $pct% ($covered/$total words; required >= 98%)")
-            }
-        }
-        for seg in script.segments {
-            if seg.kind == "sdh" {
-                let expected_sdh = if lang == "ara" { seg.ar.trim() } else { seg.en.trim() }
-                if !expected_sdh.is_empty() && !bs.seo.cues_contain_sdh(cues, expected_sdh) {
-                    errors.push("${file.format} ($lang) missing SDH cue '${seg.segment_id}' ('$expected_sdh')")
-                }
-            }
-        }
+        check_script_coverage_and_sdh(file.format, lang, cues, script, chapter_windows, mut errors)
     }
-    CaptionCheckResult { path: file.path.clone(), format: file.format.clone(), passed: errors.is_empty(), errors }
+    (CaptionCheckResult { path: file.path.clone(), format: file.format.clone(), passed: errors.is_empty(), errors }, cues)
+}
+
+/// Validates an SRT, WebVTT, or TTML caption file against `script_segments.json`.
+pub fn validate_caption_against_script(
+    file: CaptionFileInput,
+    script: bs.seo.ScriptSegmentsDoc,
+) -> CaptionCheckResult {
+    let (res, _) = validate_caption_against_script_with_windows(file, script, [])
+    res
 }
 
 priv fn fs_exists(p: str) -> bool needs { std.sys.Fs } {
@@ -259,73 +260,158 @@ priv fn fs_exists(p: str) -> bool needs { std.sys.Fs } {
 pub const MAX_CAPTION_FILE_BYTES: u64 = bs.security.XML_MAX_BYTES
 
 priv fn read_text_capped(path: str, max_bytes: u64) -> Result<str, str> needs { std.sys.Fs } {
-    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .Err("failed to stat $path") }
-    if st.kind != std.sys.FileKind.File { return .Err("'$path' is not a regular file") }
-    if max_bytes > 0u64 && st.len > max_bytes {
-        return .Err("'$path' size (${st.len} B) exceeds pre-read cap ($max_bytes B)")
-    }
-    let raw = std.sys.Fs.read_text(path) catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => return .Err("failed to read $path as UTF-8")
+    let raw = bs.security.read_text_guarded_capped(path, max_bytes) catch {
+        bs.security.GuardedReadError { message, .. } => return .Err(message)
     }
     .Ok(raw)
 }
 
-priv fn load_script_for_captions_dir(dir: str, max_bytes: u64) -> Option<Result<bs.seo.ScriptSegmentsDoc, str>> needs { std.sys.Fs } {
+priv fn load_script_for_captions_dir(dir: str, max_bytes: u64) -> Result<bs.seo.ScriptSegmentsDoc, str> needs { std.sys.Fs } {
     let parent_opt: Option<str> = try { .Some(std.path.parent(dir)?) } catch { NotFound => .None }
     let local = std.path.join(dir, "script_segments.json")
     let candidate: Option<str> = if parent_opt is .Some(p) && fs_exists(std.path.join(p, "script_segments.json")) {
         .Some(std.path.join(p, "script_segments.json"))
     } else if fs_exists(local) { .Some(local) } else { .None }
-    let .Some(script_path) = candidate else { return .None }
+    let .Some(script_path) = candidate else {
+        return .Err("missing required script_segments.json for captions directory '$dir'")
+    }
     let raw = match read_text_capped(script_path, max_bytes) {
         .Ok(s) => s,
-        .Err(msg) => return .Some(.Err(msg)),
+        .Err(msg) => return .Err(msg),
     }
     match (try bs.seo.parse_script_segments(raw)) {
-        .Ok(doc) => .Some(.Ok(doc)),
-        .Err(e) => .Some(.Err("failed to parse $script_path: ${e.message}")),
+        .Ok(doc) => .Ok(doc),
+        .Err(e) => .Err("failed to parse $script_path: ${e.message}"),
     }
 }
 
-/// Audits all `.srt`, `.vtt`, and `.ttml` files in a captions directory with an explicit `Fs.stat()` pre-read cap.
+priv fn load_chapter_windows(dir: str, max_bytes: u64) -> Result<Vec<(u64, u64, u64)>, str> needs { std.sys.Fs } {
+    let parent_opt: Option<str> = try { .Some(std.path.parent(dir)?) } catch { NotFound => .None }
+    let .Some(parent) = parent_opt else { return .Ok([]) }
+    let ep_path = std.path.join(parent, "episode.json")
+    if !fs_exists(ep_path) { return .Ok([]) }
+    let raw = match read_text_capped(ep_path, max_bytes) {
+        .Ok(s) => s,
+        .Err(msg) => return .Err(msg),
+    }
+    let spec = match (try bs.seo.parse_episode_spec(raw)) {
+        .Ok(s) => s,
+        .Err(e) => return .Err("failed to parse $ep_path: ${e.message}"),
+    }
+    let out: Vec<(u64, u64, u64)> = []
+    for i in 0u64..spec.chapters.len() {
+        let ch = spec.chapters[i]
+        out.push((i + 1u64, ch.start_ns, ch.start_ns + ch.duration_ns))
+    }
+    .Ok(out)
+}
+
+/// Audits a captions directory fail-closed: requires `script_segments.json` and all six canonical
+/// tracks (`ar.srt`, `ar.vtt`, `ar.ttml`, `en.srt`, `en.vtt`, `en.ttml`), enforces cross-format cue
+/// parity per language, >= 98% per-chapter narration word coverage, and pre-read `Fs.stat()` caps.
 pub fn audit_captions_dir_with_cap(dir: str, max_bytes: u64) -> CaptionAuditReport needs { std.sys.Fs } {
     let results: Vec<CaptionCheckResult> = []
-    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => [] }
     let all_ok = true
     let script_opt: Option<bs.seo.ScriptSegmentsDoc> = match load_script_for_captions_dir(dir, max_bytes) {
-        .Some(.Ok(doc)) => .Some(doc),
-        .Some(.Err(msg)) => {
+        .Ok(doc) => .Some(doc),
+        .Err(msg) => {
             all_ok = false
             results.push(CaptionCheckResult { path: dir.clone(), format: "script_segments", passed: false, errors: [msg] })
             .None
         }
-        .None => .None,
     }
-    for e in entries {
-        let lower = std.text.ascii_lower_str(e.name)
-        let full = std.path.join(dir, e.name)
-        let fmt = if lower.ends_with(".srt") { "srt" } else if lower.ends_with(".vtt") { "vtt" } else if lower.ends_with(".ttml") { "ttml" } else { "" }
-        if fmt.is_empty() { continue }
-        let r = match read_text_capped(full, max_bytes) {
+    let chapter_windows: Vec<(u64, u64, u64)> = match load_chapter_windows(dir, max_bytes) {
+        .Ok(w) => w,
+        .Err(msg) => {
+            all_ok = false
+            results.push(CaptionCheckResult { path: dir.clone(), format: "episode_spec", passed: false, errors: [msg] })
+            []
+        }
+    }
+
+    let required: Vec<(str, str, str)> = [
+        ("ar.srt", "srt", "ara"),
+        ("ar.vtt", "vtt", "ara"),
+        ("ar.ttml", "ttml", "ara"),
+        ("en.srt", "srt", "eng"),
+        ("en.vtt", "vtt", "eng"),
+        ("en.ttml", "ttml", "eng"),
+    ]
+    let ar_srt_cues: Vec<bs.seo.ParsedSrtCue> = []
+    let ar_vtt_cues: Vec<bs.seo.ParsedSrtCue> = []
+    let ar_ttml_cues: Vec<bs.seo.ParsedSrtCue> = []
+    let en_srt_cues: Vec<bs.seo.ParsedSrtCue> = []
+    let en_vtt_cues: Vec<bs.seo.ParsedSrtCue> = []
+    let en_ttml_cues: Vec<bs.seo.ParsedSrtCue> = []
+    let have_all_six = true
+
+    for req in required {
+        let (fname, fmt, lang) = req
+        let full = std.path.join(dir, fname)
+        if !fs_exists(full) {
+            have_all_six = false
+            all_ok = false
+            results.push(CaptionCheckResult {
+                path: full,
+                format: fmt.clone(),
+                passed: false,
+                errors: ["missing required canonical caption track '$fname'"],
+            })
+            continue
+        }
+        let (r, cues) = match read_text_capped(full, max_bytes) {
             .Ok(txt) => match script_opt {
-                .Some(script) => validate_caption_against_script(CaptionFileInput { path: full.clone(), format: fmt.clone(), lang: "", content: txt }, script),
-                .None => match fmt {
-                    "srt" => validate_srt_content(full, txt),
-                    "vtt" => validate_vtt_content(full, txt),
-                    _ => validate_ttml_content(full, txt),
-                },
+                .Some(script) => {
+                    let inp = CaptionFileInput { path: full.clone(), format: fmt.clone(), lang: lang.clone(), content: txt }
+                    if chapter_windows.is_empty() && !have_all_six {
+                        let empty_cues: Vec<bs.seo.ParsedSrtCue> = []
+                        (validate_caption_against_script(inp, script), empty_cues)
+                    } else {
+                        validate_caption_against_script_with_windows(inp, script, chapter_windows)
+                    }
+                }
+                .None => {
+                    let base = match fmt {
+                        "srt" => validate_srt_content(full, txt),
+                        "vtt" => validate_vtt_content(full, txt),
+                        _ => validate_ttml_content(full, txt),
+                    }
+                    let empty_cues: Vec<bs.seo.ParsedSrtCue> = []
+                    (base, empty_cues)
+                }
             },
-            .Err(msg) => CaptionCheckResult { path: full.clone(), format: fmt.clone(), passed: false, errors: [msg] },
+            .Err(msg) => {
+                let empty_cues: Vec<bs.seo.ParsedSrtCue> = []
+                (CaptionCheckResult { path: full.clone(), format: fmt.clone(), passed: false, errors: [msg] }, empty_cues)
+            }
         }
         if !r.passed { all_ok = false }
         results.push(r)
+        if fname == "ar.srt" { ar_srt_cues = cues }
+        else if fname == "ar.vtt" { ar_vtt_cues = cues }
+        else if fname == "ar.ttml" { ar_ttml_cues = cues }
+        else if fname == "en.srt" { en_srt_cues = cues }
+        else if fname == "en.vtt" { en_vtt_cues = cues }
+        else if fname == "en.ttml" { en_ttml_cues = cues }
     }
+
+    if have_all_six && script_opt.is_some() {
+        let parity_errs: Vec<str> = []
+        check_pair_cue_parity("ar", "srt", ar_srt_cues, "vtt", ar_vtt_cues, mut parity_errs)
+        check_pair_cue_parity("ar", "srt", ar_srt_cues, "ttml", ar_ttml_cues, mut parity_errs)
+        check_pair_cue_parity("en", "srt", en_srt_cues, "vtt", en_vtt_cues, mut parity_errs)
+        check_pair_cue_parity("en", "srt", en_srt_cues, "ttml", en_ttml_cues, mut parity_errs)
+        if !parity_errs.is_empty() {
+            all_ok = false
+            results.push(CaptionCheckResult { path: dir.clone(), format: "parity", passed: false, errors: parity_errs })
+        }
+    }
+
     let checked = results.len()
-    CaptionAuditReport { dir: dir.clone(), files_checked: checked, passed: checked > 0u64 && all_ok, results }
+    CaptionAuditReport { dir: dir.clone(), files_checked: checked, passed: have_all_six && script_opt.is_some() && all_ok, results }
 }
 
-/// Audits all `.srt`, `.vtt`, and `.ttml` files in a captions directory (e.g. `videos/<ep>/captions`),
-/// cross-checking script word coverage (>= 98%) and SDH preservation when `script_segments.json` exists.
+/// Audits all six canonical caption tracks in a captions directory (e.g. `videos/<ep>/captions`).
 pub fn audit_captions_dir(dir: str) -> CaptionAuditReport needs { std.sys.Fs } {
     audit_captions_dir_with_cap(dir, MAX_CAPTION_FILE_BYTES)
 }
@@ -339,7 +425,7 @@ pub fn eval_gate_captions(rep: CaptionAuditReport) -> GateResult {
         points: if rep.passed { 10u64 } else { 0u64 },
         max_points: 10u64,
         measured: "files=${rep.files_checked} passed=${rep.passed}",
-        threshold: "files>=1 all SRT/WebVTT/TTML 1.0 valid with >=98% script coverage, 100% SDH, 1.0..7.0s cues, balanced BiDi, xml_guard CLEAN",
-        remediation: if rep.passed { "" } else { "Regenerate SRT, WebVTT, and TTML 1.0 sidecars from script_segments.json via bs.seo" },
+        threshold: "files>=6 (ar/en SRT, WebVTT, TTML 1.0) + script_segments.json valid with >=98% per-chapter coverage, 100% SDH, cross-format parity, 1.0..7.0s cues, <=20 CPS, balanced BiDi, xml_guard CLEAN",
+        remediation: if rep.passed { "" } else { "Regenerate all six SRT, WebVTT, and TTML 1.0 sidecars from script_segments.json via bs.seo" },
     }
 }

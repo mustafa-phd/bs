@@ -37,10 +37,10 @@ pub struct EditorialProfile {
     pub extra_sensational_phrases: Vec<str> = []
 }
 
-/// Full channel editorial profile (5 forbidden letters, 4 Google variants, WooCommerce, 15 sensational phrases).
+/// Full channel editorial profile (forbidden letters incl. Persian kaf/yeh, 4 Google variants, WooCommerce, 15 sensational phrases).
 pub fn EditorialProfile.full() -> EditorialProfile {
     EditorialProfile {
-        check_persian_kaf_yeh: false,
+        check_persian_kaf_yeh: true,
         check_google_spelling: true,
         check_woocommerce: true,
         check_sensationalism: true,
@@ -49,13 +49,13 @@ pub fn EditorialProfile.full() -> EditorialProfile {
     }
 }
 
-/// Caption profile: includes Persian kaf/yeh (`U+06A9`, `U+06CC`) checks alongside orthography.
+/// Caption profile: enforces Persian kaf/yeh (`U+06A9`, `U+06CC`), orthography, and serious editorial tone.
 pub fn EditorialProfile.caption() -> EditorialProfile {
     EditorialProfile {
         check_persian_kaf_yeh: true,
         check_google_spelling: true,
         check_woocommerce: true,
-        check_sensationalism: false,
+        check_sensationalism: true,
         extra_google_spellings: [],
         extra_sensational_phrases: [],
     }
@@ -145,14 +145,67 @@ pub fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
     }
 }
 
-/// Strips Arabic diacritics (tashkeel) and tatweel (`ـ`) so obfuscated variants cannot evade checks.
+/// Returns true if `cp` is an invisible zero-width or soft-hyphen format character.
+pub fn is_zero_width_or_format(cp: u32) -> bool {
+    cp == 0x200Bu32
+        || cp == 0x200Cu32
+        || cp == 0x200Du32
+        || cp == 0x2060u32
+        || cp == 0xFEFFu32
+        || cp == 0x00ADu32
+}
+
+/// Folds Arabic Presentation Forms (`U+FB56..U+FB95` and `U+FBFC..U+FBFF`) to their base Arabic-script code points.
+pub fn fold_arabic_presentation_form(cp: u32) -> u32 {
+    if cp >= 0xFB56u32 && cp <= 0xFB59u32 { return CP_PEH }
+    if cp >= 0xFB5Au32 && cp <= 0xFB5Du32 { return 0x0680u32 }
+    if cp >= 0xFB5Eu32 && cp <= 0xFB61u32 { return 0x067Au32 }
+    if cp >= 0xFB62u32 && cp <= 0xFB65u32 { return 0x067Fu32 }
+    if cp >= 0xFB66u32 && cp <= 0xFB69u32 { return 0x0679u32 }
+    if cp >= 0xFB6Au32 && cp <= 0xFB6Du32 { return CP_VEH }
+    if cp >= 0xFB6Eu32 && cp <= 0xFB71u32 { return 0x06A6u32 }
+    if cp >= 0xFB72u32 && cp <= 0xFB75u32 { return 0x0684u32 }
+    if cp >= 0xFB76u32 && cp <= 0xFB79u32 { return 0x0683u32 }
+    if cp >= 0xFB7Au32 && cp <= 0xFB7Du32 { return CP_TCHEH }
+    if cp >= 0xFB7Eu32 && cp <= 0xFB81u32 { return 0x0687u32 }
+    if cp >= 0xFB82u32 && cp <= 0xFB83u32 { return 0x068Du32 }
+    if cp >= 0xFB84u32 && cp <= 0xFB85u32 { return 0x068Cu32 }
+    if cp >= 0xFB86u32 && cp <= 0xFB87u32 { return 0x068Eu32 }
+    if cp >= 0xFB88u32 && cp <= 0xFB89u32 { return 0x0688u32 }
+    if cp >= 0xFB8Au32 && cp <= 0xFB8Bu32 { return CP_JEH }
+    if cp >= 0xFB8Cu32 && cp <= 0xFB8Du32 { return 0x0691u32 }
+    if cp >= 0xFB8Eu32 && cp <= 0xFB91u32 { return CP_PERSIAN_KAF }
+    if cp >= 0xFB92u32 && cp <= 0xFB95u32 { return CP_GAF }
+    if cp >= 0xFBFCu32 && cp <= 0xFBFFu32 { return CP_PERSIAN_YEH }
+    cp
+}
+
+priv fn is_collapsible_ws(cp: u32) -> bool {
+    cp == 0x0020u32 || cp == 0x0009u32 || cp == 0x00A0u32
+}
+
+/// Strips Arabic diacritics (tashkeel), tatweel (`ـ`), and zero-width/format code points
+/// (`U+200B`, `U+200C`, `U+200D`, `U+2060`, `U+FEFF`, `U+00AD`), normalizes NBSP (`U+00A0`)
+/// and repeated whitespace to a single ASCII space, and folds Arabic Presentation Forms
+/// (`U+FB56..U+FB95`, `U+FBFC..U+FBFF`) to base Arabic letters.
 pub fn strip_arabic_diacritics(input: str) -> str {
     let buf = std.bytes.Bytes.with_capacity(input.len())
+    let prev_ws = false
     for c in input.chars() {
         let cp: u32 = c
-        if !is_arabic_diacritic_or_tatweel(cp) {
-            push_utf8_scalar(mut buf, cp)
+        if is_arabic_diacritic_or_tatweel(cp) || is_zero_width_or_format(cp) {
+            continue
         }
+        if is_collapsible_ws(cp) {
+            if !prev_ws {
+                buf.push_byte(32u8)
+                prev_ws = true
+            }
+            continue
+        }
+        prev_ws = false
+        let folded = fold_arabic_presentation_form(cp)
+        push_utf8_scalar(mut buf, folded)
     }
     buf.to_str() catch { std.Malformed { .. } => input.clone() }
 }
@@ -179,8 +232,10 @@ pub fn scan_line(
     profile: EditorialProfile,
     mut out: Vec<EditorialMatch>,
 ) {
-    // 1. Forbidden non-standard Arabic letters
-    for c in line.chars() {
+    let normalized = strip_arabic_diacritics(line)
+
+    // 1. Forbidden non-standard Arabic letters (evaluated after presentation-form folding)
+    for c in normalized.chars() {
         let cp: u32 = c
         let bad_name = forbidden_arabic_letter_name(cp, profile.check_persian_kaf_yeh)
         if !bad_name.is_empty() {
@@ -194,8 +249,6 @@ pub fn scan_line(
             })
         }
     }
-
-    let normalized = strip_arabic_diacritics(line)
 
     // 2. Mandatory Google spelling (`كوكل`)
     if profile.check_google_spelling {
