@@ -44,3 +44,254 @@ test "Wave 11: validate_ttml rejects non-NCName xml:id payloads with XML_INVALID
     }
     assert got_code == "XML_INVALID_ID"
 }
+
+test "walk_files_guarded skips symlinks, extension-named dirs, skip_dirs, and enforces max_depth" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "bs_walk_sym_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all(std.path.join(root, "sub/deep/too_deep"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "skip_me"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, ".hidden"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "fake.blood"))?
+
+        let top_file = std.path.join(root, "ok.blood")
+        let sub_file = std.path.join(root, "sub/nested.blood")
+        let deep_file = std.path.join(root, "sub/deep/deep.blood")
+        let skipped_file = std.path.join(root, "skip_me/ignored.blood")
+        let hidden_file = std.path.join(root, ".hidden/secret.blood")
+        let ext_dir_child = std.path.join(root, "fake.blood/inside.blood")
+        std.sys.write_text(top_file, "// top\n")?
+        std.sys.write_text(sub_file, "// sub\n")?
+        std.sys.write_text(deep_file, "// deep\n")?
+        std.sys.write_text(skipped_file, "// skip\n")?
+        std.sys.write_text(hidden_file, "// hidden\n")?
+        std.sys.write_text(ext_dir_child, "// inside ext dir\n")?
+
+        // Directory symlink loop, directory symlink, and file symlink must all be ignored
+        let loop_link = std.path.join(root, "loop_dir")
+        let sub_link = std.path.join(root, "sym_sub")
+        let file_link = std.path.join(root, "sym.blood")
+        std.sys.Fs.symlink(root, loop_link)?
+        std.sys.Fs.symlink(std.path.join(root, "sub"), sub_link)?
+        std.sys.Fs.symlink(top_file, file_link)?
+
+        // Bounded walk with max_depth = 1 collects depth 0 and depth 1 only
+        let found = walk_files_guarded(
+            root,
+            SafeWalkOptions {
+                extensions: [".blood"],
+                skip_dirs: ["skip_me"],
+                max_depth: 1u64,
+                skip_hidden_dirs: true,
+            },
+        )?
+        assert found.len() == 2u64
+        assert found.contains(top_file)
+        assert found.contains(sub_file)
+        assert !found.contains(deep_file)
+        assert !found.contains(skipped_file)
+        assert !found.contains(hidden_file)
+        assert !found.contains(ext_dir_child)
+        assert !found.contains(file_link)
+
+        // fail_on_max_depth = true fails closed when depth cap is exceeded
+        let depth_err = try {
+            let _ = walk_files_guarded(
+                root,
+                SafeWalkOptions {
+                    extensions: [".blood"],
+                    skip_dirs: ["skip_me"],
+                    max_depth: 1u64,
+                    skip_hidden_dirs: true,
+                    fail_on_max_depth: true,
+                },
+            )?
+            false
+        } catch {
+            WalkError { kind, .. } => kind == .MaxDepthExceeded
+        }
+        assert depth_err
+
+        // read_text_guarded_capped rejects file symlinks with NonRegular
+        let sym_read_err = try {
+            let _ = read_text_guarded_capped(file_link, 1024u64)?
+            false
+        } catch {
+            GuardedReadError { kind, .. } => kind == .NonRegular
+        }
+        assert sym_read_err
+    }
+}
+
+test "walk_files_guarded fails closed on missing root and unreadable directories" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "bs_walk_err_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        // Missing root fails with ListFailed
+        let missing = std.path.join(tmp.path(), "does_not_exist")
+        let missing_err = try {
+            let _ = walk_files_guarded(missing, SafeWalkOptions { extensions: [".blood"] })?
+            false
+        } catch {
+            WalkError { kind, path, .. } => kind == .ListFailed && path == missing
+        }
+        assert missing_err
+
+        // Unreadable root directory (0o000) fails with ListFailed
+        let locked_root = std.path.join(tmp.path(), "locked_root")
+        std.sys.Fs.create_dir_mode(locked_root, 0u32)?
+        defer { let _ = try std.sys.Fs.remove(locked_root) }
+        let locked_root_err = try {
+            let _ = walk_files_guarded(locked_root, SafeWalkOptions { extensions: [".blood"] })?
+            false
+        } catch {
+            WalkError { kind, path, .. } => kind == .ListFailed && path == locked_root
+        }
+        assert locked_root_err
+
+        // Unreadable subdirectory inside readable root fails with ListFailed
+        let readable = std.path.join(tmp.path(), "readable")
+        std.sys.Fs.make_dir_all(readable)?
+        let locked_sub = std.path.join(readable, "locked_sub")
+        std.sys.Fs.create_dir_mode(locked_sub, 0u32)?
+        defer { let _ = try std.sys.Fs.remove(locked_sub) }
+        let locked_sub_err = try {
+            let _ = walk_files_guarded(readable, SafeWalkOptions { extensions: [".blood"] })?
+            false
+        } catch {
+            WalkError { kind, path, .. } => kind == .ListFailed && path == locked_sub
+        }
+        assert locked_sub_err
+    }
+}
+
+test "read_bytes_guarded_capped enforces regular file, byte cap, and symlink rejection" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "bs_bytes_guard_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let root = tmp.path()
+
+        let bin_path = std.path.join(root, "sample.bin")
+        std.sys.Fs.write(bin_path, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8])?
+        let got = read_bytes_guarded_capped(bin_path, 16u64)?
+        assert got.len() == 6u64 && got[0] == 1u8 && got[5] == 6u8
+
+        let too_big = try { let _ = read_bytes_guarded_capped(bin_path, 4u64)?; false } catch {
+            GuardedReadError { kind, .. } => kind == .TooLarge
+        }
+        assert too_big
+
+        let dir_err = try { let _ = read_bytes_guarded_capped(root, 16u64)?; false } catch {
+            GuardedReadError { kind, .. } => kind == .NonRegular
+        }
+        assert dir_err
+
+        let sym_path = std.path.join(root, "sym.bin")
+        std.sys.Fs.symlink(bin_path, sym_path)?
+        let sym_err = try { let _ = read_bytes_guarded_capped(sym_path, 16u64)?; false } catch {
+            GuardedReadError { kind, .. } => kind == .NonRegular
+        }
+        assert sym_err
+
+        let missing_err = try { let _ = read_bytes_guarded_capped(std.path.join(root, "missing.bin"), 16u64)?; false } catch {
+            GuardedReadError { kind, .. } => kind == .Io
+        }
+        assert missing_err
+    }
+}
+
+test "validate_safe_media_path and validate_safe_media_path_fs enforce lexical, protected, protocol, and symlink guards" {
+    assert validate_safe_media_path("./videos/ep02/exports/out.mp4")? == "videos/ep02/exports/out.mp4"
+    assert (try validate_safe_media_path("../escape.mp4")) is .Err(SecurityError { code: "PATH_TRAVERSAL", .. })
+    assert (try validate_safe_media_path("/tmp/abs.mp4")) is .Err(SecurityError { code: "PATH_TRAVERSAL", .. })
+    assert (try validate_safe_media_path("videos\\ep02\\out.mp4")) is .Err(SecurityError { code: "PATH_TRAVERSAL", .. })
+    assert (try validate_safe_media_path("-y")) is .Err(SecurityError { code: "PATH_LEADING_DASH", .. })
+    assert (try validate_safe_media_path("http://evil.example/a.mp4")) is .Err(SecurityError { code: "PATH_PROTOCOL", .. })
+    assert (try validate_safe_media_path("concat:a.mp4|b.mp4")) is .Err(SecurityError { code: "PATH_PROTOCOL", .. })
+    assert (try validate_safe_media_path("dist/out.mp4")) is .Err(SecurityError { code: "FORBIDDEN_DIST", .. })
+    assert (try validate_safe_media_path("IMAGE-SOURCES.md")) is .Err(SecurityError { code: "PROTECTED_PATH", .. })
+    assert (try validate_safe_media_path("assets/brand/logo.svg")) is .Err(SecurityError { code: "PROTECTED_PATH", .. })
+    assert (try validate_safe_media_path("assets/icons/home.svg")) is .Err(SecurityError { code: "PROTECTED_PATH", .. })
+    assert (try validate_safe_media_path("videos/iraq-digital-govt/clips/ch01_s01.png")) is .Err(SecurityError { code: "FROZEN_OUTPUT", .. })
+
+    let nul_bytes = std.bytes.Bytes.new()
+    nul_bytes.push_str("videos/ep02/a")
+    nul_bytes.push_byte(0u8)
+    nul_bytes.push_str(".mp4")
+    let nul_path = nul_bytes.to_str()?
+    assert (try validate_safe_media_path(nul_path)) is .Err(SecurityError { code: "PATH_NUL", .. })
+
+    let args_file: Vec<str> = ["-y"]
+    push_ffmpeg_input_path(mut args_file, "videos/ep02/in.mp4", false)
+    push_ffmpeg_output_path(mut args_file, "videos/ep02/out.mp4")
+    assert args_file == ["-y", "-protocol_whitelist", "file", "-i", "videos/ep02/in.mp4", "videos/ep02/out.mp4"]
+    assert !args_file.contains("--")
+    verify_ffmpeg_arg_invariants(args_file)?
+
+    let args_pipe: Vec<str> = ["-y"]
+    push_ffmpeg_input_with_opts(mut args_pipe, "pipe:0", true, ["-f", "yuv4mpegpipe"])
+    push_ffmpeg_input_path(mut args_pipe, "videos/ep02/audio.m4a", false)
+    push_ffmpeg_output_path(mut args_pipe, "videos/ep02/out.mp4")
+    assert args_pipe == [
+        "-y",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-f",
+        "yuv4mpegpipe",
+        "-i",
+        "pipe:0",
+        "-protocol_whitelist",
+        "file",
+        "-i",
+        "videos/ep02/audio.m4a",
+        "videos/ep02/out.mp4",
+    ]
+    verify_ffmpeg_arg_invariants(args_pipe)?
+
+    // validate_ffmpeg_arg_path allows /tmp scratch paths and rejects leading '-', ':', and NUL
+    assert validate_ffmpeg_arg_path("/tmp/bs_scratch.wav", false)? == "/tmp/bs_scratch.wav"
+    assert validate_ffmpeg_arg_path("/tmp/-weird-input.png", false)? == "/tmp/-weird-input.png"
+    assert validate_ffmpeg_arg_path("pipe:0", true)? == "pipe:0"
+    assert (try validate_ffmpeg_arg_path("pipe:0", false)) is .Err(SecurityError { code: "PATH_PROTOCOL", .. })
+    assert (try validate_ffmpeg_arg_path("-evil.mp4", false)) is .Err(SecurityError { code: "PATH_LEADING_DASH", .. })
+    assert (try validate_ffmpeg_arg_path("http://evil.example/a.mp4", false)) is .Err(SecurityError { code: "PATH_PROTOCOL", .. })
+    assert (try validate_ffmpeg_arg_path(nul_path, false)) is .Err(SecurityError { code: "PATH_NUL", .. })
+
+    // verify_ffmpeg_arg_invariants rejects '--', missing per-input whitelist, unsafe whitelist, and dash paths
+    assert (try verify_ffmpeg_arg_invariants(["-y", "-protocol_whitelist", "file", "-i", "in.mp4", "--", "out.mp4"])) is .Err(SecurityError { code: "FFMPEG_DOUBLE_DASH", .. })
+    assert (try verify_ffmpeg_arg_invariants(["-y", "-protocol_whitelist", "file", "-i", "a.wav", "-i", "b.wav", "out.wav"])) is .Err(SecurityError { code: "FFMPEG_MISSING_WHITELIST", .. })
+    assert (try verify_ffmpeg_arg_invariants(["-y", "-protocol_whitelist", "file,http", "-i", "a.wav", "out.wav"])) is .Err(SecurityError { code: "FFMPEG_UNSAFE_WHITELIST", .. })
+    assert (try verify_ffmpeg_arg_invariants(["-y", "-protocol_whitelist", "file", "-i", "pipe:0", "out.mp4"])) is .Err(SecurityError { code: "FFMPEG_STREAM_WHITELIST", .. })
+    assert (try verify_ffmpeg_arg_invariants(["-y", "-protocol_whitelist", "file", "-i", "-bad.wav", "out.wav"])) is .Err(SecurityError { code: "PATH_LEADING_DASH", .. })
+    assert (try verify_ffmpeg_arg_invariants(["-y", "-protocol_whitelist", "file", "-i", "a.wav", "-bad.wav"])) is .Err(SecurityError { code: "PATH_LEADING_DASH", .. })
+    verify_ffmpeg_arg_invariants(["-hide_banner", "-protocol_whitelist", "file", "-i", "a.wav", "-f", "null", "-"])?
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "bs_media_sym_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let ws = std.path.join(tmp.path(), "ws")
+        let outside = std.path.join(tmp.path(), "outside")
+        std.sys.Fs.make_dir_all(std.path.join(ws, "videos/ep02/exports"))?
+        std.sys.Fs.make_dir_all(outside)?
+
+        let inside_file = std.path.join(ws, "videos/ep02/exports/ok.mp4")
+        std.sys.write_text(inside_file, "ok")?
+        assert validate_safe_media_path_fs(ws, "videos/ep02/exports/ok.mp4")? == "videos/ep02/exports/ok.mp4"
+        assert validate_safe_media_path_fs(ws, "videos/ep02/exports/new/nested/out.mp4")? == "videos/ep02/exports/new/nested/out.mp4"
+
+        // Direct symlink file escaping workspace
+        let outside_file = std.path.join(outside, "secret.mp4")
+        std.sys.write_text(outside_file, "secret")?
+        let file_link = std.path.join(ws, "videos/ep02/exports/escape.mp4")
+        std.sys.Fs.symlink(outside_file, file_link)?
+        assert (try validate_safe_media_path_fs(ws, "videos/ep02/exports/escape.mp4")) is .Err(SecurityError { code: "SYMLINK_ESCAPE", .. })
+
+        // Non-existent output whose nearest existing ancestor is a symlink escaping workspace
+        let dir_link = std.path.join(ws, "videos/ep02/escaped_dir")
+        std.sys.Fs.symlink(outside, dir_link)?
+        assert (try validate_safe_media_path_fs(ws, "videos/ep02/escaped_dir/subdir/new_out.mp4")) is .Err(SecurityError { code: "SYMLINK_ESCAPE", .. })
+    }
+}

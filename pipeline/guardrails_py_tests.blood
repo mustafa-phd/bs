@@ -107,3 +107,98 @@ test "verify_render_accel_makefile accepts conditional x86_64 native and rejects
         assert bad.errors[0].contains("BLOOD_CPU=native")
     }
 }
+
+test "audit_workspace fails closed on missing root and unreadable subdirectories" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "bs_pipe_unreadable_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        // Missing root records hard errors
+        let missing_rep = audit_workspace(std.path.join(tmp.path(), "no_such_root"))
+        assert !missing_rep.errors.is_empty()
+
+        // Unreadable root records hard errors
+        let locked_root = std.path.join(tmp.path(), "locked_root")
+        std.sys.Fs.create_dir_mode(locked_root, 0u32)?
+        defer { let _ = try std.sys.Fs.remove(locked_root) }
+        let locked_root_rep = audit_workspace(locked_root)
+        assert !locked_root_rep.errors.is_empty()
+
+        // Unreadable subdirectory inside readable root records hard error naming subdir
+        let ws = std.path.join(tmp.path(), "ws_sub")
+        std.sys.Fs.make_dir_all(std.path.join(ws, "src"))?
+        let locked_sub = std.path.join(ws, "src/locked_sub")
+        std.sys.Fs.create_dir_mode(locked_sub, 0u32)?
+        defer { let _ = try std.sys.Fs.remove(locked_sub) }
+        let sub_rep = audit_workspace(ws)
+        assert !sub_rep.errors.is_empty()
+        let saw_locked = false
+        for e in sub_rep.errors {
+            if e.contains("locked_sub") { saw_locked = true }
+        }
+        assert saw_locked
+    }
+}
+
+test "audit_workspace skips symlink dirs and extension-named dirs and enforces pre-read 40 KiB cap" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "bs_pipe_hardened_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let ws = std.path.join(tmp.path(), "ws")
+        std.sys.Fs.make_dir_all(std.path.join(ws, "foo.blood"))?
+        std.sys.Fs.make_dir_all(std.path.join(ws, "bar.py"))?
+
+        let ok_blood = std.path.join(ws, "ok.blood")
+        let ok_py = std.path.join(ws, "ok.py")
+        std.sys.write_text(ok_blood, "namespace bs.tmp\n")?
+        std.sys.write_text(ok_py, "x = 1\n")?
+        // Files inside extension-named dirs must never be visited
+        std.sys.write_text(std.path.join(ws, "foo.blood/nested.blood"), "let k = std.crypto.SipKey {}\n")?
+        std.sys.write_text(std.path.join(ws, "bar.py/nested.py"), "x = 1\n")?
+
+        // Directory symlink loop and file symlinks must be ignored
+        std.sys.Fs.symlink(ws, std.path.join(ws, "loop_dir"))?
+        let sym_blood = std.path.join(ws, "sym.blood")
+        let sym_py = std.path.join(ws, "sym.py")
+        std.sys.Fs.symlink(ok_blood, sym_blood)?
+        std.sys.Fs.symlink(ok_py, sym_py)?
+
+        let rep_clean = audit_workspace(ws)
+        assert rep_clean.errors.is_empty()
+        assert rep_clean.files_checked == 2u64
+
+        // Non-regular file passed to read_guarded_source_file fails closed
+        let rep_nr = GuardrailReport { files_checked: 0u64, warnings: [], errors: [] }
+        let nr_out = read_guarded_source_file(sym_blood, mut rep_nr)
+        assert nr_out.is_none()
+        assert rep_nr.errors.len() == 1u64
+        assert rep_nr.errors[0].contains("non-regular")
+
+        // Oversized .blood and .py files (> 40960 bytes) trigger 40 KB hard ceiling and increment files_checked
+        let over_buf = std.bytes.Bytes.with_capacity(40961u64)
+        for _ in 0..40961u64 { over_buf.push_byte(97u8) }
+        let over_str = over_buf.to_str()?
+        std.sys.write_text(std.path.join(ws, "huge.blood"), over_str)?
+        std.sys.write_text(std.path.join(ws, "huge.py"), over_str)?
+
+        let rep_over = audit_workspace(ws)
+        assert rep_over.files_checked == 4u64
+        let saw_huge_blood = false
+        let saw_huge_py = false
+        for e in rep_over.errors {
+            if e.contains("huge.blood") && e.contains("40 KB hard ceiling") { saw_huge_blood = true }
+            if e.contains("huge.py") && e.contains("40 KB hard ceiling") { saw_huge_py = true }
+        }
+        assert saw_huge_blood && saw_huge_py
+
+        // Invalid UTF-8 .py file records hard error
+        std.sys.Fs.write(std.path.join(ws, "bad_utf8.py"), [0xFFu8, 0xFEu8, 0x80u8])?
+        let rep_utf8 = audit_workspace(ws)
+        let saw_py_utf8 = false
+        for e in rep_utf8.errors {
+            if e.contains("bad_utf8.py") && e.contains("unable to read") { saw_py_utf8 = true }
+        }
+        assert saw_py_utf8
+    }
+}

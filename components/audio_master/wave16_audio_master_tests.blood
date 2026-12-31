@@ -1,0 +1,199 @@
+/// Wave 16 unit tests for `bs.audio_master`:
+/// - Rejects declared silence/loop windows when `--wav` is omitted
+/// - Decodes 24-in-32-bit WAVE_FORMAT_EXTENSIBLE stereo WAV accurately
+/// - Rejects u64 overflow windows, sample-rate mismatch, invalid max_loop_step_delta, negative fallback bpm/start_s
+/// - Verifies -fflags +bitexact -map_metadata -1 -map_chapters -1 on mastering commands
+/// - Verifies validate_bounced_stem_wav_file rejects non-compliant WAVs and accepts clean 48kHz 24-bit WAV
+namespace bs.audio_master
+
+priv fn w16_make_extensible_24in32_stereo_wav(sample_rate: u32, samples_l: [i32], samples_r: [i32]) -> Vec<u8> {
+    let n = samples_l.len()
+    let data_len = (n * 8u64).to_u32() // 2 channels * 4 bytes (container_bits_per_sample=32)
+    let riff_size = (4u32 + (8u32 + 40u32) + (8u32 + data_len))
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le(riff_size)
+    b.push_str("WAVE")
+    // fmt  chunk: 40 bytes WAVE_FORMAT_EXTENSIBLE (0xFFFE)
+    b.push_str("fmt ")
+    b.push_u32_le(40u32)
+    b.push_u16_le(0xFFFEu16) // WAVE_FORMAT_EXTENSIBLE
+    b.push_u16_le(2u16)      // stereo
+    b.push_u32_le(sample_rate)
+    b.push_u32_le(sample_rate * 8u32) // byte rate
+    b.push_u16_le(8u16)      // block_align = 8
+    b.push_u16_le(32u16)     // container_bits_per_sample = 32
+    b.push_u16_le(22u16)     // cbSize = 22
+    b.push_u16_le(24u16)     // wValidBitsPerSample = 24
+    b.push_u32_le(3u32)      // dwChannelMask = FL|FR
+    // KSDATAFORMAT_SUBTYPE_PCM GUID: 01 00 00 00 00 00 10 00 80 00 00 aa 00 38 9b 71
+    b.push_bytes([
+        0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x10u8, 0x00u8,
+        0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8,
+    ])
+    // data chunk: 24-in-32-bit MSB-aligned (LSB pad byte = 0x00, bytes 1..3 = 24-bit signed LE)
+    b.push_str("data")
+    b.push_u32_le(data_len)
+    for i in 0u64..n {
+        let vl = samples_l[i]
+        let vr = samples_r[i]
+        b.push_byte(0u8)
+        b.push_byte((vl & 0xFF).to_u8())
+        b.push_byte(((vl >> 8) & 0xFF).to_u8())
+        b.push_byte(((vl >> 16) & 0xFF).to_u8())
+        b.push_byte(0u8)
+        b.push_byte((vr & 0xFF).to_u8())
+        b.push_byte(((vr >> 8) & 0xFF).to_u8())
+        b.push_byte(((vr >> 16) & 0xFF).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "Wave 16 audio_master: verify_beat_grid_manifest rejects missing --wav when windows are declared" {
+    let m_sil = BeatGridManifest {
+        bpm: 120.0,
+        sample_rate_hz: 48000u64,
+        cues: [],
+        silence_windows: [SampleWindowSpec { start_sample: 0u64, length_samples: 4u64 }],
+        loop_windows: [],
+        max_loop_step_delta: 0.01,
+    }
+    assert((try verify_beat_grid_manifest(m_sil, .None)).is_err())
+
+    let m_loop = BeatGridManifest {
+        bpm: 120.0,
+        sample_rate_hz: 48000u64,
+        cues: [],
+        silence_windows: [],
+        loop_windows: [SampleWindowSpec { start_sample: 0u64, length_samples: 4u64 }],
+        max_loop_step_delta: 0.01,
+    }
+    assert((try verify_beat_grid_manifest(m_loop, .None)).is_err())
+}
+
+test "Wave 16 audio_master: 24-in-32-bit WAVE_FORMAT_EXTENSIBLE stereo WAV decodes silence and loop windows" {
+    // 4 silent frames followed by 4 seamless loop frames (1000, 1000, 1000, 1000)
+    let sl: Vec<i32> = [0, 0, 0, 0, 1000, 1000, 1000, 1000]
+    let sr: Vec<i32> = [0, 0, 0, 0, -1000, -1000, -1000, -1000]
+    let wav = w16_make_extensible_24in32_stereo_wav(48000u32, sl.view_of(), sr.view_of())
+
+    let decoded = decode_wav_pcm_channels(wav.view_of())?
+    let chans = decoded.channels
+    assert(decoded.sample_rate_hz == 48000u64)
+    assert(chans.len() == 2u64 && chans[0].len() == 8u64 && chans[1].len() == 8u64)
+    assert(chans[0][0] == 0.0 && chans[0][4] > 0.0 && chans[1][4] < 0.0)
+
+    let m_ok = BeatGridManifest {
+        bpm: 120.0,
+        sample_rate_hz: 48000u64,
+        cues: [BeatGridCueSpec { name: "hit", bus: "sfx", beat: 0u64, gain_db: 0.0 }],
+        silence_windows: [SampleWindowSpec { start_sample: 0u64, length_samples: 4u64 }],
+        loop_windows: [SampleWindowSpec { start_sample: 4u64, length_samples: 4u64 }],
+        max_loop_step_delta: 0.01,
+    }
+    let rep = verify_beat_grid_manifest(m_ok, .Some(wav.clone()))?
+    assert(rep.wav_checked && rep.silence_windows_checked == 1u64 && rep.loop_windows_checked == 1u64)
+
+    // Non-silent frame inside silence window must fail
+    let m_bad_sil = BeatGridManifest {
+        bpm: 120.0,
+        sample_rate_hz: 48000u64,
+        cues: [],
+        silence_windows: [SampleWindowSpec { start_sample: 2u64, length_samples: 4u64 }],
+        loop_windows: [],
+        max_loop_step_delta: 0.01,
+    }
+    assert((try verify_beat_grid_manifest(m_bad_sil, .Some(wav.clone()))).is_err())
+
+    // Sample-rate mismatch (44100 vs 48000) must fail
+    let m_bad_sr = BeatGridManifest {
+        bpm: 120.0,
+        sample_rate_hz: 44100u64,
+        cues: [],
+        silence_windows: [SampleWindowSpec { start_sample: 0u64, length_samples: 4u64 }],
+        loop_windows: [],
+        max_loop_step_delta: 0.01,
+    }
+    assert((try verify_beat_grid_manifest(m_bad_sr, .Some(wav.clone()))).is_err())
+
+    // u64 overflow in silence/loop window bounds must fail closed
+    let m_ovf = BeatGridManifest {
+        bpm: 120.0,
+        sample_rate_hz: 48000u64,
+        cues: [],
+        silence_windows: [SampleWindowSpec { start_sample: std.u64.MAX - 2u64, length_samples: 4u64 }],
+        loop_windows: [],
+        max_loop_step_delta: 0.01,
+    }
+    assert((try verify_beat_grid_manifest(m_ovf, .Some(wav))).is_err())
+}
+
+test "Wave 16 audio_master: rejects invalid max_loop_step_delta and negative fallback bpm or start_s" {
+    let m_neg_tol = BeatGridManifest {
+        bpm: 120.0,
+        sample_rate_hz: 48000u64,
+        cues: [BeatGridCueSpec { name: "hit", bus: "sfx", beat: 0u64, gain_db: 0.0 }],
+        silence_windows: [],
+        loop_windows: [],
+        max_loop_step_delta: -0.01,
+    }
+    assert((try verify_beat_grid_manifest(m_neg_tol, .None)).is_err())
+
+    let m_nan_tol = BeatGridManifest {
+        bpm: 120.0,
+        sample_rate_hz: 48000u64,
+        cues: [BeatGridCueSpec { name: "hit", bus: "sfx", beat: 0u64, gain_db: 0.0 }],
+        silence_windows: [],
+        loop_windows: [],
+        max_loop_step_delta: std.f64.NAN,
+    }
+    assert((try verify_beat_grid_manifest(m_nan_tol, .None)).is_err())
+
+    // Negative fallback bpm and negative start_s in fallback JSON
+    assert((try parse_beat_grid_manifest_json("{\"bpm\": -120.0, \"cues\": []}")).is_err())
+    assert((try parse_beat_grid_manifest_json("{\"beat_grid_bpm\": -90.0, \"cues\": []}")).is_err())
+    assert((try parse_beat_grid_manifest_json("{\"bpm\": 120.0, \"cues\": [{\"name\": \"c1\", \"bus\": \"sfx\", \"start_s\": -1.0}]}")).is_err())
+}
+
+test "Wave 16 audio_master: mastering commands strip metadata/chapters with bitexact and validate_bounced_stem_wav_file enforces hygiene" {
+    let paths = DuckMixPaths {
+        dialogue_wav: "v.wav",
+        music_wav: "b.wav",
+        sfx_wav: "s.wav",
+        out_mix_wav: "m.wav",
+    }
+    let duck = build_ducking_mix_cmd("ffmpeg", paths, DuckingConfig.wcag_default())
+    assert(duck.args.contains("-fflags") && duck.args.contains("+bitexact"))
+    assert(duck.args.contains("-map_metadata") && duck.args.contains("-map_chapters"))
+
+    let bg = build_ducked_bg_bus_cmd("ffmpeg", paths, DuckingConfig.wcag_default(), "bg.wav")
+    assert(bg.args.contains("-fflags") && bg.args.contains("+bitexact"))
+    assert(bg.args.contains("-map_metadata") && bg.args.contains("-map_chapters"))
+
+    let p2 = build_loudnorm_pass2_cmd(
+        "ffmpeg",
+        "mix.wav",
+        "master.wav",
+        AudioMasterSpec.canonical(),
+        LoudnormMeasurement {
+            input_i: "-18.0",
+            input_tp: "-2.0",
+            input_lra: "6.0",
+            input_thresh: "-28.0",
+            target_offset: "0.0",
+        },
+    )
+    assert(p2.args.contains("-fflags") && p2.args.contains("+bitexact"))
+    assert(p2.args.contains("-map_metadata") && p2.args.contains("-map_chapters"))
+
+    // validate_bounced_stem_wav_file rejects 24-in-32-bit extensible WAV (expects packed 24-bit pcm_s24le)
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_w16_wav_val_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let bad_p = tmp.join("extensible_24in32.wav")?
+        let sl: Vec<i32> = [0, 0]
+        let sr: Vec<i32> = [0, 0]
+        std.sys.Fs.write(bad_p, w16_make_extensible_24in32_stereo_wav(48000u32, sl.view_of(), sr.view_of()))?
+        assert((try validate_bounced_stem_wav_file(bad_p)).is_err())
+    }
+}

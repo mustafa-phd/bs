@@ -1,0 +1,294 @@
+/// Overflow-safe bounds, metadata, and resource-cap validation helpers for `parse_glb_mesh`.
+/// Pure (no `Fs` capability required).
+namespace bs.visuals
+
+/// Maximum primitives accepted in a single `.glb` payload.
+pub const MAX_GLB_PRIMITIVES: u64 = 256u64
+/// Maximum total vertices accepted across all primitives in a single `.glb` payload.
+pub const MAX_GLB_VERTICES: u64 = 500000u64
+/// Maximum total triangle indices accepted across all primitives in a single `.glb` payload.
+pub const MAX_GLB_INDICES: u64 = 1500000u64
+/// Maximum on-disk `.glb` byte size accepted by fail-closed loaders (32 MiB).
+pub const MAX_GLB_FILE_BYTES: u64 = 33554432u64
+
+@derive(Copy, std.Json)
+priv struct GltfBufferView {
+    pub byteOffset: u64 = 0u64
+    pub byteLength: u64 = 0u64
+    pub byteStride: u64 = 0u64
+}
+
+@derive(std.Json)
+priv struct GltfAccessor {
+    pub bufferView: u64 = 0u64
+    pub byteOffset: u64 = 0u64
+    pub componentType: u64 = 0u64
+    pub count: u64 = 0u64
+    pub type: str = ""
+}
+
+@derive(Copy, std.Json)
+priv struct GltfAttributes {
+    pub POSITION: Option<u64> = .None
+    pub NORMAL: Option<u64> = .None
+}
+
+@derive(Copy, std.Json)
+priv struct GltfPrimitive {
+    pub attributes: GltfAttributes
+    pub indices: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct GltfMeshJson {
+    pub primitives: Vec<GltfPrimitive> = []
+}
+
+@derive(std.Json)
+priv struct GltfNode {
+    pub mesh: Option<u64> = .None
+    pub translation: Vec<f64> = []
+    pub rotation: Vec<f64> = []
+    pub scale: Vec<f64> = []
+}
+
+@derive(std.Json)
+priv struct GltfDoc {
+    pub bufferViews: Vec<GltfBufferView> = []
+    pub accessors: Vec<GltfAccessor> = []
+    pub meshes: Vec<GltfMeshJson> = []
+    pub nodes: Vec<GltfNode> = []
+}
+
+@derive(Copy)
+priv struct ValidatedAccessorSpan {
+    pub base: u64
+    pub stride: u64
+    pub count: u64
+    pub component_type: u64
+}
+
+priv fn checked_add_u64(a: u64, b: u64, code: str, message: str) -> u64 fails { GlbParseError } {
+    if a > std.u64.MAX - b {
+        fail GlbParseError { code: code.clone(), message: message.clone() }
+    }
+    a + b
+}
+
+priv fn checked_mul_u64(a: u64, b: u64, code: str, message: str) -> u64 fails { GlbParseError } {
+    if a != 0u64 && b > std.u64.MAX / a {
+        fail GlbParseError { code: code.clone(), message: message.clone() }
+    }
+    a * b
+}
+
+priv fn validate_vec3_accessor(
+    name: str,
+    label: str,
+    acc_idx: u64,
+    doc: GltfDoc,
+    bin_start: u64,
+    bin_len: u64,
+    raw_len: u64,
+) -> ValidatedAccessorSpan fails { GlbParseError } {
+    if acc_idx >= doc.accessors.len() {
+        fail GlbParseError {
+            code: "GLB_ACCESSOR_OOB",
+            message: "GLB '$name' $label accessor index $acc_idx out of range (len=${doc.accessors.len()})",
+        }
+    }
+    let acc = doc.accessors[acc_idx]
+    if acc.bufferView >= doc.bufferViews.len() {
+        fail GlbParseError {
+            code: "GLB_BUFFERVIEW_OOB",
+            message: "GLB '$name' $label bufferView index ${acc.bufferView} out of range (len=${doc.bufferViews.len()})",
+        }
+    }
+    if acc.componentType != 5126u64 {
+        fail GlbParseError {
+            code: "GLB_BAD_COMPONENT_TYPE",
+            message: "GLB '$name' $label componentType ${acc.componentType} must be 5126 (FLOAT)",
+        }
+    }
+    if acc.type != "VEC3" {
+        fail GlbParseError {
+            code: "GLB_BAD_ACCESSOR_TYPE",
+            message: "GLB '$name' $label accessor type '${acc.type}' must be VEC3",
+        }
+    }
+    let bv = doc.bufferViews[acc.bufferView]
+    if bv.byteStride != 0u64 && bv.byteStride < 12u64 {
+        fail GlbParseError {
+            code: "GLB_BAD_STRIDE",
+            message: "GLB '$name' $label byteStride ${bv.byteStride} is smaller than 12 bytes",
+        }
+    }
+    let stride = if bv.byteStride >= 12u64 { bv.byteStride } else { 12u64 }
+    let bv_end = checked_add_u64(
+        bv.byteOffset,
+        bv.byteLength,
+        "GLB_OFFSET_OVERFLOW",
+        "GLB '$name' $label bufferView offset + length overflows u64",
+    )?
+    if bv_end > bin_len {
+        fail GlbParseError {
+            code: "GLB_BIN_OVERRUN",
+            message: "GLB '$name' $label bufferView end $bv_end exceeds BIN chunk length $bin_len",
+        }
+    }
+    let span_bytes = if acc.count == 0u64 {
+        0u64
+    } else {
+        let lead = checked_mul_u64(
+            acc.count - 1u64,
+            stride,
+            "GLB_OFFSET_OVERFLOW",
+            "GLB '$name' $label count * stride overflows u64",
+        )?
+        checked_add_u64(
+            lead,
+            12u64,
+            "GLB_OFFSET_OVERFLOW",
+            "GLB '$name' $label span overflows u64",
+        )?
+    }
+    let acc_end = checked_add_u64(
+        acc.byteOffset,
+        span_bytes,
+        "GLB_OFFSET_OVERFLOW",
+        "GLB '$name' $label accessor offset + span overflows u64",
+    )?
+    if acc_end > bv.byteLength {
+        fail GlbParseError {
+            code: "GLB_BUFFERVIEW_OVERRUN",
+            message: "GLB '$name' $label accessor span $acc_end exceeds bufferView byteLength ${bv.byteLength}",
+        }
+    }
+    let rel_base = checked_add_u64(
+        bv.byteOffset,
+        acc.byteOffset,
+        "GLB_OFFSET_OVERFLOW",
+        "GLB '$name' $label bufferView + accessor byteOffset overflows u64",
+    )?
+    let abs_base = checked_add_u64(
+        bin_start,
+        rel_base,
+        "GLB_OFFSET_OVERFLOW",
+        "GLB '$name' $label BIN base offset overflows u64",
+    )?
+    let abs_end = checked_add_u64(
+        abs_base,
+        span_bytes,
+        "GLB_OFFSET_OVERFLOW",
+        "GLB '$name' $label absolute end offset overflows u64",
+    )?
+    if abs_end > raw_len {
+        fail GlbParseError {
+            code: "GLB_BIN_OVERRUN",
+            message: "GLB '$name' $label span end $abs_end exceeds raw buffer length $raw_len",
+        }
+    }
+    ValidatedAccessorSpan {
+        base: abs_base,
+        stride,
+        count: acc.count,
+        component_type: acc.componentType,
+    }
+}
+
+priv fn validate_index_accessor(
+    name: str,
+    acc_idx: u64,
+    doc: GltfDoc,
+    bin_start: u64,
+    bin_len: u64,
+    raw_len: u64,
+) -> ValidatedAccessorSpan fails { GlbParseError } {
+    if acc_idx >= doc.accessors.len() {
+        fail GlbParseError {
+            code: "GLB_ACCESSOR_OOB",
+            message: "GLB '$name' indices accessor index $acc_idx out of range (len=${doc.accessors.len()})",
+        }
+    }
+    let acc = doc.accessors[acc_idx]
+    if acc.bufferView >= doc.bufferViews.len() {
+        fail GlbParseError {
+            code: "GLB_BUFFERVIEW_OOB",
+            message: "GLB '$name' indices bufferView index ${acc.bufferView} out of range (len=${doc.bufferViews.len()})",
+        }
+    }
+    if acc.componentType != 5123u64 && acc.componentType != 5125u64 {
+        fail GlbParseError {
+            code: "GLB_BAD_INDEX_TYPE",
+            message: "GLB '$name' indices componentType ${acc.componentType} must be 5123 (UNSIGNED_SHORT) or 5125 (UNSIGNED_INT)",
+        }
+    }
+    if acc.type != "SCALAR" {
+        fail GlbParseError {
+            code: "GLB_BAD_ACCESSOR_TYPE",
+            message: "GLB '$name' indices accessor type '${acc.type}' must be SCALAR",
+        }
+    }
+    let step = if acc.componentType == 5123u64 { 2u64 } else { 4u64 }
+    let bv = doc.bufferViews[acc.bufferView]
+    let bv_end = checked_add_u64(
+        bv.byteOffset,
+        bv.byteLength,
+        "GLB_OFFSET_OVERFLOW",
+        "GLB '$name' indices bufferView offset + length overflows u64",
+    )?
+    if bv_end > bin_len {
+        fail GlbParseError {
+            code: "GLB_BIN_OVERRUN",
+            message: "GLB '$name' indices bufferView end $bv_end exceeds BIN chunk length $bin_len",
+        }
+    }
+    let span_bytes = checked_mul_u64(
+        acc.count,
+        step,
+        "GLB_OFFSET_OVERFLOW",
+        "GLB '$name' indices count * step overflows u64",
+    )?
+    let acc_end = checked_add_u64(
+        acc.byteOffset,
+        span_bytes,
+        "GLB_OFFSET_OVERFLOW",
+        "GLB '$name' indices accessor offset + span overflows u64",
+    )?
+    if acc_end > bv.byteLength {
+        fail GlbParseError {
+            code: "GLB_BUFFERVIEW_OVERRUN",
+            message: "GLB '$name' indices span $acc_end exceeds bufferView byteLength ${bv.byteLength}",
+        }
+    }
+    let rel_base = checked_add_u64(
+        bv.byteOffset,
+        acc.byteOffset,
+        "GLB_OFFSET_OVERFLOW",
+        "GLB '$name' indices bufferView + accessor byteOffset overflows u64",
+    )?
+    let abs_base = checked_add_u64(
+        bin_start,
+        rel_base,
+        "GLB_OFFSET_OVERFLOW",
+        "GLB '$name' indices BIN base offset overflows u64",
+    )?
+    let abs_end = checked_add_u64(
+        abs_base,
+        span_bytes,
+        "GLB_OFFSET_OVERFLOW",
+        "GLB '$name' indices absolute end offset overflows u64",
+    )?
+    if abs_end > raw_len {
+        fail GlbParseError {
+            code: "GLB_BIN_OVERRUN",
+            message: "GLB '$name' indices span end $abs_end exceeds raw buffer length $raw_len",
+        }
+    }
+    ValidatedAccessorSpan {
+        base: abs_base,
+        stride: step,
+        count: acc.count,
+        component_type: acc.componentType,
+    }
+}

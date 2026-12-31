@@ -1,0 +1,102 @@
+/// Wave 16 Stage 2 fail-closed tests for `bs.retention_qa`:
+///   - Rejects inline `audio` and `contrast` self-attestations in `retention_cadence.json`
+///   - Rejects partial `shot_gate_report.json` coverage when `clips/` has more PNGs than measured shots
+///   - Fails R2 with exact ms timestamp when an uninterrupted shot exceeds 8s
+///   - Rejects stale `retention_cadence.json` / dirty live lint / empty live layout via `cross_check_live_outputs`
+namespace bs.retention_qa
+
+test "wave16 load_episode_bundle rejects inline audio and inline contrast self-attestations" {
+    provide { std.sys.MemFs } {
+        let base = make_minimal_cadence_json("ep_inline")
+
+        // Inline audio must fail closed with INLINE_AUDIO_FORBIDDEN
+        std.sys.Fs.make_dir_all("/ep_inline_audio")?
+        let with_audio = base.replace("\"ending_guard_s\":8}", "\"audio\":{\"integrated_lufs\":-14.0,\"true_peak_dbtp\":-1.5,\"sample_rate_hz\":48000,\"codec\":\"AAC-LC\"},\"ending_guard_s\":8}")
+        std.sys.write_text("/ep_inline_audio/retention_cadence.json", with_audio)?
+        let r_audio = try load_episode_bundle("/ep_inline_audio")
+        assert(r_audio.is_err())
+        if r_audio is .Err(e) {
+            assert(e.message.contains("INLINE_AUDIO_FORBIDDEN"))
+        }
+
+        // Inline contrast must fail closed with INLINE_CONTRAST_FORBIDDEN
+        std.sys.Fs.make_dir_all("/ep_inline_contrast")?
+        let with_contrast = base.replace("\"ending_guard_s\":8}", "\"contrast\":{\"min_wcag22_ratio\":12.5,\"min_apca_abs_lc\":95.0,\"require_aaa\":true},\"ending_guard_s\":8}")
+        std.sys.write_text("/ep_inline_contrast/retention_cadence.json", with_contrast)?
+        let r_contrast = try load_episode_bundle("/ep_inline_contrast")
+        assert(r_contrast.is_err())
+        if r_contrast is .Err(e) {
+            assert(e.message.contains("INLINE_CONTRAST_FORBIDDEN"))
+        }
+    }
+}
+
+test "wave16 load_episode_bundle rejects partial shot_gate_report.json coverage against clips/" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/ep_partial/clips")?
+        std.sys.write_text("/ep_partial/retention_cadence.json", make_minimal_cadence_json("ep_partial"))?
+        std.sys.write_text("/ep_partial/lint_report.json", "{\"status\":\"CLEAN\",\"frames_checked\":30,\"defects\":[]}")?
+        std.sys.write_text("/ep_partial/audio_qa.json", "{\"integrated_lufs\":-14.0,\"true_peak_dbtp\":-1.5,\"sample_rate_hz\":48000,\"codec\":\"AAC-LC\"}")?
+        std.sys.write_text("/ep_partial/shot_gate_report.json", "{\"shots\":[{\"shot_id\":\"s1\",\"categories\":[{\"category\":\"accessibility_contrast\",\"measured\":\"wcag=15.0 apca_lc=95.0\"}]}]}")?
+        // 3 rendered clips on disk, only 1 measured in shot_gate_report.json -> must fail closed
+        std.sys.write_text("/ep_partial/clips/s1.png", "png1")?
+        std.sys.write_text("/ep_partial/clips/s2.png", "png2")?
+        std.sys.write_text("/ep_partial/clips/s3.png", "png3")?
+
+        let r_partial = try load_episode_bundle("/ep_partial")
+        assert(r_partial.is_err())
+        if r_partial is .Err(e) {
+            assert(e.message.contains("PARTIAL_SHOT_GATE_COVERAGE"))
+        }
+    }
+}
+
+test "wave16 R2 fails with exact ms timestamp when uninterrupted shot exceeds 8s" {
+    let tl = DumpLayoutTimeline {
+        video_slug: "ep_r2_gap",
+        duration_ns: 30u64 * bs.timing.NS_PER_SEC,
+        fps: 60u64,
+        beat_grid_bpm: 120.0,
+        events: [
+            DumpLayoutEvent { id: "i1", source: "shots", kind: "interrupt_4_8s", t_ns: 5u64 * bs.timing.NS_PER_SEC, duration_ns: 500000000u64, causes_flash: false },
+            // 12s gap from 5s -> 17s (> 8s limit)
+            DumpLayoutEvent { id: "i2", source: "shots", kind: "interrupt_4_8s", t_ns: 17u64 * bs.timing.NS_PER_SEC, duration_ns: 500000000u64, causes_flash: false },
+            DumpLayoutEvent { id: "i3", source: "shots", kind: "interrupt_4_8s", t_ns: 24u64 * bs.timing.NS_PER_SEC, duration_ns: 500000000u64, causes_flash: false },
+        ],
+    }
+    let r2 = eval_gate_r2_interrupts(tl)
+    assert(!r2.passed)
+    assert(r2.points == 0u64)
+    assert(r2.failing_timestamps_ms.contains(17000u64))
+}
+
+test "wave16 cross_check_live_outputs passes on matching outputs and fails on stale cadence or dirty lint" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/ep_live")?
+        let bundle = make_compliant_bundle()
+        let tl_json = std.json.encode(bundle.timeline)
+        std.sys.write_text("/ep_live/live_lint.json", "{\"status\":\"CLEAN\",\"frames_checked\":30,\"defects\":[]}")?
+        std.sys.write_text("/ep_live/live_layout.json", "{\"frame\":0,\"frame_w\":1920.0,\"frame_h\":1080.0,\"elements\":[{\"id\":\"title\",\"role\":\"title\"}]}")?
+        std.sys.write_text("/ep_live/live_timeline.json", "{\"timeline\":$tl_json}")?
+
+        let ok_errs = cross_check_live_outputs(bundle, "/ep_live/live_lint.json", "/ep_live/live_layout.json", "/ep_live/live_timeline.json")
+        assert(ok_errs.is_empty())
+
+        // Stale retention_cadence.json (live timeline has different duration_ns) -> STALE_RETENTION_CADENCE
+        let stale_tl = bundle.timeline.clone()
+        stale_tl.duration_ns = 999u64 * bs.timing.NS_PER_SEC
+        std.sys.write_text("/ep_live/live_timeline_stale.json", "{\"timeline\":${std.json.encode(stale_tl)}}")?
+        let stale_errs = cross_check_live_outputs(bundle, "/ep_live/live_lint.json", "/ep_live/live_layout.json", "/ep_live/live_timeline_stale.json")
+        assert(has_error_containing(stale_errs, "STALE_RETENTION_CADENCE"))
+
+        // Dirty live lint -> LIVE_LINT_NOT_CLEAN
+        std.sys.write_text("/ep_live/live_lint_dirty.json", "{\"status\":\"DIRTY\",\"frames_checked\":30,\"defects\":[{\"code\":\"BAD\",\"frame\":0,\"message\":\"fail\"}]}")?
+        let lint_errs = cross_check_live_outputs(bundle, "/ep_live/live_lint_dirty.json", "/ep_live/live_layout.json", "/ep_live/live_timeline.json")
+        assert(has_error_containing(lint_errs, "LIVE_LINT_NOT_CLEAN"))
+
+        // Empty live layout -> LIVE_LAYOUT_EMPTY
+        std.sys.write_text("/ep_live/live_layout_empty.json", "{\"frame\":0,\"frame_w\":1920.0,\"frame_h\":1080.0,\"elements\":[]}")?
+        let lay_errs = cross_check_live_outputs(bundle, "/ep_live/live_lint.json", "/ep_live/live_layout_empty.json", "/ep_live/live_timeline.json")
+        assert(has_error_containing(lay_errs, "LIVE_LAYOUT_EMPTY"))
+    }
+}

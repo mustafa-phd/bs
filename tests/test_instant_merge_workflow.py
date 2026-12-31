@@ -1,4 +1,4 @@
-"""Tests for .github/workflows/instant-merge.yml structure, syntax, and runtime."""
+"""Tests for .github/workflows/instant-merge.yml structure, syntax, and triage."""
 
 from __future__ import annotations
 
@@ -15,11 +15,17 @@ if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 
 from instant_merge_helpers import (  # noqa: E402
+    REPO_ROOT,
     _extract_embedded_scripts,
-    _get_instant_merge_script,
     _load_workflow,
-    _run_workflow_script,
 )
+from instant_merge_runner import get_job_script, run_job_script  # noqa: E402
+
+
+def test_only_instant_merge_workflow_file_exists() -> None:
+    workflows_dir = REPO_ROOT / ".github" / "workflows"
+    files = sorted(p.name for p in workflows_dir.iterdir() if p.is_file())
+    assert files == ["instant-merge.yml"]
 
 
 def test_workflow_yaml_structure_and_security_guardrails() -> None:
@@ -41,23 +47,62 @@ def test_workflow_yaml_structure_and_security_guardrails() -> None:
         "ready_for_review",
     ]
     assert triggers["push"]["branches"] == ["main"]
-    assert "schedule" in triggers
+    assert triggers["schedule"] == [{"cron": "*/5 * * * *"}]
     assert "workflow_dispatch" in triggers
+    dispatch_inputs = triggers["workflow_dispatch"]["inputs"]
+    assert "pr_number" in dispatch_inputs
+    assert "continuation_depth" in dispatch_inputs
+    assert str(dispatch_inputs["continuation_depth"]["default"]) == "0"
 
-    concurrency = workflow["concurrency"]
-    assert concurrency["cancel-in-progress"] is False
+    # Top-level concurrency must be replaced by job-level concurrency groups.
+    assert "concurrency" not in workflow
 
-    merge_job = workflow["jobs"]["merge"]
+    jobs = workflow["jobs"]
+    assert set(jobs.keys()) == {"triage", "merge"}
+
+    triage_job = jobs["triage"]
+    triage_conc = triage_job["concurrency"]
+    assert triage_conc["cancel-in-progress"] is False
+    assert "github.repository" in triage_conc["group"]
+    assert "github.event.pull_request.number" in triage_conc["group"]
+    assert triage_job["permissions"] == {
+        "contents": "read",
+        "pull-requests": "write",
+        "statuses": "write",
+    }
+    triage_if = triage_job["if"]
+    assert "github.event_name == 'pull_request'" in triage_if
+    assert "github.event_name == 'pull_request_target'" not in triage_if
+    assert "!github.event.pull_request.draft" in triage_if
+    assert "github.event.pull_request.base.ref == 'main'" in triage_if
+    assert (
+        "github.event.pull_request.head.repo.full_name == github.repository"
+        in triage_if
+    )
+
+    merge_job = jobs["merge"]
+    assert merge_job["needs"] == ["triage"]
     assert merge_job["timeout-minutes"] == 10
+    merge_conc = merge_job["concurrency"]
+    assert merge_conc["cancel-in-progress"] is False
+    assert "github.repository" in merge_conc["group"]
+    assert merge_conc["group"].endswith("-main")
     assert merge_job["permissions"] == {
+        "actions": "write",
         "contents": "write",
         "pull-requests": "write",
         "statuses": "write",
     }
 
     job_if = merge_job["if"]
+    assert "!cancelled()" in job_if
+    assert "github.event_name == 'workflow_dispatch'" in job_if
+    assert "github.event_name == 'push'" in job_if
+    assert "github.event_name == 'schedule'" in job_if
     assert "github.event_name == 'pull_request'" in job_if
     assert "github.event_name == 'pull_request_target'" not in job_if
+    assert "needs.triage.result == 'success'" in job_if
+    assert "needs.triage.outputs.should_merge == 'true'" in job_if
     assert "!github.event.pull_request.draft" in job_if
     assert "github.event.pull_request.base.ref == 'main'" in job_if
     assert (
@@ -66,14 +111,16 @@ def test_workflow_yaml_structure_and_security_guardrails() -> None:
 
     # Security guardrail: workflow must NEVER check out PR code.
     assert "actions/checkout" not in raw
-    for step in merge_job["steps"]:
-        assert "uses" not in step or "checkout" not in str(step["uses"]).lower()
+    for job_cfg in jobs.values():
+        for step in job_cfg["steps"]:
+            assert "uses" not in step or "checkout" not in str(step["uses"]).lower()
 
 
 def test_embedded_bash_scripts_pass_syntax_check(tmp_path: Path) -> None:
     _, workflow = _load_workflow()
     scripts = _extract_embedded_scripts(workflow)
-    assert scripts, "Expected at least one embedded shell script"
+    assert len(scripts) == 2
+    assert {job_name for job_name, _, _ in scripts} == {"triage", "merge"}
 
     bash_exe = shutil.which("bash") or "/bin/bash"
     for idx, (job_name, step_name, script) in enumerate(scripts):
@@ -91,345 +138,164 @@ def test_embedded_bash_scripts_pass_syntax_check(tmp_path: Path) -> None:
 
 
 def test_script_preserves_fork_guard_and_sweep_time_budget() -> None:
-    script = _get_instant_merge_script()
-    assert 'if [ "$is_cross_repo" = "true" ]; then' in script
-    assert 'PR_STOP_REASON="SKIP_FORK"' in script
-    assert "SWEEP_TIME_BUDGET_SECONDS=420" in script
+    triage_script = get_job_script("triage")
+    merge_script = get_job_script("merge")
+
+    for script in (triage_script, merge_script):
+        assert 'if [ "$is_cross_repo" = "true" ]; then' in script
+        assert 'PR_STOP_REASON="SKIP_FORK"' in script
+
+    assert "SWEEP_TIME_BUDGET_SECONDS=420" in merge_script
     assert (
-        'if [ "$(elapsed_seconds)" -ge "$SWEEP_TIME_BUDGET_SECONDS" ]; then' in script
+        'if [ "$(elapsed_seconds)" -ge "$SWEEP_TIME_BUDGET_SECONDS" ]; then'
+        in merge_script
     )
+    assert "MAX_CONTINUATION_DEPTH=3" in merge_script
 
 
 def test_missing_pr_number_on_pull_request_exits_nonzero(tmp_path: Path) -> None:
-    proc, calls = _run_workflow_script(
+    for job_name in ("triage", "merge"):
+        proc, calls, outputs = run_job_script(
+            tmp_path,
+            job_name,
+            stub_config={"open_prs": [202]},
+            env_overrides={
+                "EVENT_NAME": "pull_request",
+                "TARGET_PR_NUMBER": "",
+            },
+        )
+        assert proc.returncode == 1
+        assert "Missing PR number for pull_request event." in proc.stderr
+        assert not any(call[:2] == ["pr", "list"] for call in calls)
+        if job_name == "triage":
+            assert outputs.get("should_merge") == "false"
+
+
+def test_triage_job_clean_pr_sets_should_merge_true(tmp_path: Path) -> None:
+    stub_config = {
+        "open_prs": [115, 202],
+        "prs": {
+            "115": {
+                "state": "OPEN",
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "headRefOid": "clean115sha",
+            },
+        },
+    }
+    proc, calls, outputs = run_job_script(
         tmp_path,
-        stub_config={"open_prs": [202]},
+        "triage",
+        stub_config=stub_config,
         env_overrides={
             "EVENT_NAME": "pull_request",
-            "TARGET_PR_NUMBER": "",
+            "TARGET_PR_NUMBER": "115",
+            "TARGET_PR_URL": "https://github.com/mustafa-phd/bs/pull/115",
+            "TARGET_HEAD_SHA": "clean115sha",
+        },
+    )
+    assert proc.returncode == 0
+    assert outputs["should_merge"] == "true"
+    assert outputs["head_sha"] == "clean115sha"
+    assert any(
+        call[0] == "api"
+        and "-X" in call
+        and "POST" in call
+        and any("/statuses/clean115sha" in arg for arg in call)
+        for call in calls
+    )
+    # Triage must never merge or sweep other PRs.
+    assert not any(call[:2] == ["pr", "merge"] for call in calls)
+    assert not any(call[:2] == ["pr", "list"] for call in calls)
+
+
+def test_triage_job_conflicting_pr_posts_feedback_and_exits_nonzero(
+    tmp_path: Path,
+) -> None:
+    stub_config = {
+        "open_prs": [150, 202],
+        "prs": {
+            "150": {
+                "state": "OPEN",
+                "mergeable": "CONFLICTING",
+                "mergeStateStatus": "DIRTY",
+                "headRefOid": "dirty150sha",
+            },
+        },
+    }
+    proc, calls, outputs = run_job_script(
+        tmp_path,
+        "triage",
+        stub_config=stub_config,
+        env_overrides={
+            "EVENT_NAME": "pull_request",
+            "TARGET_PR_NUMBER": "150",
+            "TARGET_PR_URL": "https://github.com/mustafa-phd/bs/pull/150",
+            "TARGET_HEAD_SHA": "dirty150sha",
         },
     )
     assert proc.returncode == 1
-    assert "Missing PR number for pull_request event." in proc.stderr
+    assert outputs["should_merge"] == "false"
+    assert any(
+        call[0] == "api"
+        and "-X" in call
+        and "POST" in call
+        and any(arg.endswith("/issues/150/comments") for arg in call)
+        for call in calls
+    )
+    assert any(
+        call[0] == "api"
+        and "-X" in call
+        and "POST" in call
+        and any("/statuses/dirty150sha" in arg for arg in call)
+        for call in calls
+    )
+    assert not any(call[:2] == ["pr", "merge"] for call in calls)
     assert not any(call[:2] == ["pr", "list"] for call in calls)
 
 
 @pytest.mark.parametrize(
-    ("outcome_label", "target_pr_cfg", "allow_auto_merge", "expected_rc"),
+    ("label", "pr_cfg"),
     [
         (
-            "MERGED",
+            "fork",
             {
                 "state": "OPEN",
+                "isCrossRepository": True,
                 "mergeable": "MERGEABLE",
                 "mergeStateStatus": "CLEAN",
-                "merge": "ok",
             },
-            False,
-            0,
         ),
         (
-            "AUTO_MERGE_QUEUED",
-            {
-                "state": "OPEN",
-                "mergeable": "MERGEABLE",
-                "mergeStateStatus": "CLEAN",
-                "merge": "fail",
-                "auto_merge": "queued",
-            },
-            True,
-            0,
-        ),
-        (
-            "SKIPPED",
+            "draft",
             {
                 "state": "OPEN",
                 "isDraft": True,
                 "mergeable": "MERGEABLE",
                 "mergeStateStatus": "DRAFT",
             },
-            False,
-            0,
-        ),
-        (
-            "CONFLICT",
-            {
-                "state": "OPEN",
-                "mergeable": "CONFLICTING",
-                "mergeStateStatus": "DIRTY",
-            },
-            False,
-            1,
-        ),
-        (
-            "INVALID_BASE",
-            {
-                "state": "OPEN",
-                "baseRefName": "develop",
-                "mergeable": "MERGEABLE",
-                "mergeStateStatus": "CLEAN",
-            },
-            False,
-            1,
-        ),
-        (
-            "FAILED",
-            {
-                "view_error": {
-                    "stderr": "GraphQL: Could not resolve pull request",
-                    "rc": 1,
-                },
-            },
-            False,
-            1,
         ),
     ],
 )
-def test_post_outcome_sweep_runs_for_every_targeted_outcome(
+def test_triage_job_skips_fork_and_draft_without_mutations(
     tmp_path: Path,
-    outcome_label: str,
-    target_pr_cfg: dict[str, Any],
-    allow_auto_merge: bool,
-    expected_rc: int,
+    label: str,
+    pr_cfg: dict[str, Any],
 ) -> None:
-    stub_config = {
-        "allow_auto_merge": allow_auto_merge,
-        "merge_strategies": "--squash",
-        "open_prs": [115, 202],
-        "prs": {
-            "115": target_pr_cfg,
-            "202": {
-                "state": "OPEN",
-                "mergeable": "MERGEABLE",
-                "mergeStateStatus": "CLEAN",
-                "merge": "ok",
-            },
-        },
-    }
-
-    proc, calls = _run_workflow_script(
+    proc, calls, outputs = run_job_script(
         tmp_path,
-        stub_config=stub_config,
-        env_overrides={
-            "EVENT_NAME": "pull_request",
-            "TARGET_PR_NUMBER": "115",
-            "TARGET_PR_URL": "https://github.com/mustafa-phd/bs/pull/115",
-            "TARGET_HEAD_SHA": "abc115def000",
-        },
-    )
-
-    assert proc.returncode == expected_rc, (
-        f"Outcome {outcome_label}: expected rc={expected_rc}, got {proc.returncode}\n"
-        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-    )
-
-    # sweep_open_prs must always execute and drain PR #202 while excluding PR #115.
-    assert any(call[:2] == ["pr", "list"] for call in calls), (
-        f"Outcome {outcome_label}: expected sweep_open_prs to invoke `gh pr list`"
-    )
-    assert any(
-        call[:2] == ["pr", "merge"] and call[2].endswith("/pull/202") for call in calls
-    ), f"Outcome {outcome_label}: expected sweep_open_prs to merge PR #202"
-    assert "=== Starting open PR sweep on base 'main' (exclude='115'" in proc.stdout
-
-    if outcome_label == "CONFLICT":
-        assert any(
-            call[0] == "api"
-            and "-X" in call
-            and "POST" in call
-            and any(arg.endswith("/issues/115/comments") for arg in call)
-            for call in calls
-        )
-        assert any(
-            call[0] == "api"
-            and "-X" in call
-            and "POST" in call
-            and any("/statuses/" in arg for arg in call)
-            for call in calls
-        )
-
-
-def test_cross_repo_fork_pr_is_skipped_without_mutations(tmp_path: Path) -> None:
-    stub_config = {
-        "allow_auto_merge": False,
-        "merge_strategies": "--squash",
-        "open_prs": [116, 202],
-        "prs": {
-            "116": {
-                "state": "OPEN",
-                "isCrossRepository": True,
-                "mergeable": "MERGEABLE",
-                "mergeStateStatus": "CLEAN",
-            },
-            "202": {
-                "state": "OPEN",
-                "mergeable": "MERGEABLE",
-                "mergeStateStatus": "CLEAN",
-                "merge": "ok",
-            },
-        },
-    }
-
-    proc, calls = _run_workflow_script(
-        tmp_path,
-        stub_config=stub_config,
+        "triage",
+        stub_config={"prs": {"116": pr_cfg}},
         env_overrides={
             "EVENT_NAME": "pull_request",
             "TARGET_PR_NUMBER": "116",
             "TARGET_PR_URL": "https://github.com/mustafa-phd/bs/pull/116",
-            "TARGET_HEAD_SHA": "fork116sha",
+            "TARGET_HEAD_SHA": f"{label}116sha",
         },
     )
-
     assert proc.returncode == 0
-    assert (
-        "PR #116 is from a cross-repository fork; skipping instant merge."
-        in proc.stdout
-    )
-    assert not any(
-        call[:2] == ["pr", "merge"] and call[2].endswith("/pull/116") for call in calls
-    )
-    assert any(
-        call[:2] == ["pr", "merge"] and call[2].endswith("/pull/202") for call in calls
-    )
-
-
-def test_post_commit_status_auth_error_fails_fast_on_conflict_path(
-    tmp_path: Path,
-) -> None:
-    """POST auth error must exit 1 despite `set_commit_status ... || true`."""
-    stub_config = {
-        "allow_auto_merge": False,
-        "merge_strategies": "--squash",
-        "open_prs": [115, 202],
-        "status_post_error": {
-            "only_state": "failure",
-            "stderr": "gh: Resource not accessible by integration (HTTP 403)",
-            "rc": 1,
-        },
-        "prs": {
-            "115": {
-                "state": "OPEN",
-                "mergeable": "CONFLICTING",
-                "mergeStateStatus": "DIRTY",
-                "headRefOid": "deadbeef115",
-            },
-            "202": {
-                "state": "OPEN",
-                "mergeable": "MERGEABLE",
-                "mergeStateStatus": "CLEAN",
-                "merge": "ok",
-            },
-        },
-    }
-
-    proc, calls = _run_workflow_script(
-        tmp_path,
-        stub_config=stub_config,
-        env_overrides={
-            "EVENT_NAME": "pull_request",
-            "TARGET_PR_NUMBER": "115",
-            "TARGET_PR_URL": "https://github.com/mustafa-phd/bs/pull/115",
-            "TARGET_HEAD_SHA": "deadbeef115",
-        },
-    )
-
-    assert proc.returncode == 1
-    assert "::error title=GitHub API authentication/permission failure::" in proc.stderr
-    assert "gh api publish commit status deadbeef115 (failure)" in proc.stderr
-    # Must fail fast before sweeping other PRs.
-    assert not any(call[:2] == ["pr", "list"] for call in calls)
-
-
-def test_post_commit_status_auth_error_fails_fast_on_success_path(
-    tmp_path: Path,
-) -> None:
-    """POST 401 must exit 1 immediately inside `if set_commit_status`."""
-    stub_config = {
-        "allow_auto_merge": False,
-        "merge_strategies": "--squash",
-        "open_prs": [115, 202],
-        "status_post_error": {
-            "only_state": "success",
-            "stderr": "gh: Bad credentials (HTTP 401)",
-            "rc": 1,
-        },
-        "prs": {
-            "115": {
-                "state": "OPEN",
-                "mergeable": "MERGEABLE",
-                "mergeStateStatus": "CLEAN",
-                "headRefOid": "cafebabe115",
-            },
-        },
-    }
-
-    proc, calls = _run_workflow_script(
-        tmp_path,
-        stub_config=stub_config,
-        env_overrides={
-            "EVENT_NAME": "pull_request",
-            "TARGET_PR_NUMBER": "115",
-            "TARGET_PR_URL": "https://github.com/mustafa-phd/bs/pull/115",
-            "TARGET_HEAD_SHA": "cafebabe115",
-        },
-    )
-
-    assert proc.returncode == 1
-    assert "::error title=GitHub API authentication/permission failure::" in proc.stderr
-    assert "gh api publish commit status cafebabe115 (success)" in proc.stderr
-    # Must fail fast before attempting to merge or sweep.
+    assert outputs["should_merge"] == "false"
     assert not any(call[:2] == ["pr", "merge"] for call in calls)
-    assert not any(call[:2] == ["pr", "list"] for call in calls)
-
-
-def test_post_commit_status_non_auth_error_still_warns_without_aborting(
-    tmp_path: Path,
-) -> None:
-    stub_config = {
-        "allow_auto_merge": False,
-        "merge_strategies": "--squash",
-        "open_prs": [115, 202],
-        "status_post_error": {
-            "only_state": "failure",
-            "stderr": "gh: Validation Failed (HTTP 422)",
-            "rc": 1,
-        },
-        "prs": {
-            "115": {
-                "state": "OPEN",
-                "mergeable": "CONFLICTING",
-                "mergeStateStatus": "DIRTY",
-                "headRefOid": "beef0000115",
-            },
-            "202": {
-                "state": "OPEN",
-                "mergeable": "MERGEABLE",
-                "mergeStateStatus": "CLEAN",
-                "merge": "ok",
-            },
-        },
-    }
-
-    proc, calls = _run_workflow_script(
-        tmp_path,
-        stub_config=stub_config,
-        env_overrides={
-            "EVENT_NAME": "pull_request",
-            "TARGET_PR_NUMBER": "115",
-            "TARGET_PR_URL": "https://github.com/mustafa-phd/bs/pull/115",
-            "TARGET_HEAD_SHA": "beef0000115",
-        },
-    )
-
-    assert proc.returncode == 1
-    assert (
-        "::error title=GitHub API authentication/permission failure::"
-        not in proc.stderr
-    )
-    assert "WARNING: Failed to publish commit status (failure)" in proc.stderr
-    # Non-auth status failure does not abort; post-conflict sweep still runs.
-    assert any(call[:2] == ["pr", "list"] for call in calls)
-    assert any(
-        call[:2] == ["pr", "merge"] and call[2].endswith("/pull/202") for call in calls
+    assert not any(
+        call[0] == "api" and "-X" in call and "POST" in call for call in calls
     )

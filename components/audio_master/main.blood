@@ -4,13 +4,6 @@ namespace bs.audio_master
 /// Maximum WAV file byte size (1 GiB) allowed before `Fs.read()` to prevent multi-GB OOMs.
 pub const MAX_WAV_FILE_BYTES: u64 = 1073741824u64
 
-priv fn write_line(msg: str) needs { std.sys.Stdio } {
-    let line = "$msg\n"
-    std.sys.Stdio.write_out(std.bytes.of_str(line)) catch {
-        std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout write failed")
-    }
-}
-
 /// CLI handler for `bs.audio_master verify-telemetry`.
 /// Fails closed with exit code `2` on partial (`--dialogue-ebur128` without `--bg-ebur128` or
 /// vice versa) or conflicting (`--speech-sep` combined with `--dialogue-ebur128` or `--bg-ebur128`) flags.
@@ -98,11 +91,11 @@ pub fn run_verify_telemetry_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sy
             _ => { std.sys.Stdio.eprintln("FAIL [ARGS]: invalid --resampler-precision '$prec_arg'"); return 2u8 }
         }
         let sep_db = if has_ebur_sep {
-            let d_txt = std.sys.Fs.read_text(dlg_ebur_arg) catch {
-                _ => { std.sys.Stdio.eprintln("FAIL [READ]: unable to read $dlg_ebur_arg"); return 1u8 }
+            let d_txt = bs.security.read_text_guarded(dlg_ebur_arg) catch {
+                e => { std.sys.Stdio.eprintln("FAIL [READ]: ${e.message}"); return 1u8 }
             }
-            let b_txt = std.sys.Fs.read_text(bg_ebur_arg) catch {
-                _ => { std.sys.Stdio.eprintln("FAIL [READ]: unable to read $bg_ebur_arg"); return 1u8 }
+            let b_txt = bs.security.read_text_guarded(bg_ebur_arg) catch {
+                e => { std.sys.Stdio.eprintln("FAIL [READ]: ${e.message}"); return 1u8 }
             }
             let srep = verify_ducking_separation_ebur128(d_txt, b_txt, DuckingConfig.wcag_default(), AudioMasterSpec.canonical()) catch {
                 e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
@@ -119,15 +112,15 @@ pub fn run_verify_telemetry_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sy
         let probe_txt = if ffprobe_arg.trim().starts_with("{") {
             ffprobe_arg
         } else {
-            std.sys.Fs.read_text(ffprobe_arg) catch {
-                _ => { std.sys.Stdio.eprintln("FAIL [READ]: unable to read $ffprobe_arg"); return 1u8 }
+            bs.security.read_text_guarded(ffprobe_arg) catch {
+                e => { std.sys.Stdio.eprintln("FAIL [READ]: ${e.message}"); return 1u8 }
             }
         }
         let loud_txt = if is_inline_loudness_text(loudness_arg) {
             loudness_arg
         } else {
-            std.sys.Fs.read_text(loudness_arg) catch {
-                _ => { std.sys.Stdio.eprintln("FAIL [READ]: unable to read $loudness_arg"); return 1u8 }
+            bs.security.read_text_guarded(loudness_arg) catch {
+                e => { std.sys.Stdio.eprintln("FAIL [READ]: ${e.message}"); return 1u8 }
             }
         }
         let prov = MasteringProvenance {
@@ -140,11 +133,34 @@ pub fn run_verify_telemetry_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sy
             e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
         }
     } else {
-        std.json.decode<AudioTelemetry>(args[2]) catch {
-            _ => {
-                std.sys.Stdio.eprintln("FAIL [JSON]: invalid AudioTelemetry JSON")
-                return 2u8
+        let json_payload = if args[2].trim().starts_with("{") {
+            args[2].clone()
+        } else {
+            let is_file = std.sys.Fs.exists(args[2]) catch {
+                std.sys.IoError { .. } => false
             }
+            if is_file {
+                bs.security.read_text_guarded(args[2]) catch {
+                    e => { std.sys.Stdio.eprintln("FAIL [READ]: ${e.message}"); return 1u8 }
+                }
+            } else {
+                args[2].clone()
+            }
+        }
+        if (try std.json.decode<AudioTelemetry>(json_payload)) is .Ok(at) {
+            at
+        } else if (try std.json.decode<AudioMasterRunTelemetry>(json_payload)) is .Ok(rt) {
+            validate_run_telemetry(AudioMasterSpec.canonical(), rt, args[1]) catch {
+                e => {
+                    std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
+                    return 1u8
+                }
+            }
+            bs.cli_runtime.write_line("CLEAN: ${args[1]} run telemetry compliant (${rt.pass2_integrated_lufs} LUFS, ${rt.pre_aac_true_peak_dbtp} dBTP pre-AAC)")
+            return 0u8
+        } else {
+            std.sys.Stdio.eprintln("FAIL [JSON]: invalid AudioTelemetry or AudioMasterRunTelemetry JSON")
+            return 2u8
         }
     }
     validate_audio_telemetry(AudioMasterSpec.canonical(), t, args[1]) catch {
@@ -153,17 +169,22 @@ pub fn run_verify_telemetry_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sy
             return 1u8
         }
     }
-    write_line("CLEAN: ${args[1]} audio telemetry compliant (${t.integrated_lufs} LUFS, ${t.true_peak_dbtp} dBTP)")
+    bs.cli_runtime.write_line("CLEAN: ${args[1]} audio telemetry compliant (${t.integrated_lufs} LUFS, ${t.true_peak_dbtp} dBTP)")
     0u8
 }
 
-pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        let args = std.os.args()
-        if args.is_empty() {
-            write_line("Usage: bs.audio_master <validate-spec|plan <episode> [--use-me-stem] [--mux-video <in.mp4> --mux-out <out.mp4>] [--pass1-json <json>]|execute <episode> [--execute] [--use-me-stem]|mux <video.mp4> <audio.m4a> <out.mp4> [--execute]|beat-grid [bpm]|verify-telemetry <platform> (<json>|--ffprobe <file_or_json> --loudness <file_or_text> --speech-sep <db>)|check-wav <path>>")
-            return 0u8
-        }
+pub fn top_level_usage_line() -> str {
+    "Usage: bs.audio_master <validate-spec|plan <episode> [--use-me-stem] [--mux-video <in.mp4> --mux-out <out.mp4>] [--pass1-json <json>]|execute <episode> [--execute] [--use-me-stem]|mux <video.mp4> <audio.m4a> <out.mp4> [--execute]|beat-grid --manifest <cues.json> [--wav <stem.wav>] [--bpm <bpm>] [--loop-tolerance <f64>]|verify-telemetry <platform> (<json>|--ffprobe <file_or_json> --loudness <file_or_text> --speech-sep <db>)|check-wav <path>>"
+}
+
+pub fn run_audio_master_cli(
+    args: Vec<str>,
+    bins: AudioToolchainBins,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    if args.is_empty() {
+        bs.cli_runtime.write_line(top_level_usage_line())
+        return 0u8
+    }
         match args[0] {
             "validate-spec" => {
                 let spec = AudioMasterSpec.canonical()
@@ -173,7 +194,7 @@ pub fn main() -> u8 {
                         return 1u8
                     }
                 }
-                write_line("CLEAN: ${spec.standard} ${spec.target_lufs} LUFS / ${spec.master_ceiling_dbtp} dBTP (AAC headroom ${spec.aac_headroom_dbtp} dBTP)")
+                bs.cli_runtime.write_line("CLEAN: ${spec.standard} ${spec.target_lufs} LUFS / ${spec.master_ceiling_dbtp} dBTP (AAC headroom ${spec.aac_headroom_dbtp} dBTP)")
                 0u8
             }
             "plan" | "execute" => {
@@ -224,6 +245,14 @@ pub fn main() -> u8 {
                     std.sys.Stdio.eprintln("FAIL [MUX]: --mux-video requires a single --platform (youtube|facebook|mla|mobile)")
                     return 2u8
                 }
+                if !mux_video_arg.is_empty() {
+                    let _ = validate_audio_media_path_fs(".", mux_video_arg) catch {
+                        e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
+                    }
+                    let _ = validate_audio_media_path_fs(".", mux_out_arg) catch {
+                        e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
+                    }
+                }
                 let stems = StemSet.for_episode(ep) catch {
                     e => {
                         std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
@@ -237,7 +266,6 @@ pub fn main() -> u8 {
                     return 1u8
                 }
                 let _ = duck.music_gain_db(-18.0)
-                let bins = resolve_audio_toolchain_bins()
                 let mix_wav = "videos/$ep/stems/mix_unmastered_48khz.wav"
                 let master_wav = "videos/$ep/stems/master_bs1770_6.wav"
                 let yt_m4a = "videos/$ep/stems/audio_youtube_384k.m4a"
@@ -254,6 +282,7 @@ pub fn main() -> u8 {
                         music_wav: stems.me_stem_wav.clone(),
                         sfx_wav: "",
                         out_mix_wav: mix_wav.clone(),
+                        music_is_pre_attenuated: true,
                     }
                 } else {
                     DuckMixPaths {
@@ -272,10 +301,10 @@ pub fn main() -> u8 {
                         let r_me = execute_audio_command(build_me_stem_bounce_cmd(bins.ffmpeg_bin, stems, duck, spec), true) catch {
                             e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
                         }
-                        let _ = validate_bounced_stem_wav_file(stems.me_stem_wav) catch {
-                            e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
-                        }
                         results.push(r_me)
+                    }
+                    let _ = validate_bounced_stem_wav_file(stems.me_stem_wav) catch {
+                        e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
                     }
                     let r_mix = execute_audio_command(duck_cmd, true) catch {
                         e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
@@ -299,6 +328,9 @@ pub fn main() -> u8 {
                         e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
                     }
                     let _ = verify_pass2_loudnorm_stderr(r_p2.stderr, spec) catch {
+                        e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
+                    }
+                    let _ = validate_bounced_stem_wav_file(master_wav) catch {
                         e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
                     }
                     results.push(r_p2)
@@ -346,7 +378,10 @@ pub fn main() -> u8 {
                             "mla" => mla_m4a.clone(),
                             _ => mob_m4a.clone(),
                         }
-                        let r_mux = execute_audio_command(build_audio_copy_mux_cmd(bins.ffmpeg_bin, MuxCopyPaths { video_mp4: mux_video_arg.clone(), aac_m4a: mux_m4a, out_mp4: mux_out_arg.clone() }), true) catch {
+                        let mux_cmd = build_audio_copy_mux_cmd(bins.ffmpeg_bin, MuxCopyPaths { video_mp4: mux_video_arg.clone(), aac_m4a: mux_m4a, out_mp4: mux_out_arg.clone() }) catch {
+                            e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
+                        }
+                        let r_mux = execute_audio_command(mux_cmd, true) catch {
                             e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
                         }
                         results.push(r_mux)
@@ -367,7 +402,7 @@ pub fn main() -> u8 {
                     std.sys.write_text(telem_path, std.json.encode(telem)) catch {
                         std.sys.IoError { .. } => { std.sys.Stdio.eprintln("FAIL [TELEMETRY_WRITE]: unable to write $telem_path"); return 1u8 }
                     }
-                    write_line(std.json.encode(results))
+                    bs.cli_runtime.write_line(std.json.encode(results))
                     return 0u8
                 }
 
@@ -389,8 +424,10 @@ pub fn main() -> u8 {
                 }
                 let cmds = build_audio_master_plan_cmds(
                     bins, ep, mix_paths, duck, spec, pass1_m, platform, mux_video_arg, mux_out_arg,
-                )
-                write_line(std.json.encode(cmds))
+                ) catch {
+                    e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
+                }
+                bs.cli_runtime.write_line(std.json.encode(cmds))
                 0u8
             }
             "mux" => {
@@ -403,11 +440,21 @@ pub fn main() -> u8 {
                     std.sys.Stdio.eprintln("unknown flag: ${args[4]}")
                     return 2u8
                 }
-                let bins = resolve_audio_toolchain_bins()
+                let safe_v = validate_audio_media_path_fs(".", args[1]) catch {
+                    e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
+                }
+                let safe_a = validate_audio_media_path_fs(".", args[2]) catch {
+                    e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
+                }
+                let safe_o = validate_audio_media_path_fs(".", args[3]) catch {
+                    e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
+                }
                 let cmd = build_audio_copy_mux_cmd(
                     bins.ffmpeg_bin,
-                    MuxCopyPaths { video_mp4: args[1].clone(), aac_m4a: args[2].clone(), out_mp4: args[3].clone() },
-                )
+                    MuxCopyPaths { video_mp4: safe_v, aac_m4a: safe_a, out_mp4: safe_o },
+                ) catch {
+                    e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
+                }
                 if do_execute {
                     let r = execute_audio_command(cmd, true) catch {
                         e => {
@@ -415,9 +462,9 @@ pub fn main() -> u8 {
                             return 1u8
                         }
                     }
-                    write_line(std.json.encode(r))
+                    bs.cli_runtime.write_line(std.json.encode(r))
                 } else {
-                    write_line(std.json.encode(cmd))
+                    bs.cli_runtime.write_line(std.json.encode(cmd))
                 }
                 0u8
             }
@@ -435,5 +482,8 @@ pub fn main() -> u8 {
                 2u8
             }
         }
-    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { run_audio_master_cli(std.os.args(), resolve_audio_toolchain_bins()) }
 }

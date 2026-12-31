@@ -35,7 +35,7 @@ pub struct LoudnessMetrics {
     pub true_peak_dbtp: f64
 }
 
-priv fn json_u64_field(v: view std.json.Value, key: str) -> Option<u64> {
+pub fn json_u64_field(v: view std.json.Value, key: str) -> Option<u64> {
     let .Some(fv) = v.get_view(key) else { return .None }
     if fv.as_u64() is .Some(n) {
         return .Some(n)
@@ -49,7 +49,7 @@ priv fn json_u64_field(v: view std.json.Value, key: str) -> Option<u64> {
     .None
 }
 
-priv fn json_f64_field(v: view std.json.Value, key: str) -> Option<f64> {
+pub fn json_f64_field(v: view std.json.Value, key: str) -> Option<f64> {
     let .Some(fv) = v.get_view(key) else { return .None }
     if fv.as_f64() is .Some(n) {
         return .Some(n)
@@ -63,7 +63,7 @@ priv fn json_f64_field(v: view std.json.Value, key: str) -> Option<f64> {
     .None
 }
 
-priv fn json_str_field(v: view std.json.Value, key: str) -> Option<str> {
+pub fn json_str_field(v: view std.json.Value, key: str) -> Option<str> {
     let .Some(fv) = v.get_view(key) else { return .None }
     fv.as_str()
 }
@@ -110,52 +110,11 @@ pub fn is_inline_loudness_text(arg: str) -> bool {
     arg.contains("\n") && (arg.contains("LUFS") || arg.contains("dBTP") || arg.contains("dBFS"))
 }
 
-/// Parses native `ffprobe -v error -show_streams -show_format -print_format json` output
-/// and extracts the first audio stream's compliance fields. Fails closed on missing or invalid
-/// fields, refuses `format.bit_rate` fallback on muxed containers, and requires `tags.language`
-/// to be ISO 639-2 `'ara'` or `'eng'`.
-pub fn parse_ffprobe_audio_json(json_text: str) -> FfprobeAudioStream fails { AudioQcError } {
-    let root = std.json.Value.parse(json_text) catch {
-        std.json.Bad { .. } => fail AudioQcError {
-            code: "FFPROBE_JSON",
-            message: "malformed ffprobe JSON output",
-        }
-    }
-    let .Some(streams) = root.get_view("streams") else {
-        fail AudioQcError {
-            code: "FFPROBE_NO_STREAMS",
-            message: "ffprobe JSON missing 'streams' array",
-        }
-    }
-    if !streams.is_array() {
-        fail AudioQcError {
-            code: "FFPROBE_NO_STREAMS",
-            message: "ffprobe JSON 'streams' field is not an array",
-        }
-    }
-
-    let audio_idx: Option<u64> = .None
-    let has_video = false
-    for i in 0u64..streams.len() {
-        let .Some(st) = streams.at_view(i) else { continue }
-        if json_str_field(st, "codec_type") is .Some(ct) {
-            if ct == "video" {
-                has_video = true
-            }
-            if ct == "audio" && audio_idx.is_none() {
-                audio_idx = .Some(i)
-            }
-        }
-    }
-    let .Some(idx) = audio_idx else {
-        fail AudioQcError {
-            code: "FFPROBE_NO_AUDIO",
-            message: "ffprobe JSON contains no audio stream",
-        }
-    }
-    let .Some(st) = streams.at_view(idx) else {
-        fail AudioQcError { code: "FFPROBE_NO_AUDIO", message: "missing audio stream entry" }
-    }
+priv fn parse_one_ffprobe_audio_stream(
+    root: view std.json.Value,
+    st: view std.json.Value,
+    is_muxed: bool,
+) -> FfprobeAudioStream fails { AudioQcError } {
     let .Some(codec) = json_str_field(st, "codec_name") else {
         fail AudioQcError { code: "FFPROBE_FIELD", message: "audio stream missing codec_name" }
     }
@@ -168,7 +127,6 @@ pub fn parse_ffprobe_audio_json(json_text: str) -> FfprobeAudioStream fails { Au
     let .Some(ch) = json_u64_field(st, "channels") else {
         fail AudioQcError { code: "FFPROBE_FIELD", message: "audio stream missing or invalid channels" }
     }
-    let is_muxed = has_video || streams.len() > 1u64
     let br_bps = if json_u64_field(st, "bit_rate") is .Some(b) {
         b
     } else if !is_muxed {
@@ -219,6 +177,66 @@ pub fn parse_ffprobe_audio_json(json_text: str) -> FfprobeAudioStream fails { Au
         bitrate_kbps: (br_bps + 500u64) / 1000u64,
         language: norm_lang,
     }
+}
+
+/// Parses native `ffprobe -v error -show_streams -show_format -print_format json` output,
+/// inspecting every stream where `codec_type == "audio"`. Fails closed on missing or invalid
+/// fields, multiple audio streams, refuses `format.bit_rate` fallback on muxed containers,
+/// and requires `tags.language` to be ISO 639-2 `'ara'` or `'eng'`.
+pub fn parse_ffprobe_audio_json(json_text: str) -> FfprobeAudioStream fails { AudioQcError } {
+    let root = std.json.Value.parse(json_text) catch {
+        std.json.Bad { .. } => fail AudioQcError {
+            code: "FFPROBE_JSON",
+            message: "malformed ffprobe JSON output",
+        }
+    }
+    let .Some(streams) = root.get_view("streams") else {
+        fail AudioQcError {
+            code: "FFPROBE_NO_STREAMS",
+            message: "ffprobe JSON missing 'streams' array",
+        }
+    }
+    if !streams.is_array() {
+        fail AudioQcError {
+            code: "FFPROBE_NO_STREAMS",
+            message: "ffprobe JSON 'streams' field is not an array",
+        }
+    }
+
+    let audio_indices: Vec<u64> = []
+    let has_video = false
+    for i in 0u64..streams.len() {
+        let .Some(st) = streams.at_view(i) else { continue }
+        if json_str_field(st, "codec_type") is .Some(ct) {
+            if ct == "video" {
+                has_video = true
+            }
+            if ct == "audio" {
+                audio_indices.push(i)
+            }
+        }
+    }
+    if audio_indices.is_empty() {
+        fail AudioQcError {
+            code: "FFPROBE_NO_AUDIO",
+            message: "ffprobe JSON contains no audio stream",
+        }
+    }
+    let is_muxed = has_video || streams.len() > 1u64
+    let parsed_streams: Vec<FfprobeAudioStream> = []
+    for idx in audio_indices {
+        let .Some(st) = streams.at_view(idx) else {
+            fail AudioQcError { code: "FFPROBE_NO_AUDIO", message: "missing audio stream entry" }
+        }
+        parsed_streams.push(parse_one_ffprobe_audio_stream(root, st, is_muxed)?)
+    }
+    if parsed_streams.len() > 1u64 {
+        fail AudioQcError {
+            code: "FFPROBE_MULTI_AUDIO",
+            message: "ffprobe JSON contains ${parsed_streams.len()} audio streams; only a single compliant audio stream is permitted",
+        }
+    }
+    parsed_streams[0].clone()
 }
 
 /// Scans all top-level `{ ... }` JSON object substrings in `text` with string-escape awareness.

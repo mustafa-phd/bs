@@ -25,8 +25,26 @@ pub struct GuardrailReport {
     pub errors: Vec<str>
 }
 
+priv fn is_raw_read_text_allowlisted(path: str) -> bool {
+    if path.ends_with("_tests.blood") || path.ends_with("_spec.blood") { return true }
+    let allowed: Vec<str> = [
+        "components/security/fs_guard.blood",
+        "components/rtl_qc/editorial_lint.blood", "components/seo/sync_contract.blood",
+        "standards/contract.blood", "tools/brand_qc/rubric.blood", "tools/lookdev/flash_contrast.blood",
+        "tools/seo_qc/fs_guards.blood", "tools/shot_qc/disk_gate_report.blood",
+        "tools/shot_qc/episode_audit.blood", "tools/shot_qc/manifest_vlm_gate.blood",
+        "tools/shot_qc/perceptual_adapters.blood", "tools/shot_qc/plate_digests.blood",
+        "tools/shot_qc/semantic_verifier.blood", "tools/shot_qc/semantic_visual.blood",
+        "tools/standards_qc/caption_validator.blood", "tools/standards_qc/svg_validator.blood",
+        "videos/iraq-digital-govt/chapters/episode_registry.blood",
+        "videos/iraq-digital-govt/chapters/media_binding.blood",
+    ]
+    for s in allowed { if path.ends_with(s) { return true } }
+    false
+}
+
 /// Checks a single `.blood` source file for size ceiling (40 KB hard, 25 KB warn),
-/// line-count ceiling (500 lines hard, 450 warn), and bans unaudited `std.crypto` / TLS imports.
+/// line-count ceiling (500 lines hard, 450 warn), unaudited `std.crypto`/TLS, and raw `Fs.read_text`.
 pub fn audit_blood_file(path: str, content: str, mut report: GuardrailReport) {
     report.files_checked += 1
     let size = content.len()
@@ -56,47 +74,14 @@ pub fn audit_blood_file(path: str, content: str, mut report: GuardrailReport) {
                 }
             }
         }
+        if !is_raw_read_text_allowlisted(path) && has_namespace_ref(content, "Fs", "read_text") {
+            report.errors.push("$path calls raw std.sys.Fs.read_text; use bs.security.read_text_guarded instead")
+        }
     }
 }
 
 priv fn should_skip_scan_dir(name: str) -> bool {
-    name == ".git"
-        || name == "target"
-        || name == ".blood"
-        || name == ".blood-db"
-        || name == ".blood-cache"
-        || name == ".cache"
-        || name == ".toolchain"
-        || name == "assets"
-        || name == "clips"
-        || name == "thumbnails"
-        || name == ".venv"
-        || name == "venv"
-        || name == "__pycache__"
-        || name == ".pytest_cache"
-}
-
-/// Recursively collects `.blood` files from already-listed directory entries (listing each dir once).
-priv fn collect_blood_files_entries(dir: str, entries: Vec<std.sys.DirEntry>, mut out: Vec<str>) needs { std.sys.Fs } {
-    for e in entries {
-        if should_skip_scan_dir(e.name) {
-            continue
-        }
-        let full = std.path.join(dir, e.name)
-        if e.name.ends_with(".blood") {
-            out.push(full)
-        } else {
-            let sub = std.sys.Fs.list(full) catch { std.sys.IoError { .. } => continue }
-            collect_blood_files_entries(full, sub, mut out)
-        }
-    }
-}
-
-/// Recursively collects `.blood` files under `dir` (skipping `.git`, `target`, `.blood`, `.blood-db`,
-/// `.blood-cache`, `.cache`, `.toolchain`, `assets`, `clips`, and `thumbnails`).
-priv fn collect_blood_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
-    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
-    collect_blood_files_entries(dir, entries, mut out)
+    scan_skip_dirs().contains(name)
 }
 
 priv fn verify_security_package_wiring(
@@ -109,9 +94,9 @@ priv fn verify_security_package_wiring(
     if !(std.sys.Fs.exists(pkg_path) ?? false) {
         return
     }
-    let pkg_text = std.sys.Fs.read_text(pkg_path) catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => {
-            report.errors.push("unable to read $pkg_path")
+    let pkg_text = bs.security.read_text_guarded_capped(pkg_path, FILE_SIZE_MAX_BYTES) catch {
+        bs.security.GuardedReadError { message, .. } => {
+            report.errors.push("unable to read $pkg_path: $message")
             return
         }
     }
@@ -121,15 +106,19 @@ priv fn verify_security_package_wiring(
         return
     }
     let dir_path = std.path.join(repo_root, pkg_dir)
-    let pkg_files: Vec<str> = []
-    collect_blood_files(dir_path, mut pkg_files)
+    let pkg_files = walk_workspace_files(dir_path, ".blood") catch {
+        bs.security.WalkError { message, .. } => {
+            report.errors.push("unable to scan $dir_path while verifying bs.security wiring for $pkg_name: $message")
+            return
+        }
+    }
     let calls_security = for f in pkg_files {
         if f.ends_with("package.blood") || f.ends_with("_tests.blood") || f.ends_with("_spec.blood") {
             continue
         }
-        let text = std.sys.Fs.read_text(f) catch {
-            std.sys.IoError { .. } | std.Malformed { .. } => {
-                report.errors.push("unable to read $f while verifying bs.security wiring for $pkg_name")
+        let text = bs.security.read_text_guarded_capped(f, FILE_SIZE_MAX_BYTES) catch {
+            bs.security.GuardedReadError { message, .. } => {
+                report.errors.push("unable to read $f while verifying bs.security wiring for $pkg_name: $message")
                 continue
             }
         }
@@ -204,15 +193,19 @@ priv fn audit_videos_process_boundary(
         }
     }
     let dir_path = std.path.join(repo_root, member_dir)
-    let ep_files: Vec<str> = []
-    collect_blood_files(dir_path, mut ep_files)
+    let ep_files = walk_workspace_files(dir_path, ".blood") catch {
+        bs.security.WalkError { message, .. } => {
+            report.errors.push("unable to scan $dir_path while auditing videos/ .Process boundary: $message")
+            return
+        }
+    }
     for f in ep_files {
         if f.ends_with("package.blood") {
             continue
         }
-        let text = std.sys.Fs.read_text(f) catch {
-            std.sys.IoError { .. } | std.Malformed { .. } => {
-                report.errors.push("unable to read $f while auditing videos/ .Process boundary")
+        let text = bs.security.read_text_guarded_capped(f, FILE_SIZE_MAX_BYTES) catch {
+            bs.security.GuardedReadError { message, .. } => {
+                report.errors.push("unable to read $f while auditing videos/ .Process boundary: $message")
                 continue
             }
         }
@@ -243,9 +236,14 @@ priv fn audit_all_videos_on_disk(
     if !(std.sys.Fs.exists(videos_root) ?? false) {
         return
     }
-    let entries = std.sys.Fs.list(videos_root) catch { std.sys.IoError { .. } => return }
+    let entries = std.sys.Fs.list(videos_root) catch {
+        std.sys.IoError { .. } => {
+            report.errors.push("unable to list videos directory: $videos_root")
+            return
+        }
+    }
     for e in entries {
-        if e.name.starts_with(".") || should_skip_scan_dir(e.name) {
+        if e.kind != std.sys.FileKind.Dir || e.name.starts_with(".") || should_skip_scan_dir(e.name) {
             continue
         }
         let rel_dir = "videos/${e.name}"
@@ -253,13 +251,11 @@ priv fn audit_all_videos_on_disk(
             continue
         }
         let full_dir = std.path.join(videos_root, e.name)
-        // Skip regular files under videos/
-        let _ = std.sys.Fs.list(full_dir) catch { std.sys.IoError { .. } => continue }
         let pkg_path = std.path.join(full_dir, "package.blood")
         let manifest = if (std.sys.Fs.exists(pkg_path) ?? false) {
-            let pkg_src = std.sys.Fs.read_text(pkg_path) catch {
-                std.sys.IoError { .. } | std.Malformed { .. } => {
-                    report.errors.push("unable to read unlisted video manifest: $pkg_path")
+            let pkg_src = bs.security.read_text_guarded_capped(pkg_path, FILE_SIZE_MAX_BYTES) catch {
+                bs.security.GuardedReadError { message, .. } => {
+                    report.errors.push("unable to read unlisted video manifest: $pkg_path ($message)")
                     ""
                 }
             }
@@ -276,9 +272,9 @@ priv fn audit_workspace_dag(repo_root: str, mut report: GuardrailReport) needs {
     if !(std.sys.Fs.exists(ws_path) ?? false) {
         return
     }
-    let ws_src = std.sys.Fs.read_text(ws_path) catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => {
-            report.errors.push("unable to read $ws_path")
+    let ws_src = bs.security.read_text_guarded_capped(ws_path, FILE_SIZE_MAX_BYTES) catch {
+        bs.security.GuardedReadError { message, .. } => {
+            report.errors.push("unable to read $ws_path: $message")
             return
         }
     }
@@ -295,9 +291,9 @@ priv fn audit_workspace_dag(repo_root: str, mut report: GuardrailReport) needs {
             continue
         }
         let pkg_path = std.path.join(std.path.join(repo_root, m), "package.blood")
-        let pkg_src = std.sys.Fs.read_text(pkg_path) catch {
-            std.sys.IoError { .. } | std.Malformed { .. } => {
-                report.errors.push("unable to read workspace member manifest: $pkg_path")
+        let pkg_src = bs.security.read_text_guarded_capped(pkg_path, FILE_SIZE_MAX_BYTES) catch {
+            bs.security.GuardedReadError { message, .. } => {
+                report.errors.push("unable to read workspace member manifest: $pkg_path ($message)")
                 continue
             }
         }
@@ -375,7 +371,12 @@ pub fn audit_workspace(repo_root: str) -> GuardrailReport needs { std.sys.Fs } {
     // 2. GitHub workflows allowlist (single-workflow policy: instant-merge.yml ONLY)
     let wf_dir = std.path.join(repo_root, ".github/workflows")
     if (std.sys.Fs.exists(wf_dir) ?? false) {
-        let wfs = std.sys.Fs.list(wf_dir) catch { std.sys.IoError { .. } => [] }
+        let wfs = std.sys.Fs.list(wf_dir) catch {
+            std.sys.IoError { .. } => {
+                report.errors.push("unable to list .github/workflows directory: $wf_dir")
+                []
+            }
+        }
         for w in wfs {
             if w.name != "instant-merge.yml" {
                 report.errors.push("unapproved GitHub workflow: .github/workflows/${w.name}")
@@ -384,15 +385,14 @@ pub fn audit_workspace(repo_root: str) -> GuardrailReport needs { std.sys.Fs } {
     }
 
     // 3. Scan all .blood files
-    let files: Vec<str> = []
-    collect_blood_files(repo_root, mut files)
-    for f in files {
-        let text = std.sys.Fs.read_text(f) catch {
-            std.sys.IoError { .. } | std.Malformed { .. } => {
-                report.errors.push("unable to read $f during workspace guardrail audit")
-                continue
-            }
+    let files = walk_workspace_files(repo_root, ".blood") catch {
+        bs.security.WalkError { message, .. } => {
+            report.errors.push("unable to scan $repo_root during workspace guardrail audit: $message")
+            []
         }
+    }
+    for f in files {
+        let .Some(text) = read_guarded_source_file(f, mut report) else { continue }
         audit_blood_file(f, text, mut report)
     }
 
@@ -402,9 +402,9 @@ pub fn audit_workspace(repo_root: str) -> GuardrailReport needs { std.sys.Fs } {
     // 4. Verify std.SecureMap is used structurally in url_guard.blood
     let url_guard_path = std.path.join(repo_root, "components/security/url_guard.blood")
     if (std.sys.Fs.exists(url_guard_path) ?? false) {
-        let ug = std.sys.Fs.read_text(url_guard_path) catch {
-            std.sys.IoError { .. } | std.Malformed { .. } => {
-                report.errors.push("unable to read $url_guard_path")
+        let ug = bs.security.read_text_guarded_capped(url_guard_path, FILE_SIZE_MAX_BYTES) catch {
+            bs.security.GuardedReadError { message, .. } => {
+                report.errors.push("unable to read $url_guard_path: $message")
                 return report
             }
         }
@@ -418,6 +418,8 @@ pub fn audit_workspace(repo_root: str) -> GuardrailReport needs { std.sys.Fs } {
 
     // Ensure core security-critical packages always declare and wire bs.security
     verify_security_package_wiring(repo_root, "components/media", "bs.media", mut report)
+    verify_security_package_wiring(repo_root, "components/export", "bs.export", mut report)
+    verify_security_package_wiring(repo_root, "components/audio_master", "bs.audio_master", mut report)
     verify_security_package_wiring(repo_root, "tools/seo_qc", "bs.seo_qc", mut report)
     verify_security_package_wiring(repo_root, "components/editorial", "bs.editorial", mut report)
 
@@ -434,9 +436,9 @@ pub fn verify_render_accel_makefile(repo_root: str, mut report: GuardrailReport)
     if !(std.sys.Fs.exists(mk_path) ?? false) {
         return
     }
-    let mk = std.sys.Fs.read_text(mk_path) catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => {
-            report.errors.push("unable to read $mk_path")
+    let mk = bs.security.read_text_guarded_capped(mk_path, bs.security.DEFAULT_MAX_TEXT_READ_BYTES) catch {
+        bs.security.GuardedReadError { message, .. } => {
+            report.errors.push("unable to read $mk_path: $message")
             return
         }
     }

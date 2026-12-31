@@ -30,6 +30,137 @@ pub struct AudioMasterRunTelemetry {
     pub mean_background_lufs: f64
 }
 
+priv fn validate_post_aac_metrics(
+    spec: AudioMasterSpec,
+    label: str,
+    pm: PlatformPostAacMetrics,
+) fails { AudioError } {
+    if !std.f64.is_finite(pm.integrated_lufs) {
+        fail AudioError {
+            code: "Q7_LOUDNESS",
+            message: "$label post-AAC integrated loudness must be finite",
+        }
+    }
+    let diff = std.f64.abs(pm.integrated_lufs - spec.target_lufs)
+    if !std.f64.is_finite(diff) || diff > spec.qc_tolerance_lu {
+        fail AudioError {
+            code: "Q7_LOUDNESS",
+            message: "$label post-AAC integrated loudness ${pm.integrated_lufs} LUFS exceeds ${spec.target_lufs} +/- ${spec.qc_tolerance_lu} LU",
+        }
+    }
+    if !std.f64.is_finite(pm.true_peak_dbtp) || pm.true_peak_dbtp > spec.master_ceiling_dbtp {
+        fail AudioError {
+            code: "Q7_TRUE_PEAK",
+            message: "$label post-AAC true peak ${pm.true_peak_dbtp} dBTP exceeds ${spec.master_ceiling_dbtp} dBTP ceiling",
+        }
+    }
+}
+
+/// Validates an `AudioMasterRunTelemetry` payload emitted by `bs.audio_master execute --execute`
+/// against `AudioMasterSpec`, checking provenance, pass-2 loudness, pre-AAC true peak headroom,
+/// WCAG 2.2 SC 1.4.7 speech separation, and all present platform post-AAC metrics.
+pub fn validate_run_telemetry(
+    spec: AudioMasterSpec,
+    t: AudioMasterRunTelemetry,
+    target_platform: str,
+) fails { AudioError } {
+    validate_master_spec(spec)?
+    if t.standard != "ITU-R BS.1770-6" {
+        fail AudioError {
+            code: "A2_STANDARD",
+            message: "expected ITU-R BS.1770-6 telemetry, got '${t.standard}'",
+        }
+    }
+    if !t.ebu_r128_compliant {
+        fail AudioError {
+            code: "A2_EBU_R128",
+            message: "audio run telemetry must be EBU R128 compliant",
+        }
+    }
+    if t.resampler != "soxr" || t.resampler_precision < 28u64 {
+        fail AudioError {
+            code: "A2_SOXR",
+            message: "audio run telemetry must verify soxr resampler precision >= 28, got ${t.resampler} precision=${t.resampler_precision}",
+        }
+    }
+    if !std.f64.is_finite(t.pass2_integrated_lufs) {
+        fail AudioError {
+            code: "Q7_LOUDNESS",
+            message: "pass2_integrated_lufs must be finite",
+        }
+    }
+    let p2_diff = std.f64.abs(t.pass2_integrated_lufs - spec.target_lufs)
+    if !std.f64.is_finite(p2_diff) || p2_diff > spec.qc_tolerance_lu {
+        fail AudioError {
+            code: "Q7_LOUDNESS",
+            message: "pass2_integrated_lufs ${t.pass2_integrated_lufs} LUFS exceeds ${spec.target_lufs} +/- ${spec.qc_tolerance_lu} LU",
+        }
+    }
+    if !std.f64.is_finite(t.pre_aac_true_peak_dbtp) || t.pre_aac_true_peak_dbtp > spec.aac_headroom_dbtp {
+        fail AudioError {
+            code: "Q7_AAC_HEADROOM",
+            message: "pre_aac_true_peak_dbtp ${t.pre_aac_true_peak_dbtp} dBTP exceeds ${spec.aac_headroom_dbtp} dBTP headroom",
+        }
+    }
+    if t.active_speech_frames == 0u64 {
+        fail AudioError {
+            code: "SPEECH_WINDOW_EMPTY",
+            message: "run telemetry must record at least one active speech frame",
+        }
+    }
+    if !std.f64.is_finite(t.speech_separation_db)
+        || !std.f64.is_finite(t.mean_dialogue_lufs)
+        || !std.f64.is_finite(t.mean_background_lufs)
+        || t.speech_separation_db < spec.min_speech_separation_db
+    {
+        fail AudioError {
+            code: "Q8_SPEECH_SEPARATION",
+            message: "speech separation ${t.speech_separation_db} dB is below ${spec.min_speech_separation_db} dB (WCAG 2.2 SC 1.4.7)",
+        }
+    }
+    if target_platform != "youtube"
+        && target_platform != "facebook"
+        && target_platform != "mla"
+        && target_platform != "mobile"
+        && target_platform != "all"
+    {
+        fail AudioError {
+            code: "Q7_PLATFORM",
+            message: "unrecognized target_platform '$target_platform' (expected youtube, facebook, mla, mobile, or all)",
+        }
+    }
+    let any_present = false
+    if t.youtube_post_aac is .Some(pm) {
+        validate_post_aac_metrics(spec, "youtube", pm)?
+        any_present = true
+    }
+    if t.facebook_post_aac is .Some(pm) {
+        validate_post_aac_metrics(spec, "facebook", pm)?
+        any_present = true
+    }
+    if t.mla_post_aac is .Some(pm) {
+        validate_post_aac_metrics(spec, "mla", pm)?
+        any_present = true
+    }
+    if t.mobile_post_aac is .Some(pm) {
+        validate_post_aac_metrics(spec, "mobile", pm)?
+        any_present = true
+    }
+    let target_present = match target_platform {
+        "youtube" => t.youtube_post_aac.is_some()
+        "facebook" => t.facebook_post_aac.is_some()
+        "mla" => t.mla_post_aac.is_some()
+        "mobile" => t.mobile_post_aac.is_some()
+        _ => any_present
+    }
+    if !target_present {
+        fail AudioError {
+            code: "Q7_PLATFORM",
+            message: "run telemetry missing post-AAC metrics for target_platform '$target_platform'",
+        }
+    }
+}
+
 /// Returns the temporary `/tmp` path for the ducked-background audit tap WAV so `videos/<ep>/stems/`
 /// contains only intentional deliverables.
 pub fn temp_ducked_bg_tap_path(episode: str) -> str {
@@ -56,10 +187,17 @@ pub fn build_processed_dialogue_ebur128_cmd(
 ) -> AudioCommand {
     let speech_db = if std.f64.is_finite(duck.speech_bus_db) { duck.speech_bus_db } else { 0.0 }
     let filt = "aresample=48000:resampler=soxr:precision=28,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=${speech_db}dB,ebur128=framelog=verbose"
+    let args: Vec<str> = ["-hide_banner"]
+    bs.security.push_ffmpeg_input_path(mut args, dialogue_wav, false)
+    args.push("-af")
+    args.push(filt)
+    args.push("-f")
+    args.push("null")
+    args.push("-")
     AudioCommand {
         stage: "ffmpeg_ebur128_dialogue",
         program: ffmpeg_bin.clone(),
-        args: ["-hide_banner", "-i", dialogue_wav.clone(), "-af", filt, "-f", "null", "-"],
+        args,
     }
 }
 
@@ -118,17 +256,15 @@ pub fn execute_ducking_separation_audit(
 /// Validates a bounced WAV stem on disk via `inspect_wav_bytes` and `validate_stem_wav`
 /// (48 kHz 24-bit stereo PCM, zero ADM, bounded by `MAX_WAV_FILE_BYTES`).
 pub fn validate_bounced_stem_wav_file(wav_path: str) -> WavHeaderInfo needs { std.sys.Fs } fails { AudioError } {
-    let st = std.sys.Fs.stat(wav_path) catch {
-        std.sys.IoError { .. } => fail AudioError { code: "STEM_STAT", message: "unable to stat bounced stem '$wav_path'" }
-    }
-    if st.kind != std.sys.FileKind.File {
-        fail AudioError { code: "STEM_STAT", message: "bounced stem '$wav_path' is not a regular file" }
-    }
-    if st.len > MAX_WAV_FILE_BYTES {
-        fail AudioError { code: "STEM_SIZE", message: "bounced stem '$wav_path' exceeds WAV size limit" }
-    }
-    let raw = std.sys.Fs.read(wav_path) catch {
-        std.sys.IoError { .. } => fail AudioError { code: "STEM_READ", message: "unable to read bounced stem '$wav_path'" }
+    let raw = bs.security.read_bytes_guarded_capped(wav_path, MAX_WAV_FILE_BYTES) catch {
+        e => {
+            let code = match e.kind {
+                .TooLarge => "STEM_SIZE"
+                .NonRegular => "STEM_STAT"
+                _ => "STEM_READ"
+            }
+            fail AudioError { code, message: e.message }
+        }
     }
     let info = inspect_wav_bytes(raw)?
     validate_stem_wav(info)?
@@ -149,7 +285,7 @@ pub fn build_audio_master_plan_cmds(
     platform: str,
     mux_video_arg: str,
     mux_out_arg: str,
-) -> Vec<AudioCommand> {
+) -> Vec<AudioCommand> fails { AudioError } {
     let mix_wav = mix_paths.out_mix_wav.clone()
     let master_wav = "videos/$ep/stems/master_bs1770_6.wav"
     let yt_m4a = "videos/$ep/stems/audio_youtube_384k.m4a"
@@ -202,7 +338,7 @@ pub fn build_audio_master_plan_cmds(
             "mla" => mla_m4a,
             _ => mob_m4a,
         }
-        cmds.push(build_audio_copy_mux_cmd(bins.ffmpeg_bin, MuxCopyPaths { video_mp4: mux_video_arg.clone(), aac_m4a: mux_m4a, out_mp4: mux_out_arg.clone() }))
+        cmds.push(build_audio_copy_mux_cmd(bins.ffmpeg_bin, MuxCopyPaths { video_mp4: mux_video_arg.clone(), aac_m4a: mux_m4a, out_mp4: mux_out_arg.clone() })?)
     }
     cmds.push(build_bloodshot_audio_qa_cmd(bins.bloodshot_bin, master_wav, AudioQaMode {}))
     cmds
@@ -210,23 +346,9 @@ pub fn build_audio_master_plan_cmds(
 
 /// CLI handler for `bs.audio_master check-wav <path.wav>`.
 pub fn run_check_wav_cli(wav_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let st = std.sys.Fs.stat(wav_path) catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("FAIL [STAT]: unable to stat $wav_path")
-            return 1u8
-        }
-    }
-    if st.kind != std.sys.FileKind.File {
-        std.sys.Stdio.eprintln("FAIL [STAT]: $wav_path is not a regular file")
-        return 1u8
-    }
-    if st.len > MAX_WAV_FILE_BYTES {
-        std.sys.Stdio.eprintln("FAIL [SIZE]: $wav_path size ${st.len} bytes exceeds WAV cap $MAX_WAV_FILE_BYTES bytes")
-        return 1u8
-    }
-    let raw = std.sys.Fs.read(wav_path) catch {
-        _ => {
-            std.sys.Stdio.eprintln("FAIL [READ]: unable to read $wav_path")
+    let raw = bs.security.read_bytes_guarded_capped(wav_path, MAX_WAV_FILE_BYTES) catch {
+        e => {
+            std.sys.Stdio.eprintln("FAIL [READ]: ${e.message}")
             return 1u8
         }
     }

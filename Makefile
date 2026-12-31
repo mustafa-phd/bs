@@ -44,7 +44,7 @@ FROZEN_FLAG := $(if $(wildcard package.lock),--frozen,)
 DB_FLAGS := --db $(BLOOD_DB) $(FROZEN_FLAG)
 TARGETED_EXTRA_FLAGS := $(if $(PREVIEW_CROP),--crop $(PREVIEW_CROP),) $(if $(PREVIEW_PICK),--pick $(PREVIEW_PICK),) $(if $(PREVIEW_PARAMS_JSON),--params-json $(PREVIEW_PARAMS_JSON),) $(if $(PREVIEW_SET),--set $(PREVIEW_SET),)
 
-.PHONY: help setup pkg-fetch shot-gate-report build-release preflight-bins qc-bins standards py-check py-test check test preflight smoke preview project-preview tune qc cache-prune bench profile
+.PHONY: help setup pkg-fetch shot-gate-report build-release preflight-bins qc-bins standards py-check py-test check test preflight glb-export geom-qa sheet flash-limit smoke preview project-preview tune qc cache-prune bench profile
 
 help:
 	@echo "Local quality gate targets for mustafa-phd/bs:"
@@ -55,7 +55,11 @@ help:
 	@echo "  make standards      Validate standards/contract.v1.json schema, standards-check, and standards_qc contract"
 	@echo "  make check          Run blood check and blood lint across the unified workspace using BLOOD_DB"
 	@echo "  make test           Run make check and blood test across the unified workspace using BLOOD_DB"
-	@echo "  make preflight      Run standards, test, workspace guardrails, lookdev CPU preflight, and optional FILM preflight ($(PREVIEW_FROM)..$(PREVIEW_TO))"
+	@echo "  make glb-export     Export studio/episode Scene3D to .glb (OUT_GLB=target/scene.glb, SCENE_ID optional)"
+	@echo "  make geom-qa        Run pre-render .glb geometry QA (bounds, overlap, clipping, ground contact) across episodes"
+	@echo "  make sheet          Build contact sheet via bloodshot sheet (STILLS_DIR, OUT_SHEET; fails closed when STRICT_MEDIA=1 or missing bloodshot)"
+	@echo "  make flash-limit    Run WCAG 2.2 SC 2.3.1 flash-limit check/filter via bloodshot (MEDIA or IN_DIR+OUT_DIR)"
+	@echo "  make preflight      Run standards, test, geom-qa, workspace guardrails, lookdev CPU preflight, and optional FILM preflight ($(PREVIEW_FROM)..$(PREVIEW_TO))"
 	@echo "  make smoke          Fast smoke check (standards + test + check-env + optional $(PREVIEW_SIZE) stills via FILM_BIN)"
 	@echo "  make preview        Targeted $(PREVIEW_SIZE) HD clip preview (--from $(PREVIEW_FROM) --to $(PREVIEW_TO) via FILM_BIN)"
 	@echo "  make project-preview Native bloodshot project preview (--size $(PREVIEW_SIZE) --stills/--at/--crop/--set, no headless Chrome)"
@@ -123,59 +127,105 @@ build-release:
 	    $(BLOOD) $(DB_FLAGS) build --release --opt=$(BLOOD_BUILD_OPT) "$$entry" -o "$$out"; \
 	  fi
 
-BLOOD_CORE_SRCS := $(shell find components pipeline standards tools -name '*.blood' 2>/dev/null) workspace.blood $(wildcard package.lock)
+BLOOD_SHARED_SRCS := $(shell find components pipeline standards -name '*.blood' ! -name '*_tests.blood' 2>/dev/null) workspace.blood $(wildcard package.lock)
+TOOL_PREFLIGHT_SRCS := $(shell find tools/preflight -name '*.blood' ! -name '*_tests.blood' 2>/dev/null)
+TOOL_STANDARDS_QC_SRCS := $(shell find tools/standards_qc -name '*.blood' ! -name '*_tests.blood' 2>/dev/null)
+TOOL_LOOKDEV_SRCS := $(shell find tools/lookdev -name '*.blood' ! -name '*_tests.blood' 2>/dev/null)
+TOOL_SHOT_QC_SRCS := $(shell find tools/shot_qc -name '*.blood' ! -name '*_tests.blood' 2>/dev/null)
+TOOL_SEO_QC_SRCS := $(shell find tools/seo_qc -name '*.blood' ! -name '*_tests.blood' 2>/dev/null)
+TOOL_BRAND_QC_SRCS := $(shell find tools/brand_qc -name '*.blood' ! -name '*_tests.blood' 2>/dev/null)
+TOOL_RETENTION_QA_SRCS := $(shell find tools/retention_qa -name '*.blood' ! -name '*_tests.blood' 2>/dev/null)
+
+CH01_PINNED_WAIVER_FLAGS := \
+	--allow-waived videos/iraq-digital-govt/chapters/ch01_ishtar_reliefs_tex.blood:file_size_25kb \
+	--allow-waived videos/iraq-digital-govt/chapters/ch01_ishtar_reliefs_tex.blood:line_count_450 \
+	--allow-waived videos/iraq-digital-govt/chapters/ch01_overlays.blood:file_size_25kb \
+	--allow-waived videos/iraq-digital-govt/chapters/ch01_props3d.blood:file_size_25kb \
+	--allow-waived videos/iraq-digital-govt/chapters/ch01_render.blood:line_count_450 \
+	--allow-waived videos/iraq-digital-govt/chapters/ch01_scene3d.blood:line_count_450 \
+	--allow-waived videos/iraq-digital-govt/chapters/ch01_tests.blood:file_size_25kb \
+	--allow-waived videos/iraq-digital-govt/chapters/ch01_tests.blood:line_count_450 \
+	--allow-waived videos/iraq-digital-govt/chapters/chapter_overlays.blood:line_count_450 \
+	--allow-waived videos/iraq-digital-govt/chapters/main.blood:line_count_450 \
+	--allow-waived components/audio_master/main.blood:file_size_25kb \
+	--allow-waived components/audio_master/main.blood:line_count_450 \
+	--allow-waived components/export/export_tests.blood:line_count_450 \
+	--allow-waived components/export/main.blood:file_size_25kb \
+	--allow-waived components/export/main.blood:line_count_450 \
+	--allow-waived components/media/manifest_verify.blood:file_size_25kb \
+	--allow-waived components/media/manifest_verify.blood:line_count_450 \
+	--allow-waived pipeline/pipeline_tests.blood:file_size_25kb \
+	--allow-waived standards/perceptual_parse.blood:line_count_450 \
+	--allow-waived tools/seo_qc/thumbnail_checks.blood:line_count_450 \
+	--allow-waived tools/standards_qc/main.blood:line_count_450 \
+	--allow-waived tools/standards_qc/svg_validator.blood:line_count_450 \
+	--allow-waived scripts/vlm_scorer.py:line_count_450 \
+	--allow-waived tests/instant_merge_helpers.py:line_count_450 \
+	--allow-waived tests/test_vlm_scorer_core.py:line_count_450 \
+	--allow-waived tests/test_vlm_scorer_security.py:line_count_450
+
 PREFLIGHT_BIN_FILES := \
 	$(QC_BIN_DIR)/bs_preflight \
 	$(QC_BIN_DIR)/bs_standards_qc \
 	$(QC_BIN_DIR)/bs_lookdev \
 	$(QC_BIN_DIR)/bs_shot_qc \
 	$(QC_BIN_DIR)/bs_export \
-	$(QC_BIN_DIR)/bs_audio_master
+	$(QC_BIN_DIR)/bs_audio_master \
+	$(QC_BIN_DIR)/bs_retention_qa
 QC_BIN_FILES := \
 	$(QC_BIN_DIR)/bs_media \
 	$(QC_BIN_DIR)/bs_seo_qc \
-	$(QC_BIN_DIR)/bs_brand_qc \
-	$(QC_BIN_DIR)/bs_retention_qa
+	$(QC_BIN_DIR)/bs_brand_qc
 
-$(QC_BIN_DIR)/bs_preflight: $(BLOOD_CORE_SRCS)
+$(QC_BIN_DIR)/bs_preflight: $(BLOOD_SHARED_SRCS) $(TOOL_PREFLIGHT_SRCS)
 	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
 	@$(BLOOD) $(DB_FLAGS) build --release bs.preflight.main -o "$@"
+	@touch "$@"
 
-$(QC_BIN_DIR)/bs_standards_qc: $(BLOOD_CORE_SRCS)
+$(QC_BIN_DIR)/bs_standards_qc: $(BLOOD_SHARED_SRCS) $(TOOL_STANDARDS_QC_SRCS)
 	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
 	@$(BLOOD) $(DB_FLAGS) build --release bs.standards_qc.main -o "$@"
+	@touch "$@"
 
-$(QC_BIN_DIR)/bs_lookdev: $(BLOOD_CORE_SRCS)
+$(QC_BIN_DIR)/bs_lookdev: $(BLOOD_SHARED_SRCS) $(TOOL_LOOKDEV_SRCS)
 	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
 	@$(BLOOD) $(DB_FLAGS) build --release bs.lookdev.main -o "$@"
+	@touch "$@"
 
-$(QC_BIN_DIR)/bs_shot_qc: $(BLOOD_CORE_SRCS)
+$(QC_BIN_DIR)/bs_shot_qc: $(BLOOD_SHARED_SRCS) $(TOOL_SHOT_QC_SRCS)
 	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
 	@$(BLOOD) $(DB_FLAGS) build --release bs.shot_qc.main -o "$@"
+	@touch "$@"
 
-$(QC_BIN_DIR)/bs_export: $(BLOOD_CORE_SRCS)
+$(QC_BIN_DIR)/bs_export: $(BLOOD_SHARED_SRCS)
 	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
 	@$(BLOOD) $(DB_FLAGS) build --release bs.export.main -o "$@"
+	@touch "$@"
 
-$(QC_BIN_DIR)/bs_audio_master: $(BLOOD_CORE_SRCS)
+$(QC_BIN_DIR)/bs_audio_master: $(BLOOD_SHARED_SRCS)
 	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
 	@$(BLOOD) $(DB_FLAGS) build --release bs.audio_master.main -o "$@"
+	@touch "$@"
 
-$(QC_BIN_DIR)/bs_media: $(BLOOD_CORE_SRCS)
+$(QC_BIN_DIR)/bs_media: $(BLOOD_SHARED_SRCS)
 	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
 	@$(BLOOD) $(DB_FLAGS) build --release bs.media.main -o "$@"
+	@touch "$@"
 
-$(QC_BIN_DIR)/bs_seo_qc: $(BLOOD_CORE_SRCS)
+$(QC_BIN_DIR)/bs_seo_qc: $(BLOOD_SHARED_SRCS) $(TOOL_SEO_QC_SRCS)
 	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
 	@$(BLOOD) $(DB_FLAGS) build --release bs.seo_qc.main -o "$@"
+	@touch "$@"
 
-$(QC_BIN_DIR)/bs_brand_qc: $(BLOOD_CORE_SRCS)
+$(QC_BIN_DIR)/bs_brand_qc: $(BLOOD_SHARED_SRCS) $(TOOL_BRAND_QC_SRCS)
 	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
 	@$(BLOOD) $(DB_FLAGS) build --release bs.brand_qc.main -o "$@"
+	@touch "$@"
 
-$(QC_BIN_DIR)/bs_retention_qa: $(BLOOD_CORE_SRCS)
+$(QC_BIN_DIR)/bs_retention_qa: $(BLOOD_SHARED_SRCS) $(TOOL_RETENTION_QA_SRCS)
 	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
 	@$(BLOOD) $(DB_FLAGS) build --release bs.retention_qa.main -o "$@"
+	@touch "$@"
 
 preflight-bins: $(PREFLIGHT_BIN_FILES)
 	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
@@ -185,8 +235,12 @@ preflight-bins: $(PREFLIGHT_BIN_FILES)
 	  ep_entry=$$(sed -n 's/^[[:space:]]*entry:[[:space:]]*"\([^"]*\)".*/\1/p' "$$pkg" | head -n1); \
 	  if [ -n "$$ep_entry" ]; then \
 	    ep_bin="$(QC_BIN_DIR)/ep_$$(printf '%s' "$$ep_entry" | tr '.-' '__')"; \
-	    if [ ! -f "$$ep_bin" ] || [ -n "$$(find "$$ep_dir" -name '*.blood' -newer "$$ep_bin" 2>/dev/null)" ]; then \
+	    if [ ! -f "$$ep_bin" ] \
+	      || [ workspace.blood -nt "$$ep_bin" ] \
+	      || { [ -f package.lock ] && [ package.lock -nt "$$ep_bin" ]; } \
+	      || [ -n "$$(find "$$ep_dir" components pipeline standards -name '*.blood' ! -name '*_tests.blood' -newer "$$ep_bin" 2>/dev/null)" ]; then \
 	      $(BLOOD) $(DB_FLAGS) build --release "$$ep_entry" -o "$$ep_bin"; \
+	      touch "$$ep_bin"; \
 	    fi; \
 	  fi; \
 	done
@@ -217,7 +271,7 @@ standards: preflight-bins
 	@if [ "$${STRICT_ENV:-0}" = "1" ]; then \
 	  "$(QC_BIN_DIR)/bs_preflight" check-env --strict; \
 	else \
-	  "$(QC_BIN_DIR)/bs_preflight" check-env --strict --allow-waived-dir videos/iraq-digital-govt/ --allow-legacy-waiver; \
+	  "$(QC_BIN_DIR)/bs_preflight" check-env --strict $(CH01_PINNED_WAIVER_FLAGS) --allow-legacy-waiver; \
 	fi
 
 py-check:
@@ -257,7 +311,7 @@ check: py-check
 	      exit 1; \
 	    fi; \
 	  else \
-	    unexpected_lint=$$(printf '%s\n' "$$lint_out" | grep 'advice lint\[' | grep -Ev '^videos/iraq-digital-govt/' || true); \
+	    unexpected_lint=$$(printf '%s\n' "$$lint_out" | grep 'advice lint\[' | grep -Ev '^videos/iraq-digital-govt/chapters/ch01_papers_html\.blood:151:1: advice lint\[swappable_str_params\] \(bs\.iraq_digital_govt\.build_paper_tex_doc\):' || true); \
 	    if [ -n "$$unexpected_lint" ]; then \
 	      echo "ERROR: blood lint reported advisories:" >&2; \
 	      printf '%s\n' "$$unexpected_lint" >&2; \
@@ -268,7 +322,49 @@ check: py-check
 test: check py-test
 	@$(BLOOD) $(DB_FLAGS) test
 
-preflight: standards test
+glb-export: preflight-bins
+	@mkdir -p target
+	@"$(QC_BIN_DIR)/bs_preflight" glb-export "$${OUT_GLB:-target/studio_preflight.glb}" "$${SCENE_ID:-studio_preflight}"
+
+geom-qa: preflight-bins
+	@"$(QC_BIN_DIR)/bs_preflight" geom-qa "$${SCENE_ID:-studio_preflight}"
+	@for ep in videos/*/episode.json; do \
+	  [ -f "$$ep" ] || continue; \
+	  ep_dir=$$(dirname "$$ep"); \
+	  ep_slug=$$(basename "$$ep_dir"); \
+	  "$(QC_BIN_DIR)/bs_preflight" geom-qa "$$ep_slug"; \
+	done
+
+sheet: preflight-bins
+	@if [ -z "$${STILLS_DIR:-}" ]; then \
+	  echo "ERROR: STILLS_DIR is required (e.g. make sheet STILLS_DIR=target/smoke-stills OUT_SHEET=target/sheet.png)" >&2; \
+	  exit 2; \
+	fi
+	@if [ "$${STRICT_MEDIA:-0}" = "1" ] && ! command -v "$(BLOODSHOT)" >/dev/null 2>&1; then \
+	  echo "ERROR: bloodshot binary not found in PATH (STRICT_MEDIA=1)" >&2; \
+	  exit 1; \
+	fi
+	@"$(QC_BIN_DIR)/bs_preflight" sheet "$$STILLS_DIR" "$${OUT_SHEET:-$$STILLS_DIR/sheet.png}"
+
+flash-limit: preflight-bins
+	@if [ "$${STRICT_MEDIA:-0}" = "1" ] && ! command -v "$(BLOODSHOT)" >/dev/null 2>&1; then \
+	  echo "ERROR: bloodshot binary not found in PATH (STRICT_MEDIA=1)" >&2; \
+	  exit 1; \
+	fi
+	@if [ -n "$${IN_DIR:-}" ] || [ -n "$${OUT_DIR:-}" ]; then \
+	  if [ -z "$${IN_DIR:-}" ] || [ -z "$${OUT_DIR:-}" ]; then \
+	    echo "ERROR: both IN_DIR and OUT_DIR are required for frame-filtering flash-limit" >&2; \
+	    exit 2; \
+	  fi; \
+	  "$(QC_BIN_DIR)/bs_preflight" flash-limit "$$IN_DIR" "$$OUT_DIR"; \
+	elif [ -n "$${MEDIA:-}" ]; then \
+	  "$(QC_BIN_DIR)/bs_preflight" flash-limit --check "$$MEDIA"; \
+	else \
+	  echo "ERROR: set MEDIA=<path> for flash-limit QA check or IN_DIR=<dir> OUT_DIR=<dir> for flash-limit filter" >&2; \
+	  exit 2; \
+	fi
+
+preflight: standards test geom-qa
 	@"$(QC_BIN_DIR)/bs_lookdev" preflight --at "$(PREVIEW_STILLS)"
 	@for ep in videos/*/episode.json; do \
 	  [ -f "$$ep" ] || continue; \
@@ -277,9 +373,23 @@ preflight: standards test
 	    ep_entry=$$(sed -n 's/^[[:space:]]*entry:[[:space:]]*"\([^"]*\)".*/\1/p' "$$ep_dir/package.blood" | head -n1); \
 	    if [ -n "$$ep_entry" ]; then \
 	      ep_bin="$(QC_BIN_DIR)/ep_$$(printf '%s' "$$ep_entry" | tr '.-' '__')"; \
-	      "$$ep_bin" --lint --json; \
-	      "$$ep_bin" --dump-layout f0 --json >/dev/null; \
-	      "$$ep_bin" --params --json >/dev/null; \
+	      ( \
+	        live_lint=$$(mktemp); \
+	        live_layout=$$(mktemp); \
+	        live_timeline=$$(mktemp); \
+	        live_qa_glb=$$(mktemp); \
+	        trap 'rm -f "$$live_lint" "$$live_layout" "$$live_timeline" "$$live_qa_glb"' EXIT; \
+	        "$$ep_bin" --lint --json >"$$live_lint"; \
+	        "$$ep_bin" --dump-layout f0 --json >"$$live_layout"; \
+	        "$$ep_bin" --dump-retention-timeline >"$$live_timeline"; \
+	        "$$ep_bin" --params --json >/dev/null; \
+	        if ! "$$ep_bin" qa-glb >"$$live_qa_glb"; then \
+	          cat "$$live_qa_glb" >&2; \
+	          exit 1; \
+	        fi; \
+	        echo "CLEAN: $$ep_entry qa-glb passed"; \
+	        "$(QC_BIN_DIR)/bs_retention_qa" audit --episode "$$ep_dir" --live-lint "$$live_lint" --live-layout "$$live_layout" --live-timeline "$$live_timeline"; \
+	      ); \
 	    fi; \
 	  fi; \
 	  "$(QC_BIN_DIR)/bs_standards_qc" check-episode-pngs "$$ep_dir"; \
@@ -338,7 +448,7 @@ qc: qc-bins preflight
 	    digests_file=$$(mktemp); \
 	    trap 'rm -f "$$digests_file"' EXIT; \
 	    lookdev_flags=(); \
-	    if [ "$${STRICT_MEDIA:-0}" = "1" ]; then \
+	    if [ "$${STRICT_MEDIA:-0}" = "1" ] || command -v "$(BLOODSHOT)" >/dev/null 2>&1; then \
 	      lookdev_flags+=(--require-bloodshot-cli); \
 	    fi; \
 	    "$(QC_BIN_DIR)/bs_lookdev" gate --at "$(PREVIEW_STILLS)" --episode "$$ep_dir" "$${lookdev_flags[@]}"; \
@@ -357,6 +467,20 @@ qc: qc-bins preflight
 	    "$(QC_BIN_DIR)/bs_media" validate-themes "$$ep_dir/media_themes.json"; \
 	    "$(QC_BIN_DIR)/bs_standards_qc" check-episode-mp4s "$$ep_dir"; \
 	    "$(QC_BIN_DIR)/bs_standards_qc" check-captions "$$ep_dir/captions"; \
+	    if [ -f "$$ep_dir/package.blood" ]; then \
+	      ep_entry=$$(sed -n 's/^[[:space:]]*entry:[[:space:]]*"\([^"]*\)".*/\1/p' "$$ep_dir/package.blood" | head -n1); \
+	      if [ -n "$$ep_entry" ]; then \
+	        ep_bin="$(QC_BIN_DIR)/ep_$$(printf '%s' "$$ep_entry" | tr '.-' '__')"; \
+	        live_lint=$$(mktemp); \
+	        live_layout=$$(mktemp); \
+	        live_timeline=$$(mktemp); \
+	        trap 'rm -f "$$digests_file" "$$live_lint" "$$live_layout" "$$live_timeline"' EXIT; \
+	        "$$ep_bin" --lint --json >"$$live_lint"; \
+	        "$$ep_bin" --dump-layout f0 --json >"$$live_layout"; \
+	        "$$ep_bin" --dump-retention-timeline >"$$live_timeline"; \
+	        "$(QC_BIN_DIR)/bs_retention_qa" audit --episode "$$ep_dir" --live-lint "$$live_lint" --live-layout "$$live_layout" --live-timeline "$$live_timeline"; \
+	      fi; \
+	    fi; \
 	  ); \
 	done
 	@"$(QC_BIN_DIR)/bs_standards_qc" check-svg assets/brand

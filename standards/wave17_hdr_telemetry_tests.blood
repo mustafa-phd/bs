@@ -1,0 +1,154 @@
+/// Wave 17 unit tests for structured HDR10, Dolby Vision, wide-gamut `color_primaries`,
+/// and `side_data_list` telemetry across in-memory and streaming MP4 scanners and `ffprobe`.
+namespace bs.standards
+
+priv fn w17_box(kind: str, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be((8u64 + body.len()).to_u32())
+    b.push_str(kind)
+    b.push_bytes(body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn w17_visual_sample_entry(fourcc: str, child_boxes: [u8]) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    for _ in 0..24 { body.push_byte(0u8) }
+    body.push_u16_be(7680u16)
+    body.push_u16_be(4320u16)
+    for _ in 28..78 { body.push_byte(0u8) }
+    body.push_bytes(child_boxes)
+    w17_box(fourcc, body.view_of())
+}
+
+priv fn w17_mp4_with_sample_entry(entry_fourcc: str, extra_box_fourcc: str, large_mdat: bool) -> Vec<u8> {
+    let children = std.bytes.Bytes.new()
+    if !extra_box_fourcc.is_empty() {
+        let payload: Vec<u8> = [0u8, 1u8, 2u8, 3u8]
+        children.push_bytes(w17_box(extra_box_fourcc, payload.view_of()).view_of())
+    }
+    let se = w17_visual_sample_entry(entry_fourcc, children.view_of())
+    let stsd_body = std.bytes.Bytes.new()
+    stsd_body.push_u32_be(0u32)
+    stsd_body.push_u32_be(1u32)
+    stsd_body.push_bytes(se.view_of())
+    let stsd = w17_box("stsd", stsd_body.view_of())
+    let moov = w17_box("moov", stsd.view_of())
+    let ftyp_body: Vec<u8> = [0x69u8, 0x73u8, 0x6Fu8, 0x6Du8]
+    let ftyp = w17_box("ftyp", ftyp_body.view_of())
+
+    let mp4 = std.bytes.Bytes.new()
+    mp4.push_bytes(ftyp.view_of())
+    mp4.push_bytes(moov.view_of())
+    if large_mdat {
+        let mdat_len: u64 = 66000u64
+        mp4.push_u32_be((8u64 + mdat_len).to_u32())
+        mp4.push_str("mdat")
+        for _ in 0u64..mdat_len { mp4.push_byte(0u8) }
+    } else {
+        let mdat_body: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+        mp4.push_bytes(w17_box("mdat", mdat_body.view_of()).view_of())
+    }
+    std.bytes.Bytes.into_vec(move mp4)
+}
+
+test "Wave 17: in-memory and streaming MP4 scanners identically detect all Dolby Vision and HDR10 boxes" {
+    let dv_boxes: Vec<str> = ["dvcC", "dvvC"]
+    let hdr10_boxes: Vec<str> = ["mdcv", "SmDm", "clli", "CoLL"]
+    let dv_entries: Vec<str> = ["dvhe", "dvh1"]
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_w17_mp4_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        for tag in dv_boxes {
+            let mem_bytes = w17_mp4_with_sample_entry("hvc1", tag, false)
+            let mem_rep = inspect_mp4_bytes(mem_bytes.view_of())
+            assert(mem_rep.has_dolby_vision_box && !mem_rep.has_hdr10_box && !mem_rep.scan_error)
+            assert(mem_rep.forbidden_hdr_boxes.contains(tag))
+
+            let p = tmp.join("dv_${tag}.mp4")?
+            std.sys.Fs.write(p, w17_mp4_with_sample_entry("hvc1", tag, true))?
+            let (file_rep, byte_len) = inspect_mp4_file(p)?
+            assert(byte_len > 65536u64)
+            assert(file_rep.has_dolby_vision_box == mem_rep.has_dolby_vision_box)
+            assert(file_rep.has_hdr10_box == mem_rep.has_hdr10_box)
+            assert(file_rep.forbidden_hdr_boxes == mem_rep.forbidden_hdr_boxes)
+        }
+
+        for tag in hdr10_boxes {
+            let mem_bytes = w17_mp4_with_sample_entry("hvc1", tag, false)
+            let mem_rep = inspect_mp4_bytes(mem_bytes.view_of())
+            assert(!mem_rep.has_dolby_vision_box && mem_rep.has_hdr10_box && !mem_rep.scan_error)
+            assert(mem_rep.forbidden_hdr_boxes.contains(tag))
+
+            let p = tmp.join("hdr10_${tag}.mp4")?
+            std.sys.Fs.write(p, w17_mp4_with_sample_entry("hvc1", tag, true))?
+            let (file_rep, byte_len) = inspect_mp4_file(p)?
+            assert(byte_len > 65536u64)
+            assert(file_rep.has_dolby_vision_box == mem_rep.has_dolby_vision_box)
+            assert(file_rep.has_hdr10_box == mem_rep.has_hdr10_box)
+            assert(file_rep.forbidden_hdr_boxes == mem_rep.forbidden_hdr_boxes)
+        }
+
+        // Verify dvhe and dvh1 sample entries are detected AND descended into for nested boxes
+        for se_tag in dv_entries {
+            let mem_bytes = w17_mp4_with_sample_entry(se_tag, "clli", false)
+            let mem_rep = inspect_mp4_bytes(mem_bytes.view_of())
+            assert(mem_rep.has_dolby_vision_box && mem_rep.has_hdr10_box && !mem_rep.scan_error)
+            assert(mem_rep.video_width == 7680u64 && mem_rep.video_height == 4320u64)
+            assert(mem_rep.forbidden_hdr_boxes.contains(se_tag) && mem_rep.forbidden_hdr_boxes.contains("clli"))
+
+            let p = tmp.join("se_${se_tag}.mp4")?
+            std.sys.Fs.write(p, w17_mp4_with_sample_entry(se_tag, "clli", true))?
+            let (file_rep, byte_len) = inspect_mp4_file(p)?
+            assert(byte_len > 65536u64)
+            assert(file_rep.has_dolby_vision_box && file_rep.has_hdr10_box && !file_rep.scan_error)
+            assert(file_rep.video_width == 7680u64 && file_rep.video_height == 4320u64)
+            assert(file_rep.forbidden_hdr_boxes == mem_rep.forbidden_hdr_boxes)
+        }
+    }
+}
+
+test "Wave 17: parse_ffprobe_video_core flags wide-gamut primaries, side_data_list, and rejects forged hdr_tags_present:false" {
+    let wide_primaries: Vec<str> = ["bt2020", "smpte431", "smpte432"]
+    for prim in wide_primaries {
+        let j = "{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"hevc\",\"codec_tag_string\":\"hvc1\",\"profile\":\"Main\",\"level\":186,\"width\":7680,\"height\":4320,\"r_frame_rate\":\"60/1\",\"pix_fmt\":\"yuv420p\",\"color_range\":\"tv\",\"color_primaries\":\"$prim\",\"color_transfer\":\"bt709\",\"color_space\":\"bt709\",\"bit_rate\":\"80000000\",\"gop_frames\":120,\"closed_gop\":true,\"hdr_tags_present\":false}]}"
+        let p = parse_ffprobe_video_core(j, .None, false)?
+        assert(p.hdr_tags_present)
+    }
+
+    let dovi_json = "{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"hevc\",\"codec_tag_string\":\"hvc1\",\"profile\":\"Main\",\"level\":186,\"width\":7680,\"height\":4320,\"r_frame_rate\":\"60/1\",\"pix_fmt\":\"yuv420p\",\"color_range\":\"tv\",\"color_primaries\":\"bt709\",\"color_transfer\":\"bt709\",\"color_space\":\"bt709\",\"bit_rate\":\"80000000\",\"gop_frames\":120,\"closed_gop\":true,\"hdr_tags_present\":false,\"side_data_list\":[{\"side_data_type\":\"DOVI configuration record\"},{\"side_data_type\":\"Mastering display metadata\"},{\"side_data_type\":\"Content light level metadata\"}]}]}"
+    let parsed = parse_ffprobe_video_core(dovi_json, .None, false)?
+    assert(parsed.hdr_tags_present)
+    assert(parsed.dolby_vision_detected)
+    assert(parsed.hdr10_metadata_detected)
+    assert(parsed.side_data_types.len() == 3u64)
+    assert(parsed.side_data_types.contains("DOVI configuration record"))
+    assert(parsed.side_data_types.contains("Mastering display metadata"))
+    assert(parsed.side_data_types.contains("Content light level metadata"))
+
+    let non_hdr_sd = "{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"hevc\",\"codec_tag_string\":\"hvc1\",\"profile\":\"Main\",\"level\":186,\"width\":7680,\"height\":4320,\"r_frame_rate\":\"60/1\",\"pix_fmt\":\"yuv420p\",\"color_range\":\"tv\",\"color_primaries\":\"bt709\",\"color_transfer\":\"bt709\",\"color_space\":\"bt709\",\"bit_rate\":\"80000000\",\"gop_frames\":120,\"closed_gop\":true,\"side_data_list\":[{\"side_data_type\":\"Display Matrix\"}]}]}"
+    let parsed_sd = parse_ffprobe_video_core(non_hdr_sd, .None, false)?
+    assert(!parsed_sd.hdr_tags_present && !parsed_sd.dolby_vision_detected && !parsed_sd.hdr10_metadata_detected)
+    assert(parsed_sd.side_data_types.len() == 1u64 && parsed_sd.side_data_types[0] == "Display Matrix")
+
+    // verify_mp4_probe_crosscheck rejects Dolby Vision and HDR10 MP4 boxes
+    let dv_mp4 = SharedMp4Boxes {
+        has_ftyp: true, has_moov: true, has_mdat: true, moov_before_mdat: true,
+        has_codec_config: true, video_codec: "hevc", video_sample_entry_fourcc: "hvc1",
+        codec_profile_idc: 1u64, codec_level_idc: 186u64, has_stss: true,
+        video_width: 7680u64, video_height: 4320u64,
+        has_dolby_vision_box: true, forbidden_hdr_boxes: ["dvcC"],
+    }
+    let dv_res = try verify_mp4_probe_crosscheck(dv_mp4, "hevc", "hvc1", "Main", 186u64, 120u64)
+    assert(dv_res.is_err())
+    let hdr_mp4 = SharedMp4Boxes {
+        has_ftyp: true, has_moov: true, has_mdat: true, moov_before_mdat: true,
+        has_codec_config: true, video_codec: "hevc", video_sample_entry_fourcc: "hvc1",
+        codec_profile_idc: 1u64, codec_level_idc: 186u64, has_stss: true,
+        video_width: 7680u64, video_height: 4320u64,
+        has_hdr10_box: true, forbidden_hdr_boxes: ["mdcv"],
+    }
+    let hdr_res = try verify_mp4_probe_crosscheck(hdr_mp4, "hevc", "hvc1", "Main", 186u64, 120u64)
+    assert(hdr_res.is_err())
+}

@@ -1,0 +1,296 @@
+/// Wave 18 unit & integration tests for `bs.export`:
+/// - Direct-pipe FIFO descriptor handoff under 150 ms consumer startup delay
+/// - Preview PNG `in_color_matrix=bt709` and `video_input` path/stream validation
+/// - Upload JPEG `-map_metadata -1`, `qscale` 13..31 before downscaling, and nested parent dir creation
+/// - `strip-mp4-meta` nested parent dir creation via `ensure_parent_dir`
+namespace bs.export
+
+test "Wave 18: direct_pipe_fifo_script succeeds without deadlock when consumer sleeps 150ms and producer exits immediately" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_w18_fifo_delay_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let out_dir = "target/bs_test_w18_fifo_delay"
+        defer { cleanup_rel_dir(out_dir) }
+
+        let fast_bs = tmp.join("fast_bs.sh")?
+        let slow_ff = tmp.join("slow_ff.sh")?
+        std.sys.write_text(
+            fast_bs,
+            "#!/usr/bin/env bash\nset -euo pipefail\nprintf 'YUV4MPEG2 W16 H16 F15:1 Ip A1:1 C420\\nFRAME\\nEXACT_PAYLOAD_12345\\n' > \"$$3\"\n",
+        )?
+        std.sys.write_text(
+            slow_ff,
+            "#!/usr/bin/env bash\nset -euo pipefail\nsleep 0.15\n[ \"$$2\" = \"-protocol_whitelist\" ] && [ \"$$3\" = \"file,pipe\" ] && [ \"$$7\" = \"pipe:0\" ]\npayload=$$(cat)\nout=\"$${@: -1}\"\nprintf '%s' \"$$payload\" > \"$$out\"\n",
+        )?
+        let _ = execute_export_command(
+            ExportCommand { stage: "chmod", program: "chmod", args: ["+x", fast_bs.clone(), slow_ff.clone()] },
+            true,
+        )?
+        let bins = ToolchainBins {
+            bloodshot_bin: fast_bs,
+            ffmpeg_bin: slow_ff,
+            ffprobe_bin: "ffprobe",
+            ssimulacra2_bin: "ssimulacra2",
+        }
+
+        // Mode 1: allow_early_consumer_exit = false (full video direct pipe)
+        let out_mp4 = "$out_dir/mode_false/clip.mp4"
+        let cmd_false = build_direct_bloodshot_ffmpeg_cmd(
+            bins,
+            preview_360p15(),
+            DirectPipeRequest { film: "ep01.blood", output_path: out_mp4.clone() },
+        )?
+        assert(!cmd_false.args[3].contains("sleep 0.05"))
+        assert(cmd_false.args[3].contains("-i pipe:0"))
+        let res_false = execute_export_command(cmd_false, true)?
+        assert(res_false.executed && res_false.exit_ok)
+        assert(std.sys.Fs.read_text(out_mp4)? == "YUV4MPEG2 W16 H16 F15:1 Ip A1:1 C420\nFRAME\nEXACT_PAYLOAD_12345")
+
+        // Mode 2: allow_early_consumer_exit = true (preview PNG direct pipe)
+        let out_png = "$out_dir/mode_true/frame.png"
+        let cmd_true = build_direct_bloodshot_preview_png_cmd(
+            bins,
+            preview_360p15(),
+            DirectPipeRequest { film: "ep01.blood", output_path: out_png.clone() },
+        )?
+        assert(!cmd_true.args[3].contains("sleep 0.05"))
+        assert(cmd_true.args[3].contains("-i pipe:0"))
+        let res_true = execute_export_command(cmd_true, true)?
+        assert(res_true.executed && res_true.exit_ok)
+        assert(std.sys.Fs.read_text(out_png)? == "YUV4MPEG2 W16 H16 F15:1 Ip A1:1 C420\nFRAME\nEXACT_PAYLOAD_12345")
+    }
+}
+
+test "Wave 18: preview PNG emits in_color_matrix=bt709 and validates video_input paths and stream markers" {
+    let args360: Vec<str> = []
+    append_preview_png_output_args(mut args360, preview_360p15(), "videos/ep01/previews/s01.png")
+    assert(args360.contains("scale=640:360:flags=fast_bilinear:in_color_matrix=bt709"))
+
+    let args720: Vec<str> = []
+    append_preview_png_output_args(mut args720, mobile_preview_720p(), "videos/ep01/previews/s02.png")
+    assert(args720.contains("scale=1280:720:flags=fast_bilinear:in_color_matrix=bt709"))
+
+    let pv = preview_360p15()
+    // Reject traversal, protected dirs, dist/, and stream markers without explicit stream input_format
+    let bad_inputs: Vec<(str, str, str)> = [
+        ("../escape.y4m", "", "PATH_TRAVERSAL"),
+        ("assets/brand/in.y4m", "", "PROTECTED_PATH"),
+        ("assets/icons/in.y4m", "", "PROTECTED_PATH"),
+        ("dist/in.y4m", "", "FORBIDDEN_DIST"),
+        ("-", "", "UNSAFE_STREAM_INPUT"),
+        ("pipe:0", "", "UNSAFE_STREAM_INPUT"),
+        ("pipe:0", "mp4", "UNSAFE_STREAM_INPUT"),
+    ]
+    for item in bad_inputs {
+        let res = try build_preview_png_encode_args(
+            pv,
+            FfmpegEncodeInput { video_input: item.0.clone(), input_format: item.1.clone(), output_path: "videos/ep01/previews/ok.png" },
+        )
+        assert(res is .Err(e) && e.code == item.2)
+    }
+
+    // Stream marker with explicit yuv4mpegpipe format succeeds
+    let ok_pipe = build_preview_png_encode_args(
+        pv,
+        FfmpegEncodeInput { video_input: "pipe:0", input_format: "yuv4mpegpipe", output_path: "videos/ep01/previews/ok.png" },
+    )?
+    assert(ok_pipe.contains("-f") && ok_pipe.contains("yuv4mpegpipe") && ok_pipe.contains("pipe:0"))
+    assert(ok_pipe.contains("scale=640:360:flags=fast_bilinear:in_color_matrix=bt709"))
+}
+
+test "Wave 18: execute_make_upload_jpeg_sized creates nested dirs and exhausts qscale through 31 before downscaling" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_w18_upload_jpeg_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let out_dir = "target/bs_test_w18_upload_jpeg"
+        defer { cleanup_rel_dir(out_dir) }
+
+        let log_file = tmp.join("attempts.log")?
+        let mock_ff = tmp.join("mock_ffmpeg_q.sh")?
+        // Mock FFmpeg: records each (scale, qscale) attempt and requires -map_metadata -1;
+        // produces >2MB JPEG for qscale < 28, and a valid <=2MB 3840x2160 JPEG at qscale == 28.
+        let script = "#!/usr/bin/env bash\nset -euo pipefail\nq=\"\"; vf=\"\"; has_strip=0\nargs=(\"$$@\")\nfor ((i=0; i<$${#args[@]}; i++)); do\n  if [ \"$${args[i]}\" = \"-q:v\" ]; then q=\"$${args[i+1]}\"; fi\n  if [ \"$${args[i]}\" = \"-vf\" ]; then vf=\"$${args[i+1]}\"; fi\n  if [ \"$${args[i]}\" = \"-map_metadata\" ] && [ \"$${args[i+1]}\" = \"-1\" ]; then has_strip=1; fi\ndone\n[ \"$$has_strip\" -eq 1 ]\nout=\"$${@: -1}\"\nprintf '%s|%s\\n' \"$$vf\" \"$$q\" >> \"${log_file}\"\nif [ \"$$q\" -lt 28 ]; then\n  python3 -c 'import sys; d=bytearray(b\"\\xff\\xd8\\xff\\xc0\\x00\\x0b\\x08\\x08\\x70\\x0f\\x00\\x01\\x01\\x11\\x00\\xff\\xda\\x00\\x08\\x01\\x01\\x00\\x00\\x3f\\x00\"); d.extend(b\"\\x00\"*2050000); d.extend(b\"\\xff\\xd9\"); open(sys.argv[1],\"wb\").write(d)' \"$$out\"\nelse\n  python3 -c 'import sys; d=bytearray(b\"\\xff\\xd8\\xff\\xc0\\x00\\x0b\\x08\\x08\\x70\\x0f\\x00\\x01\\x01\\x11\\x00\\xff\\xd9\"); open(sys.argv[1],\"wb\").write(d)' \"$$out\"\nfi\n"
+        std.sys.write_text(mock_ff, script)?
+        let _ = execute_export_command(
+            ExportCommand { stage: "chmod", program: "chmod", args: ["+x", mock_ff.clone()] },
+            true,
+        )?
+
+        let nested_out = "$out_dir/new_sub/nested/youtube_upload.jpg"
+        let res = execute_make_upload_jpeg_sized(
+            mock_ff,
+            "videos/ep01/thumbnails/youtube_4k.png",
+            nested_out,
+            3u64,
+            3840u64,
+            2160u64,
+        )?
+        assert(res.executed && res.exit_ok)
+        let persisted = std.sys.Fs.read(nested_out)?
+        let _ = verify_upload_jpeg_bytes(nested_out, persisted.view_of())?
+
+        // Verify qscale 16, 20, 24, 28 were tried at native 3840:2160 before any downscale!
+        let log_text = std.sys.Fs.read_text(log_file)?
+        assert(log_text.contains("scale=3840:2160:flags=lanczos|16"))
+        assert(log_text.contains("scale=3840:2160:flags=lanczos|24"))
+        assert(log_text.contains("scale=3840:2160:flags=lanczos|28"))
+        assert(!log_text.contains("scale=2560:1440"))
+    }
+}
+
+test "Wave 18: strip-mp4-meta ensure_parent_dir creates missing nested output directory before execution" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_w18_strip_mp4_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let out_dir = "target/bs_test_w18_strip_mp4"
+        defer { cleanup_rel_dir(out_dir) }
+
+        let mock_ff = tmp.join("mock_strip_ff.sh")?
+        std.sys.write_text(mock_ff, "#!/usr/bin/env bash\nset -euo pipefail\nout=\"$${@: -1}\"\nprintf 'CLEAN_MP4' > \"$$out\"\n")?
+        let _ = execute_export_command(
+            ExportCommand { stage: "chmod", program: "chmod", args: ["+x", mock_ff.clone()] },
+            true,
+        )?
+
+        let nested_out = "$out_dir/brand_new/nested/clean.mp4"
+        let cmd = build_strip_mp4_meta_cmd(mock_ff, "videos/ep01/exports/in.mp4", nested_out, true)?
+        ensure_parent_dir(nested_out)?
+        let res = execute_export_command(cmd, true)?
+        assert(res.executed && res.exit_ok)
+        assert(std.sys.Fs.read_text(nested_out)? == "CLEAN_MP4")
+    }
+}
+
+test "export FFmpeg builders enforce per-input protocol_whitelist, zero -- tokens, and shared media path guards" {
+    let pv = preview_360p15()
+    let enc = build_ffmpeg_encode_cmd("ffmpeg", pv, "videos/ep01/in.y4m", "videos/ep01/audio/a.m4a", "videos/ep01/out.mp4")?
+    assert(enc.args.contains("-protocol_whitelist") && enc.args.contains("file"))
+    assert(!enc.args.contains("file,pipe"))
+    assert(!enc.args.contains("--"))
+    assert(enc.args[enc.args.len() - 1u64] == "videos/ep01/out.mp4")
+    bs.security.verify_ffmpeg_arg_invariants(enc.args)?
+
+    let pipe_args = build_ffmpeg_encode_args(
+        pv,
+        FfmpegEncodeInput {
+            video_input: "pipe:0",
+            input_format: "yuv4mpegpipe",
+            audio_path: "videos/ep01/audio/a.m4a",
+            output_path: "videos/ep01/out.mp4",
+        },
+    )?
+    assert(pipe_args.contains("-protocol_whitelist") && pipe_args.contains("file,pipe"))
+    assert(!pipe_args.contains("--"))
+    assert(pipe_args[pipe_args.len() - 1u64] == "videos/ep01/out.mp4")
+    bs.security.verify_ffmpeg_arg_invariants(pipe_args)?
+
+    let pv_png = build_preview_png_encode_args(
+        pv,
+        FfmpegEncodeInput { video_input: "pipe:0", input_format: "yuv4mpegpipe", output_path: "videos/ep01/previews/s01.png" },
+    )?
+    assert(!pv_png.contains("--"))
+    bs.security.verify_ffmpeg_arg_invariants(pv_png)?
+
+    let mez = build_mezzanine_bridge_cmd("ffmpeg", "videos/ep01/in.y4m", "videos/ep01/mez.mkv", MezzanineSpec.ffv1_16bit(), 60u64)?
+    assert(mez.args.contains("-protocol_whitelist") && mez.args.contains("file"))
+    assert(!mez.args.contains("--"))
+    assert(mez.args[mez.args.len() - 1u64] == "videos/ep01/mez.mkv")
+    bs.security.verify_ffmpeg_arg_invariants(mez.args)?
+
+    let strip = build_strip_mp4_meta_cmd("ffmpeg", "videos/ep01/in.mp4", "videos/ep01/clean.mp4", true)?
+    assert(strip.args.contains("-protocol_whitelist") && strip.args.contains("file"))
+    assert(!strip.args.contains("--"))
+    assert(strip.args[strip.args.len() - 1u64] == "videos/ep01/clean.mp4")
+    bs.security.verify_ffmpeg_arg_invariants(strip.args)?
+
+    let jpg = build_upload_jpeg_cmd_sized("ffmpeg", "videos/ep01/thumb.png", "videos/ep01/thumb.jpg", 3u64, 1920u64, 1080u64)?
+    assert(jpg.contains("-protocol_whitelist") && jpg.contains("file"))
+    assert(!jpg.contains("--"))
+    assert(jpg[jpg.len() - 1u64] == "videos/ep01/thumb.jpg")
+    bs.security.verify_ffmpeg_arg_invariants(jpg[1u64..jpg.len()])?
+
+    let vmaf = build_vmaf_cmd(VmafCmdSpec {
+        ffmpeg_bin: "ffmpeg",
+        distorted_path: "videos/ep01/dist.mp4",
+        reference_path: "videos/ep01/ref.mp4",
+        log_json_path: "videos/ep01/vmaf.json",
+    })
+    bs.security.verify_ffmpeg_arg_invariants(vmaf.args)?
+
+    let xpsnr = build_xpsnr_cmd("ffmpeg", "videos/ep01/dist.mp4", "videos/ep01/ref.mp4")
+    bs.security.verify_ffmpeg_arg_invariants(xpsnr.args)?
+
+    let rejected: Vec<(str, str)> = [
+        ("-evil.mp4", "PATH_LEADING_DASH"),
+        ("https://example.com/a.mp4", "PATH_PROTOCOL"),
+        ("concat:a.mp4|b.mp4", "PATH_PROTOCOL"),
+        ("IMAGE-SOURCES.md", "PROTECTED_PATH"),
+        ("videos/iraq-digital-govt/clips/ch01_01.mp4", "FROZEN_OUTPUT"),
+    ]
+    for item in rejected {
+        let bad = item.0
+        let want = item.1
+        assert((try { build_ffmpeg_encode_cmd("ffmpeg", pv, bad, "", "videos/ep01/ok.mp4")?; false } catch { e => e.code == want }))
+        assert((try { build_ffmpeg_encode_cmd("ffmpeg", pv, "videos/ep01/ok.y4m", "", bad)?; false } catch { e => e.code == want }))
+        assert((try { build_mezzanine_bridge_cmd("ffmpeg", bad, "videos/ep01/ok.mkv", MezzanineSpec.ffv1_16bit(), 60u64)?; false } catch { e => e.code == want }))
+        assert((try { build_upload_jpeg_cmd_sized("ffmpeg", bad, "videos/ep01/ok.jpg", 3u64, 1920u64, 1080u64)?; false } catch { e => e.code == want }))
+    }
+}
+
+test "real FFmpeg CLI parsing smoke test executes generated export commands when ffmpeg is on PATH" {
+    provide { std.sys.Host } {
+        let ver_cmd = std.sys.command("ffmpeg")
+        ver_cmd.args.push("-version")
+        let ver_res: Option<std.sys.Output> = try std.sys.Process.run(ver_cmd)
+        if ver_res.is_none() {
+            return
+        }
+        let out_dir = "target/bs_test_real_ffmpeg_smoke"
+        defer { cleanup_rel_dir(out_dir) }
+        std.sys.Fs.make_dir_all(out_dir)?
+
+        let src_png = "$out_dir/src.png"
+        let out_jpg = "$out_dir/out.jpg"
+        let out_png = "$out_dir/preview.png"
+        let png_bytes = bs.png.encode_rgb_png(16u64, 16u64, Vec.filled(16u64 * 16u64 * 3u64, 96u8))
+        std.sys.Fs.write(src_png, png_bytes)?
+
+        let jpg_cmd = build_upload_jpeg_cmd_sized("ffmpeg", src_png, out_jpg, 5u64, 1280u64, 720u64)?
+        bs.security.verify_ffmpeg_arg_invariants(jpg_cmd[1u64..jpg_cmd.len()])?
+        let jpg_res = execute_export_command(
+            ExportCommand { stage: "smoke_jpg", program: "ffmpeg", args: jpg_cmd[1u64..jpg_cmd.len()].to_vec() },
+            true,
+        )?
+        assert(jpg_res.executed && jpg_res.exit_ok)
+        assert(std.sys.Fs.stat(out_jpg)?.len > 0u64)
+
+        let png_args = build_preview_png_encode_args(
+            preview_360p15(),
+            FfmpegEncodeInput { video_input: src_png, output_path: out_png.clone() },
+        )?
+        bs.security.verify_ffmpeg_arg_invariants(png_args)?
+        let png_res = execute_export_command(
+            ExportCommand { stage: "smoke_png", program: "ffmpeg", args: png_args },
+            true,
+        )?
+        assert(png_res.executed && png_res.exit_ok)
+        assert(std.sys.Fs.stat(out_png)?.len > 0u64)
+    }
+}
+
+test "validate_safe_media_path_fs rejects symlink escapes in export" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_export_symlink_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let root = tmp.join("ws")?
+        let outside = tmp.join("outside")?
+        std.sys.Fs.make_dir_all("$root/videos")?
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.write_text("$outside/secret.mp4", "secret")?
+        let link = "$root/videos/escape_dir"
+        let _ = execute_export_command(ExportCommand { stage: "ln", program: "ln", args: ["-s", outside, link] }, true)?
+        let res = try validate_safe_media_path_fs(root, "videos/escape_dir/new_out.mp4")
+        assert(res is .Err(e) && e.code == "SYMLINK_ESCAPE")
+    }
+}
+

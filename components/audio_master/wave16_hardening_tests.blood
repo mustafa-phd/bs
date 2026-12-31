@@ -1,0 +1,406 @@
+/// Wave 16 Bundle 2 fail-closed hardening unit tests for `bs.audio_master`:
+/// - `verify_beat_grid_manifest` rejects missing WAV when silence/loop windows are declared
+/// - `decode_wav_pcm_channels` decodes 16-bit, 24-bit, and 24-in-32-bit `WAVE_FORMAT_EXTENSIBLE`
+/// - Checked `u64` window bounds, `sample_rate_hz` parity, unconditional `max_loop_step_delta` check
+/// - `parse_beat_grid_manifest_json` rejects negative/non-finite `bpm`, `beat_grid_bpm`, `start_s`
+/// - Bitexact metadata-stripping flags on FFmpeg WAV builders
+/// - Execute-mode `validate_bounced_stem_wav_file` on `--use-me-stem` and `master_wav` + updated usage
+namespace bs.audio_master
+
+priv fn make_test_wav_pcm16_stereo(sample_rate_hz: u32, samples_l: [i64], samples_r: [i64]) -> Vec<u8> {
+    let n = samples_l.len()
+    let data_bytes = (n * 4u64).to_u32()
+    let riff_size = 36u32 + data_bytes
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le(riff_size)
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    b.push_u32_le(16u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(2u16)
+    b.push_u32_le(sample_rate_hz)
+    b.push_u32_le(sample_rate_hz * 4u32)
+    b.push_u16_le(4u16)
+    b.push_u16_le(16u16)
+    b.push_str("data")
+    b.push_u32_le(data_bytes)
+    for i in 0u64..n {
+        let l = if samples_l[i] < 0i64 { (samples_l[i] + 65536i64).to_u64() } else { samples_l[i].to_u64() }
+        let r = if samples_r[i] < 0i64 { (samples_r[i] + 65536i64).to_u64() } else { samples_r[i].to_u64() }
+        b.push_byte((l & 0xFFu64).to_u8())
+        b.push_byte(((l >> 8u64) & 0xFFu64).to_u8())
+        b.push_byte((r & 0xFFu64).to_u8())
+        b.push_byte(((r >> 8u64) & 0xFFu64).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_test_wav_pcm24_stereo_sr(sample_rate_hz: u32, samples_l: [i64], samples_r: [i64]) -> Vec<u8> {
+    let n = samples_l.len()
+    let data_bytes = (n * 6u64).to_u32()
+    let riff_size = 36u32 + data_bytes
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le(riff_size)
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    b.push_u32_le(16u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(2u16)
+    b.push_u32_le(sample_rate_hz)
+    b.push_u32_le(sample_rate_hz * 6u32)
+    b.push_u16_le(6u16)
+    b.push_u16_le(24u16)
+    b.push_str("data")
+    b.push_u32_le(data_bytes)
+    for i in 0u64..n {
+        let l = if samples_l[i] < 0i64 { (samples_l[i] + 16777216i64).to_u64() } else { samples_l[i].to_u64() }
+        let r = if samples_r[i] < 0i64 { (samples_r[i] + 16777216i64).to_u64() } else { samples_r[i].to_u64() }
+        b.push_byte((l & 0xFFu64).to_u8())
+        b.push_byte(((l >> 8u64) & 0xFFu64).to_u8())
+        b.push_byte(((l >> 16u64) & 0xFFu64).to_u8())
+        b.push_byte((r & 0xFFu64).to_u8())
+        b.push_byte(((r >> 8u64) & 0xFFu64).to_u8())
+        b.push_byte(((r >> 16u64) & 0xFFu64).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Builds a synthetic 24-in-32-bit `WAVE_FORMAT_EXTENSIBLE` (`0xFFFE`) stereo WAV:
+/// `container_bits_per_sample=32`, `bits_per_sample=24`, `block_align=8`, MSB-aligned 24-bit samples.
+priv fn make_test_wav_extensible_24in32_stereo(
+    sample_rate_hz: u32,
+    samples_l: [i64],
+    samples_r: [i64],
+) -> Vec<u8> {
+    let n = samples_l.len()
+    let data_bytes = (n * 8u64).to_u32()
+    // 4 ("WAVE") + 48 ("fmt " 8+40) + 8 ("data" hdr) + data_bytes = 60 + data_bytes
+    let riff_size = 60u32 + data_bytes
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le(riff_size)
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    b.push_u32_le(40u32)
+    b.push_u16_le(65534u16)
+    b.push_u16_le(2u16)
+    b.push_u32_le(sample_rate_hz)
+    b.push_u32_le(sample_rate_hz * 8u32)
+    b.push_u16_le(8u16)
+    b.push_u16_le(32u16)
+    b.push_u16_le(22u16)
+    b.push_u16_le(24u16)
+    b.push_u32_le(3u32)
+    // KSDATAFORMAT_SUBTYPE_PCM: 01 00 00 00 00 00 10 00 80 00 00 AA 00 38 9B 71
+    b.push_bytes([0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x10u8, 0x00u8, 0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8])
+    b.push_str("data")
+    b.push_u32_le(data_bytes)
+    for i in 0u64..n {
+        let l = if samples_l[i] < 0i64 { (samples_l[i] + 16777216i64).to_u64() } else { samples_l[i].to_u64() }
+        let r = if samples_r[i] < 0i64 { (samples_r[i] + 16777216i64).to_u64() } else { samples_r[i].to_u64() }
+        // LSB padding byte (byte 0), followed by 24-bit sample in bytes 1..=3
+        b.push_byte(0x00u8)
+        b.push_byte((l & 0xFFu64).to_u8())
+        b.push_byte(((l >> 8u64) & 0xFFu64).to_u8())
+        b.push_byte(((l >> 16u64) & 0xFFu64).to_u8())
+        b.push_byte(0x00u8)
+        b.push_byte((r & 0xFFu64).to_u8())
+        b.push_byte(((r >> 8u64) & 0xFFu64).to_u8())
+        b.push_byte(((r >> 16u64) & 0xFFu64).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn has_flag_pair(args: Vec<str>, flag: str, val: str) -> bool {
+    let i: u64 = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == flag && args[i + 1u64] == val {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+test "Wave 16 audio_master: verify_beat_grid_manifest rejects missing WAV when windows are declared" {
+    let sil_only = BeatGridManifest {
+        bpm: 120.0,
+        sample_rate_hz: 48000u64,
+        cues: [],
+        silence_windows: [SampleWindowSpec { start_sample: 0u64, length_samples: 2u64 }],
+        loop_windows: [],
+        max_loop_step_delta: 0.01,
+    }
+    let r_sil = try verify_beat_grid_manifest(sil_only, .None)
+    assert(r_sil is .Err(e) && e.code == "BEAT_GRID_WAV_REQUIRED")
+
+    let loop_only = BeatGridManifest {
+        bpm: 120.0,
+        sample_rate_hz: 48000u64,
+        cues: [],
+        silence_windows: [],
+        loop_windows: [SampleWindowSpec { start_sample: 0u64, length_samples: 4u64 }],
+        max_loop_step_delta: 0.01,
+    }
+    let r_loop = try verify_beat_grid_manifest(loop_only, .None)
+    assert(r_loop is .Err(e) && e.code == "BEAT_GRID_WAV_REQUIRED")
+
+    // Cues-only manifest without windows still succeeds without WAV
+    let cues_only = BeatGridManifest {
+        bpm: 120.0,
+        sample_rate_hz: 48000u64,
+        cues: [BeatGridCueSpec { name: "intro", bus: "music", beat: 0u64, gain_db: -12.0 }],
+        silence_windows: [],
+        loop_windows: [],
+        max_loop_step_delta: 0.01,
+    }
+    let rep = verify_beat_grid_manifest(cues_only, .None)?
+    assert(!rep.wav_checked && rep.graph.cues.len() == 1u64)
+}
+
+test "Wave 16 audio_master: decode_wav_pcm_channels handles 24-in-32 WAVE_FORMAT_EXTENSIBLE and 16-bit PCM" {
+    let ext_wav = make_test_wav_extensible_24in32_stereo(
+        48000u32,
+        [0i64, 0i64, 0i64, 100000i64, -50000i64, 0i64],
+        [0i64, 0i64, 0i64, -100000i64, 50000i64, 0i64],
+    )
+    let info = inspect_wav_bytes(ext_wav)?
+    assert(info.is_extensible_pcm && info.bits_per_sample == 24u64 && info.container_bits_per_sample == 32u64 && info.block_align == 8u64)
+
+    let decoded = decode_wav_pcm_channels(ext_wav)?
+    assert(decoded.sample_rate_hz == 48000u64)
+    assert(decoded.channels.len() == 2u64 && decoded.channels[0].len() == 6u64 && decoded.channels[1].len() == 6u64)
+    let expected_pos = 100000.0 / 8388608.0
+    let diff_l = decoded.channels[0][3] - expected_pos
+    assert(diff_l > -0.000001 && diff_l < 0.000001)
+    let diff_r = decoded.channels[1][3] + expected_pos
+    assert(diff_r > -0.000001 && diff_r < 0.000001)
+
+    let manifest = BeatGridManifest {
+        bpm: 120.0,
+        sample_rate_hz: 48000u64,
+        cues: [BeatGridCueSpec { name: "hit", bus: "sfx", beat: 2u64, gain_db: -6.0 }],
+        silence_windows: [SampleWindowSpec { start_sample: 0u64, length_samples: 2u64 }],
+        loop_windows: [SampleWindowSpec { start_sample: 2u64, length_samples: 4u64 }],
+        max_loop_step_delta: 0.01,
+    }
+    let rep = verify_beat_grid_manifest(manifest, .Some(ext_wav))?
+    assert(rep.wav_checked && rep.silence_windows_checked == 1u64 && rep.loop_windows_checked == 1u64)
+
+    // Non-silent sample in 24-in-32 silence window fails closed
+    let noisy_ext = make_test_wav_extensible_24in32_stereo(
+        48000u32,
+        [0i64, 50000i64, 0i64, 100000i64, -50000i64, 0i64],
+        [0i64, 0i64, 0i64, 0i64, 0i64, 0i64],
+    )
+    let r_noisy = try verify_beat_grid_manifest(manifest, .Some(noisy_ext))
+    assert(r_noisy is .Err(e) && e.code == "BEAT_GRID_SILENCE")
+
+    // Discontinuous loop edge in 24-in-32 fails closed
+    let click_ext = make_test_wav_extensible_24in32_stereo(
+        48000u32,
+        [0i64, 0i64, 0i64, 100000i64, -50000i64, 2000000i64],
+        [0i64, 0i64, 0i64, 0i64, 0i64, 0i64],
+    )
+    let r_click = try verify_beat_grid_manifest(manifest, .Some(click_ext))
+    assert(r_click is .Err(e) && e.code == "BEAT_GRID_LOOP")
+
+    // 16-bit PCM also decodes cleanly with sample_rate_hz
+    let wav16 = make_test_wav_pcm16_stereo(48000u32, [0i64, 16384i64, -16384i64, 0i64], [0i64, -16384i64, 16384i64, 0i64])
+    let dec16 = decode_wav_pcm_channels(wav16)?
+    assert(dec16.sample_rate_hz == 48000u64 && dec16.channels[0][1] == 0.5 && dec16.channels[1][1] == -0.5)
+}
+
+test "Wave 16 audio_master: beat-grid fails closed on u64 overflow, sample_rate mismatch, bad tolerance, and negative fallbacks" {
+    let clean_wav = make_test_wav_pcm24_stereo_sr(48000u32, [0i64, 0i64, 0i64, 0i64], [0i64, 0i64, 0i64, 0i64])
+
+    // u64 overflow in silence_windows fails closed (does not trap)
+    let ov_sil = BeatGridManifest {
+        bpm: 120.0,
+        sample_rate_hz: 48000u64,
+        cues: [],
+        silence_windows: [SampleWindowSpec { start_sample: std.u64.MAX - 2u64, length_samples: 10u64 }],
+        loop_windows: [],
+        max_loop_step_delta: 0.01,
+    }
+    let r_ov_sil = try verify_beat_grid_manifest(ov_sil, .Some(clean_wav.clone()))
+    assert(r_ov_sil is .Err(e) && e.code == "BEAT_GRID_SILENCE")
+
+    // u64 overflow in loop_windows fails closed (does not trap)
+    let ov_loop = BeatGridManifest {
+        bpm: 120.0,
+        sample_rate_hz: 48000u64,
+        cues: [],
+        silence_windows: [],
+        loop_windows: [SampleWindowSpec { start_sample: std.u64.MAX - 2u64, length_samples: 10u64 }],
+        max_loop_step_delta: 0.01,
+    }
+    let r_ov_loop = try verify_beat_grid_manifest(ov_loop, .Some(clean_wav.clone()))
+    assert(r_ov_loop is .Err(e) && e.code == "BEAT_GRID_LOOP")
+
+    // Mismatched sample_rate_hz between WAV header (44100) and manifest (48000) fails closed
+    let wav_44k = make_test_wav_pcm24_stereo_sr(44100u32, [0i64, 0i64, 0i64, 0i64], [0i64, 0i64, 0i64, 0i64])
+    let sr_manifest = BeatGridManifest {
+        bpm: 120.0,
+        sample_rate_hz: 48000u64,
+        cues: [BeatGridCueSpec { name: "c", bus: "music", beat: 0u64, gain_db: -12.0 }],
+        silence_windows: [],
+        loop_windows: [],
+        max_loop_step_delta: 0.01,
+    }
+    let r_sr = try verify_beat_grid_manifest(sr_manifest, .Some(wav_44k))
+    assert(r_sr is .Err(e) && e.code == "BEAT_GRID_SAMPLE_RATE")
+
+    // Negative and NaN max_loop_step_delta fail closed even when loop_windows is empty
+    let neg_tol = BeatGridManifest {
+        bpm: 120.0,
+        sample_rate_hz: 48000u64,
+        cues: [BeatGridCueSpec { name: "c", bus: "music", beat: 0u64, gain_db: -12.0 }],
+        silence_windows: [],
+        loop_windows: [],
+        max_loop_step_delta: -0.01,
+    }
+    let r_neg_tol = try verify_beat_grid_manifest(neg_tol, .None)
+    assert(r_neg_tol is .Err(e) && e.code == "BEAT_GRID_LOOP_TOL")
+
+    let nan_tol = BeatGridManifest {
+        bpm: 120.0,
+        sample_rate_hz: 48000u64,
+        cues: [BeatGridCueSpec { name: "c", bus: "music", beat: 0u64, gain_db: -12.0 }],
+        silence_windows: [],
+        loop_windows: [],
+        max_loop_step_delta: 0.0 / 0.0,
+    }
+    let r_nan_tol = try verify_beat_grid_manifest(nan_tol, .Some(clean_wav))
+    assert(r_nan_tol is .Err(e) && e.code == "BEAT_GRID_LOOP_TOL")
+
+    // parse_beat_grid_manifest_json rejects negative bpm, beat_grid_bpm, and start_s
+    let neg_bpm_json = "{\"bpm\":-120.0,\"chapters\":[{\"id\":\"ch1\",\"start_s\":1.0}]}"
+    let r_nb = try parse_beat_grid_manifest_json(neg_bpm_json)
+    assert(r_nb is .Err(e) && e.code == "BPM")
+
+    let neg_bg_bpm_json = "{\"beat_grid_bpm\":-90.0,\"chapters\":[{\"id\":\"ch1\",\"start_s\":1.0}]}"
+    let r_nbg = try parse_beat_grid_manifest_json(neg_bg_bpm_json)
+    assert(r_nbg is .Err(e) && e.code == "BPM")
+
+    let neg_start_json = "{\"beat_grid_bpm\":120.0,\"chapters\":[{\"id\":\"ch1\",\"start_s\":-2.5}]}"
+    let r_ns = try parse_beat_grid_manifest_json(neg_start_json)
+    assert(r_ns is .Err(e) && e.code == "BEAT_GRID_JSON")
+
+    let neg_direct_bpm = "{\"bpm\":-60.0,\"cues\":[{\"name\":\"a\",\"bus\":\"sfx\",\"beat\":0}]}"
+    let r_nd = try parse_beat_grid_manifest_json(neg_direct_bpm)
+    assert(r_nd is .Err(e) && e.code == "BPM")
+}
+
+test "Wave 16 audio_master: FFmpeg WAV command builders emit bitexact and metadata-stripping flags" {
+    let paths_3 = DuckMixPaths { dialogue_wav: "d.wav", music_wav: "m.wav", sfx_wav: "s.wav", out_mix_wav: "mix.wav" }
+    let paths_2 = DuckMixPaths { dialogue_wav: "d.wav", music_wav: "m.wav", sfx_wav: "", out_mix_wav: "mix2.wav" }
+    let duck = DuckingConfig.wcag_default()
+    let spec = AudioMasterSpec.canonical()
+    let p1 = LoudnormMeasurement {
+        input_i: "-18.0", input_tp: "-3.0", input_lra: "7.0", input_thresh: "-28.0", target_offset: "0.0",
+    }
+
+    let mix3 = build_ducking_mix_cmd("ffmpeg", paths_3, duck)
+    assert(has_flag_pair(mix3.args, "-fflags", "+bitexact"))
+    assert(has_flag_pair(mix3.args, "-map_metadata", "-1"))
+    assert(has_flag_pair(mix3.args, "-map_chapters", "-1"))
+
+    let mix2 = build_ducking_mix_cmd("ffmpeg", paths_2, duck)
+    assert(has_flag_pair(mix2.args, "-fflags", "+bitexact"))
+    assert(has_flag_pair(mix2.args, "-map_metadata", "-1"))
+    assert(has_flag_pair(mix2.args, "-map_chapters", "-1"))
+
+    let bg3 = build_ducked_bg_bus_cmd("ffmpeg", paths_3, duck, "bg.wav")
+    assert(has_flag_pair(bg3.args, "-fflags", "+bitexact"))
+    assert(has_flag_pair(bg3.args, "-map_metadata", "-1"))
+    assert(has_flag_pair(bg3.args, "-map_chapters", "-1"))
+
+    let p2 = build_loudnorm_pass2_cmd("ffmpeg", "mix.wav", "master.wav", spec, p1)
+    assert(has_flag_pair(p2.args, "-fflags", "+bitexact"))
+    assert(has_flag_pair(p2.args, "-map_metadata", "-1"))
+    assert(has_flag_pair(p2.args, "-map_chapters", "-1"))
+}
+
+test "Wave 16 audio_master: execute validates --use-me-stem and master_wav and top-level usage shows current beat-grid flags" {
+    let usage = top_level_usage_line()
+    assert(!usage.contains("beat-grid [bpm]"))
+    assert(usage.contains("--manifest") && usage.contains("--wav") && usage.contains("--bpm") && usage.contains("--loop-tolerance"))
+
+    let valid_wav = make_test_wav_pcm24_stereo_sr(48000u32, [0i64, 1000i64, 0i64], [0i64, -1000i64, 0i64])
+    let bad_44k_wav = make_test_wav_pcm24_stereo_sr(44100u32, [0i64, 1000i64, 0i64], [0i64, -1000i64, 0i64])
+
+    // 1. Pre-existing --use-me-stem validation runs before any FFmpeg subprocess
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let dummy_bins = AudioToolchainBins { ffmpeg_bin: "/nonexistent/ffmpeg", ffprobe_bin: "/nonexistent/ffprobe", bloodshot_bin: "/nonexistent/bloodshot" }
+            assert(run_audio_master_cli([], dummy_bins) == 0u8)
+            // Missing me_stem_48khz.wav fails closed
+            let rc_missing_me = run_audio_master_cli(["execute", "ep_w16_me", "--execute", "--use-me-stem"], dummy_bins)
+            assert(rc_missing_me == 1u8)
+            // Non-48kHz me_stem_48khz.wav fails closed
+            std.sys.Fs.make_dir_all("videos/ep_w16_me/stems")?
+            std.sys.Fs.write("videos/ep_w16_me/stems/me_stem_48khz.wav", bad_44k_wav)?
+            let rc_bad_me = run_audio_master_cli(["execute", "ep_w16_me", "--execute", "--use-me-stem"], dummy_bins)
+            assert(rc_bad_me == 1u8)
+        }
+    }
+
+    // 2. Pass-2 master_wav validation runs before post-resample audit / AAC encode
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_audio_w16_")?
+        let ff_path = "${td.path()}/fake_ffmpeg.sh"
+        let bs_path = "${td.path()}/fake_bloodshot.sh"
+        let ff_script = "#!/bin/sh\nfor a in \"$$@\"; do\n  case \"$$a\" in\n    *ebur128*)\n      case \"$$*\" in\n        *dialogue_ar_iq.wav*) printf '[Parsed_ebur128_0 @ 0x1] t: 0.4 M: -14.0 S: -14.0 I: -14.0 LUFS\\n' >&2 ;;\n        *) printf '[Parsed_ebur128_0 @ 0x1] t: 0.4 M: -38.0 S: -38.0 I: -38.0 LUFS\\n' >&2 ;;\n      esac\n      exit 0 ;;\n    *linear=true*)\n      printf '{\"input_i\":\"-18.0\",\"input_tp\":\"-3.0\",\"input_lra\":\"6.0\",\"input_thresh\":\"-28.0\",\"target_offset\":\"0.0\",\"output_i\":\"-14.0\",\"output_tp\":\"-1.6\",\"normalization_type\":\"linear\"}\\n' >&2\n      exit 0 ;;\n    *loudnorm=*)\n      printf '{\"input_i\":\"-14.0\",\"input_tp\":\"-1.6\",\"input_lra\":\"6.0\",\"input_thresh\":\"-24.0\",\"target_offset\":\"0.0\"}\\n' >&2\n      exit 0 ;;\n  esac\ndone\nexit 0\n"
+        let bs_script = "#!/bin/sh\nexit 0\n"
+        let write_ok = try {
+            std.sys.write_text(ff_path, ff_script)?
+            std.sys.write_text(bs_path, bs_script)?
+            let ch = std.sys.command("chmod")
+            ch.args = ["+x", ff_path.clone(), bs_path.clone()]
+            let _ = std.sys.Process.run(ch)?
+            true
+        } catch {
+            std.sys.IoError { .. } | std.sys.Nonzero { .. } => false
+        }
+        if !write_ok {
+            std.r#test.TempDir.close(move td)?
+            assert(false)
+        }
+        let fake_bins = AudioToolchainBins {
+            ffmpeg_bin: ff_path,
+            ffprobe_bin: bs_path.clone(),
+            bloodshot_bin: bs_path,
+        }
+        let exec_ok = try {
+            provide { std.sys.MemFs } {
+                std.sys.Fs.make_dir_all("videos/ep_w16_master/stems")?
+                std.sys.Fs.write("videos/ep_w16_master/stems/me_stem_48khz.wav", valid_wav)?
+                // Invalid master_wav (44100 Hz) fails closed after pass-2 loudnorm
+                std.sys.Fs.write("videos/ep_w16_master/stems/master_bs1770_6.wav", bad_44k_wav)?
+                let rc_bad_master = run_audio_master_cli(
+                    ["execute", "ep_w16_master", "--execute", "--use-me-stem", "--platform", "youtube"],
+                    fake_bins,
+                )
+                assert(rc_bad_master == 1u8)
+                assert(!(std.sys.Fs.exists("videos/ep_w16_master/stems/audio_telemetry.json")?))
+
+                // Valid 48 kHz 24-bit stereo master_wav passes validation and completes execute flow
+                std.sys.Fs.write("videos/ep_w16_master/stems/master_bs1770_6.wav", valid_wav)?
+                let rc_ok_master = run_audio_master_cli(
+                    ["execute", "ep_w16_master", "--execute", "--use-me-stem", "--platform", "youtube"],
+                    fake_bins,
+                )
+                assert(rc_ok_master == 0u8)
+                assert(std.sys.Fs.exists("videos/ep_w16_master/stems/audio_telemetry.json")?)
+            }
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        std.r#test.TempDir.close(move td)?
+        assert(exec_ok)
+    }
+}

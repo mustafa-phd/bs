@@ -1,0 +1,98 @@
+/// Wave 18 unit tests for `bs.audio_qc_core`:
+/// - Timestamp-aligned `ebur128` ducking verification across uneven dialogue/background lengths
+/// - Multi-stream `parse_ffprobe_audio_json` rejection (eac3, Atmos, wrong sample rate, duplicate AAC)
+/// - Duplicate WAV `data` chunk rejection and validated `data_offset` reporting
+namespace bs.audio_qc_core
+
+priv fn w18_make_wav_with_junk_and_optional_dup(include_junk: bool, duplicate_data: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let junk_total: u32 = if include_junk { 12u32 } else { 0u32 } // 8 header + 4 payload
+    let data1_len: u32 = 12u32 // 2 stereo 24-bit frames (6 bytes each)
+    let dup_total: u32 = if duplicate_data { 8u32 + 6u32 } else { 0u32 }
+    let riff_size: u32 = 4u32 + (8u32 + 16u32) + junk_total + (8u32 + data1_len) + dup_total
+    b.push_str("RIFF")
+    b.push_u32_le(riff_size)
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    b.push_u32_le(16u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(2u16)
+    b.push_u32_le(48000u32)
+    b.push_u32_le(288000u32)
+    b.push_u16_le(6u16)
+    b.push_u16_le(24u16)
+    if include_junk {
+        b.push_str("JUNK")
+        b.push_u32_le(4u32)
+        b.push_u32_le(0u32)
+    }
+    b.push_str("data")
+    b.push_u32_le(data1_len)
+    for _ in 0u32..data1_len { b.push_byte(0u8) }
+    if duplicate_data {
+        b.push_str("data")
+        b.push_u32_le(6u32)
+        for _ in 0u32..6u32 { b.push_byte(0u8) }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "Wave 18 audio_qc_core: measure_speech_separation_ebur128 aligns uneven lengths and rejects timestamp drift" {
+    // Dialogue longer than background by 200 ms (2 frames): missing bg frames contribute 0.0 power (-inf)
+    let dlg_long = "[Parsed_ebur128_0 @ 0x1] t: 0.1 M: -16.0 S: -16.0\n[Parsed_ebur128_0 @ 0x1] t: 0.2 M: -16.0 S: -16.0\n[Parsed_ebur128_0 @ 0x1] t: 0.3 M: -16.0 S: -16.0\n[Parsed_ebur128_0 @ 0x1] t: 0.4 M: -16.0 S: -16.0\n"
+    let bg_short = "[Parsed_ebur128_0 @ 0x1] t: 0.1 M: -40.0 S: -40.0\n[Parsed_ebur128_0 @ 0x1] t: 0.2 M: -40.0 S: -40.0\n"
+    let rep_dlg_long = measure_speech_separation_ebur128(dlg_long, bg_short, -36.0)?
+    assert(rep_dlg_long.active_frames == 4u64)
+    // mean_bg = 10*log10((2*1e-4 + 0 + 0)/4) = -43.0103 dB => sep ~= 27.01 dB
+    assert(rep_dlg_long.speech_separation_db > 26.95 && rep_dlg_long.speech_separation_db < 27.05)
+
+    // Background longer than dialogue by 300 ms (3 frames): trailing bg frames ignored, shared prefix measured
+    let dlg_short = "[Parsed_ebur128_0 @ 0x1] t: 0.1 M: -16.0 S: -16.0\n[Parsed_ebur128_0 @ 0x1] t: 0.2 M: -16.0 S: -16.0\n"
+    let bg_long = "[Parsed_ebur128_0 @ 0x1] t: 0.1 M: -40.0 S: -40.0\n[Parsed_ebur128_0 @ 0x1] t: 0.2 M: -40.0 S: -40.0\n[Parsed_ebur128_0 @ 0x1] t: 0.3 M: -12.0 S: -12.0\n[Parsed_ebur128_0 @ 0x1] t: 0.4 M: -12.0 S: -12.0\n[Parsed_ebur128_0 @ 0x1] t: 0.5 M: -12.0 S: -12.0\n"
+    let rep_bg_long = measure_speech_separation_ebur128(dlg_short, bg_long, -36.0)?
+    assert(rep_bg_long.active_frames == 2u64)
+    assert(rep_bg_long.speech_separation_db > 23.95 && rep_bg_long.speech_separation_db < 24.05)
+
+    // Timestamp drift > 0.02 s on shared prefix still fails with DUCK_TIMESTAMP_MISMATCH
+    let bg_drifted = "[Parsed_ebur128_0 @ 0x1] t: 0.1 M: -40.0 S: -40.0\n[Parsed_ebur128_0 @ 0x1] t: 0.25 M: -40.0 S: -40.0\n"
+    let drift_err = try {
+        let _ = measure_speech_separation_ebur128(dlg_long, bg_drifted, -36.0)?
+        false
+    } catch { e => e.code == "DUCK_TIMESTAMP_MISMATCH" }
+    assert(drift_err)
+}
+
+test "Wave 18 audio_qc_core: parse_ffprobe_audio_json rejects secondary eac3, Atmos, wrong sample rate, and multi-audio streams" {
+    let ok_single = "{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"h264\"},{\"codec_type\":\"audio\",\"codec_name\":\"aac\",\"profile\":\"LC\",\"sample_rate\":\"48000\",\"channels\":2,\"bit_rate\":\"384000\",\"tags\":{\"language\":\"ara\"}}]}"
+    let st = parse_ffprobe_audio_json(ok_single)?
+    assert(st.codec == "aac" && st.sample_rate_hz == 48000u64 && st.language == "ara")
+
+    // Secondary eac3 / Dolby Atmos audio stream rejected
+    let sec_atmos = "{\"streams\":[{\"codec_type\":\"audio\",\"codec_name\":\"aac\",\"profile\":\"LC\",\"sample_rate\":\"48000\",\"channels\":2,\"bit_rate\":\"384000\",\"tags\":{\"language\":\"ara\"}},{\"codec_type\":\"audio\",\"codec_name\":\"eac3\",\"profile\":\"Dolby Digital Plus + Dolby Atmos\",\"sample_rate\":\"48000\",\"channels\":6,\"bit_rate\":\"768000\",\"tags\":{\"language\":\"ara\"}}]}"
+    let atmos_err = try { let _ = parse_ffprobe_audio_json(sec_atmos)?; false } catch { e => e.code == "FFPROBE_MULTI_AUDIO" }
+    assert(atmos_err)
+
+    // Secondary wrong sample-rate (44100 Hz) audio stream rejected
+    let sec_sr = "{\"streams\":[{\"codec_type\":\"audio\",\"codec_name\":\"aac\",\"profile\":\"LC\",\"sample_rate\":\"48000\",\"channels\":2,\"bit_rate\":\"384000\",\"tags\":{\"language\":\"ara\"}},{\"codec_type\":\"audio\",\"codec_name\":\"aac\",\"profile\":\"LC\",\"sample_rate\":\"44100\",\"channels\":2,\"bit_rate\":\"256000\",\"tags\":{\"language\":\"eng\"}}]}"
+    let sr_err = try { let _ = parse_ffprobe_audio_json(sec_sr)?; false } catch { e => e.code == "FFPROBE_MULTI_AUDIO" }
+    assert(sr_err)
+
+    // Secondary stream missing tags.language fails closed
+    let sec_no_lang = "{\"streams\":[{\"codec_type\":\"audio\",\"codec_name\":\"aac\",\"profile\":\"LC\",\"sample_rate\":\"48000\",\"channels\":2,\"bit_rate\":\"384000\",\"tags\":{\"language\":\"ara\"}},{\"codec_type\":\"audio\",\"codec_name\":\"aac\",\"profile\":\"LC\",\"sample_rate\":\"48000\",\"channels\":2,\"bit_rate\":\"256000\"}]}"
+    let lang_err = try { let _ = parse_ffprobe_audio_json(sec_no_lang)?; false } catch { e => e.code == "FFPROBE_LANGUAGE" }
+    assert(lang_err)
+}
+
+test "Wave 18 audio_qc_core: inspect_wav_bytes records data_offset and rejects duplicate data chunks" {
+    let std_wav = w18_make_wav_with_junk_and_optional_dup(false, false)
+    let info_std = inspect_wav_bytes(std_wav.view_of())?
+    assert(info_std.data_offset == 44u64 && info_std.data_bytes == 12u64)
+
+    let junk_wav = w18_make_wav_with_junk_and_optional_dup(true, false)
+    let info_junk = inspect_wav_bytes(junk_wav.view_of())?
+    assert(info_junk.data_offset == 56u64 && info_junk.data_bytes == 12u64)
+
+    let dup_wav = w18_make_wav_with_junk_and_optional_dup(false, true)
+    let dup_err = try { let _ = inspect_wav_bytes(dup_wav.view_of())?; false } catch { e => e.code == "WAV_DUPLICATE_DATA" }
+    assert(dup_err)
+}

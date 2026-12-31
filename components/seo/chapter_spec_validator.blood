@@ -50,24 +50,6 @@ priv fn hex_digit_val(b: u8) -> i64 {
     }
 }
 
-priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
-    if cp <= 0x7Fu32 {
-        out.push_byte(cp.to_u8())
-    } else if cp <= 0x7FFu32 {
-        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
-        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
-    } else if cp <= 0xFFFFu32 {
-        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
-        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
-        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
-    } else {
-        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
-        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
-        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
-        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
-    }
-}
-
 /// Decodes Blood `\u{XXXX}` Unicode escapes inside extracted string literals.
 priv fn decode_blood_unicode_escapes(raw: str) -> str {
     if !raw.contains("\\u{") {
@@ -93,7 +75,7 @@ priv fn decode_blood_unicode_escapes(raw: str) -> str {
                     k += 1u64
                 }
                 if ok && acc <= 0x10FFFFu32 {
-                    push_utf8_scalar(mut out, acc)
+                    bs.editorial_core.push_utf8_scalar(mut out, acc)
                     i = close + 1u64
                     continue
                 }
@@ -114,31 +96,38 @@ priv fn match_arabic_overlay_field(line: str) -> str {
     if line.starts_with("metric_primary_ar:") { return "metric_primary_ar" }
     if line.starts_with("metric_secondary_ar:") { return "metric_secondary_ar" }
     if line.starts_with("reengage_question_ar:") { return "reengage_question_ar" }
+    if line.starts_with("diegetic_plaque_ar:") { return "diegetic_plaque_ar" }
+    if line.starts_with("diegetic_screen_ar:") { return "diegetic_screen_ar" }
     ""
 }
 
 priv fn check_bidi_isolates_in_arabic(text: str) -> str {
-    let depth: i64 = 0i64
+    if !bs.rtl_qc.has_balanced_bidi_isolates(text, false) {
+        return "unbalanced"
+    }
+    let stack: Vec<u32> = []
     let has_arabic = false
     let has_unisolated_latin = false
     for ch in text.chars() {
         let cp: u32 = ch
         if cp == bs.rtl_qc.CHAR_LRI || cp == bs.rtl_qc.CHAR_RLI || cp == bs.rtl_qc.CHAR_FSI {
-            depth += 1i64
+            stack.push(cp)
         } else if cp == bs.rtl_qc.CHAR_PDI {
-            depth -= 1i64
-            if depth < 0i64 {
-                return "unbalanced"
-            }
+            let _ = stack.pop() catch { NotFound => return "unbalanced" }
         } else if (cp >= 0x0600u32 && cp <= 0x06FFu32) || (cp >= 0xFE70u32 && cp <= 0xFEFFu32) {
             has_arabic = true
         } else if (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32) {
-            if depth == 0i64 {
+            if stack.is_empty() {
                 has_unisolated_latin = true
+            } else {
+                let top = stack[stack.len() - 1u64]
+                if top != bs.rtl_qc.CHAR_LRI && top != bs.rtl_qc.CHAR_FSI {
+                    has_unisolated_latin = true
+                }
             }
         }
     }
-    if depth != 0i64 {
+    if !stack.is_empty() {
         return "unbalanced"
     }
     if has_arabic && has_unisolated_latin {
@@ -297,29 +286,34 @@ priv fn validate_chapter_overlay_bidi(
             }
         }
         let field = match_arabic_overlay_field(line)
-        if field.is_empty() {
+        let raw_vals: Vec<str> = if !field.is_empty() {
+            let v = extract_quoted_field(line, field)
+            if v.is_empty() { [] } else { [v] }
+        } else if line.starts_with("sub_shot_beats:") {
+            field = "sub_shot_beats"
+            extract_bracket_quoted_strings(line)
+        } else {
             continue
         }
-        let raw_val = extract_quoted_field(line, field)
-        if raw_val.is_empty() {
-            continue
-        }
-        let decoded = decode_blood_unicode_escapes(raw_val)
-        let err = check_bidi_isolates_in_arabic(decoded)
-        if err == "unbalanced" {
-            issues.push(SyncDriftIssue {
-                rule_id: "SYNC_BLOODSHOT_BIDI_UNBALANCED",
-                file: cur_file.clone(),
-                message: "unbalanced UAX #9 BiDi isolate controls in $field ('$raw_val') at $cur_file",
-                hint: "pair every \\u{2066}/\\u{2067}/\\u{2068} isolate open with a matching \\u{2069} PDI close",
-            })
-        } else if err == "unisolated_latin" {
-            issues.push(SyncDriftIssue {
-                rule_id: "SYNC_BLOODSHOT_BIDI_ISOLATE",
-                file: cur_file.clone(),
-                message: "Arabic overlay field $field mixes Latin tokens without UAX #9 BiDi isolates at $cur_file",
-                hint: "wrap Latin runs with \\u{2066}...\\u{2069} (LRI/PDI) or \\u{2068}...\\u{2069} (FSI/PDI)",
-            })
+        for raw_val in raw_vals {
+            if raw_val.is_empty() { continue }
+            let decoded = decode_blood_unicode_escapes(raw_val)
+            let err = check_bidi_isolates_in_arabic(decoded)
+            if err == "unbalanced" {
+                issues.push(SyncDriftIssue {
+                    rule_id: "SYNC_BLOODSHOT_BIDI_UNBALANCED",
+                    file: cur_file.clone(),
+                    message: "invalid UAX #9 BiDi controls (unbalanced isolates, empty isolate spans, or legacy U+202A..U+202E controls) in $field ('$raw_val') at $cur_file",
+                    hint: "pair every non-empty \\u{2066}/\\u{2067}/\\u{2068} isolate open with a matching \\u{2069} PDI close and remove empty isolate spans or legacy U+202A..U+202E controls",
+                })
+            } else if err == "unisolated_latin" {
+                issues.push(SyncDriftIssue {
+                    rule_id: "SYNC_BLOODSHOT_BIDI_ISOLATE",
+                    file: cur_file.clone(),
+                    message: "Arabic overlay field $field mixes Latin tokens without UAX #9 BiDi isolates at $cur_file",
+                    hint: "wrap Latin runs with \\u{2066}...\\u{2069} (LRI/PDI) or \\u{2068}...\\u{2069} (FSI/PDI)",
+                })
+            }
         }
     }
 }

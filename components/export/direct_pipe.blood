@@ -29,8 +29,7 @@ pub fn append_ffmpeg_output_args(
     output_path: str,
 ) {
     if !audio_path.is_empty() {
-        args.push("-i")
-        args.push(audio_path.clone())
+        bs.security.push_ffmpeg_input_path(mut args, audio_path, false)
         args.push("-map")
         args.push("0:v:0")
         args.push("-map")
@@ -137,7 +136,31 @@ pub fn append_ffmpeg_output_args(
         args.push("-metadata:s:a:0")
         args.push("language=${profile.gop.language_tag}")
     }
-    args.push(output_path.clone())
+    bs.security.push_ffmpeg_output_path(mut args, output_path)
+}
+
+priv fn is_stream_input_format(fmt: str) -> bool {
+    let lower = std.text.ascii_lower_str(fmt.trim())
+    lower == "yuv4mpegpipe" || lower == "rawvideo" || lower == "image2pipe"
+}
+
+priv fn is_stream_input_marker(path: str) -> bool {
+    let trimmed = path.trim()
+    trimmed == "-" || trimmed == "pipe:" || trimmed.starts_with("pipe:")
+}
+
+priv fn validate_video_input(video_input: str, input_format: str) -> str fails { ExportError } {
+    if is_stream_input_marker(video_input) {
+        if !is_stream_input_format(input_format) {
+            fail ExportError {
+                code: "UNSAFE_STREAM_INPUT",
+                message: "stream input marker '$video_input' requires an explicit stream input_format (e.g. yuv4mpegpipe)",
+            }
+        }
+        video_input.trim().clone()
+    } else {
+        validate_safe_media_path(video_input)?
+    }
 }
 
 /// Builds the full FFmpeg argument vector for either a file input or an explicit stream format (`yuv4mpegpipe`).
@@ -146,14 +169,25 @@ pub fn build_ffmpeg_encode_args(
     input: FfmpegEncodeInput,
 ) -> Vec<str> fails { ExportError } {
     validate_profile(profile)?
+    let safe_video = validate_video_input(input.video_input, input.input_format)?
+    let safe_audio = if !input.audio_path.is_empty() {
+        validate_safe_media_path(input.audio_path)?
+    } else {
+        ""
+    }
+    let safe_out = validate_safe_media_path(input.output_path)?
     let args: Vec<str> = ["-y"]
     if !input.input_format.is_empty() {
-        args.push("-f")
-        args.push(input.input_format.clone())
+        bs.security.push_ffmpeg_input_with_opts(
+            mut args,
+            safe_video,
+            is_stream_input_marker(safe_video),
+            ["-f", input.input_format.clone()],
+        )
+    } else {
+        bs.security.push_ffmpeg_input_path(mut args, safe_video, is_stream_input_marker(safe_video))
     }
-    args.push("-i")
-    args.push(input.video_input.clone())
-    append_ffmpeg_output_args(mut args, profile, input.audio_path, input.output_path)
+    append_ffmpeg_output_args(mut args, profile, safe_audio, safe_out)
     args
 }
 
@@ -163,15 +197,15 @@ priv fn is_premastered_aac_path(audio_path: str) -> bool {
 }
 
 priv fn direct_pipe_fifo_preamble() -> str {
-    "tmp_dir=$$(mktemp -d \"$${TMPDIR:-/tmp}/bs_pipe_XXXXXX\")\nfifo=\"$$tmp_dir/bloodshot_stream.y4m\"\nbs_pid=\"\"\nff_pid=\"\"\nfifo_open=0\nclose_fifo() {\n  if [ \"$$fifo_open\" -eq 1 ]; then\n    exec 3>&- 2>/dev/null || true\n    fifo_open=0\n  fi\n}\ncleanup() {\n  close_fifo\n  if [ -n \"$$bs_pid\" ] && kill -0 \"$$bs_pid\" 2>/dev/null; then\n    kill -TERM \"$$bs_pid\" 2>/dev/null || true\n    wait \"$$bs_pid\" 2>/dev/null || true\n  fi\n  if [ -n \"$$ff_pid\" ] && kill -0 \"$$ff_pid\" 2>/dev/null; then\n    kill -TERM \"$$ff_pid\" 2>/dev/null || true\n    wait \"$$ff_pid\" 2>/dev/null || true\n  fi\n  rm -rf \"$$tmp_dir\"\n}\ntrap cleanup EXIT\ntrap 'exit 130' INT\ntrap 'exit 143' TERM\ntrap 'exit 129' HUP\nmkfifo \"$$fifo\"\nbs_bin=\"$$1\"; film=\"$$2\"; size=\"$$3\"; fps=\"$$4\"; preset=\"$$5\"; ff_bin=\"$$6\"\nshift 6\nout_path=\"$${@: -1}\"\nif [ -n \"$$out_path\" ]; then\n  mkdir -p \"$$(dirname \"$$out_path\")\"\nfi\nexec 3<>\"$$fifo\"\nfifo_open=1\n\"$$ff_bin\" -y -f yuv4mpegpipe -i \"$$fifo\" \"$$@\" 3>&- &\nff_pid=$$!\n\"$$bs_bin\" render \"$$film\" \"$$fifo\" --size \"$$size\" --fps \"$$fps\" --preset \"$$preset\" 3>&- &\nbs_pid=$$!\nset +e\nwait -n -p done_pid \"$$bs_pid\" \"$$ff_pid\"\nfirst_rc=$$?\n"
+    "tmp_dir=$$(mktemp -d \"$${TMPDIR:-/tmp}/bs_pipe_XXXXXX\")\nfifo=\"$$tmp_dir/bloodshot_stream.y4m\"\nbs_pid=\"\"\nff_pid=\"\"\nfifo_open=0\nclose_fifo() {\n  if [ \"$$fifo_open\" -eq 1 ]; then\n    exec 3>&- 2>/dev/null || true\n    fifo_open=0\n  fi\n}\ncleanup() {\n  exec 4<&- 2>/dev/null || true\n  close_fifo\n  if [ -n \"$$bs_pid\" ] && kill -0 \"$$bs_pid\" 2>/dev/null; then\n    kill -TERM \"$$bs_pid\" 2>/dev/null || true\n    wait \"$$bs_pid\" 2>/dev/null || true\n  fi\n  if [ -n \"$$ff_pid\" ] && kill -0 \"$$ff_pid\" 2>/dev/null; then\n    kill -TERM \"$$ff_pid\" 2>/dev/null || true\n    wait \"$$ff_pid\" 2>/dev/null || true\n  fi\n  rm -rf \"$$tmp_dir\"\n}\ntrap cleanup EXIT\ntrap 'exit 130' INT\ntrap 'exit 143' TERM\ntrap 'exit 129' HUP\nmkfifo \"$$fifo\"\nbs_bin=\"$$1\"; film=\"$$2\"; size=\"$$3\"; fps=\"$$4\"; preset=\"$$5\"; ff_bin=\"$$6\"\nshift 6\nout_path=\"$${@: -1}\"\nif [ -n \"$$out_path\" ]; then\n  mkdir -p \"$$(dirname \"$$out_path\")\"\nfi\nexec 3<>\"$$fifo\"\nfifo_open=1\nexec 4<\"$$fifo\"\n\"$$ff_bin\" -y -protocol_whitelist ${bs.security.FFMPEG_PROTOCOL_WHITELIST_FILE_PIPE} -f yuv4mpegpipe -i pipe:0 \"$$@\" <&4 3>&- 4<&- &\nff_pid=$$!\nexec 4<&-\n\"$$bs_bin\" render \"$$film\" \"$$fifo\" --size \"$$size\" --fps \"$$fps\" --preset \"$$preset\" 3>&- &\nbs_pid=$$!\nset +e\nwait -n -p done_pid \"$$bs_pid\" \"$$ff_pid\"\nfirst_rc=$$?\n"
 }
 
 priv fn direct_pipe_fifo_script(allow_early_consumer_exit: bool) -> str {
     let s = direct_pipe_fifo_preamble()
     if allow_early_consumer_exit {
-        s.push("if [ \"$$done_pid\" = \"$$ff_pid\" ] && [ \"$$first_rc\" -eq 0 ]; then\n  ff_pid=\"\"\n  close_fifo\n  if [ -n \"$$bs_pid\" ] && kill -0 \"$$bs_pid\" 2>/dev/null; then\n    kill -TERM \"$$bs_pid\" 2>/dev/null || true\n    for _ in 1 2 3 4 5; do\n      kill -0 \"$$bs_pid\" 2>/dev/null || break\n      sleep 0.01\n    done\n    if kill -0 \"$$bs_pid\" 2>/dev/null; then\n      kill -KILL \"$$bs_pid\" 2>/dev/null || true\n    fi\n  fi\n  wait \"$$bs_pid\" 2>/dev/null || true\n  bs_pid=\"\"\n  if [ ! -s \"$$out_path\" ]; then\n    exit 1\n  fi\n  exit 0\nfi\nif [ \"$$done_pid\" = \"$$bs_pid\" ] && [ \"$$first_rc\" -eq 0 ]; then\n  bs_pid=\"\"\n  sleep 0.05\n  close_fifo\n  wait \"$$ff_pid\"\n  ff_rc=$$?\n  ff_pid=\"\"\n  if [ \"$$ff_rc\" -ne 0 ]; then exit \"$$ff_rc\"; fi\n  if [ ! -s \"$$out_path\" ]; then exit 1; fi\n  exit 0\nfi\nclose_fifo\nif [ \"$$done_pid\" = \"$$bs_pid\" ]; then\n  bs_pid=\"\"\n  other_pid=\"$$ff_pid\"\nelse\n  ff_pid=\"\"\n  other_pid=\"$$bs_pid\"\nfi\nif [ -n \"$$other_pid\" ] && kill -0 \"$$other_pid\" 2>/dev/null; then\n  kill -TERM \"$$other_pid\" 2>/dev/null || true\n  sleep 0.02\n  if kill -0 \"$$other_pid\" 2>/dev/null; then\n    kill -KILL \"$$other_pid\" 2>/dev/null || true\n  fi\nfi\nwait \"$$other_pid\" 2>/dev/null || true\nbs_pid=\"\"\nff_pid=\"\"\nexit \"$$first_rc\"")
+        s.push("if [ \"$$done_pid\" = \"$$ff_pid\" ] && [ \"$$first_rc\" -eq 0 ]; then\n  ff_pid=\"\"\n  close_fifo\n  if [ -n \"$$bs_pid\" ] && kill -0 \"$$bs_pid\" 2>/dev/null; then\n    kill -TERM \"$$bs_pid\" 2>/dev/null || true\n    for _ in 1 2 3 4 5; do\n      kill -0 \"$$bs_pid\" 2>/dev/null || break\n      sleep 0.01\n    done\n    if kill -0 \"$$bs_pid\" 2>/dev/null; then\n      kill -KILL \"$$bs_pid\" 2>/dev/null || true\n    fi\n  fi\n  wait \"$$bs_pid\" 2>/dev/null || true\n  bs_pid=\"\"\n  if [ ! -s \"$$out_path\" ]; then\n    exit 1\n  fi\n  exit 0\nfi\nif [ \"$$done_pid\" = \"$$bs_pid\" ] && [ \"$$first_rc\" -eq 0 ]; then\n  bs_pid=\"\"\n  close_fifo\n  wait \"$$ff_pid\"\n  ff_rc=$$?\n  ff_pid=\"\"\n  if [ \"$$ff_rc\" -ne 0 ]; then exit \"$$ff_rc\"; fi\n  if [ ! -s \"$$out_path\" ]; then exit 1; fi\n  exit 0\nfi\nclose_fifo\nif [ \"$$done_pid\" = \"$$bs_pid\" ]; then\n  bs_pid=\"\"\n  other_pid=\"$$ff_pid\"\nelse\n  ff_pid=\"\"\n  other_pid=\"$$bs_pid\"\nfi\nif [ -n \"$$other_pid\" ] && kill -0 \"$$other_pid\" 2>/dev/null; then\n  kill -TERM \"$$other_pid\" 2>/dev/null || true\n  sleep 0.02\n  if kill -0 \"$$other_pid\" 2>/dev/null; then\n    kill -KILL \"$$other_pid\" 2>/dev/null || true\n  fi\nfi\nwait \"$$other_pid\" 2>/dev/null || true\nbs_pid=\"\"\nff_pid=\"\"\nexit \"$$first_rc\"")
     } else {
-        s.push("if [ \"$$done_pid\" = \"$$bs_pid\" ] && [ \"$$first_rc\" -eq 0 ]; then\n  sleep 0.05\nfi\nclose_fifo\nif [ \"$$done_pid\" = \"$$bs_pid\" ]; then\n  bs_pid=\"\"\n  other_pid=\"$$ff_pid\"\nelse\n  ff_pid=\"\"\n  other_pid=\"$$bs_pid\"\nfi\nif [ \"$$first_rc\" -ne 0 ]; then\n  if [ -n \"$$other_pid\" ] && kill -0 \"$$other_pid\" 2>/dev/null; then\n    kill -TERM \"$$other_pid\" 2>/dev/null || true\n  fi\n  wait \"$$other_pid\" 2>/dev/null || true\n  bs_pid=\"\"\n  ff_pid=\"\"\n  exit \"$$first_rc\"\nfi\nwait \"$$other_pid\"\nsecond_rc=$$?\nbs_pid=\"\"\nff_pid=\"\"\nexit \"$$second_rc\"")
+        s.push("close_fifo\nif [ \"$$done_pid\" = \"$$bs_pid\" ]; then\n  bs_pid=\"\"\n  other_pid=\"$$ff_pid\"\nelse\n  ff_pid=\"\"\n  other_pid=\"$$bs_pid\"\nfi\nif [ \"$$first_rc\" -ne 0 ]; then\n  if [ -n \"$$other_pid\" ] && kill -0 \"$$other_pid\" 2>/dev/null; then\n    kill -TERM \"$$other_pid\" 2>/dev/null || true\n  fi\n  wait \"$$other_pid\" 2>/dev/null || true\n  bs_pid=\"\"\n  ff_pid=\"\"\n  exit \"$$first_rc\"\nfi\nwait \"$$other_pid\"\nsecond_rc=$$?\nbs_pid=\"\"\nff_pid=\"\"\nexit \"$$second_rc\"")
     }
     s
 }
@@ -222,7 +256,7 @@ pub fn append_preview_png_output_args(
     output_path: str,
 ) {
     args.push("-vf")
-    args.push("scale=${profile.width}:${profile.height}:flags=fast_bilinear")
+    args.push("scale=${profile.width}:${profile.height}:flags=fast_bilinear:in_color_matrix=bt709")
     args.push("-frames:v")
     args.push("1")
     args.push("-c:v")
@@ -243,7 +277,7 @@ pub fn append_preview_png_output_args(
     args.push("+bitexact")
     args.push("-map_metadata")
     args.push("-1")
-    args.push(output_path.clone())
+    bs.security.push_ffmpeg_output_path(mut args, output_path)
 }
 
 /// Builds FFmpeg arguments for a fast visual-inspection preview PNG still export.
@@ -259,17 +293,22 @@ pub fn build_preview_png_encode_args(
             message: "preview PNG export requires a PreviewSpeed profile, got '${profile.name}'",
         }
     }
+    let safe_video = validate_video_input(input.video_input, input.input_format)?
     let safe_out = validate_safe_media_path(input.output_path)?
     if !input.audio_path.is_empty() {
         let _ = validate_safe_media_path(input.audio_path)?
     }
     let args: Vec<str> = ["-y"]
     if !input.input_format.is_empty() {
-        args.push("-f")
-        args.push(input.input_format.clone())
+        bs.security.push_ffmpeg_input_with_opts(
+            mut args,
+            safe_video,
+            is_stream_input_marker(safe_video),
+            ["-f", input.input_format.clone()],
+        )
+    } else {
+        bs.security.push_ffmpeg_input_path(mut args, safe_video, is_stream_input_marker(safe_video))
     }
-    args.push("-i")
-    args.push(input.video_input.clone())
     append_preview_png_output_args(mut args, profile, safe_out)
     args
 }

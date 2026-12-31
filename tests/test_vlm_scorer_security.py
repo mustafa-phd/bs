@@ -286,7 +286,7 @@ def test_rejects_path_traversal_and_outside_paths(
         ("batch_abs_img.json", "cache", str(outside_img)),
     ]
     for fname, cache_val, img_val in batch_cases:
-        bpath = tmp_path / fname
+        bpath = workspace / fname
         bpath.write_text(
             json.dumps({
                 "seed": 20261230,
@@ -334,7 +334,7 @@ def test_rejects_symlinks_on_image_cache_dir_and_cache_file(
     assert vlm_scorer.run_single(args_img_link) == 1
     assert "symlink" in capsys.readouterr().err
 
-    batch_img_link = tmp_path / "batch_img_link.json"
+    batch_img_link = workspace / "batch_img_link.json"
     batch_img_link.write_text(
         json.dumps({
             "seed": 20261230,
@@ -389,7 +389,7 @@ def test_rejects_symlinks_on_image_cache_dir_and_cache_file(
     assert vlm_scorer.run_single(args_cache_file) == 1
     assert "symlink" in capsys.readouterr().err
 
-    batch_cache_file = tmp_path / "batch_cache_file.json"
+    batch_cache_file = workspace / "batch_cache_file.json"
     batch_cache_file.write_text(
         json.dumps({
             "seed": 20261230,
@@ -407,3 +407,71 @@ def test_rejects_symlinks_on_image_cache_dir_and_cache_file(
     )
     assert vlm_scorer.run_batch(args_batch_cf) == 1
     assert "symlink" in capsys.readouterr().err
+
+
+def test_rejects_unsafe_manifest_batch_and_oversized_cache_record(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_batch = outside / "batch.json"
+    outside_batch.write_text('{"items":[]}', encoding="utf-8")
+
+    # 1. --manifest-batch traversal and absolute outside path
+    for bad_batch in ("../outside/batch.json", str(outside_batch)):
+        args = argparse.Namespace(
+            manifest_batch=bad_batch, cache_dir="", repo_root=str(workspace),
+            seed=20261230, json=True,
+        )
+        assert vlm_scorer.run_batch(args) == 1
+        assert "escapes repo-root" in capsys.readouterr().err
+
+    # 2. --manifest-batch symlink inside workspace
+    real_batch = workspace / "real_batch.json"
+    real_batch.write_text('{"items":[]}', encoding="utf-8")
+    link_batch = workspace / "link_batch.json"
+    link_batch.symlink_to(real_batch)
+    args_link = argparse.Namespace(
+        manifest_batch=str(link_batch), cache_dir="", repo_root=str(workspace),
+        seed=20261230, json=True,
+    )
+    assert vlm_scorer.run_batch(args_link) == 1
+    assert "symlink" in capsys.readouterr().err
+
+    # 3. --manifest-batch non-regular file (directory)
+    dir_batch = workspace / "batch_dir"
+    dir_batch.mkdir()
+    args_dir = argparse.Namespace(
+        manifest_batch=str(dir_batch), cache_dir="", repo_root=str(workspace),
+        seed=20261230, json=True,
+    )
+    assert vlm_scorer.run_batch(args_dir) == 1
+    assert "not a regular file" in capsys.readouterr().err
+
+    # 4. --manifest-batch exceeding MAX_MANIFEST_JSON_BYTES
+    big_batch = workspace / "big_batch.json"
+    with open(big_batch, "wb") as f:
+        f.truncate(vlm_scorer.MAX_MANIFEST_JSON_BYTES + 1)
+    args_big = argparse.Namespace(
+        manifest_batch=str(big_batch), cache_dir="", repo_root=str(workspace),
+        seed=20261230, json=True,
+    )
+    assert vlm_scorer.run_batch(args_big) == 1
+    assert "byte cap" in capsys.readouterr().err
+
+    # 5. Oversized cache record is rejected safely without loading into memory
+    cache_dir = workspace / "cache"
+    cache_dir.mkdir()
+    sha = "a" * 64
+    big_cache = cache_dir / f"{vlm_scorer.OFFLINE_MODEL_VERSION}_{sha}.json"
+    with open(big_cache, "wb") as f:
+        f.truncate(vlm_scorer.MAX_CACHE_RECORD_BYTES + 1)
+    assert (
+        vlm_scorer._load_cached_record(
+            str(cache_dir), vlm_scorer.OFFLINE_MODEL_VERSION, sha,
+            repo_root=str(workspace),
+        )
+        is None
+    )

@@ -41,16 +41,22 @@ priv fn has_valid_webvtt_first_line(content: str) -> bool {
     next_b == 32u8 || next_b == 9u8
 }
 
-priv fn is_open_tag_named(tag: str, name: str) -> bool {
-    if !tag.starts_with("<$name") {
-        return false
-    }
+priv fn is_tag_ws(b: u8) -> bool { b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 }
+
+priv fn is_start_tag_named(tag: str, name: str) -> bool {
+    if !tag.starts_with("<$name") { return false }
     let after = 1u64 + name.len()
-    if after >= tag.len() {
-        return false
-    }
-    let b = tag.byte(after)
-    b == 62u8 || b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 47u8
+    after < tag.len() && (tag.byte(after) == 62u8 || is_tag_ws(tag.byte(after)) || tag.byte(after) == 47u8)
+}
+
+priv fn is_open_tag_named(tag: str, name: str) -> bool {
+    is_start_tag_named(tag, name) && !is_self_closing_xml_tag(tag)
+}
+
+priv fn is_close_tag_named(tag: str, name: str) -> bool {
+    if !tag.starts_with("</$name") { return false }
+    let after = 2u64 + name.len()
+    after < tag.len() && (tag.byte(after) == 62u8 || is_tag_ws(tag.byte(after)))
 }
 
 priv fn ttml_has_body_and_div(clean_xml: str) -> bool {
@@ -59,96 +65,123 @@ priv fn ttml_has_body_and_div(clean_xml: str) -> bool {
     let n = clean_xml.len()
     while pos < n {
         let lt = clean_xml.find_from("<", pos) catch { NotFound => break }
-        let .Some(gt) = find_xml_tag_end(clean_xml, lt + 1u64) else { break }
-        let tag = clean_xml[lt..(gt + 1u64)]
-        if is_open_tag_named(tag, "body") {
+        let .Some(gt) = bs.editorial.find_xml_tag_end(clean_xml, lt + 1u64) else { break }
+        if is_open_tag_named(clean_xml[lt..(gt + 1u64)], "body") {
             body_open = .Some(gt + 1u64)
             break
         }
         pos = gt + 1u64
     }
-    let .Some(body_inner_start) = body_open else { return false }
-    let body_close = clean_xml.find_from("</body>", body_inner_start) catch { NotFound => return false }
-    let body_inner = clean_xml[body_inner_start..body_close]
-    let dpos: u64 = 0u64
-    while dpos < body_inner.len() {
-        let lt = body_inner.find_from("<", dpos) catch { NotFound => break }
-        let .Some(gt) = find_xml_tag_end(body_inner, lt + 1u64) else { break }
-        let tag = body_inner[lt..(gt + 1u64)]
-        if is_open_tag_named(tag, "div") {
-            let div_close = body_inner.find_from("</div>", gt + 1u64) catch { NotFound => return false }
-            return div_close > gt
+    let .Some(dpos) = body_open else { return false }
+    let div_depth: u64 = 0u64
+    let has_closed_div = false
+    while dpos < n {
+        let lt = clean_xml.find_from("<", dpos) catch { NotFound => break }
+        let .Some(gt) = bs.editorial.find_xml_tag_end(clean_xml, lt + 1u64) else { break }
+        let tag = clean_xml[lt..(gt + 1u64)]
+        if is_close_tag_named(tag, "body") { return has_closed_div && div_depth == 0u64 }
+        if is_open_tag_named(tag, "div") { div_depth += 1u64 }
+        else if is_close_tag_named(tag, "div") {
+            if div_depth == 0u64 { return false }
+            div_depth -= 1u64
+            has_closed_div = true
         }
         dpos = gt + 1u64
     }
     false
 }
 
-priv fn style_attr_refs_any(style_attr: str, ids: Vec<str>) -> bool {
-    for tok in style_attr.split_whitespace() {
-        if ids.contains(tok) {
-            return true
+priv fn resolve_tag_direction(tag: str, style_dirs: Map<str, bool>, expected_dir: str) -> Option<bool> {
+    let resolved: Option<bool> = .None
+    if extract_xml_attr(tag, "style") is .Some(sref) {
+        for tok in sref.split_whitespace() {
+            if style_dirs.lookup(tok) is .Some(m) { resolved = .Some(m) }
         }
     }
-    false
-}
-
-priv fn tag_has_expected_direction(tag: str, expected_dir: str, dir_style_ids: Vec<str>) -> bool {
-    if extract_xml_attr(tag, "tts:direction") == .Some(expected_dir.clone()) {
-        return true
+    if extract_xml_attr(tag, "tts:direction") is .Some(ddir) {
+        let trimmed = ddir.trim()
+        if !trimmed.is_empty() { resolved = .Some(trimmed == expected_dir) }
     }
-    if !dir_style_ids.is_empty() {
-        if extract_xml_attr(tag, "style") is .Some(sref) {
-            return style_attr_refs_any(sref, dir_style_ids)
-        }
-    }
-    false
+    resolved
 }
 
 priv fn ttml_has_effective_direction(clean_xml: str, expected_dir: str) -> bool {
-    let dir_style_ids: Vec<str> = []
+    let style_dirs: Map<str, bool> = Map.new()
     let pos: u64 = 0u64
     let n = clean_xml.len()
     while pos < n {
         let lt = clean_xml.find_from("<", pos) catch { NotFound => break }
-        let .Some(gt) = find_xml_tag_end(clean_xml, lt + 1u64) else { break }
+        let .Some(gt) = bs.editorial.find_xml_tag_end(clean_xml, lt + 1u64) else { break }
         let tag = clean_xml[lt..(gt + 1u64)]
-        if is_open_tag_named(tag, "tt") || is_open_tag_named(tag, "body") || is_open_tag_named(tag, "div") {
-            if extract_xml_attr(tag, "tts:direction") == .Some(expected_dir.clone()) {
-                return true
-            }
-        } else if is_open_tag_named(tag, "style") {
-            if extract_xml_attr(tag, "tts:direction") == .Some(expected_dir.clone()) {
-                if extract_xml_attr(tag, "xml:id") is .Some(sid) {
-                    let trimmed_id = sid.trim()
-                    if !trimmed_id.is_empty() {
-                        dir_style_ids.push(trimmed_id.clone())
-                    }
+        if is_start_tag_named(tag, "style") {
+            if extract_xml_attr(tag, "tts:direction") is .Some(sdir) && extract_xml_attr(tag, "xml:id") is .Some(sid) {
+                let d_trim = sdir.trim()
+                let id_trim = sid.trim()
+                if !d_trim.is_empty() && !id_trim.is_empty() {
+                    style_dirs.insert(id_trim.clone(), d_trim == expected_dir)
                 }
             }
         }
         pos = gt + 1u64
     }
-    let p_count: u64 = 0u64
-    let p_with_dir: u64 = 0u64
+    let tt_ok = false
+    let body_ok = false
+    let in_body = false
+    let div_ok_stack: Vec<bool> = []
+    let div_had_p_stack: Vec<bool> = []
+    let div_count: u64 = 0u64
     let pos2: u64 = 0u64
     while pos2 < n {
         let lt = clean_xml.find_from("<", pos2) catch { NotFound => break }
-        let .Some(gt) = find_xml_tag_end(clean_xml, lt + 1u64) else { break }
+        let .Some(gt) = bs.editorial.find_xml_tag_end(clean_xml, lt + 1u64) else { break }
         let tag = clean_xml[lt..(gt + 1u64)]
-        if is_open_tag_named(tag, "tt") || is_open_tag_named(tag, "body") || is_open_tag_named(tag, "div") {
-            if tag_has_expected_direction(tag, expected_dir, dir_style_ids) {
-                return true
+        if is_open_tag_named(tag, "tt") {
+            if resolve_tag_direction(tag, style_dirs, expected_dir) is .Some(ok) {
+                if !ok { return false }
+                tt_ok = true
             }
-        } else if is_open_tag_named(tag, "p") {
-            p_count += 1u64
-            if tag_has_expected_direction(tag, expected_dir, dir_style_ids) {
-                p_with_dir += 1u64
+        } else if is_open_tag_named(tag, "body") {
+            in_body = true
+            body_ok = tt_ok
+            if resolve_tag_direction(tag, style_dirs, expected_dir) is .Some(ok) {
+                if !ok { return false }
+                body_ok = true
             }
+        } else if is_close_tag_named(tag, "body") {
+            if !div_ok_stack.is_empty() { return false }
+            in_body = false
+            body_ok = false
+        } else if is_open_tag_named(tag, "div") {
+            if !in_body { return false }
+            div_count += 1u64
+            let eff_ok = if !div_ok_stack.is_empty() { div_ok_stack[div_ok_stack.len() - 1u64] } else { body_ok }
+            if resolve_tag_direction(tag, style_dirs, expected_dir) is .Some(ok) {
+                if !ok { return false }
+                eff_ok = true
+            }
+            div_ok_stack.push(eff_ok)
+            div_had_p_stack.push(false)
+        } else if is_close_tag_named(tag, "div") {
+            if div_ok_stack.is_empty() { return false }
+            let closed_ok = div_ok_stack.pop() catch { NotFound => return false }
+            let had_p = div_had_p_stack.pop() catch { NotFound => return false }
+            if !had_p && !closed_ok { return false }
+            if had_p && !div_had_p_stack.is_empty() { div_had_p_stack[div_had_p_stack.len() - 1u64] = true }
+        } else if is_start_tag_named(tag, "div") || is_start_tag_named(tag, "body") {
+            return false
+        } else if is_start_tag_named(tag, "p") {
+            if div_ok_stack.is_empty() { return false }
+            let eff_ok = div_ok_stack[div_ok_stack.len() - 1u64]
+            if resolve_tag_direction(tag, style_dirs, expected_dir) is .Some(ok) {
+                if !ok { return false }
+                eff_ok = true
+            }
+            if !eff_ok { return false }
+            div_had_p_stack[div_had_p_stack.len() - 1u64] = true
         }
         pos2 = gt + 1u64
     }
-    p_count > 0u64 && p_with_dir == p_count
+    !in_body && div_ok_stack.is_empty() && div_count > 0u64
 }
 
 /// Validates WebVTT (`WEBVTT`, `Kind: captions`, `Language: ar|en`, blank line) header block or

@@ -15,7 +15,7 @@
 - Rule: Deploy Challenger Variant B ONLY at 48h if CTR < 6.0% (`analytics_cadence.json`), keeping title fixed (single-variable rule).
 - Variant B Headline (AR): صفر نقد أم رسوم جديدة؟
 - Variant B Subtitle (AR): تدقيق بيانات التجارة الإلكترونية بالعراق
-- Typography & Safety: Kufam >= 24pt minimum, WCAG 2.2 AA >= 4.5, APCA Lc >= 75, 10% safe margins, zero channel logo.
+- Typography & Safety: Kufam >= 24pt minimum, WCAG 2.2 AAA >= 7.0, APCA Lc >= 75, 10% safe margins, zero channel logo.
 
 ## Iraqi-Dialect Pinned Comment
 شنو أكثر معاملة حكومية تعبتكم بالورق والمراجعات؟ وتتوقعون تطبيق «عراق باس» يخلصكم منها فعلاً، لو تبقى القصة رسوم تطبيقات وتوصيل؟ اكتبولنا بالتعليقات حتى نختار معاملة وحدة ونختبرها عملياً من الموبايل بحلقة المتابعة الجاية!

@@ -186,13 +186,71 @@ pub struct PerceptualCmd {
     pub args: Vec<str>
 }
 
-/// Parameters for building a canonical FFmpeg `libvmaf` command with explicit JSON `log_path`.
+/// Default 1080p HD VMAF model identifier (`vmaf_v0.6.1`).
+pub const VMAF_MODEL_1080P: str = "vmaf_v0.6.1"
+
+/// 4K/8K UHD VMAF model identifier (`vmaf_4k_v0.6.1`).
+pub const VMAF_MODEL_4K: str = "vmaf_4k_v0.6.1"
+
+/// Typed VMAF model selector for FFmpeg `libvmaf`.
+@derive(Copy, Eq, std.Json)
+pub enum VmafModel {
+    Hd1080p,
+    Uhd4k,
+}
+
+/// Returns the canonical FFmpeg `libvmaf` `model=version=...` identifier for `m`.
+pub fn VmafModel.version_str(m: VmafModel) -> str {
+    match m {
+        .Hd1080p => VMAF_MODEL_1080P
+        .Uhd4k => VMAF_MODEL_4K
+    }
+}
+
+/// Parses a CLI VMAF model selector (`1080p`, `hd`, `vmaf_v0.6.1`, `4k`, `8k`, `uhd`, `vmaf_4k_v0.6.1`).
+pub fn parse_vmaf_model(raw: str) -> VmafModel fails { PerceptualParseError } {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "1080p" | "hd" | "vmaf_v0.6.1" => VmafModel.Hd1080p
+        "4k" | "8k" | "uhd" | "vmaf_4k_v0.6.1" => VmafModel.Uhd4k
+        _ => fail PerceptualParseError {
+            code: "VMAF_MODEL_INVALID",
+            message: "unknown VMAF model '$raw' (expected 1080p|4k|vmaf_v0.6.1|vmaf_4k_v0.6.1)",
+        }
+    }
+}
+
+/// Pure resolution-to-VMAF-model mapping: selects `vmaf_4k_v0.6.1` for 4K/8K (`>= 3840x2160`)
+/// and `vmaf_v0.6.1` for 1080p and smaller outputs.
+pub fn vmaf_model_for_resolution(width: u64, height: u64) -> VmafModel {
+    if width >= 3840u64 || height >= 2160u64 {
+        VmafModel.Uhd4k
+    } else {
+        VmafModel.Hd1080p
+    }
+}
+
+/// Pure export-profile-to-VMAF-model mapping: selects `vmaf_4k_v0.6.1` for 4K/8K profiles
+/// (including `youtube_8k60`) and `vmaf_v0.6.1` for 1080p and smaller profiles.
+pub fn vmaf_model_for_profile(profile_name: str) -> VmafModel fails { PerceptualParseError } {
+    match std.text.ascii_lower_str(profile_name.trim()) {
+        "youtube_8k60" | "4k" | "8k" | "uhd_4k" | "uhd_8k" => VmafModel.Uhd4k
+        "facebook_1080p60" | "mobile_preview_720p" | "preview_360p15" => VmafModel.Hd1080p
+        _ => fail PerceptualParseError {
+            code: "VMAF_PROFILE_UNKNOWN",
+            message: "unknown export profile '$profile_name' for VMAF model selection",
+        }
+    }
+}
+
+/// Parameters for building a canonical FFmpeg `libvmaf` command with explicit JSON `log_path`
+/// and explicit VMAF model selection.
 @derive(Eq, std.Json)
 pub struct VmafCmdSpec {
     pub ffmpeg_bin: str
     pub distorted_path: str
     pub reference_path: str
     pub log_json_path: str
+    pub model: VmafModel = VmafModel.Hd1080p
 }
 
 /// Escapes FFmpeg filtergraph option delimiters (`\`, `:`, `'`, `,`, `;`) for `-lavfi`.
@@ -209,17 +267,22 @@ priv fn escape_ffmpeg_filter_value(s: str) -> str {
 }
 
 /// Canonical FFmpeg `libvmaf` command builder with explicit JSON `log_path`,
-/// timestamp alignment (`setpts=PTS-STARTPTS`), and pixel format normalization (`format=yuv420p`).
+/// timebase normalization (`settb=AVTB`), timestamp alignment (`setpts=PTS-STARTPTS`),
+/// pixel format normalization (`format=yuv420p`), shortest-stream termination (`shortest=1`),
+/// and explicit VMAF model selection (`model=version=...`).
 pub fn build_vmaf_cmd(spec: VmafCmdSpec) -> PerceptualCmd {
     let escaped_log = escape_ffmpeg_filter_value(spec.log_json_path)
-    let filt = "[0:v]setpts=PTS-STARTPTS,format=yuv420p[dist];[1:v]setpts=PTS-STARTPTS,format=yuv420p[ref];[dist][ref]libvmaf=log_fmt=json:log_path=$escaped_log"
+    let escaped_model = escape_ffmpeg_filter_value(spec.model.version_str())
+    let filt = "[0:v]settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p[dist];[1:v]settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p[ref];[dist][ref]libvmaf=log_fmt=json:log_path=$escaped_log:model=version=$escaped_model:shortest=1"
     PerceptualCmd {
         stage: "perceptual_vmaf",
         program: spec.ffmpeg_bin.clone(),
         args: [
             "-hide_banner",
+            "-protocol_whitelist", "file",
             "-i",
             spec.distorted_path.clone(),
+            "-protocol_whitelist", "file",
             "-i",
             spec.reference_path.clone(),
             "-lavfi",
@@ -232,20 +295,23 @@ pub fn build_vmaf_cmd(spec: VmafCmdSpec) -> PerceptualCmd {
 }
 
 /// Canonical FFmpeg `xpsnr` command builder with reference input FIRST and distorted input SECOND
-/// per the FFmpeg `vf_xpsnr` specification, with `setpts=PTS-STARTPTS` and `format=yuv420p` alignment.
+/// per the FFmpeg `vf_xpsnr` specification, with `settb=AVTB`, `setpts=PTS-STARTPTS`,
+/// `format=yuv420p`, and `shortest=1` termination.
 pub fn build_xpsnr_cmd(
     ffmpeg_bin: str,
     reference_path: str,
     distorted_path: str,
 ) -> PerceptualCmd {
-    let filt = "[0:v]setpts=PTS-STARTPTS,format=yuv420p[ref];[1:v]setpts=PTS-STARTPTS,format=yuv420p[dist];[ref][dist]xpsnr"
+    let filt = "[0:v]settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p[ref];[1:v]settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p[dist];[ref][dist]xpsnr=shortest=1"
     PerceptualCmd {
         stage: "perceptual_xpsnr",
         program: ffmpeg_bin.clone(),
         args: [
             "-hide_banner",
+            "-protocol_whitelist", "file",
             "-i",
             reference_path.clone(),
+            "-protocol_whitelist", "file",
             "-i",
             distorted_path.clone(),
             "-lavfi",

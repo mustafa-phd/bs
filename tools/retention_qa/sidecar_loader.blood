@@ -16,9 +16,9 @@ priv struct RetentionCadenceFile {
     pub lint: Option<BloodshotLintReport> = .None
     pub audio: Option<AudioQaMetrics> = .None
     pub contrast: Option<ContrastQaMetrics> = .None
-    pub open_loops: Vec<OpenLoopCue> = []
-    pub motion_cues: Vec<MotionCueContract> = []
-    pub camera_lighting_shifts: Vec<CameraLightingShiftCue> = []
+    pub open_loops: Vec<bs.retention.OpenLoopCue> = []
+    pub motion_cues: Vec<bs.retention.MotionCueContract> = []
+    pub camera_lighting_shifts: Vec<bs.retention.CameraLightingShiftCue> = []
     pub ending_guard_s: u64 = 8u64
     pub r5_exempt_cues: Vec<R5ExemptCueRule> = []
     pub r5_editorial_waivers: Vec<R5EditorialWaiver> = []
@@ -145,59 +145,59 @@ priv fn match_srt_start_ns(seg_idx: u64, seg_text: str, srt_cues: Vec<SrtCue>) -
     .None
 }
 
-priv fn parse_shot_gate_contrast(raw: str) -> Option<ContrastQaMetrics> fails { std.json.Bad } {
+priv fn count_episode_clip_pngs(episode_dir: str) -> u64 needs { std.sys.Fs } {
+    let clips_dir = std.path.join(episode_dir, "clips")
+    if !(std.sys.Fs.exists(clips_dir) ?? false) { return 0u64 }
+    let entries = std.sys.Fs.list(clips_dir) catch { std.sys.IoError { .. } => return 0u64 }
+    let n: u64 = 0u64
+    for e in entries {
+        if e.name.ends_with(".png") { n += 1u64 }
+    }
+    n
+}
+
+priv fn parse_shot_gate_contrast(raw: str) -> (Option<ContrastQaMetrics>, u64) fails { std.json.Bad } {
     let sgr = std.json.decode<ShotGateReportFile>(raw)?
-    let found = false
+    let measured_shots: u64 = 0u64
     let min_wcag: f64 = 0.0
     let min_apca: f64 = 0.0
     for sh in sgr.shots {
+        let shot_measured = false
         for cat in sh.categories {
             if cat.category == "accessibility_contrast" {
                 let got_w = false
                 let got_a = false
                 let shot_w: f64 = 0.0
                 let shot_a: f64 = 0.0
-                let parts = cat.measured.split(" ")
-                for tok in parts {
+                for tok in cat.measured.split(" ") {
                     if tok.starts_with("wcag=") {
-                        let v_str = tok[5..tok.len()].trim()
-                        if (try std.num.parse_f64(v_str)) is .Ok(v) {
-                            if std.f64.is_finite(v) {
-                                shot_w = v
-                                got_w = true
-                            }
+                        if (try std.num.parse_f64(tok[5..tok.len()].trim())) is .Ok(v) {
+                            if std.f64.is_finite(v) { shot_w = v; got_w = true }
                         }
                     } else if tok.starts_with("apca_lc=") {
-                        let v_str = tok[8..tok.len()].trim()
-                        if (try std.num.parse_f64(v_str)) is .Ok(v) {
-                            if std.f64.is_finite(v) {
-                                shot_a = abs_f64(v)
-                                got_a = true
-                            }
+                        if (try std.num.parse_f64(tok[8..tok.len()].trim())) is .Ok(v) {
+                            if std.f64.is_finite(v) { shot_a = abs_f64(v); got_a = true }
                         }
                     }
                 }
                 if got_w && got_a {
-                    if !found {
+                    if measured_shots == 0u64 {
                         min_wcag = shot_w
                         min_apca = shot_a
-                        found = true
                     } else {
                         if shot_w < min_wcag { min_wcag = shot_w }
                         if shot_a < min_apca { min_apca = shot_a }
                     }
+                    shot_measured = true
                 }
             }
         }
+        if shot_measured { measured_shots += 1u64 }
     }
-    if found {
-        .Some(ContrastQaMetrics {
-            min_wcag22_ratio: min_wcag,
-            min_apca_abs_lc: min_apca,
-            require_aaa: true,
-        })
+    if measured_shots > 0u64 {
+        (.Some(ContrastQaMetrics { min_wcag22_ratio: min_wcag, min_apca_abs_lc: min_apca, require_aaa: true }), measured_shots)
     } else {
-        .None
+        (.None, 0u64)
     }
 }
 
@@ -244,55 +244,57 @@ pub fn load_episode_bundle(episode_dir: str) -> RetentionQaBundle needs { std.sy
 
     let audio = AudioQaMetrics { integrated_lufs: 0.0, true_peak_dbtp: 0.0, sample_rate_hz: 0u64, codec: "" }
     let audio_present = false
-    if cad.audio is .Some(a) {
-        audio = a
-        audio_present = true
-    } else {
-        let audio_sidecar = std.path.join(episode_dir, "audio_qa.json")
-        if (std.sys.Fs.exists(audio_sidecar) ?? false) {
-            let a_raw = read_guarded_or_fail(audio_sidecar)?
-            audio = std.json.decode<AudioQaMetrics>(a_raw) catch {
-                std.json.Bad { .. } => {
-                    fail EpisodeLoadError { message: "invalid JSON in $audio_sidecar" }
-                }
+    if cad.audio is .Some(_) {
+        fail EpisodeLoadError { message: "INLINE_AUDIO_FORBIDDEN: $cadence_path must not embed inline audio self-attestation; provide external audio_qa.json" }
+    }
+    let audio_sidecar = std.path.join(episode_dir, "audio_qa.json")
+    if (std.sys.Fs.exists(audio_sidecar) ?? false) {
+        let a_raw = read_guarded_or_fail(audio_sidecar)?
+        audio = std.json.decode<AudioQaMetrics>(a_raw) catch {
+            std.json.Bad { .. } => {
+                fail EpisodeLoadError { message: "invalid JSON in $audio_sidecar" }
             }
-            audio_present = true
         }
+        audio_present = true
     }
 
     let contrast = ContrastQaMetrics { min_wcag22_ratio: 0.0, min_apca_abs_lc: 0.0, require_aaa: true }
     let contrast_present = false
-    if cad.contrast is .Some(c) {
-        contrast = c
+    if cad.contrast is .Some(_) {
+        fail EpisodeLoadError { message: "INLINE_CONTRAST_FORBIDDEN: $cadence_path must not embed inline contrast self-attestation; provide external shot_gate_report.json or contrast_qa.json" }
+    }
+    let contrast_sidecar = std.path.join(episode_dir, "contrast_qa.json")
+    let shot_gate_sidecar = std.path.join(episode_dir, "shot_gate_report.json")
+    if (std.sys.Fs.exists(contrast_sidecar) ?? false) {
+        let c_raw = read_guarded_or_fail(contrast_sidecar)?
+        contrast = std.json.decode<ContrastQaMetrics>(c_raw) catch {
+            std.json.Bad { .. } => {
+                fail EpisodeLoadError { message: "invalid JSON in $contrast_sidecar" }
+            }
+        }
         contrast_present = true
-    } else {
-        let contrast_sidecar = std.path.join(episode_dir, "contrast_qa.json")
-        let shot_gate_sidecar = std.path.join(episode_dir, "shot_gate_report.json")
-        if (std.sys.Fs.exists(contrast_sidecar) ?? false) {
-            let c_raw = read_guarded_or_fail(contrast_sidecar)?
-            contrast = std.json.decode<ContrastQaMetrics>(c_raw) catch {
-                std.json.Bad { .. } => {
-                    fail EpisodeLoadError { message: "invalid JSON in $contrast_sidecar" }
-                }
+    } else if (std.sys.Fs.exists(shot_gate_sidecar) ?? false) {
+        let sg_raw = read_guarded_or_fail(shot_gate_sidecar)?
+        let (parsed_sg, measured_shots) = parse_shot_gate_contrast(sg_raw) catch {
+            std.json.Bad { .. } => {
+                fail EpisodeLoadError { message: "invalid JSON in $shot_gate_sidecar" }
             }
+        }
+        let clip_count = count_episode_clip_pngs(episode_dir)
+        if clip_count > 0u64 && measured_shots < clip_count {
+            fail EpisodeLoadError {
+                message: "PARTIAL_SHOT_GATE_COVERAGE: $shot_gate_sidecar measured $measured_shots shot(s), but clips/ has $clip_count rendered PNG(s)",
+            }
+        }
+        if parsed_sg is .Some(cm) {
+            contrast = cm
             contrast_present = true
-        } else if (std.sys.Fs.exists(shot_gate_sidecar) ?? false) {
-            let sg_raw = read_guarded_or_fail(shot_gate_sidecar)?
-            let parsed_sg = parse_shot_gate_contrast(sg_raw) catch {
-                std.json.Bad { .. } => {
-                    fail EpisodeLoadError { message: "invalid JSON in $shot_gate_sidecar" }
-                }
-            }
-            if parsed_sg is .Some(cm) {
-                contrast = cm
-                contrast_present = true
-            }
         }
     }
 
     // Cross-check episode.json for chapter spans, duration, fps, and bpm
     let ep_path = std.path.join(episode_dir, "episode.json")
-    let chapters: Vec<ChapterSpan> = []
+    let chapters: Vec<bs.retention.ChapterSpan> = []
     if (std.sys.Fs.exists(ep_path) ?? false) {
         let ep_raw = read_guarded_or_fail(ep_path)?
         let ep = std.json.decode<EpisodeManifestFile>(ep_raw) catch {
@@ -302,7 +304,7 @@ pub fn load_episode_bundle(episode_dir: str) -> RetentionQaBundle needs { std.sy
         }
         let ep_total_ns: u64 = 0u64
         for ch in ep.chapters {
-            chapters.push(ChapterSpan {
+            chapters.push(bs.retention.ChapterSpan {
                 id: ch.id.clone(),
                 start_ns: ch.start_ns,
                 duration_ns: ch.duration_ns,
@@ -317,7 +319,7 @@ pub fn load_episode_bundle(episode_dir: str) -> RetentionQaBundle needs { std.sy
             lint.defects.push(BloodshotLintDefect {
                 code: "DURATION_MISMATCH",
                 frame: 0u64,
-                message: "retention_cadence duration (${tl.duration_ns / NS_PER_SEC}s) != episode.json total (${ep_total_ns / NS_PER_SEC}s)",
+                message: "retention_cadence duration (${tl.duration_ns / bs.timing.NS_PER_SEC}s) != episode.json total (${ep_total_ns / bs.timing.NS_PER_SEC}s)",
             })
         }
         if ep.fps > 0u64 && tl.fps != ep.fps {

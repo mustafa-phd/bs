@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import stat
 import sys
 from typing import Any
 
@@ -46,7 +47,8 @@ from vlm_scorer_features import (  # noqa: E402
 
 __all__ = [
     "DEFAULT_CACHE_DIR", "DEFAULT_MAX_IMAGE_BYTES", "DEFAULT_SEED",
-    "GRID_H", "GRID_W", "MAX_IMAGE_FILE_BYTES", "OFFLINE_MODEL_VERSION",
+    "GRID_H", "GRID_W", "MAX_CACHE_RECORD_BYTES", "MAX_IMAGE_FILE_BYTES",
+    "MAX_MANIFEST_JSON_BYTES", "OFFLINE_MODEL_VERSION",
     "_check_image_file_size", "_check_negative_exclusions",
     "_extract_png_text_meta", "_l2_normalize", "compute_file_sha256",
     "encode_image_visual_features", "get_or_encode", "main",
@@ -56,6 +58,20 @@ __all__ = [
 DEFAULT_SEED = 20261230
 DEFAULT_CACHE_DIR = ".blood-cache/vlm-embeddings"
 OFFLINE_MODEL_VERSION = "bs-vlm-visual-semantic-v1"
+MAX_MANIFEST_JSON_BYTES = 10 * 1024 * 1024
+MAX_CACHE_RECORD_BYTES = 10 * 1024 * 1024
+
+
+def _read_bounded_json_file(path: str, max_bytes: int, *, label: str) -> Any:
+    st = os.stat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"{label} is not a regular file: {path}")
+    if st.st_size > max_bytes:
+        raise ValueError(
+            f"{label} size ({st.st_size} bytes) exceeds byte cap ({max_bytes} bytes)"
+        )
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
 
 
 def _canonical_repo_root(repo_root: str | None) -> tuple[str, str]:
@@ -149,11 +165,12 @@ def _load_cached_record(
 
     p = _cache_path(cache_dir, model_version, image_sha256)
     p = _validate_cache_file_path(p, repo_root)
-    if not os.path.isfile(p):
+    if not os.path.exists(p):
         return None
     try:
-        with open(p, encoding="utf-8") as f:
-            rec = json.load(f)
+        rec = _read_bounded_json_file(
+            p, MAX_CACHE_RECORD_BYTES, label="cache record"
+        )
         if (
             isinstance(rec, dict)
             and rec.get("model_version") == model_version
@@ -201,6 +218,7 @@ def get_or_encode(
     model_version: str,
     mem_cache: dict[tuple[str, str], dict[str, Any]],
     repo_root: str | None = None,
+    sha_cache: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     if repo_root is not None:
         resolved_image = _resolve_contained_path(image_path, repo_root, label="image")
@@ -215,7 +233,13 @@ def get_or_encode(
         resolved_image = image_path
         resolved_cache = cache_dir
 
-    actual_sha = compute_file_sha256(resolved_image)
+    canonical_key = os.path.realpath(resolved_image)
+    if sha_cache is not None and canonical_key in sha_cache:
+        actual_sha = sha_cache[canonical_key]
+    else:
+        actual_sha = compute_file_sha256(resolved_image)
+        if sha_cache is not None:
+            sha_cache[canonical_key] = actual_sha
     hint = sha256_hint.strip().lower() if sha256_hint else ""
     if hint and hint != actual_sha:
         raise ValueError(
@@ -287,8 +311,12 @@ def run_batch(args: argparse.Namespace) -> int:
     model_version = OFFLINE_MODEL_VERSION
     repo_root = getattr(args, "repo_root", "") or os.getcwd()
     try:
-        with open(args.manifest_batch, encoding="utf-8") as f:
-            payload = json.load(f)
+        manifest_path = _resolve_contained_path(
+            args.manifest_batch, repo_root, label="manifest_batch"
+        )
+        payload = _read_bounded_json_file(
+            manifest_path, MAX_MANIFEST_JSON_BYTES, label="manifest_batch"
+        )
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         sys.stderr.write(f"vlm_scorer batch read error: {exc}\n")
         return 1
@@ -327,6 +355,7 @@ def run_batch(args: argparse.Namespace) -> int:
         return 1
 
     mem_cache: dict[tuple[str, str], dict[str, Any]] = {}
+    sha_cache: dict[str, str] = {}
     results: list[dict[str, Any]] = []
     unique_encoded = 0
     cache_hits = 0
@@ -363,6 +392,7 @@ def run_batch(args: argparse.Namespace) -> int:
                 model_version,
                 mem_cache,
                 repo_root=repo_root,
+                sha_cache=sha_cache,
             )
             if was_cached:
                 cache_hits += 1

@@ -214,17 +214,12 @@ pub fn verify_plate_png_on_disk_capped(
     if (try bs.security.check_symlink_target(repo_root, resolved)) is .Err(e) {
         return .Some("[${e.code}] ${e.message}")
     }
-    let st = std.sys.Fs.stat(resolved) catch {
-        std.sys.IoError { .. } => return .Some("unable to stat plate PNG '$rel_path'")
-    }
-    if st.kind != std.sys.FileKind.File {
-        return .Some("plate PNG '$rel_path' is not a regular file")
-    }
-    if max_bytes > 0u64 && st.len > max_bytes {
-        return .Some("[IMG_TOO_LARGE_BYTES] plate PNG '$rel_path' size (${st.len} B) exceeds pre-read cap ($max_bytes B)")
-    }
-    let raw = std.sys.Fs.read(resolved) catch {
-        std.sys.IoError { .. } => return .Some("unable to read plate PNG '$rel_path'")
+    let raw = bs.security.read_bytes_guarded_capped(resolved, max_bytes) catch {
+        e => return match e.kind {
+            .TooLarge => .Some("[IMG_TOO_LARGE_BYTES] plate PNG '$rel_path' exceeds pre-read cap ($max_bytes B)")
+            .NonRegular => .Some("plate PNG '$rel_path' is not a regular file")
+            _ => .Some("unable to read plate PNG '$rel_path'")
+        }
     }
     validate_tagged_plate_png_bytes(raw.view_of(), expected_w, expected_h)
 }
@@ -254,12 +249,60 @@ priv fn normalize_plate_rel_path(plates_dir: str, file_name: str) -> str {
     if joined.starts_with("./") { joined[2..joined.len()].clone() } else { joined }
 }
 
-/// Single-pass scanner for `plates_dir`: verifies containment, symlink safety, pre-read stat cap,
-/// W3C `cICP` + ICC v2 `iCCP` + zero C2PA + 4K/8K dimensions, and computes SHA-256 ONCE per plate.
-pub fn scan_plates_directory_verified(
-    plates_dir: str,
-    max_bytes: u64,
-    mut plate_cache: Map<str, VerifiedPlateEntry>,
+priv const PLATE_CACHE_SCHEMA_VERSION: str = "plate-cache-v1"
+
+priv fn proc_bytes_has_token(raw: [u8], needle: str) -> bool {
+    let nb = std.bytes.of_str(needle); let nlen = nb.len(); let start: u64 = 0u64; let rlen = raw.len()
+    for i in 0u64..=rlen {
+        if i == rlen || raw[i] == 0u8 {
+            if i - start == nlen {
+                let eq = for j in 0u64..nlen { if raw[start + j] != nb[j] { break false } } else { true }
+                if eq { return true }
+            }
+            start = i + 1u64
+        }
+    }
+    false
+}
+
+priv fn is_plate_cache_bypassed() -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.read("/proc/self/environ")) is .Ok(e) && proc_bytes_has_token(e.view_of(), "STRICT_MEDIA=1") { return true }
+    (try std.sys.Fs.read("/proc/self/cmdline")) is .Ok(a) && proc_bytes_has_token(a.view_of(), "--no-cache")
+}
+
+priv fn plate_cache_file_path(plates_dir: str) -> str {
+    if plates_dir.starts_with("/") {
+        let base = std.path.parent(plates_dir) catch { NotFound => plates_dir.clone() }
+        std.path.join(std.path.join(base, ".blood-cache"), "media_plates_v1.json")
+    } else { ".blood-cache/media_plates_v1.json" }
+}
+
+priv fn load_plate_disk_cache(cache_path: str) -> Map<str, VerifiedPlateEntry> needs { std.sys.Fs } {
+    let out = Map.new<str, VerifiedPlateEntry>()
+    let cache_dir = std.path.parent(cache_path) catch { NotFound => "." }
+    if (try bs.security.check_symlink_target(cache_dir, cache_path)) is .Err(_) { return out }
+    let raw = bs.security.read_text_guarded(cache_path) catch { bs.security.GuardedReadError { .. } => return out }
+    let sum = std.json.decode<VerifiedPlatesSummary>(raw) catch { std.json.Bad { .. } => return out }
+    if sum.schema_version != PLATE_CACHE_SCHEMA_VERSION { return out }
+    for e in sum.entries {
+        if !e.rel_path.is_empty() && e.mtime_ns != 0i64 && is_valid_sha256_hex(e.sha256) { out.insert(e.rel_path.clone(), e.clone()) }
+    }
+    out
+}
+
+priv fn save_plate_disk_cache(cache_path: str, plates_dir: str, move entries: Vec<VerifiedPlateEntry>) needs { std.sys.Fs } {
+    if entries.is_empty() { return }
+    let cache_dir = std.path.parent(cache_path) catch { NotFound => ".blood-cache" }
+    std.sys.Fs.make_dir_all(cache_dir) catch { std.sys.IoError { .. } => return }
+    if (try bs.security.check_symlink_target(cache_dir, cache_path)) is .Err(_) { return }
+    let sum = VerifiedPlatesSummary { schema_version: PLATE_CACHE_SCHEMA_VERSION, repo_root: plates_dir.clone(), entries }
+    std.sys.write_text(cache_path, "${std.json.encode(sum)}\n") catch { std.sys.IoError { .. } => return }
+}
+
+/// Single-pass scanner for `plates_dir` with explicit cache toggle: verifies containment, symlink
+/// safety, pre-read stat cap, W3C `cICP` + ICC v2 `iCCP` + zero C2PA + 4K/8K dimensions, and SHA-256.
+pub fn scan_plates_directory_verified_opts(
+    plates_dir: str, max_bytes: u64, use_cache: bool, mut plate_cache: Map<str, VerifiedPlateEntry>,
 ) -> (Vec<PreflightDiagnostic>, u64) needs { std.sys.Fs } {
     let diags: Vec<PreflightDiagnostic> = []
     let entries = std.sys.Fs.list(plates_dir) catch {
@@ -273,6 +316,10 @@ pub fn scan_plates_directory_verified(
         if std.text.ascii_lower_str(e.name).ends_with(".png") { png_names.push(e.name.clone()) }
     }
     png_names.sort()
+    let cache_path = plate_cache_file_path(plates_dir)
+    let disk_cache = if use_cache { load_plate_disk_cache(cache_path) } else { Map.new<str, VerifiedPlateEntry>() }
+    let next_entries: Vec<VerifiedPlateEntry> = []
+    let cache_dirty = false
     let checked: u64 = 0u64
     for fname in png_names {
         checked += 1u64
@@ -291,6 +338,17 @@ pub fn scan_plates_directory_verified(
         if max_bytes > 0u64 && st.len > max_bytes {
             diags.push(PreflightDiagnostic { code: "IMAGE_ADMISSION_FAIL", asset_id: full.clone(), message: "[IMG_TOO_LARGE_BYTES] plate PNG '$full' size (${st.len} B) exceeds pre-read cap ($max_bytes B)", remediation: "Keep plate PNGs within max_bytes ($max_bytes B)" }); continue
         }
+        let rel_path = normalize_plate_rel_path(plates_dir, fname)
+        if use_cache && st.modified.ns != 0i64 {
+            if disk_cache.lookup(rel_path) is .Some(ce) {
+                let dims_ok = (ce.width == 3840u64 && ce.height == 2160u64) || (ce.width == 7680u64 && ce.height == 4320u64)
+                if ce.byte_size == st.len && ce.mtime_ns == st.modified.ns && dims_ok && is_valid_sha256_hex(ce.sha256) {
+                    next_entries.push(ce.clone())
+                    plate_cache.insert(rel_path, ce)
+                    continue
+                }
+            }
+        }
         let raw = std.sys.Fs.read(full) catch {
             std.sys.IoError { .. } => { diags.push(PreflightDiagnostic { code: "PLATE_READ_FAIL", asset_id: full.clone(), message: "cannot read plate PNG '$full'", remediation: "Restore readable PNG at '$full'" }); continue }
         }
@@ -302,13 +360,26 @@ pub fn scan_plates_directory_verified(
         if !is_4k_or_8k {
             diags.push(PreflightDiagnostic { code: "PLATE_RESOLUTION_INVALID", asset_id: full.clone(), message: "plate '$full' is ${info.width}x${info.height}, expected 3840x2160 or 7680x4320", remediation: "Normalize plate to 16:9 4K or 8K SDR PNG" }); continue
         }
-        let rel_path = normalize_plate_rel_path(plates_dir, fname)
-        plate_cache.insert(rel_path.clone(), VerifiedPlateEntry { rel_path, sha256: bs.security.sha256_bytes(raw.view_of()), width: info.width, height: info.height, byte_size: st.len, is_hdri: false, mtime_ns: st.modified.ns })
+        let vp = VerifiedPlateEntry { rel_path: rel_path.clone(), sha256: bs.security.sha256_bytes(raw.view_of()), width: info.width, height: info.height, byte_size: st.len, is_hdri: false, mtime_ns: st.modified.ns }
+        if st.modified.ns != 0i64 { next_entries.push(vp.clone()); cache_dirty = true }
+        plate_cache.insert(rel_path, vp)
     }
     if checked == 0u64 {
         diags.push(PreflightDiagnostic { code: "PLATES_DIR_EMPTY", asset_id: plates_dir.clone(), message: "no PNG plates found under '$plates_dir'", remediation: "Run bs.media fetch-media to populate compliant plates under assets/plates/" })
+    } else if use_cache && diags.is_empty() && (cache_dirty || next_entries.len() != disk_cache.len()) {
+        save_plate_disk_cache(cache_path, plates_dir, move next_entries)
     }
     (diags, checked)
+}
+
+/// Single-pass scanner for `plates_dir`: verifies containment, symlink safety, pre-read stat cap,
+/// W3C `cICP` + ICC v2 `iCCP` + zero C2PA + 4K/8K dimensions, and computes SHA-256 ONCE per plate.
+pub fn scan_plates_directory_verified(
+    plates_dir: str,
+    max_bytes: u64,
+    mut plate_cache: Map<str, VerifiedPlateEntry>,
+) -> (Vec<PreflightDiagnostic>, u64) needs { std.sys.Fs } {
+    scan_plates_directory_verified_opts(plates_dir, max_bytes, !is_plate_cache_bypassed(), mut plate_cache)
 }
 
 /// Verifies every `.png` plate under `plates_dir` for 16:9 4K/8K dimensions, W3C `cICP` (1/13/0/1),
@@ -317,17 +388,24 @@ pub fn check_plates_directory(plates_dir: str) -> Vec<PreflightDiagnostic> needs
     check_plates_directory_with_cap(plates_dir, bs.security.DEFAULT_MAX_IMAGE_BYTES)
 }
 
-/// CLI handler for `bs.media check-plates <plates_dir> [--json]`.
-pub fn run_check_plates_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+/// CLI handler for `bs.media check-plates <plates_dir> [--no-cache] [--json]`.
+pub fn run_check_plates_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let dir = if args.len() >= 2u64 && !args[1].starts_with("--") { args[1].clone() } else { "assets/plates" }
-    let diags = check_plates_directory(dir)
+    let strict_media = (std.sys.Env.var("STRICT_MEDIA") ?? "") == "1"
+    let diags = if !args.contains("--no-cache") && !strict_media {
+        check_plates_directory(dir)
+    } else {
+        let dummy_cache = Map.new<str, VerifiedPlateEntry>()
+        let (d, _) = scan_plates_directory_verified_opts(dir, bs.security.DEFAULT_MAX_IMAGE_BYTES, false, mut dummy_cache)
+        d
+    }
     if args.contains("--json") {
-        write_line(std.json.encode(diags))
+        bs.cli_runtime.write_line(std.json.encode(diags))
     } else {
         let st = if diags.is_empty() { "CLEAN" } else { "FAIL" }
-        write_line("Plate PNG Check [$st] $dir: defects=${diags.len()}")
+        bs.cli_runtime.write_line("Plate PNG Check [$st] $dir: defects=${diags.len()}")
         for d in diags {
-            write_line("  [${d.code}] ${d.asset_id}: ${d.message} -> ${d.remediation}")
+            bs.cli_runtime.write_line("  [${d.code}] ${d.asset_id}: ${d.message} -> ${d.remediation}")
         }
     }
     if diags.is_empty() { 0u8 } else { 1u8 }
@@ -341,8 +419,8 @@ pub fn run_verify_provenance_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.s
     } else {
         std.path.join(root, "videos/iraq-digital-govt/asset_manifest.json")
     }
-    let raw = std.sys.Fs.read_text(manifest_path) catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => {
+    let raw = bs.security.read_text_guarded(manifest_path) catch {
+        _ => {
             std.sys.Stdio.eprintln("FAIL: cannot read $manifest_path")
             return 1u8
         }
@@ -356,7 +434,7 @@ pub fn run_verify_provenance_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.s
     let media_manifest_opt: Option<MediaManifest> = match (try std.path.parent(manifest_path)) {
         .Ok(ep_dir) => {
             let mm_path = std.path.join(ep_dir, "media_manifest.json")
-            let mm_raw_opt: Option<str> = try std.sys.Fs.read_text(mm_path)
+            let mm_raw_opt: Option<str> = try bs.security.read_text_guarded(mm_path)
             match mm_raw_opt {
                 .Some(mm_raw) => match (try std.json.decode<MediaManifest>(mm_raw)) {
                     .Ok(mm) => .Some(mm)
@@ -382,7 +460,7 @@ pub fn run_verify_provenance_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.s
         })
     }
     for d in scan_disk_assets_for_provenance(root, manifest, media_manifest_opt) { diags.push(d.clone()) }
-    write_line(std.json.encode(diags))
+    bs.cli_runtime.write_line(std.json.encode(diags))
     if diags.is_empty() { 0u8 } else { 1u8 }
 }
 
@@ -392,27 +470,27 @@ pub fn run_verify_media_manifest_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, s
         std.sys.Stdio.eprintln("Usage: bs.media verify-media-manifest <manifest_path> [--repo-root <dir>] [--allowlist <path>] [--json]")
         return 2u8
     }
-    let raw = std.sys.Fs.read_text(args[1]) catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => { std.sys.Stdio.eprintln("FAIL: cannot read ${args[1]}"); return 1u8 }
+    let raw = bs.security.read_text_guarded(args[1]) catch {
+        _ => { std.sys.Stdio.eprintln("FAIL: cannot read ${args[1]}"); return 1u8 }
     }
     let manifest = std.json.decode<MediaManifest>(raw) catch {
         std.json.Bad { .. } => { std.sys.Stdio.eprintln("FAIL: invalid MediaManifest JSON at ${args[1]}"); return 2u8 }
     }
-    let repo_root_flag = flag_value(args, "--repo-root")
+    let repo_root_flag = bs.cli_runtime.flag_value(args, "--repo-root")
     let repo_root = if repo_root_flag.is_empty() { "." } else { repo_root_flag }
-    let allowlist_flag = flag_value(args, "--allowlist")
+    let allowlist_flag = bs.cli_runtime.flag_value(args, "--allowlist")
     let allowlist_path = if allowlist_flag.is_empty() { std.path.join(repo_root, DEFAULT_ALLOWLIST_PATH) } else { allowlist_flag }
     let list = load_media_allowlist(allowlist_path) catch {
         e => { std.sys.Stdio.eprintln("FAIL: [${e.code}] ${e.message}"); return 1u8 }
     }
     let rep = verify_media_manifest(repo_root, manifest, list)
     if args.contains("--json") {
-        write_line(std.json.encode(rep))
+        bs.cli_runtime.write_line(std.json.encode(rep))
     } else {
         let st = if rep.passed { "CLEAN" } else { "FAIL" }
-        write_line("Media Manifest Verify [$st] ${rep.video_slug}: mappings=${rep.checked_mappings} unique_files=${rep.unique_files_verified} res=${rep.resolution_compliance_pct}% prov=${rep.provenance_coverage_pct}% defects=${rep.diagnostics.len()}")
+        bs.cli_runtime.write_line("Media Manifest Verify [$st] ${rep.video_slug}: mappings=${rep.checked_mappings} unique_files=${rep.unique_files_verified} res=${rep.resolution_compliance_pct}% prov=${rep.provenance_coverage_pct}% defects=${rep.diagnostics.len()}")
         for d in rep.diagnostics {
-            write_line("  [${d.code}] ${d.asset_id}: ${d.message} -> ${d.remediation}")
+            bs.cli_runtime.write_line("  [${d.code}] ${d.asset_id}: ${d.message} -> ${d.remediation}")
         }
     }
     if rep.passed { 0u8 } else { 1u8 }

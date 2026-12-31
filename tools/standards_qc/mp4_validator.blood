@@ -36,21 +36,27 @@ pub struct VideoStreamSpec {
     pub gop_frames: u64
     pub closed_gop: bool
     pub hdr_tags_present: bool
+    pub dolby_vision_detected: bool = false
+    pub hdr10_metadata_detected: bool = false
+    pub side_data_types: Vec<str> = []
     pub imf_package: bool
 }
 
 /// Q1 (10 pts): MP4 codec, profile, level, pixel format, resolution, frame rate, bitrate, and 2s closed GOP.
-/// Enforces an explicit platform allowlist (`youtube`, `facebook`, `mobile`/`mobile_preview`/`mobile_preview_720p`/`preview`)
+/// Enforces an explicit platform allowlist (`youtube`, `facebook`, `mobile`/`mobile_preview`/`mobile_preview_720p`/`preview`, `preview_360p15`)
 /// and fails closed on any unknown `target_platform`.
 pub fn eval_gate_q1(s: VideoStreamSpec) -> GateResult {
     let gop_ok = s.gop_frames == 120u64 && s.closed_gop
+    let p360_gop_ok = s.gop_frames == 30u64 && s.closed_gop
     let yt_br_ok = s.bit_rate_bps >= 55000000u64 && s.bit_rate_bps <= 125000000u64
     let fb_br_ok = s.bit_rate_bps >= 8000000u64 && s.bit_rate_bps <= 12000000u64
     let mob_br_ok = s.bit_rate_bps >= 3000000u64 && s.bit_rate_bps <= 6000000u64
+    let p360_br_ok = s.bit_rate_bps >= 500000u64 && s.bit_rate_bps <= 3000000u64
     let is_mobile = s.target_platform == "mobile"
         || s.target_platform == "mobile_preview"
         || s.target_platform == "mobile_preview_720p"
         || s.target_platform == "preview"
+    let is_preview_360p15 = s.target_platform == "preview_360p15"
     let ok = if s.target_platform == "youtube" {
         s.codec_name == "hevc"
             && s.codec_tag == "hvc1"
@@ -86,6 +92,18 @@ pub fn eval_gate_q1(s: VideoStreamSpec) -> GateResult {
             && mob_br_ok
             && s.cabac_enabled
             && gop_ok
+    } else if is_preview_360p15 {
+        s.codec_name == "h264"
+            && s.codec_tag == "avc1"
+            && s.profile == "High"
+            && s.level == 30u64
+            && s.width == 640u64
+            && s.height == 360u64
+            && s.fps == 15u64
+            && s.pix_fmt == "yuv420p"
+            && p360_br_ok
+            && s.cabac_enabled
+            && p360_gop_ok
     } else {
         false
     }
@@ -103,20 +121,25 @@ pub fn eval_gate_q1(s: VideoStreamSpec) -> GateResult {
             "h264/avc1 High@42 1920x1080@60fps yuv420p 8-12Mbps cabac=true gop=120 closed=true"
         } else if is_mobile {
             "h264/avc1 High@32 1280x720@60fps yuv420p 3-6Mbps cabac=true gop=120 closed=true"
+        } else if is_preview_360p15 {
+            "h264/avc1 High@30 640x360@15fps yuv420p 500k-3Mbps cabac=true gop=30 closed=true"
         } else {
-            "target_platform in [youtube, facebook, mobile, mobile_preview, mobile_preview_720p, preview]"
+            "target_platform in [youtube, facebook, mobile, mobile_preview, mobile_preview_720p, preview, preview_360p15]"
         },
         remediation: if ok { "" } else { "Use an allowlisted platform and re-encode cleanly using bs.export declarative profile (${s.target_platform})" },
     }
 }
 
-/// Q2 (10 pts): SDR ITU-R BT.709 `colr` `nclx` (`1/1/1/0`) + VUI signaling, zero HDR/IMF.
+/// Q2 (10 pts): SDR ITU-R BT.709 `colr` `nclx` (`1/1/1/0`) + VUI signaling, zero HDR/Dolby Vision/side-data/IMF.
 pub fn eval_gate_q2(s: VideoStreamSpec, boxes: Mp4BoxReport) -> GateResult {
     let vui_ok = s.color_primaries == "bt709"
         && s.color_transfer == "bt709"
         && s.color_space == "bt709"
         && s.color_range == "tv"
         && !s.hdr_tags_present
+        && !s.dolby_vision_detected
+        && !s.hdr10_metadata_detected
+        && s.side_data_types.is_empty()
         && !s.imf_package
     let colr_ok = !boxes.scan_error
         && !boxes.colr_conflict
@@ -125,17 +148,24 @@ pub fn eval_gate_q2(s: VideoStreamSpec, boxes: Mp4BoxReport) -> GateResult {
         && boxes.colr_transfer == 1u64
         && boxes.colr_matrix == 1u64
         && boxes.colr_full_range == 0u64
-    let ok = vui_ok && colr_ok
+    let box_hdr_ok = !boxes.has_dolby_vision_box
+        && !boxes.has_hdr10_box
+        && boxes.forbidden_hdr_boxes.is_empty()
+    let ok = vui_ok && colr_ok && box_hdr_ok
+    let dv_flag = s.dolby_vision_detected || boxes.has_dolby_vision_box
+    let hdr10_flag = s.hdr10_metadata_detected || boxes.has_hdr10_box
+    let hdr_boxes_str = if boxes.forbidden_hdr_boxes.is_empty() { "none" } else { std.text.join(boxes.forbidden_hdr_boxes, ",") }
+    let side_data_str = if s.side_data_types.is_empty() { "none" } else { std.text.join(s.side_data_types, ",") }
 
     GateResult {
         gate_id: "Q2",
-        name: "SDR ITU-R BT.709 Color & No HDR/IMF",
+        name: "SDR ITU-R BT.709 Color & No HDR/Dolby Vision/Side-Data/IMF",
         passed: ok,
         points: if ok { 10u64 } else { 0u64 },
         max_points: 10u64,
-        measured: "vui=${s.color_primaries}/${s.color_transfer}/${s.color_space}/${s.color_range} hdr=${s.hdr_tags_present} nclx=${boxes.colr_primaries}/${boxes.colr_transfer}/${boxes.colr_matrix}/${boxes.colr_full_range}",
-        threshold: "bt709/bt709/bt709/tv hdr=false imf=false nclx=1/1/1/0",
-        remediation: if ok { "" } else { "Enforce SDR BT.709 tv range and colr nclx 1/1/1/0; strip all HDR/IMF flags" },
+        measured: "vui=${s.color_primaries}/${s.color_transfer}/${s.color_space}/${s.color_range} hdr=${s.hdr_tags_present} dv=$dv_flag hdr10=$hdr10_flag hdr_boxes=$hdr_boxes_str side_data=$side_data_str imf=${s.imf_package} nclx=${boxes.colr_primaries}/${boxes.colr_transfer}/${boxes.colr_matrix}/${boxes.colr_full_range}",
+        threshold: "bt709/bt709/bt709/tv hdr=false dv=false hdr10=false hdr_boxes=none side_data=none imf=false nclx=1/1/1/0",
+        remediation: if ok { "" } else { "Enforce SDR BT.709 tv range and colr nclx 1/1/1/0; strip all HDR10 (mdcv/SmDm/clli/CoLL), Dolby Vision (dvcC/dvvC/dvhe/dvh1), stream side_data_list entries, and IMF flags" },
     }
 }
 

@@ -1,0 +1,94 @@
+/// Wave 18 unit & integration tests for `bs.shot_qc`:
+/// - Strict multi-path and directory `editorial` CLI parsing and scanning
+/// - NFC and NFD Arabic hamza parity (`مفاجأة صادمة` and `مفاجا\u{0654}ة صادمة`)
+/// - `run-perceptual` CLI `--model`/`--profile` parsing and synchronized VMAF/XPSNR commands
+namespace bs.shot_qc
+
+test "Wave 18: parse_editorial_args accepts multiple paths and rejects flags or empty args" {
+    let single = parse_editorial_args(["editorial", "a.md"])?
+    assert(single.paths.len() == 1u64 && single.paths[0] == "a.md")
+
+    let multi = parse_editorial_args(["editorial", "clean.md", "bad.md", "ep_dir"])?
+    assert(multi.paths.len() == 3u64 && multi.paths[1] == "bad.md" && multi.paths[2] == "ep_dir")
+
+    assert((try parse_editorial_args(["editorial"])).is_err())
+    assert((try parse_editorial_args(["editorial", "-x", "a.md"])).is_err())
+    assert((try parse_editorial_args(["editorial", "a.md", "--unknown"])).is_err())
+}
+
+test "Wave 18: run_editorial_paths scans multiple files, directories, and catches both NFC and NFD hamza" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_w18_editorial_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let clean_md = tmp.join("clean.md")?
+        let bad_md = tmp.join("bad.md")?
+        let nfc_md = tmp.join("nfc.md")?
+        let nfd_md = tmp.join("nfd.md")?
+        std.sys.write_text(clean_md, "تقرير تقني موضوعي عن خدمات كوكل و WooCommerce\n")?
+        std.sys.write_text(bad_md, "غوغل على المحك پ\n")?
+        std.sys.write_text(nfc_md, "هذا الخبر مفاجأة صادمة للمستخدمين\n")?
+        std.sys.write_text(nfd_md, "هذا الخبر مفاجا\u{0654}ة صادمة للمستخدمين\n")?
+
+        // Multi-file: clean.md + bad.md -> files_scanned: 2, FAIL, findings from bad.md
+        let rep_multi = run_editorial_paths([clean_md.clone(), bad_md.clone()])
+        assert(rep_multi.files_scanned == 2u64)
+        assert(rep_multi.status == "FAIL")
+        assert(!rep_multi.findings.is_empty())
+
+        // Both NFC and NFD hamza fail with EDITORIAL_SENSATIONALISM
+        let rep_nfc = run_editorial_paths([nfc_md])
+        assert(rep_nfc.files_scanned == 1u64 && rep_nfc.status == "FAIL")
+        assert(rep_nfc.findings.len() >= 1u64 && rep_nfc.findings[0].rule_id == "EDITORIAL_SENSATIONALISM")
+
+        let rep_nfd = run_editorial_paths([nfd_md])
+        assert(rep_nfd.files_scanned == 1u64 && rep_nfd.status == "FAIL")
+        assert(rep_nfd.findings.len() >= 1u64 && rep_nfd.findings[0].rule_id == "EDITORIAL_SENSATIONALISM")
+
+        // Episode directory scan: clean directory passes, directory with bad file fails
+        let ep_clean = tmp.join("ep_clean")?
+        std.sys.Fs.make_dir_all(ep_clean)?
+        std.sys.write_text(std.path.join(ep_clean, "notes.md"), "شرح موضوعي واضح\n")?
+        std.sys.write_text(std.path.join(ep_clean, "meta.json"), "{\"title\":\"كوكل\"}\n")?
+        let rep_dir_ok = run_editorial_paths([ep_clean.clone()])
+        assert(rep_dir_ok.files_scanned == 2u64 && rep_dir_ok.status == "PASS" && rep_dir_ok.findings.is_empty())
+
+        std.sys.write_text(std.path.join(ep_clean, "bad_sub.md"), "مفاجا\u{0654}ة صادمة\n")?
+        let rep_dir_bad = run_editorial_paths([ep_clean])
+        assert(rep_dir_bad.files_scanned == 3u64 && rep_dir_bad.status == "FAIL" && !rep_dir_bad.findings.is_empty())
+    }
+}
+
+test "Wave 18: parse_run_perceptual_args and perceptual adapters forward VMAF model and timebase/shortest filters" {
+    let p_default = parse_run_perceptual_args(["run-perceptual", "vmaf", "ref.mp4", "cand.mp4"])?
+    assert(p_default.metric == "vmaf" && p_default.vmaf_model == bs.standards.VmafModel.Hd1080p)
+
+    let p_4k = parse_run_perceptual_args(["run-perceptual", "vmaf", "ref.mp4", "cand.mp4", "--model", "vmaf_4k_v0.6.1"])?
+    assert(p_4k.vmaf_model == bs.standards.VmafModel.Uhd4k)
+
+    let p_prof = parse_run_perceptual_args(["run-perceptual", "vmaf", "ref.mp4", "cand.mp4", "--profile", "youtube_8k60"])?
+    assert(p_prof.vmaf_model == bs.standards.VmafModel.Uhd4k)
+
+    let p_fb = parse_run_perceptual_args(["run-perceptual", "vmaf", "ref.mp4", "cand.mp4", "--profile", "facebook_1080p60"])?
+    assert(p_fb.vmaf_model == bs.standards.VmafModel.Hd1080p)
+
+    // Reject unknown flags, conflicting --model/--profile, and extra positional args
+    assert((try parse_run_perceptual_args(["run-perceptual", "vmaf", "ref.mp4", "cand.mp4", "-x"])).is_err())
+    assert((try parse_run_perceptual_args(["run-perceptual", "vmaf", "ref.mp4", "cand.mp4", "--model", "4k", "--profile", "youtube_8k60"])).is_err())
+    assert((try parse_run_perceptual_args(["run-perceptual", "vmaf", "ref.mp4", "cand.mp4", "extra.mp4"])).is_err())
+
+    // Perceptual adapter commands emit settb=AVTB, shortest=1, and explicit model
+    let cmd_4k = build_vmaf_cmd_with_model("ffmpeg", "cand.mp4", "ref.mp4", bs.standards.VmafModel.Uhd4k)
+    assert(cmd_4k.args[9] == "-lavfi")
+    assert(cmd_4k.args[10].contains("settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p"))
+    assert(cmd_4k.args[10].contains("model=version=vmaf_4k_v0.6.1:shortest=1"))
+
+    let cmd_1080 = build_vmaf_cmd("ffmpeg", "cand.mp4", "ref.mp4")
+    assert(cmd_1080.args[9] == "-lavfi")
+    assert(cmd_1080.args[10].contains("model=version=vmaf_v0.6.1:shortest=1"))
+
+    let cmd_xpsnr = build_xpsnr_cmd("ffmpeg", "cand.mp4", "ref.mp4")
+    assert(cmd_xpsnr.args[9] == "-lavfi")
+    assert(cmd_xpsnr.args[10].contains("settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p"))
+    assert(cmd_xpsnr.args[10].contains("xpsnr=shortest=1"))
+}
