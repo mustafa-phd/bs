@@ -45,10 +45,30 @@ priv struct GltfMeshJson {
 }
 
 @derive(std.Json)
+priv struct GltfNode {
+    pub mesh: Option<u64> = .None
+    pub translation: Vec<f64> = []
+    pub rotation: Vec<f64> = []
+    pub scale: Vec<f64> = []
+}
+
+@derive(std.Json)
 priv struct GltfDoc {
     pub bufferViews: Vec<GltfBufferView> = []
     pub accessors: Vec<GltfAccessor> = []
     pub meshes: Vec<GltfMeshJson> = []
+    pub nodes: Vec<GltfNode> = []
+}
+
+priv fn quat_rotate(v: V3, qx: f64, qy: f64, qz: f64, qw: f64) -> V3 {
+    let tx = 2.0 * (qy * v.z - qz * v.y)
+    let ty = 2.0 * (qz * v.x - qx * v.z)
+    let tz = 2.0 * (qx * v.y - qy * v.x)
+    v3(
+        v.x + qw * tx + (qy * tz - qz * ty),
+        v.y + qw * ty + (qz * tx - qx * tz),
+        v.z + qw * tz + (qx * ty - qy * tx),
+    )
 }
 
 /// Flat AABB BVH node (`count > 0` => leaf `[left..left+count)`, `count == 0` => internal `(left, right)`).
@@ -231,7 +251,7 @@ pub fn parse_glb_mesh(name: str, raw: [u8]) -> GlbMesh fails { GlbParseError } {
     if bin_type != 0x004E4942u64 || bin_start + bin_len > raw.len() {
         fail GlbParseError { code: "GLB_BAD_BIN_CHUNK", message: "GLB '$name' missing valid BIN chunk" }
     }
-    if doc.meshes.is_empty() || doc.meshes[0].primitives.is_empty() {
+    if doc.meshes.is_empty() {
         fail GlbParseError { code: "GLB_NO_MESH", message: "GLB '$name' contains no mesh primitives" }
     }
 
@@ -245,67 +265,104 @@ pub fn parse_glb_mesh(name: str, raw: [u8]) -> GlbMesh fails { GlbParseError } {
     let tri_i1: Vec<u64> = []
     let tri_i2: Vec<u64> = []
 
-    for prim in doc.meshes[0].primitives {
-        let pos_idx = match prim.attributes.POSITION {
+    let load_nodes: Vec<GltfNode> = []
+    for nd in doc.nodes {
+        if nd.mesh is .Some(_) {
+            load_nodes.push(nd.clone())
+        }
+    }
+    if load_nodes.is_empty() {
+        for mi in 0..doc.meshes.len() {
+            load_nodes.push(GltfNode { mesh: .Some(mi) })
+        }
+    }
+
+    for nd in load_nodes {
+        let mi = match nd.mesh {
             .Some(i) => i,
             .None => continue,
         }
-        let pos_acc = doc.accessors[pos_idx]
-        let pos_bv = doc.bufferViews[pos_acc.bufferView]
-        let pos_stride = if pos_bv.byteStride >= 12u64 { pos_bv.byteStride } else { 12u64 }
-        let pos_base = bin_start + pos_bv.byteOffset + pos_acc.byteOffset
-        let v_base = v_x.len()
+        if mi >= doc.meshes.len() { continue }
+        let has_t = nd.translation.len() >= 3u64
+        let tx = if has_t { nd.translation[0] } else { 0.0 }
+        let ty = if has_t { nd.translation[1] } else { 0.0 }
+        let tz = if has_t { nd.translation[2] } else { 0.0 }
+        let has_r = nd.rotation.len() >= 4u64
+        let qx = if has_r { nd.rotation[0] } else { 0.0 }
+        let qy = if has_r { nd.rotation[1] } else { 0.0 }
+        let qz = if has_r { nd.rotation[2] } else { 0.0 }
+        let qw = if has_r { nd.rotation[3] } else { 1.0 }
+        let has_s = nd.scale.len() >= 3u64
+        let sx = if has_s { nd.scale[0] } else { 1.0 }
+        let sy = if has_s { nd.scale[1] } else { 1.0 }
+        let sz = if has_s { nd.scale[2] } else { 1.0 }
 
-        let has_norm = prim.attributes.NORMAL is .Some(_)
-        let norm_stride = 12u64
-        let norm_base = 0u64
-        if prim.attributes.NORMAL is .Some(ni) {
-            let na = doc.accessors[ni]
-            let nbv = doc.bufferViews[na.bufferView]
-            norm_stride = if nbv.byteStride >= 12u64 { nbv.byteStride } else { 12u64 }
-            norm_base = bin_start + nbv.byteOffset + na.byteOffset
-        }
+        for prim in doc.meshes[mi].primitives {
+            let pos_idx = match prim.attributes.POSITION {
+                .Some(i) => i,
+                .None => continue,
+            }
+            let pos_acc = doc.accessors[pos_idx]
+            let pos_bv = doc.bufferViews[pos_acc.bufferView]
+            let pos_stride = if pos_bv.byteStride >= 12u64 { pos_bv.byteStride } else { 12u64 }
+            let pos_base = bin_start + pos_bv.byteOffset + pos_acc.byteOffset
+            let v_base = v_x.len()
 
-        for vi in 0..pos_acc.count {
-            let po = pos_base + vi * pos_stride
-            v_x.push(read_f32_le(raw, po))
-            v_y.push(read_f32_le(raw, po + 4u64))
-            v_z.push(read_f32_le(raw, po + 8u64))
-            if has_norm {
-                let no = norm_base + vi * norm_stride
-                let nv = v3_norm(v3(read_f32_le(raw, no), read_f32_le(raw, no + 4u64), read_f32_le(raw, no + 8u64)))
-                n_x.push(nv.x)
-                n_y.push(nv.y)
-                n_z.push(nv.z)
+            let has_norm = prim.attributes.NORMAL is .Some(_)
+            let norm_stride = 12u64
+            let norm_base = 0u64
+            if prim.attributes.NORMAL is .Some(ni) {
+                let na = doc.accessors[ni]
+                let nbv = doc.bufferViews[na.bufferView]
+                norm_stride = if nbv.byteStride >= 12u64 { nbv.byteStride } else { 12u64 }
+                norm_base = bin_start + nbv.byteOffset + na.byteOffset
+            }
+
+            for vi in 0..pos_acc.count {
+                let po = pos_base + vi * pos_stride
+                let pv = v3(read_f32_le(raw, po) * sx, read_f32_le(raw, po + 4u64) * sy, read_f32_le(raw, po + 8u64) * sz)
+                let pr = if has_r { quat_rotate(pv, qx, qy, qz, qw) } else { pv }
+                v_x.push(pr.x + tx)
+                v_y.push(pr.y + ty)
+                v_z.push(pr.z + tz)
+                if has_norm {
+                    let no = norm_base + vi * norm_stride
+                    let raw_n = v3(read_f32_le(raw, no), read_f32_le(raw, no + 4u64), read_f32_le(raw, no + 8u64))
+                    let rn = if has_r { quat_rotate(raw_n, qx, qy, qz, qw) } else { raw_n }
+                    let nv = v3_norm(rn)
+                    n_x.push(nv.x)
+                    n_y.push(nv.y)
+                    n_z.push(nv.z)
+                } else {
+                    n_x.push(0.0)
+                    n_y.push(1.0)
+                    n_z.push(0.0)
+                }
+            }
+
+            if prim.indices is .Some(ii) {
+                let ia = doc.accessors[ii]
+                let ibv = doc.bufferViews[ia.bufferView]
+                let ibase = bin_start + ibv.byteOffset + ia.byteOffset
+                let n_tris = ia.count / 3u64
+                let is_u16 = ia.componentType == 5123u64
+                let step = if is_u16 { 2u64 } else { 4u64 }
+                for ti in 0..n_tris {
+                    let o0 = ibase + (ti * 3u64) * step
+                    let i0 = if is_u16 { read_u16_le(raw, o0) } else { read_u32_le(raw, o0) }
+                    let i1 = if is_u16 { read_u16_le(raw, o0 + step) } else { read_u32_le(raw, o0 + step) }
+                    let i2 = if is_u16 { read_u16_le(raw, o0 + 2u64 * step) } else { read_u32_le(raw, o0 + 2u64 * step) }
+                    tri_i0.push(v_base + i0)
+                    tri_i1.push(v_base + i1)
+                    tri_i2.push(v_base + i2)
+                }
             } else {
-                n_x.push(0.0)
-                n_y.push(1.0)
-                n_z.push(0.0)
-            }
-        }
-
-        if prim.indices is .Some(ii) {
-            let ia = doc.accessors[ii]
-            let ibv = doc.bufferViews[ia.bufferView]
-            let ibase = bin_start + ibv.byteOffset + ia.byteOffset
-            let n_tris = ia.count / 3u64
-            let is_u16 = ia.componentType == 5123u64
-            let step = if is_u16 { 2u64 } else { 4u64 }
-            for ti in 0..n_tris {
-                let o0 = ibase + (ti * 3u64) * step
-                let i0 = if is_u16 { read_u16_le(raw, o0) } else { read_u32_le(raw, o0) }
-                let i1 = if is_u16 { read_u16_le(raw, o0 + step) } else { read_u32_le(raw, o0 + step) }
-                let i2 = if is_u16 { read_u16_le(raw, o0 + 2u64 * step) } else { read_u32_le(raw, o0 + 2u64 * step) }
-                tri_i0.push(v_base + i0)
-                tri_i1.push(v_base + i1)
-                tri_i2.push(v_base + i2)
-            }
-        } else {
-            let n_tris = pos_acc.count / 3u64
-            for ti in 0..n_tris {
-                tri_i0.push(v_base + ti * 3u64)
-                tri_i1.push(v_base + ti * 3u64 + 1u64)
-                tri_i2.push(v_base + ti * 3u64 + 2u64)
+                let n_tris = pos_acc.count / 3u64
+                for ti in 0..n_tris {
+                    tri_i0.push(v_base + ti * 3u64)
+                    tri_i1.push(v_base + ti * 3u64 + 1u64)
+                    tri_i2.push(v_base + ti * 3u64 + 2u64)
+                }
             }
         }
     }
