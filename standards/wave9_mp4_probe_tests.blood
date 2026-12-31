@@ -1,0 +1,156 @@
+/// Wave 9 regression tests for `bs.standards`: shared ISO BMFF MP4 conflict detection
+/// (in-memory and streaming fd), strict ffprobe FPS/GOP/bitrate/CABAC parsing,
+/// and hardened perceptual score parsing.
+namespace bs.standards
+
+priv fn w9_make_colr(prim: u16, trc: u16, mat: u16, full: u8) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(19u32)
+    b.push_str("colr")
+    b.push_str("nclx")
+    b.push_u16_be(prim)
+    b.push_u16_be(trc)
+    b.push_u16_be(mat)
+    b.push_byte(full)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn w9_make_avcc(pps_nal: [u8]) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_bytes([1u8, 100u8, 0u8, 42u8, 0xFFu8, 0xE1u8, 0u8, 2u8, 0x67u8, 0x64u8])
+    body.push_byte(1u8)
+    body.push_u16_be(pps_nal.len().to_u16())
+    body.push_bytes(pps_nal)
+    let box_b = std.bytes.Bytes.new()
+    box_b.push_u32_be((8u64 + body.len()).to_u32())
+    box_b.push_str("avcC")
+    box_b.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move box_b)
+}
+
+priv fn w9_wrap_box(fourcc: str, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be((8u64 + body.len()).to_u32())
+    b.push_str(fourcc)
+    b.push_bytes(body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn w9_make_avc1(children: [u8]) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    for _ in 0..78 { body.push_byte(0u8) }
+    body.push_bytes(children)
+    w9_wrap_box("avc1", body.view_of())
+}
+
+priv fn w9_make_mp4(moov_body: [u8], mdat_pad: u64) -> Vec<u8> {
+    let mp4 = std.bytes.Bytes.new()
+    mp4.push_u32_be(12u32)
+    mp4.push_str("ftyp")
+    mp4.push_str("isom")
+    mp4.push_u32_be((8u64 + moov_body.len()).to_u32())
+    mp4.push_str("moov")
+    mp4.push_bytes(moov_body)
+    mp4.push_u32_be((8u64 + mdat_pad).to_u32())
+    mp4.push_str("mdat")
+    for _ in 0u64..mdat_pad { mp4.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move mp4)
+}
+
+test "Wave 9 standards: multi-track colr nclx and avcC CABAC conflicts fail closed in memory and streaming fd" {
+    // 1. Conflicting colr nclx across two tracks (BT.709 vs BT.601)
+    let c1 = w9_make_colr(1u16, 1u16, 1u16, 0u8)
+    let c2 = w9_make_colr(5u16, 6u16, 5u16, 0u8)
+    let t1 = w9_wrap_box("trak", w9_make_avc1(c1.view_of()).view_of())
+    let t2 = w9_wrap_box("trak", w9_make_avc1(c2.view_of()).view_of())
+    let moov_colr = std.bytes.Bytes.new()
+    moov_colr.push_bytes(t1.view_of())
+    moov_colr.push_bytes(t2.view_of())
+    let mp4_colr = w9_make_mp4(moov_colr.view_of(), 16u64)
+    let r_colr = inspect_mp4_bytes(mp4_colr.view_of())
+    assert(r_colr.colr_conflict)
+    assert(r_colr.scan_error)
+
+    // 2. Identical colr nclx across two tracks does NOT conflict
+    let t2_same = w9_wrap_box("trak", w9_make_avc1(c1.view_of()).view_of())
+    let moov_same = std.bytes.Bytes.new()
+    moov_same.push_bytes(t1.view_of())
+    moov_same.push_bytes(t2_same.view_of())
+    let r_same = inspect_mp4_bytes(w9_make_mp4(moov_same.view_of(), 16u64).view_of())
+    assert(!r_same.colr_conflict && !r_same.scan_error && r_same.has_colr_nclx)
+
+    // 3. Conflicting avcC CABAC across two tracks (CABAC=1 vs CAVLC=0) — both in-memory & streaming (>64KB mdat)
+    let pps_cabac: Vec<u8> = [0x68u8, 0xE0u8]
+    let pps_cavlc: Vec<u8> = [0x68u8, 0xC0u8]
+    let a1 = w9_make_avcc(pps_cabac.view_of())
+    let a2 = w9_make_avcc(pps_cavlc.view_of())
+    let moov_avcc = std.bytes.Bytes.new()
+    moov_avcc.push_bytes(w9_wrap_box("trak", w9_make_avc1(a1.view_of()).view_of()).view_of())
+    moov_avcc.push_bytes(w9_wrap_box("trak", w9_make_avc1(a2.view_of()).view_of()).view_of())
+    let mp4_avcc = w9_make_mp4(moov_avcc.view_of(), 70000u64)
+    let r_mem = inspect_mp4_bytes(mp4_avcc.view_of())
+    assert(r_mem.avcc_cabac_conflict && r_mem.scan_error)
+
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "w9_mp4_stream_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let p = std.path.join(td.path(), "conflict.mp4")
+        std.sys.Fs.write(p, mp4_avcc)?
+        let (r_fd, sz) = inspect_mp4_file(p)?
+        assert(sz == mp4_avcc.len())
+        assert(r_fd.avcc_cabac_conflict && r_fd.scan_error)
+    }
+}
+
+test "Wave 9 standards: exact integer FPS, decode-order packets GOP, stream bit_rate, and avcC CABAC precedence" {
+    assert(parse_exact_fps("60/1") == .Some(60u64))
+    assert(parse_exact_fps("120/2") == .Some(60u64))
+    assert(parse_exact_fps("60000/1001") == .None)
+    assert(parse_exact_fps("30000/1001") == .None)
+    assert(parse_exact_fps("0/1") == .None)
+    assert(parse_exact_fps("60/0") == .None)
+
+    // 1. Fractional 60000/1001 rejected
+    let j_ntsc = "{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"hevc\",\"codec_tag_string\":\"hvc1\",\"profile\":\"Main\",\"level\":186,\"width\":7680,\"height\":4320,\"r_frame_rate\":\"60000/1001\",\"pix_fmt\":\"yuv420p\",\"color_range\":\"tv\",\"color_primaries\":\"bt709\",\"color_transfer\":\"bt709\",\"color_space\":\"bt709\",\"bit_rate\":\"60000000\",\"gop_frames\":120,\"closed_gop\":true}]}"
+    assert((try parse_ffprobe_video_core(j_ntsc, .None, false)).is_err())
+
+    // 2. format.bit_rate fallback rejected when video stream bit_rate is absent
+    let j_fmt_br = "{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"hevc\",\"codec_tag_string\":\"hvc1\",\"profile\":\"Main\",\"level\":186,\"width\":7680,\"height\":4320,\"r_frame_rate\":\"60/1\",\"pix_fmt\":\"yuv420p\",\"color_range\":\"tv\",\"color_primaries\":\"bt709\",\"color_transfer\":\"bt709\",\"color_space\":\"bt709\",\"gop_frames\":120,\"closed_gop\":true}],\"format\":{\"bit_rate\":\"60000000\"}}"
+    assert((try parse_ffprobe_video_core(j_fmt_br, .None, false)).is_err())
+
+    // 3. frames-only without packets rejected (no presentation-order frames fallback)
+    let j_frames = "{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"hevc\",\"codec_tag_string\":\"hvc1\",\"profile\":\"Main\",\"level\":186,\"width\":7680,\"height\":4320,\"r_frame_rate\":\"60/1\",\"pix_fmt\":\"yuv420p\",\"color_range\":\"tv\",\"color_primaries\":\"bt709\",\"color_transfer\":\"bt709\",\"color_space\":\"bt709\",\"bit_rate\":\"60000000\"}],\"frames\":[{\"media_type\":\"video\",\"key_frame\":1,\"pts\":0},{\"media_type\":\"video\",\"key_frame\":0,\"pts\":1}]}"
+    assert((try parse_ffprobe_video_core(j_frames, .None, false)).is_err())
+
+    // 4. Open GOP detected via packets when non-keyframe has pts < last_key_pts
+    let j_open_gop = "{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"hevc\",\"codec_tag_string\":\"hvc1\",\"profile\":\"Main\",\"level\":186,\"width\":7680,\"height\":4320,\"r_frame_rate\":\"60/1\",\"pix_fmt\":\"yuv420p\",\"color_range\":\"tv\",\"color_primaries\":\"bt709\",\"color_transfer\":\"bt709\",\"color_space\":\"bt709\",\"bit_rate\":\"60000000\"}],\"packets\":[{\"codec_type\":\"video\",\"flags\":\"K_\",\"dts\":0,\"pts\":0},{\"codec_type\":\"video\",\"flags\":\"__\",\"dts\":1,\"pts\":1},{\"codec_type\":\"video\",\"flags\":\"K_\",\"dts\":2,\"pts\":4},{\"codec_type\":\"video\",\"flags\":\"__\",\"dts\":3,\"pts\":3}]}"
+    let open_info = parse_ffprobe_video_core(j_open_gop, .None, false)?
+    assert(!open_info.closed_gop)
+
+    // 5. MP4 avcC CABAC=false overrides JSON cabac_enabled=true
+    let j_h264 = "{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"h264\",\"codec_tag_string\":\"avc1\",\"profile\":\"High\",\"level\":42,\"width\":1920,\"height\":1080,\"r_frame_rate\":\"60/1\",\"pix_fmt\":\"yuv420p\",\"color_range\":\"tv\",\"color_primaries\":\"bt709\",\"color_transfer\":\"bt709\",\"color_space\":\"bt709\",\"bit_rate\":\"9200000\",\"gop_frames\":120,\"closed_gop\":true,\"cabac_enabled\":true}]}"
+    let mut_boxes = SharedMp4Boxes { has_moov: true, has_mdat: true, moov_before_mdat: true, avcc_cabac_enabled: .Some(false) }
+    let h264_info = parse_ffprobe_video_core(j_h264, .Some(mut_boxes), true)?
+    assert(!h264_info.cabac_enabled)
+}
+
+test "Wave 9 standards: perceptual parser supports scientific notation and rejects NaN/Inf/null/error noise" {
+    assert(parse_first_float_after("\"mean\": 9.64e1", 6u64)? == 96.4)
+    assert(parse_first_float_after("\"mean\": 4.5E+1,", 6u64)? == 45.0)
+    assert(parse_first_float_after("score: -1.25e1", 5u64)? == -12.5)
+
+    assert((try parse_first_float_after("\"mean\": NaN", 6u64)).is_err())
+    assert((try parse_first_float_after("\"mean\": Infinity", 6u64)).is_err())
+    assert((try parse_first_float_after("\"mean\": -Infinity", 6u64)).is_err())
+    assert((try parse_first_float_after("\"mean\": null, \"other\": 99.0", 6u64)).is_err())
+    assert((try parse_first_float_after("\"mean\": \"error 99.5\"", 6u64)).is_err())
+    assert((try parse_first_float_after("\"mean\": 95.0foo", 6u64)).is_err())
+
+    assert(parse_vmaf_json("{\"pooled_metrics\":{\"vmaf\":{\"mean\": 9.65e1}}}")? == 96.5)
+    assert((try parse_vmaf_json("{\"pooled_metrics\":{\"vmaf\":{\"mean\": null, \"min\": 98.0}}}")).is_err())
+    assert((try parse_vmaf_stderr("VMAF error code 99.1")).is_err())
+    assert(parse_xpsnr_stderr("XPSNR y: 4.65e1 u: 4.80e1 v: 4.75e1")? == 46.5)
+    assert((try parse_xpsnr_stderr("XPSNR y: info 46.5 u: 48.0 v: 47.5")).is_err())
+    assert(parse_ssimulacra2_stdout("8.92e1")? == 89.2)
+    assert((try parse_ssimulacra2_stdout("error: failed on frame 95.0")).is_err())
+}

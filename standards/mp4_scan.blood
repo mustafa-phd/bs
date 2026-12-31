@@ -1,0 +1,210 @@
+/// Shared streaming ISO BMFF MP4 box scanner (`bs.standards`, Tier 3).
+/// Consumed by both `bs.export` and `bs.standards_qc` to guarantee zero drift.
+/// Detects multi-track `colr` `nclx` and `avcC` CABAC conflicts instead of last-write-wins,
+/// and skips `mdat` payloads via `read_exact_at` so multi-GB 8K60 files use bounded RAM.
+namespace bs.standards
+
+/// Shared MP4 container layout, color, metadata hygiene, C2PA, and `avcC` CABAC report.
+@derive(Eq, std.Json)
+pub struct SharedMp4Boxes {
+    pub has_ftyp: bool = false
+    pub has_moov: bool = false
+    pub has_mdat: bool = false
+    pub moov_before_mdat: bool = false
+    pub elst_count: u64 = 0u64
+    pub udta_count: u64 = 0u64
+    pub meta_count: u64 = 0u64
+    pub ilst_count: u64 = 0u64
+    pub has_colr_nclx: bool = false
+    pub colr_primaries: u64 = 0u64
+    pub colr_transfer: u64 = 0u64
+    pub colr_matrix: u64 = 0u64
+    pub colr_full_range: u64 = 0u64
+    pub colr_conflict: bool = false
+    pub mdhd_language: str = ""
+    pub mdhd_languages: Vec<str> = []
+    pub has_c2pa_jumbf: bool = false
+    pub avcc_cabac_enabled: Option<bool> = .None
+    pub avcc_cabac_conflict: bool = false
+    pub scan_error: bool = false
+    pub error: str = ""
+}
+
+priv fn set_shared_mp4_error(mut rep: SharedMp4Boxes, msg: str) {
+    rep.scan_error = true
+    if rep.error.is_empty() {
+        rep.error = msg.clone()
+    }
+}
+
+/// Accumulates a `colr` `nclx` tuple and flags a conflict error if a later box disagrees.
+priv fn record_colr_nclx(
+    mut rep: SharedMp4Boxes,
+    primaries: u64,
+    transfer: u64,
+    matrix: u64,
+    full_range: u64,
+) {
+    if !rep.has_colr_nclx {
+        rep.has_colr_nclx = true
+        rep.colr_primaries = primaries
+        rep.colr_transfer = transfer
+        rep.colr_matrix = matrix
+        rep.colr_full_range = full_range
+    } else if rep.colr_primaries != primaries
+        || rep.colr_transfer != transfer
+        || rep.colr_matrix != matrix
+        || rep.colr_full_range != full_range
+    {
+        rep.colr_conflict = true
+        set_shared_mp4_error(
+            mut rep,
+            "conflicting duplicate MP4 colr nclx boxes (${rep.colr_primaries}/${rep.colr_transfer}/${rep.colr_matrix}/${rep.colr_full_range} vs ${primaries}/${transfer}/${matrix}/${full_range})",
+        )
+    }
+}
+
+/// Accumulates an `avcC` CABAC flag and flags a conflict error if a later box disagrees.
+priv fn record_avcc_cabac(mut rep: SharedMp4Boxes, cabac: bool) {
+    match rep.avcc_cabac_enabled {
+        .None => rep.avcc_cabac_enabled = .Some(cabac)
+        .Some(prev) => {
+            if prev != cabac {
+                rep.avcc_cabac_conflict = true
+                rep.avcc_cabac_enabled = .Some(false)
+                set_shared_mp4_error(
+                    mut rep,
+                    "conflicting duplicate MP4 avcC CABAC flags across tracks ($prev vs $cabac)",
+                )
+            }
+        }
+    }
+}
+
+priv fn scan_shared_mp4_range(
+    data: [u8],
+    start: u64,
+    end: u64,
+    depth: u64,
+    mut rep: SharedMp4Boxes,
+) {
+    if depth > 10u64 {
+        set_shared_mp4_error(mut rep, "MP4 box nesting depth exceeds maximum (10)")
+        return
+    }
+    if start > end {
+        set_shared_mp4_error(mut rep, "invalid MP4 scan range $start..$end")
+        return
+    }
+    let off = start
+    while end - off >= 8u64 {
+        let size32 = mp4_be_u32(data, off)
+        let kind = mp4_fourcc(data, off + 4u64)
+        let hdr_len: u64 = 8u64
+        let box_size: u64 = if size32 == 0u64 {
+            end - off
+        } else if size32 == 1u64 {
+            if end - off < 16u64 {
+                set_shared_mp4_error(mut rep, "truncated 64-bit MP4 box header at offset $off")
+                break
+            }
+            hdr_len = 16u64
+            (mp4_be_u32(data, off + 8u64) << 32u64) | mp4_be_u32(data, off + 12u64)
+        } else {
+            size32
+        }
+        if box_size < hdr_len || box_size > end - off {
+            set_shared_mp4_error(mut rep, "malformed MP4 box '$kind' size $box_size at offset $off")
+            break
+        }
+        let body_start = off + hdr_len
+        let body_end = off + box_size
+        let body_len = body_end - body_start
+
+        if kind == "ftyp" {
+            rep.has_ftyp = true
+        } else if kind == "moov" {
+            rep.has_moov = true
+            if !rep.has_mdat { rep.moov_before_mdat = true }
+            scan_shared_mp4_range(data, body_start, body_end, depth + 1u64, mut rep)
+        } else if kind == "mdat" {
+            rep.has_mdat = true
+        } else if kind == "elst" {
+            rep.elst_count += 1u64
+        } else if kind == "udta" {
+            rep.udta_count += 1u64
+            scan_shared_mp4_range(data, body_start, body_end, depth + 1u64, mut rep)
+        } else if kind == "meta" {
+            rep.meta_count += 1u64
+            if body_len >= 4u64 {
+                scan_shared_mp4_range(data, body_start + 4u64, body_end, depth + 1u64, mut rep)
+            }
+        } else if kind == "ilst" {
+            rep.ilst_count += 1u64
+        } else if kind == "jumb" || kind == "c2pa" {
+            rep.has_c2pa_jumbf = true
+        } else if kind == "uuid" {
+            if body_len > MP4_UUID_SCAN_CAP {
+                set_shared_mp4_error(mut rep, "MP4 uuid payload ($body_len B) exceeds ${MP4_UUID_SCAN_CAP}-byte scan cap")
+            } else if body_len >= 4u64 && mp4_blob_has_c2pa_bytes(data[body_start..body_end], true) {
+                rep.has_c2pa_jumbf = true
+            }
+        } else if kind == "free" || kind == "skip" {
+            if body_len > MP4_UUID_SCAN_CAP {
+                set_shared_mp4_error(mut rep, "MP4 '$kind' payload ($body_len B) exceeds ${MP4_UUID_SCAN_CAP}-byte scan cap")
+            } else {
+                if body_len >= 4u64 && mp4_blob_has_c2pa_bytes(data[body_start..body_end], false) {
+                    rep.has_c2pa_jumbf = true
+                }
+                if body_len >= 8u64 && mp4_looks_like_box_header(data[body_start..(body_start + 8u64)], body_len) {
+                    scan_shared_mp4_range(data, body_start, body_end, depth + 1u64, mut rep)
+                }
+            }
+        } else if kind == "mdhd" {
+            if body_len >= 22u64 {
+                let ver = data[body_start]
+                let lang_off = if ver == 1u8 { body_start + 32u64 } else { body_start + 20u64 }
+                if lang_off + 2u64 <= body_end {
+                    let lang = decode_mp4_iso639_lang(mp4_be_u16(data, lang_off))
+                    rep.mdhd_language = lang.clone()
+                    rep.mdhd_languages.push(lang)
+                }
+            }
+        } else if kind == "colr" {
+            if body_len >= 11u64 && mp4_fourcc(data, body_start) == "nclx" {
+                let prim = mp4_be_u16(data, body_start + 4u64)
+                let trc = mp4_be_u16(data, body_start + 6u64)
+                let mat = mp4_be_u16(data, body_start + 8u64)
+                let full = if data[body_start + 10u64] >= 128u8 { 1u64 } else { 0u64 }
+                record_colr_nclx(mut rep, prim, trc, mat, full)
+            }
+        } else if kind == "avcC" {
+            if parse_avcc_cabac_flag(data, body_start, body_end) is .Some(cabac) {
+                record_avcc_cabac(mut rep, cabac)
+            }
+        } else if kind == "trak" || kind == "mdia" || kind == "minf" || kind == "stbl" || kind == "edts"
+            || kind == "moof" || kind == "traf" || kind == "meco" || kind == "iprp" || kind == "ipco"
+        {
+            scan_shared_mp4_range(data, body_start, body_end, depth + 1u64, mut rep)
+        } else if kind == "stsd" {
+            if body_len >= 8u64 {
+                scan_shared_mp4_range(data, body_start + 8u64, body_end, depth + 1u64, mut rep)
+            }
+        } else if kind == "hvc1" || kind == "hev1" || kind == "avc1" || kind == "avc3" {
+            if body_len >= 78u64 {
+                scan_shared_mp4_range(data, body_start + 78u64, body_end, depth + 1u64, mut rep)
+            }
+        }
+        off += box_size
+    }
+    if off < end && !rep.scan_error {
+        set_shared_mp4_error(mut rep, "trailing partial MP4 box header at offset $off")
+    }
+}
+
+/// Scans an in-memory MP4 byte buffer (skipping `mdat`, detecting `colr`/`avcC` conflicts).
+pub fn inspect_mp4_bytes(data: [u8]) -> SharedMp4Boxes {
+    let rep = SharedMp4Boxes {}
+    scan_shared_mp4_range(data, 0u64, data.len(), 0u64, mut rep)
+    rep
+}

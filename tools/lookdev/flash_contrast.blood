@@ -1,0 +1,225 @@
+/// Local text-box contrast sampling and real `bloodshot image flash-limit --mode contrast`
+/// subprocess execution for `bs.lookdev`.
+namespace bs.lookdev
+
+/// Pixel-space bounding box of a declared text or UI element from layout metadata.
+@derive(Eq, std.Json)
+pub struct TextContrastBox {
+    pub label: str
+    pub x: u64
+    pub y: u64
+    pub w: u64
+    pub h: u64
+}
+
+/// Real episode PNG still pixel, flash, and local text-box contrast audit summary for `bs.lookdev gate --episode <dir>`.
+@derive(std.Json)
+pub struct EpisodeClipAudit {
+    pub episode_dir: str
+    pub clips_checked: u64
+    pub clips_decoded: u64
+    pub cicp_tagged: u64
+    pub srgb_tagged: u64
+    pub min_wcag_contrast: f64
+    pub min_apca_abs_lc: f64
+    pub max_flashes_per_sec: u64
+    pub max_red_flashes_per_sec: u64
+    pub pass_saturated_red: bool
+    pub pixel_flash_checked: bool
+    pub passed: bool
+    pub defects: Vec<str>
+}
+
+/// Local foreground/background contrast measurement inside a single declared bounding box.
+@derive(std.Json)
+pub struct BoxContrastResult {
+    pub label: str
+    pub fg: bs.tokens.Srgb
+    pub bg: bs.tokens.Srgb
+    pub wcag_ratio: f64
+    pub apca_abs_lc: f64
+    pub passed: bool
+}
+
+/// Layout metadata container (`<episode_dir>/layout.json`) declaring text boxes for contrast QA.
+@derive(std.Json)
+pub struct EpisodeLayoutBoxes {
+    pub frame_w: u64
+    pub frame_h: u64
+    pub text_boxes: Vec<TextContrastBox>
+}
+
+/// Decoded JSON output from `bloodshot image flash-limit --mode contrast --json`.
+@derive(Copy, Eq, std.Json)
+pub struct LookdevFlashLimitReport {
+    pub passed: bool
+    pub flashes_per_sec: u64
+    pub red_flashes_per_sec: u64
+    pub pass_saturated_red: bool
+    pub pixel_flash_checked: bool
+}
+
+/// Converts a layout-space `bs.tokens.Rect` (scaled by `scale`) into a clamped pixel `TextContrastBox`.
+pub fn rect_to_contrast_box(label: str, r: bs.tokens.Rect, scale: f64, frame_w: u64, frame_h: u64) -> TextContrastBox {
+    let x0 = std.f64.floor(std.num.clamp(r.x * scale, 0.0, frame_w.to_f64())).to_u64()
+    let y0 = std.f64.floor(std.num.clamp(r.y * scale, 0.0, frame_h.to_f64())).to_u64()
+    let x1 = std.f64.ceil(std.num.clamp(r.right() * scale, 0.0, frame_w.to_f64())).to_u64()
+    let y1 = std.f64.ceil(std.num.clamp(r.bottom() * scale, 0.0, frame_h.to_f64())).to_u64()
+    let w = if x1 > x0 { x1 - x0 } else { 0u64 }
+    let h = if y1 > y0 { y1 - y0 } else { 0u64 }
+    TextContrastBox { label: label.clone(), x: x0, y: y0, w, h }
+}
+
+/// Samples local foreground and background sRGB colors strictly inside `box_rect`
+/// (never scanning outside the declared bounding box, so bright/dark pixels elsewhere
+/// in the frame cannot mask low-contrast text).
+/// Returns `(bg, fg)`. Fails closed (returns identical black) for empty/out-of-bounds boxes.
+pub fn sample_box_contrast_colors(f: RgbFrame, box_rect: TextContrastBox) -> (bs.tokens.Srgb, bs.tokens.Srgb) {
+    let zero = bs.tokens.Srgb.rgb(0u8, 0u8, 0u8)
+    if f.width == 0u64 || f.height == 0u64 || box_rect.w == 0u64 || box_rect.h == 0u64 {
+        return (zero, zero)
+    }
+    if box_rect.x >= f.width || box_rect.y >= f.height {
+        return (zero, zero)
+    }
+    let x0 = box_rect.x
+    let y0 = box_rect.y
+    let x1 = std.num.min(box_rect.x + box_rect.w, f.width)
+    let y1 = std.num.min(box_rect.y + box_rect.h, f.height)
+    if x1 <= x0 || y1 <= y0 {
+        return (zero, zero)
+    }
+    let min_lum = 2.0
+    let max_lum = -1.0
+    let bg = zero
+    let fg = zero
+    for y in y0..y1 {
+        let row = y * f.width * 3u64
+        for x in x0..x1 {
+            let idx = row + x * 3u64
+            let c = bs.tokens.Srgb.rgb(f.pixels[idx], f.pixels[idx + 1u64], f.pixels[idx + 2u64])
+            let lum = bs.tokens.relative_luminance(c)
+            if lum < min_lum {
+                min_lum = lum
+                bg = c
+            }
+            if lum > max_lum {
+                max_lum = lum
+                fg = c
+            }
+        }
+    }
+    (bg, fg)
+}
+
+/// Evaluates local WCAG 2.2 AA (>= 4.5) and WCAG 3.0 APCA (>= 60 Lc) contrast strictly
+/// inside a declared text bounding box.
+pub fn evaluate_text_box_contrast(f: RgbFrame, box_rect: TextContrastBox) -> BoxContrastResult {
+    let (bg, fg) = sample_box_contrast_colors(f, box_rect)
+    let ev = bs.tokens.evaluate_contrast(fg, bg)
+    let abs_lc = if ev.apca_lc < 0.0 { -ev.apca_lc } else { ev.apca_lc }
+    let ok = box_rect.w > 0u64
+        && box_rect.h > 0u64
+        && ev.wcag_ratio >= 4.5
+        && abs_lc >= 60.0
+    BoxContrastResult {
+        label: box_rect.label.clone(),
+        fg,
+        bg,
+        wcag_ratio: ev.wcag_ratio,
+        apca_abs_lc: abs_lc,
+        passed: ok,
+    }
+}
+
+/// Evaluates local contrast across all declared text boxes on `f`.
+/// Fails closed if `boxes` is empty or any box falls below WCAG 4.5 / APCA 60 Lc.
+pub fn evaluate_all_text_boxes(f: RgbFrame, boxes: Vec<TextContrastBox>) -> Vec<BoxContrastResult> {
+    let out: Vec<BoxContrastResult> = []
+    for b in boxes {
+        out.push(evaluate_text_box_contrast(f, b))
+    }
+    out
+}
+
+/// Loads optional declared text bounding boxes from `<episode_dir>/layout.json` and scales
+/// them to `frame_w x frame_h`. Returns `.None` if no layout metadata file exists.
+pub fn load_episode_text_boxes(
+    episode_dir: str,
+    frame_w: u64,
+    frame_h: u64,
+) -> Option<Vec<TextContrastBox>> needs { std.sys.Fs } {
+    let path = std.path.join(episode_dir, "layout.json")
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return .None
+    }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None
+    }
+    let meta = std.json.decode<EpisodeLayoutBoxes>(raw) catch {
+        std.json.Bad { .. } => return .None
+    }
+    if meta.frame_w == 0u64 || meta.frame_h == 0u64 || meta.text_boxes.is_empty() {
+        return .None
+    }
+    let sx = frame_w.to_f64() / meta.frame_w.to_f64()
+    let sy = frame_h.to_f64() / meta.frame_h.to_f64()
+    let scaled: Vec<TextContrastBox> = []
+    for b in meta.text_boxes {
+        scaled.push(TextContrastBox {
+            label: b.label.clone(),
+            x: std.f64.floor(b.x.to_f64() * sx).to_u64(),
+            y: std.f64.floor(b.y.to_f64() * sy).to_u64(),
+            w: std.f64.ceil(b.w.to_f64() * sx).to_u64(),
+            h: std.f64.ceil(b.h.to_f64() * sy).to_u64(),
+        })
+    }
+    .Some(scaled)
+}
+
+/// Executes real `bloodshot image flash-limit --in <clips_dir> --mode contrast --json`.
+/// Fails closed (returns `passed = false`, `pixel_flash_checked = false`, `pass_saturated_red = false`)
+/// whenever `bloodshot` is unavailable, exits non-zero, or returns malformed JSON.
+pub fn run_lookdev_flash_limit(
+    bloodshot_bin: str,
+    clips_dir: str,
+) -> (LookdevFlashLimitReport, str) needs { std.sys.Process } {
+    let fail_rep = LookdevFlashLimitReport {
+        passed: false,
+        flashes_per_sec: 0u64,
+        red_flashes_per_sec: 0u64,
+        pass_saturated_red: false,
+        pixel_flash_checked: false,
+    }
+    let cmd = std.sys.command(bloodshot_bin)
+    cmd.args.push("image")
+    cmd.args.push("flash-limit")
+    cmd.args.push("--in")
+    cmd.args.push(clips_dir.clone())
+    cmd.args.push("--mode")
+    cmd.args.push("contrast")
+    cmd.args.push("--json")
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => {
+            return (fail_rep, "bloodshot binary '$bloodshot_bin' unavailable for 'image flash-limit --mode contrast' (fail-closed)")
+        }
+        std.sys.Nonzero { output } => {
+            return (fail_rep, "'$bloodshot_bin image flash-limit --mode contrast' exited non-zero: ${output.stderr}")
+        }
+    }
+    let parsed = std.json.decode<LookdevFlashLimitReport>(out.stdout) catch {
+        std.json.Bad { .. } => {
+            return (fail_rep, "'$bloodshot_bin image flash-limit --mode contrast' emitted malformed JSON")
+        }
+    }
+    if !parsed.pixel_flash_checked {
+        return (fail_rep, "'$bloodshot_bin image flash-limit --mode contrast' did not verify pixel flashes")
+    }
+    if !parsed.passed || parsed.flashes_per_sec > 2u64 || parsed.red_flashes_per_sec > 2u64 || !parsed.pass_saturated_red {
+        return (
+            parsed,
+            "bloodshot image flash-limit --mode contrast FAILED (general=${parsed.flashes_per_sec}/s, red=${parsed.red_flashes_per_sec}/s, red_ok=${parsed.pass_saturated_red})",
+        )
+    }
+    (parsed, "")
+}
