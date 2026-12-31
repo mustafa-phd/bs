@@ -214,6 +214,47 @@ pub fn is_ffmpeg_stream_marker(path: str) -> bool {
     true
 }
 
+priv fn is_allowed_ffmpeg_stream_demuxer(lower_fmt: str) -> bool {
+    lower_fmt == "yuv4mpegpipe" || lower_fmt == "rawvideo" || lower_fmt == "image2pipe"
+}
+
+priv fn is_allowed_ffmpeg_file_demuxer(lower_fmt: str) -> bool {
+    is_allowed_ffmpeg_stream_demuxer(lower_fmt)
+        || lower_fmt == "mp4"
+        || lower_fmt == "mov"
+        || lower_fmt == "matroska"
+        || lower_fmt == "image2"
+}
+
+/// Validates an FFmpeg input demuxer (`-f <input_format>`) against explicit allowlists:
+/// - Stream markers (`-`, `pipe:`, `pipe:<digits>`) require `yuv4mpegpipe`, `rawvideo`, or `image2pipe`.
+/// - Regular file inputs allow empty `input_format` (auto-detect) or safe local-file demuxers
+///   (`yuv4mpegpipe`, `rawvideo`, `image2pipe`, `mp4`, `mov`, `matroska`, `image2`), rejecting all
+///   others with `UNSAFE_INPUT_FORMAT`.
+/// Returns the trimmed, lowercase normalized demuxer token (or `""` when empty for file inputs).
+pub fn validate_ffmpeg_input_demuxer(input_path: str, input_format: str) -> str fails { SecurityError } {
+    let lower = std.text.ascii_lower_str(input_format.trim())
+    if is_ffmpeg_stream_marker(input_path) {
+        if !is_allowed_ffmpeg_stream_demuxer(lower) {
+            fail SecurityError {
+                code: "UNSAFE_STREAM_INPUT",
+                message: "stream input marker '$input_path' requires an explicit stream input_format (yuv4mpegpipe, rawvideo, or image2pipe), got '$input_format'",
+            }
+        }
+        return lower
+    }
+    if lower.is_empty() {
+        return ""
+    }
+    if !is_allowed_ffmpeg_file_demuxer(lower) {
+        fail SecurityError {
+            code: "UNSAFE_INPUT_FORMAT",
+            message: "disallowed FFmpeg input_format '$input_format' for file input '$input_path'",
+        }
+    }
+    lower
+}
+
 /// Validates an FFmpeg/ffprobe path argument (supporting both workspace-relative paths and
 /// legitimate `/tmp` scratch paths) against NUL bytes, empty paths, leading `-` option injection,
 /// and `:` protocol prefixes. Explicit stream markers (`-`, `pipe:`, `pipe:<digits>`) are
@@ -307,6 +348,7 @@ pub fn verify_ffmpeg_arg_invariants(args: [str]) fails { SecurityError } {
     }
     let has_wl = false
     let wl_val = ""
+    let pending_fmts: Vec<str> = []
     let i: u64 = 0u64
     while i < args.len() {
         let tok = args[i]
@@ -335,6 +377,17 @@ pub fn verify_ffmpeg_arg_invariants(args: [str]) fails { SecurityError } {
             i += 2u64
             continue
         }
+        if tok == "-f" {
+            if i + 1u64 >= args.len() || args[i + 1u64].trim().is_empty() {
+                fail SecurityError {
+                    code: "UNSAFE_INPUT_FORMAT",
+                    message: "missing demuxer/format value after '-f'",
+                }
+            }
+            pending_fmts.push(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
         if tok == "-i" {
             if i + 1u64 >= args.len() {
                 fail SecurityError {
@@ -359,6 +412,10 @@ pub fn verify_ffmpeg_arg_invariants(args: [str]) fails { SecurityError } {
             } else {
                 let _ = validate_ffmpeg_arg_path(in_path, false)?
             }
+            for fmt in pending_fmts {
+                let _ = validate_ffmpeg_input_demuxer(in_path, fmt)?
+            }
+            pending_fmts.clear()
             has_wl = false
             wl_val = ""
             i += 2u64
