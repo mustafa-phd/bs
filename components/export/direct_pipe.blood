@@ -38,8 +38,10 @@ pub fn append_ffmpeg_output_args(
     }
 
     // Scale + SDR ITU-R BT.709 pixel format & limited (tv) range
+    // PreviewSpeed uses fast_bilinear for maximum visual-inspection speed; Production uses lanczos.
+    let scale_flags = if profile.tuning.mode is .PreviewSpeed { "fast_bilinear" } else { "lanczos" }
     args.push("-vf")
-    args.push("scale=${profile.width}:${profile.height}:flags=lanczos:in_color_matrix=bt709:out_color_matrix=bt709:out_range=tv")
+    args.push("scale=${profile.width}:${profile.height}:flags=${scale_flags}:in_color_matrix=bt709:out_color_matrix=bt709:out_range=tv")
     args.push("-r")
     args.push("${profile.fps}")
     args.push("-c:v")
@@ -155,6 +157,10 @@ pub fn build_ffmpeg_encode_args(
     args
 }
 
+priv fn direct_pipe_fifo_script() -> str {
+    "tmp_dir=$$(mktemp -d \"$${TMPDIR:-/tmp}/bs_pipe_XXXXXX\")\nfifo=\"$$tmp_dir/bloodshot_stream.y4m\"\nbs_pid=\"\"\ncleanup() {\n  if [ -n \"$$bs_pid\" ] && kill -0 \"$$bs_pid\" 2>/dev/null; then\n    kill \"$$bs_pid\" 2>/dev/null || true\n    wait \"$$bs_pid\" 2>/dev/null || true\n  fi\n  rm -rf \"$$tmp_dir\"\n}\ntrap cleanup EXIT\nmkfifo \"$$fifo\"\nbs_bin=\"$$1\"; film=\"$$2\"; size=\"$$3\"; fps=\"$$4\"; preset=\"$$5\"; ff_bin=\"$$6\"\nshift 6\n\"$$bs_bin\" render \"$$film\" \"$$fifo\" --size \"$$size\" --fps \"$$fps\" --preset \"$$preset\" &\nbs_pid=$$!\n\"$$ff_bin\" -y -f yuv4mpegpipe -i \"$$fifo\" \"$$@\"\nwait \"$$bs_pid\"\nbs_pid=\"\""
+}
+
 /// Builds a single-pass direct Bloodshot -> FFmpeg command using a private temporary `yuv4mpegpipe` FIFO.
 /// Zero intermediate encoded video files are written to disk; all arguments are passed via positional `"$@"`
 /// (zero shell interpolation), with `trap cleanup EXIT` removing the FIFO and killing any lingering producer.
@@ -165,13 +171,11 @@ pub fn build_direct_bloodshot_ffmpeg_cmd(
 ) -> ExportCommand fails { ExportError } {
     validate_profile(profile)?
     let spec = profile.deep_render
-    let script = "tmp_dir=$$(mktemp -d \"$${TMPDIR:-/tmp}/bs_pipe_XXXXXX\")\nfifo=\"$$tmp_dir/bloodshot_stream.y4m\"\nbs_pid=\"\"\ncleanup() {\n  if [ -n \"$$bs_pid\" ] && kill -0 \"$$bs_pid\" 2>/dev/null; then\n    kill \"$$bs_pid\" 2>/dev/null || true\n    wait \"$$bs_pid\" 2>/dev/null || true\n  fi\n  rm -rf \"$$tmp_dir\"\n}\ntrap cleanup EXIT\nmkfifo \"$$fifo\"\nbs_bin=\"$$1\"; film=\"$$2\"; size=\"$$3\"; fps=\"$$4\"; preset=\"$$5\"; ff_bin=\"$$6\"\nshift 6\n\"$$bs_bin\" render \"$$film\" \"$$fifo\" --size \"$$size\" --fps \"$$fps\" --preset \"$$preset\" &\nbs_pid=$$!\n\"$$ff_bin\" -y -f yuv4mpegpipe -i \"$$fifo\" \"$$@\"\nwait \"$$bs_pid\"\nbs_pid=\"\""
-
     let args: Vec<str> = [
         "-euo",
         "pipefail",
         "-c",
-        script,
+        direct_pipe_fifo_script(),
         "_",
         bins.bloodshot_bin.clone(),
         req.film.clone(),
@@ -189,38 +193,95 @@ pub fn build_direct_bloodshot_ffmpeg_cmd(
     }
 }
 
-/// Builds a maximum-speed FFmpeg PNG still extraction command (`-c:v png -compression_level 1`)
-/// for rapid visual-inspection previews (`bs.export`).
-pub fn build_fast_preview_png_cmd(
-    ffmpeg_bin: str,
-    input_media: str,
-    output_png: str,
-) -> ExportCommand fails { ExportError } {
-    let out_trimmed = output_png.trim()
-    if out_trimmed.is_empty() || !std.text.ascii_lower_str(out_trimmed).ends_with(".png") {
+/// Appends fast preview PNG still export arguments (`-c:v png -compression_level 1 -pred none`,
+/// `BT.709`, `-fflags +bitexact`, `-map_metadata -1`) for maximum visual-inspection speed.
+pub fn append_preview_png_output_args(
+    mut args: Vec<str>,
+    profile: ExportProfile,
+    output_path: str,
+) {
+    args.push("-vf")
+    args.push("scale=${profile.width}:${profile.height}:flags=fast_bilinear")
+    args.push("-frames:v")
+    args.push("1")
+    args.push("-c:v")
+    args.push("png")
+    args.push("-compression_level")
+    args.push("${profile.tuning.png_compression_level}")
+    args.push("-pred")
+    args.push("none")
+    args.push("-pix_fmt")
+    args.push("rgb24")
+    args.push("-color_primaries")
+    args.push(profile.color.color_primaries.clone())
+    args.push("-color_trc")
+    args.push(profile.color.color_trc.clone())
+    args.push("-colorspace")
+    args.push(profile.color.colorspace.clone())
+    args.push("-fflags")
+    args.push("+bitexact")
+    args.push("-map_metadata")
+    args.push("-1")
+    args.push(output_path.clone())
+}
+
+/// Builds FFmpeg arguments for a fast visual-inspection preview PNG still export.
+/// Rejects non-preview profiles so preview PNG speed settings stay strictly isolated.
+pub fn build_preview_png_encode_args(
+    profile: ExportProfile,
+    input: FfmpegEncodeInput,
+) -> Vec<str> fails { ExportError } {
+    validate_profile(profile)?
+    if !(profile.tuning.mode is .PreviewSpeed) {
         fail ExportError {
-            code: "PREVIEW_PNG_EXT",
-            message: "fast preview PNG output must end with .png: '$output_png'",
+            code: "PREVIEW_MODE_REQUIRED",
+            message: "preview PNG export requires a PreviewSpeed profile, got '${profile.name}'",
         }
     }
+    let args: Vec<str> = ["-y"]
+    if !input.input_format.is_empty() {
+        args.push("-f")
+        args.push(input.input_format.clone())
+    }
+    args.push("-i")
+    args.push(input.video_input.clone())
+    append_preview_png_output_args(mut args, profile, input.output_path)
+    args
+}
+
+/// Builds a single-pass direct Bloodshot -> FFmpeg FIFO command for a fast preview PNG still export
+/// (`-c:v png -compression_level 1 -pred none`) with zero intermediate video files on disk.
+pub fn build_direct_bloodshot_preview_png_cmd(
+    bins: ToolchainBins,
+    profile: ExportProfile,
+    req: DirectPipeRequest,
+) -> ExportCommand fails { ExportError } {
+    validate_profile(profile)?
+    if !(profile.tuning.mode is .PreviewSpeed) {
+        fail ExportError {
+            code: "PREVIEW_MODE_REQUIRED",
+            message: "direct preview PNG export requires a PreviewSpeed profile, got '${profile.name}'",
+        }
+    }
+    let spec = profile.deep_render
+    let args: Vec<str> = [
+        "-euo",
+        "pipefail",
+        "-c",
+        direct_pipe_fifo_script(),
+        "_",
+        bins.bloodshot_bin.clone(),
+        req.film.clone(),
+        "${spec.width_px}x${spec.height_px}",
+        "${spec.fps}",
+        spec.preset.clone(),
+        bins.ffmpeg_bin.clone(),
+    ]
+    append_preview_png_output_args(mut args, profile, req.output_path)
+
     ExportCommand {
-        stage: "ffmpeg_fast_preview_png",
-        program: ffmpeg_bin.clone(),
-        args: [
-            "-y",
-            "-i",
-            input_media.clone(),
-            "-frames:v",
-            "1",
-            "-update",
-            "1",
-            "-c:v",
-            "png",
-            "-compression_level",
-            "1",
-            "-fflags",
-            "+bitexact",
-            out_trimmed.clone(),
-        ],
+        stage: "bloodshot_direct_ffmpeg_png_${profile.name}",
+        program: "bash",
+        args,
     }
 }
