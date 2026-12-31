@@ -10,27 +10,55 @@ pub struct ParsedSrtCue {
     pub line_count: u64
 }
 
-priv fn parse_caption_ts_ns(raw: str, sep: u8, allow_short: bool) -> Option<u64> {
+pub struct CaptionParseError {
+    pub format: str
+    pub line: u64
+    pub message: str
+}
+
+pub struct CaptionParseResult {
+    pub cues: Vec<ParsedSrtCue>
+    pub errors: Vec<str>
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+    }
+    true
+}
+
+priv fn parse_fixed_u64(s: str) -> Option<u64> {
+    if !is_ascii_digits(s) { return .None }
+    let v = std.num.parse_u64(s) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(v)
+}
+
+/// Parses a strict SRT/WebVTT/TTML timestamp (`HH:MM:SS<sep>mmm` or short `MM:SS<sep>mmm`) into nanoseconds.
+/// Enforces ASCII digits, `0..59` for minutes and seconds, and `0..999` for milliseconds.
+pub fn parse_caption_timestamp_ns(raw: str, sep: u8, allow_short: bool) -> Option<u64> {
     let s = raw.trim()
     if s.len() == 12u64 {
         if s.byte(2) != 58u8 || s.byte(5) != 58u8 || s.byte(8) != sep {
             return .None
         }
-        let hh = std.num.parse_u64(s[0..2]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
-        let mm = std.num.parse_u64(s[3..5]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
-        let ss = std.num.parse_u64(s[6..8]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
-        let ms = std.num.parse_u64(s[9..12]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
-        if mm >= 60u64 || ss >= 60u64 {
+        let .Some(hh) = parse_fixed_u64(s[0..2]) else { return .None }
+        let .Some(mm) = parse_fixed_u64(s[3..5]) else { return .None }
+        let .Some(ss) = parse_fixed_u64(s[6..8]) else { return .None }
+        let .Some(ms) = parse_fixed_u64(s[9..12]) else { return .None }
+        if mm >= 60u64 || ss >= 60u64 || ms >= 1000u64 {
             return .None
         }
         let total_ms = ((hh * 3600u64 + mm * 60u64 + ss) * 1000u64) + ms
         return .Some(total_ms * 1000000u64)
     }
     if allow_short && s.len() == 9u64 && s.byte(2) == 58u8 && s.byte(5) == sep {
-        let mm = std.num.parse_u64(s[0..2]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
-        let ss = std.num.parse_u64(s[3..5]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
-        let ms = std.num.parse_u64(s[6..9]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
-        if mm >= 60u64 || ss >= 60u64 {
+        let .Some(mm) = parse_fixed_u64(s[0..2]) else { return .None }
+        let .Some(ss) = parse_fixed_u64(s[3..5]) else { return .None }
+        let .Some(ms) = parse_fixed_u64(s[6..9]) else { return .None }
+        if mm >= 60u64 || ss >= 60u64 || ms >= 1000u64 {
             return .None
         }
         let total_ms = ((mm * 60u64 + ss) * 1000u64) + ms
@@ -39,10 +67,67 @@ priv fn parse_caption_ts_ns(raw: str, sep: u8, allow_short: bool) -> Option<u64>
     .None
 }
 
-priv fn parse_vtt_ts_ns(raw: str) -> Option<u64> { parse_caption_ts_ns(raw, 46u8, true) }
+priv fn parse_vtt_ts_ns(raw: str) -> Option<u64> { parse_caption_timestamp_ns(raw, 46u8, true) }
 
-priv fn parse_cues_with_sep(raw: str, sep: u8, allow_short: bool) -> Vec<ParsedSrtCue> {
+/// Single-pass, strictly non-recursive entity decoder shared by WebVTT and XML/TTML.
+/// Literal sequences such as `&amp;lt;` decode once to `&lt;` and never to `<`.
+priv fn decode_entities_single_pass(raw: str, is_vtt: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if b == 38u8 {
+            let rest = raw[i..n]
+            if rest.starts_with("&lt;") {
+                out.push_byte(60u8)
+                i += 4u64
+            } else if rest.starts_with("&gt;") {
+                out.push_byte(62u8)
+                i += 4u64
+            } else if rest.starts_with("&amp;") {
+                out.push_byte(38u8)
+                i += 5u64
+            } else if is_vtt && rest.starts_with("&lrm;") {
+                out.push_str("\u{200E}")
+                i += 5u64
+            } else if is_vtt && rest.starts_with("&rlm;") {
+                out.push_str("\u{200F}")
+                i += 5u64
+            } else if is_vtt && rest.starts_with("&nbsp;") {
+                out.push_str("\u{00A0}")
+                i += 6u64
+            } else if !is_vtt && rest.starts_with("&quot;") {
+                out.push_byte(34u8)
+                i += 6u64
+            } else if !is_vtt && rest.starts_with("&apos;") {
+                out.push_byte(39u8)
+                i += 6u64
+            } else {
+                out.push_byte(38u8)
+                i += 1u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => raw.clone() }
+}
+
+/// Single-pass WebVTT entity decoder (`&lt;`, `&gt;`, `&amp;`, `&lrm;`, `&rlm;`, `&nbsp;`).
+pub fn unescape_vtt_entities(raw: str) -> str {
+    decode_entities_single_pass(raw, true)
+}
+
+/// Single-pass XML/TTML entity decoder (`&lt;`, `&gt;`, `&amp;`, `&quot;`, `&apos;`).
+pub fn unescape_xml_entities(raw: str) -> str {
+    decode_entities_single_pass(raw, false)
+}
+
+priv fn parse_cues_with_sep(format: str, raw: str, sep: u8, allow_short: bool, decode_vtt: bool) -> CaptionParseResult {
     let out: Vec<ParsedSrtCue> = []
+    let errors: Vec<str> = []
     let lines = raw.lines()
     let i: u64 = 0u64
     let n = lines.len()
@@ -50,6 +135,7 @@ priv fn parse_cues_with_sep(raw: str, sep: u8, allow_short: bool) -> Vec<ParsedS
     while i < n {
         let ln = lines[i].trim()
         let arrow = ln.find(" --> ") catch { NotFound => { i += 1u64; continue } }
+        let line_no = i + 1u64
         let seq_num: u64 = if i > 0u64 {
             let prev = lines[i - 1u64].trim()
             if !prev.is_empty() {
@@ -60,18 +146,20 @@ priv fn parse_cues_with_sep(raw: str, sep: u8, allow_short: bool) -> Vec<ParsedS
         } else {
             0u64
         }
-        let start_opt = parse_caption_ts_ns(ln[0..arrow], sep, allow_short)
+        let start_opt = parse_caption_timestamp_ns(ln[0..arrow], sep, allow_short)
         let rhs = ln[(arrow + 5u64)..ln.len()].trim()
         let end_tok = match (try rhs.find(" ")) {
             .Ok(sp) => rhs[0..sp].clone(),
             .Err(_) => rhs.clone(),
         }
-        let end_opt = parse_caption_ts_ns(end_tok, sep, allow_short)
+        let end_opt = parse_caption_timestamp_ns(end_tok, sep, allow_short)
         if start_opt is .Some(s_ns) && end_opt is .Some(e_ns) {
             i += 1u64
             let body_lines: Vec<str> = []
             while i < n && !lines[i].trim().is_empty() {
-                body_lines.push(lines[i].trim().clone())
+                let raw_ln = lines[i].trim().clone()
+                let decoded_ln = if decode_vtt { unescape_vtt_entities(raw_ln) } else { raw_ln }
+                body_lines.push(decoded_ln)
                 i += 1u64
             }
             idx += 1u64
@@ -84,24 +172,42 @@ priv fn parse_cues_with_sep(raw: str, sep: u8, allow_short: bool) -> Vec<ParsedS
                 line_count: body_lines.len(),
             })
         } else {
+            errors.push("$format line $line_no: malformed cue timestamp '$ln'")
             i += 1u64
+            while i < n && !lines[i].trim().is_empty() {
+                i += 1u64
+            }
         }
     }
-    out
+    CaptionParseResult { cues: out, errors }
 }
 
-/// Parses an SRT document into `Vec<ParsedSrtCue>` (requires comma-decimal `HH:MM:SS,mmm`).
-pub fn parse_srt_cues(srt: str) -> Vec<ParsedSrtCue> {
-    parse_cues_with_sep(srt, 44u8, false)
+/// Parses an SRT document, returning both valid cues and any explicit parse errors.
+pub fn parse_srt_cues_with_errors(srt: str) -> CaptionParseResult {
+    parse_cues_with_sep("srt", srt, 44u8, false, false)
 }
 
-/// Parses a WebVTT document into `Vec<ParsedSrtCue>` (requires dot-decimal `HH:MM:SS.mmm` or `MM:SS.mmm`).
-pub fn parse_vtt_cues(vtt: str) -> Vec<ParsedSrtCue> {
-    let cues = parse_cues_with_sep(vtt, 46u8, true)
-    for i in 0u64..cues.len() {
-        cues[i].text = cues[i].text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+/// Parses a WebVTT document (single-pass entity decoded), returning both valid cues and parse errors.
+pub fn parse_vtt_cues_with_errors(vtt: str) -> CaptionParseResult {
+    parse_cues_with_sep("vtt", vtt, 46u8, true, true)
+}
+
+/// Parses an SRT document into `Vec<ParsedSrtCue>`, failing on malformed cue timestamps.
+pub fn parse_srt_cues(srt: str) -> Vec<ParsedSrtCue> fails { CaptionParseError } {
+    let res = parse_srt_cues_with_errors(srt)
+    if !res.errors.is_empty() {
+        fail CaptionParseError { format: "srt", line: 0u64, message: res.errors[0].clone() }
     }
-    cues
+    res.cues
+}
+
+/// Parses a WebVTT document into `Vec<ParsedSrtCue>` with single-pass entity decoding, failing on malformed timestamps.
+pub fn parse_vtt_cues(vtt: str) -> Vec<ParsedSrtCue> fails { CaptionParseError } {
+    let res = parse_vtt_cues_with_errors(vtt)
+    if !res.errors.is_empty() {
+        fail CaptionParseError { format: "vtt", line: 0u64, message: res.errors[0].clone() }
+    }
+    res.cues
 }
 
 priv fn extract_xml_attr(tag: str, attr: str) -> Option<str> {
@@ -112,25 +218,42 @@ priv fn extract_xml_attr(tag: str, attr: str) -> Option<str> {
     .Some(tag[val_start..val_end].clone())
 }
 
-/// Unescapes standard XML entities in TTML text payloads.
-pub fn unescape_xml_entities(raw: str) -> str {
-    raw
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
+priv fn find_next_p_open(ttml: str, start_pos: u64) -> Option<u64> {
+    let pos = start_pos
+    while pos < ttml.len() {
+        let cand = ttml.find_from("<p", pos) catch { NotFound => return .None }
+        let after = cand + 2u64
+        if after < ttml.len() {
+            let b = ttml.byte(after)
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 62u8 {
+                return .Some(cand)
+            }
+        }
+        pos = cand + 2u64
+    }
+    .None
 }
 
-/// Parses TTML 1.0 `<p begin="..." end="...">...</p>` cues into `Vec<ParsedSrtCue>`.
-pub fn parse_ttml_cues(ttml: str) -> Vec<ParsedSrtCue> {
+/// Parses TTML 1.0 `<p begin="..." end="...">...</p>` cues, returning both valid cues and explicit parse errors.
+pub fn parse_ttml_cues_with_errors(ttml: str) -> CaptionParseResult {
     let out: Vec<ParsedSrtCue> = []
+    let errors: Vec<str> = []
     let pos: u64 = 0u64
     let idx: u64 = 0u64
     while pos < ttml.len() {
-        let p_start = ttml.find_from("<p ", pos) catch { NotFound => break }
-        let tag_end = ttml.find_from(">", p_start) catch { NotFound => break }
-        let close_p = ttml.find_from("</p>", tag_end + 1u64) catch { NotFound => break }
+        let .Some(p_start) = find_next_p_open(ttml, pos) else { break }
+        let tag_end = ttml.find_from(">", p_start) catch {
+            NotFound => {
+                errors.push("ttml: unclosed <p> opening tag")
+                break
+            }
+        }
+        let close_p = ttml.find_from("</p>", tag_end + 1u64) catch {
+            NotFound => {
+                errors.push("ttml: unclosed <p> element (missing </p>)")
+                break
+            }
+        }
         let tag = ttml[p_start..tag_end]
         let begin_opt = extract_xml_attr(tag, "begin")
         let end_opt = extract_xml_attr(tag, "end")
@@ -159,11 +282,24 @@ pub fn parse_ttml_cues(ttml: str) -> Vec<ParsedSrtCue> {
                     text: std.text.join(body_lines, "\n"),
                     line_count: body_lines.len(),
                 })
+            } else {
+                errors.push("ttml: malformed <p> timestamp attributes begin='$b_raw' end='$e_raw'")
             }
+        } else {
+            errors.push("ttml: <p> cue missing required begin or end attribute")
         }
         pos = close_p + 4u64
     }
-    out
+    CaptionParseResult { cues: out, errors }
+}
+
+/// Parses TTML 1.0 `<p begin="..." end="...">...</p>` cues into `Vec<ParsedSrtCue>`, failing on malformed cues.
+pub fn parse_ttml_cues(ttml: str) -> Vec<ParsedSrtCue> fails { CaptionParseError } {
+    let res = parse_ttml_cues_with_errors(ttml)
+    if !res.errors.is_empty() {
+        fail CaptionParseError { format: "ttml", line: 0u64, message: res.errors[0].clone() }
+    }
+    res.cues
 }
 
 priv fn is_word_punct(cp: u32) -> bool {

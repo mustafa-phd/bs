@@ -1,6 +1,5 @@
-/// Streaming ISO BMFF MP4 box scanner for `bs.standards_qc`.
-/// Uses `std.sys.Fs.open` + `read_exact_at` + `defer close_quiet`, skipping `mdat`
-/// payloads by box size so multi-gigabyte 8K60 files never load video frames into RAM.
+/// Thin `bs.standards_qc` consumer of the canonical streaming ISO BMFF MP4 box scanner
+/// in `bs.standards` (Tier 3). Preserves `colr`/`avcC` conflict detection and `mdat` skip.
 namespace bs.standards_qc
 
 /// Summary of ISO BMFF boxes discovered in an MP4 stream.
@@ -19,430 +18,91 @@ pub struct Mp4BoxReport {
     pub colr_transfer: u64 = 0u64
     pub colr_matrix: u64 = 0u64
     pub colr_full_range: u64 = 0u64
+    pub colr_conflict: bool = false
     pub mdhd_language: str = ""
     pub mdhd_languages: Vec<str> = []
     pub has_c2pa_jumbf: bool = false
     pub avcc_cabac_enabled: Option<bool> = .None
+    pub avcc_cabac_conflict: bool = false
     pub scan_error: bool = false
     pub error: str = ""
 }
 
-priv fn be_u16(data: [u8], off: u64) -> u64 {
-    data[off].to_u64() * 256u64 + data[off + 1u64].to_u64()
-}
-
 priv fn be_u32(data: [u8], off: u64) -> u64 {
-    data[off].to_u64() * 16777216u64
-        + data[off + 1u64].to_u64() * 65536u64
-        + data[off + 2u64].to_u64() * 256u64
-        + data[off + 3u64].to_u64()
+    bs.standards.mp4_be_u32(data, off)
 }
 
 priv fn fourcc_str(data: [u8], off: u64) -> str {
-    let b = std.bytes.Bytes.new()
-    b.push_byte(data[off])
-    b.push_byte(data[off + 1u64])
-    b.push_byte(data[off + 2u64])
-    b.push_byte(data[off + 3u64])
-    b.to_str() catch { std.Malformed { .. } => "????" }
+    bs.standards.mp4_fourcc(data, off)
 }
 
-/// Decodes 15-bit packed ISO 639-2/T language code from `mdhd` (5 bits per char + 0x60).
-priv fn decode_iso639_lang(packed: u64) -> str {
-    let c1 = ((packed / 1024u64) % 32u64) + 96u64
-    let c2 = ((packed / 32u64) % 32u64) + 96u64
-    let c3 = (packed % 32u64) + 96u64
-    if c1 < 97u64 || c1 > 122u64 || c2 < 97u64 || c2 > 122u64 || c3 < 97u64 || c3 > 122u64 {
-        return "und"
+priv fn from_shared_mp4_report(s: bs.standards.SharedMp4Boxes) -> Mp4BoxReport {
+    Mp4BoxReport {
+        has_ftyp: s.has_ftyp,
+        has_moov: s.has_moov,
+        has_mdat: s.has_mdat,
+        moov_before_mdat: s.moov_before_mdat,
+        elst_count: s.elst_count,
+        udta_count: s.udta_count,
+        meta_count: s.meta_count,
+        ilst_count: s.ilst_count,
+        has_colr_nclx: s.has_colr_nclx,
+        colr_primaries: s.colr_primaries,
+        colr_transfer: s.colr_transfer,
+        colr_matrix: s.colr_matrix,
+        colr_full_range: s.colr_full_range,
+        colr_conflict: s.colr_conflict,
+        mdhd_language: s.mdhd_language.clone(),
+        mdhd_languages: s.mdhd_languages.clone(),
+        has_c2pa_jumbf: s.has_c2pa_jumbf,
+        avcc_cabac_enabled: s.avcc_cabac_enabled,
+        avcc_cabac_conflict: s.avcc_cabac_conflict,
+        scan_error: s.scan_error,
+        error: s.error.clone(),
     }
-    let b = std.bytes.Bytes.new()
-    b.push_byte(c1.to_u8())
-    b.push_byte(c2.to_u8())
-    b.push_byte(c3.to_u8())
-    b.to_str() catch { std.Malformed { .. } => "und" }
 }
 
-priv fn qc_rbsp_read_bit(rbsp: [u8], bit_pos: u64) -> Option<u8> {
-    let byte_idx = bit_pos / 8u64
-    if byte_idx >= rbsp.len() {
-        return .None
+priv fn to_shared_mp4_report(b: Mp4BoxReport) -> bs.standards.SharedMp4Boxes {
+    bs.standards.SharedMp4Boxes {
+        has_ftyp: b.has_ftyp,
+        has_moov: b.has_moov,
+        has_mdat: b.has_mdat,
+        moov_before_mdat: b.moov_before_mdat,
+        elst_count: b.elst_count,
+        udta_count: b.udta_count,
+        meta_count: b.meta_count,
+        ilst_count: b.ilst_count,
+        has_colr_nclx: b.has_colr_nclx,
+        colr_primaries: b.colr_primaries,
+        colr_transfer: b.colr_transfer,
+        colr_matrix: b.colr_matrix,
+        colr_full_range: b.colr_full_range,
+        colr_conflict: b.colr_conflict,
+        mdhd_language: b.mdhd_language.clone(),
+        mdhd_languages: b.mdhd_languages.clone(),
+        has_c2pa_jumbf: b.has_c2pa_jumbf,
+        avcc_cabac_enabled: b.avcc_cabac_enabled,
+        avcc_cabac_conflict: b.avcc_cabac_conflict,
+        scan_error: b.scan_error,
+        error: b.error.clone(),
     }
-    let shift = (7u64 - (bit_pos % 8u64)).to_u8()
-    .Some((rbsp[byte_idx] >> shift) & 1u8)
 }
 
-priv fn qc_rbsp_skip_ue(rbsp: [u8], mut bit_pos: u64) -> bool {
-    let zeros: u64 = 0u64
-    while true {
-        let .Some(bit) = qc_rbsp_read_bit(rbsp, bit_pos) else { return false }
-        bit_pos += 1u64
-        if bit == 1u8 { break }
-        zeros += 1u64
-        if zeros > 31u64 { return false }
-    }
-    if bit_pos + zeros > rbsp.len() * 8u64 { return false }
-    bit_pos += zeros
-    true
-}
-
-/// Parses ISO/IEC 14496-15 `avcC` PPS NAL RBSP to extract H.264 `entropy_coding_mode_flag` (CABAC).
+/// Parses ISO/IEC 14496-15 `avcC` PPS NAL RBSP via canonical `bs.standards.parse_avcc_cabac_flag`.
 pub fn parse_qc_avcc_cabac(data: [u8], start: u64, end: u64) -> Option<bool> {
-    if end < start + 7u64 { return .None }
-    let num_sps = (data[start + 5u64] & 0x1Fu8).to_u64()
-    let p = start + 6u64
-    for _ in 0u64..num_sps {
-        if p + 2u64 > end { return .None }
-        let sps_len = be_u16(data, p)
-        p += 2u64
-        if p + sps_len > end { return .None }
-        p += sps_len
-    }
-    if p >= end { return .None }
-    let num_pps = data[p].to_u64()
-    p += 1u64
-    if num_pps == 0u64 { return .None }
-    let found_any = false
-    let all_cabac = true
-    for _ in 0u64..num_pps {
-        if p + 2u64 > end { return .None }
-        let pps_len = be_u16(data, p)
-        p += 2u64
-        if pps_len < 2u64 || p + pps_len > end { return .None }
-        if (data[p] & 0x1Fu8) == 8u8 {
-            let rbsp: Vec<u8> = Vec.with_capacity(pps_len)
-            let zeros: u64 = 0u64
-            for k in (p + 1u64)..(p + pps_len) {
-                let b = data[k]
-                if zeros >= 2u64 && b == 0x03u8 {
-                    zeros = 0u64
-                    continue
-                }
-                rbsp.push(b)
-                if b == 0u8 { zeros += 1u64 } else { zeros = 0u64 }
-            }
-            let bit_pos: u64 = 0u64
-            if qc_rbsp_skip_ue(rbsp.view_of(), mut bit_pos) && qc_rbsp_skip_ue(rbsp.view_of(), mut bit_pos) {
-                if qc_rbsp_read_bit(rbsp.view_of(), bit_pos) is .Some(flag) {
-                    found_any = true
-                    if flag == 0u8 { all_cabac = false }
-                }
-            }
-        }
-        p += pps_len
-    }
-    if found_any { .Some(all_cabac) } else { .None }
-}
-
-priv fn scan_mp4_range(data: [u8], start: u64, end: u64, depth: u64, mut rep: Mp4BoxReport) {
-    if depth > 10u64 {
-        set_mp4_scan_error(mut rep, "MP4 box nesting depth exceeds maximum (10)")
-        return
-    }
-    let off = start
-    while off + 8u64 <= end {
-        let size32 = be_u32(data, off)
-        let kind = fourcc_str(data, off + 4u64)
-        let hdr_len: u64 = 8u64
-        let box_size: u64 = if size32 == 0u64 {
-            end - off
-        } else if size32 == 1u64 {
-            if off + 16u64 > end {
-                set_mp4_scan_error(mut rep, "truncated 64-bit MP4 box header at offset $off")
-                break
-            }
-            hdr_len = 16u64
-            let hi = be_u32(data, off + 8u64)
-            let lo = be_u32(data, off + 12u64)
-            hi * 4294967296u64 + lo
-        } else {
-            size32
-        }
-        if box_size < hdr_len || box_size > end - off {
-            set_mp4_scan_error(mut rep, "malformed MP4 box '$kind' size $box_size at offset $off")
-            break
-        }
-        let body_start = off + hdr_len
-        let body_end = off + box_size
-        let body_len = body_end - body_start
-
-        if kind == "ftyp" {
-            rep.has_ftyp = true
-        } else if kind == "moov" {
-            rep.has_moov = true
-            if !rep.has_mdat {
-                rep.moov_before_mdat = true
-            }
-            scan_mp4_range(data, body_start, body_end, depth + 1u64, mut rep)
-        } else if kind == "mdat" {
-            rep.has_mdat = true
-        } else if kind == "elst" {
-            rep.elst_count += 1u64
-        } else if kind == "udta" {
-            rep.udta_count += 1u64
-            scan_mp4_range(data, body_start, body_end, depth + 1u64, mut rep)
-        } else if kind == "meta" {
-            rep.meta_count += 1u64
-            if body_len >= 4u64 {
-                scan_mp4_range(data, body_start + 4u64, body_end, depth + 1u64, mut rep)
-            }
-        } else if kind == "ilst" {
-            rep.ilst_count += 1u64
-        } else if kind == "jumb" || kind == "c2pa" {
-            rep.has_c2pa_jumbf = true
-        } else if kind == "uuid" {
-            if body_len >= 4u64 && chunk_has_c2pa_bytes(data[body_start..body_end], true, true) {
-                rep.has_c2pa_jumbf = true
-            }
-        } else if kind == "free" || kind == "skip" {
-            if body_len >= 4u64 && chunk_has_c2pa_bytes(data[body_start..body_end], true, false) {
-                rep.has_c2pa_jumbf = true
-            }
-            if body_len >= 8u64 && looks_like_mp4_box_header(data[body_start..(body_start + 8u64)], body_len) {
-                scan_mp4_range(data, body_start, body_end, depth + 1u64, mut rep)
-            }
-        } else if kind == "mdhd" {
-            if body_len >= 22u64 {
-                let ver = data[body_start]
-                let lang_off = if ver == 1u8 { body_start + 32u64 } else { body_start + 20u64 }
-                if lang_off + 2u64 <= body_end {
-                    let lang = decode_iso639_lang(be_u16(data, lang_off))
-                    rep.mdhd_language = lang.clone()
-                    rep.mdhd_languages.push(lang)
-                }
-            }
-        } else if kind == "colr" {
-            if body_len >= 11u64 && fourcc_str(data, body_start) == "nclx" {
-                rep.has_colr_nclx = true
-                rep.colr_primaries = be_u16(data, body_start + 4u64)
-                rep.colr_transfer = be_u16(data, body_start + 6u64)
-                rep.colr_matrix = be_u16(data, body_start + 8u64)
-                rep.colr_full_range = if data[body_start + 10u64] >= 128u8 { 1u64 } else { 0u64 }
-            }
-        } else if kind == "avcC" {
-            if parse_qc_avcc_cabac(data, body_start, body_end) is .Some(cabac) {
-                rep.avcc_cabac_enabled = .Some(cabac)
-            }
-        } else if kind == "trak" || kind == "mdia" || kind == "minf" || kind == "stbl" || kind == "edts"
-            || kind == "moof" || kind == "traf" || kind == "meco" || kind == "iprp" || kind == "ipco"
-        {
-            scan_mp4_range(data, body_start, body_end, depth + 1u64, mut rep)
-        } else if kind == "stsd" {
-            if body_len >= 8u64 {
-                scan_mp4_range(data, body_start + 8u64, body_end, depth + 1u64, mut rep)
-            }
-        } else if kind == "hvc1" || kind == "hev1" || kind == "avc1" || kind == "avc3" {
-            if body_len >= 78u64 {
-                scan_mp4_range(data, body_start + 78u64, body_end, depth + 1u64, mut rep)
-            }
-        }
-
-        off += box_size
-    }
-    if off < end && !rep.scan_error {
-        set_mp4_scan_error(mut rep, "trailing partial MP4 box header at offset $off")
-    }
+    bs.standards.parse_avcc_cabac_flag(data, start, end)
 }
 
 /// Inspects an MP4 byte buffer (skipping `mdat` payloads) for container hygiene, `colr nclx`,
-/// `mdhd` language across all tracks, and C2PA JUMBF boxes.
-pub fn inspect_mp4_bytes(data: [u8]) -> Mp4BoxReport {
-    let rep = Mp4BoxReport {}
-    scan_mp4_range(data, 0u64, data.len(), 0u64, mut rep)
-    rep
+/// `mdhd` language across all tracks, `colr`/`avcC` conflicts, and C2PA JUMBF boxes.
+priv fn inspect_mp4_bytes(data: [u8]) -> Mp4BoxReport {
+    from_shared_mp4_report(bs.standards.inspect_mp4_bytes(data))
 }
 
-/// Streams ISO BMFF boxes directly from an open file descriptor via `read_exact_at`,
-/// seeking past `mdat` payloads without reading video frames into memory.
-priv fn scan_mp4_fd(
-    fd: std.os.Fd,
-    start: u64,
-    end: u64,
-    depth: u64,
-    mut rep: Mp4BoxReport,
-) needs { std.sys.Fs } {
-    if depth > 10u64 {
-        set_mp4_scan_error(mut rep, "MP4 box nesting depth exceeds maximum (10)")
-        return
-    }
-    if start > end {
-        set_mp4_scan_error(mut rep, "invalid MP4 scan range $start..$end")
-        return
-    }
-    let off = start
-    while end - off >= 8u64 {
-        let hdr = std.sys.Fs.read_exact_at(fd, off, 8u64) catch {
-            std.sys.IoError { .. } => {
-                set_mp4_scan_error(mut rep, "MP4 header read_exact_at failed at offset $off")
-                break
-            }
-        }
-        if hdr.len() < 8u64 {
-            set_mp4_scan_error(mut rep, "MP4 short header read at offset $off")
-            break
-        }
-        let size32 = be_u32(hdr.view_of(), 0u64)
-        let kind = fourcc_str(hdr.view_of(), 4u64)
-        let hdr_len: u64 = 8u64
-        let box_size: u64 = if size32 == 0u64 {
-            end - off
-        } else if size32 == 1u64 {
-            if end - off < 16u64 {
-                set_mp4_scan_error(mut rep, "truncated 64-bit MP4 box header at offset $off")
-                break
-            }
-            let ext = std.sys.Fs.read_exact_at(fd, off + 8u64, 8u64) catch {
-                std.sys.IoError { .. } => {
-                    set_mp4_scan_error(mut rep, "MP4 extended header read_exact_at failed at offset $off")
-                    break
-                }
-            }
-            if ext.len() < 8u64 {
-                set_mp4_scan_error(mut rep, "MP4 short extended header read at offset $off")
-                break
-            }
-            hdr_len = 16u64
-            let hi = be_u32(ext.view_of(), 0u64)
-            let lo = be_u32(ext.view_of(), 4u64)
-            (hi << 32u64) | lo
-        } else {
-            size32
-        }
-        if box_size < hdr_len || box_size > end - off {
-            set_mp4_scan_error(mut rep, "malformed MP4 box '$kind' size $box_size at offset $off")
-            break
-        }
-        let body_start = off + hdr_len
-        let body_len = box_size - hdr_len
-        let body_end = off + box_size
-
-        if kind == "ftyp" {
-            rep.has_ftyp = true
-        } else if kind == "moov" {
-            rep.has_moov = true
-            if !rep.has_mdat {
-                rep.moov_before_mdat = true
-            }
-            scan_mp4_fd(fd, body_start, body_end, depth + 1u64, mut rep)
-        } else if kind == "mdat" {
-            rep.has_mdat = true
-        } else if kind == "elst" {
-            rep.elst_count += 1u64
-        } else if kind == "udta" {
-            rep.udta_count += 1u64
-            scan_mp4_fd(fd, body_start, body_end, depth + 1u64, mut rep)
-        } else if kind == "meta" {
-            rep.meta_count += 1u64
-            if body_len >= 4u64 {
-                scan_mp4_fd(fd, body_start + 4u64, body_end, depth + 1u64, mut rep)
-            }
-        } else if kind == "ilst" {
-            rep.ilst_count += 1u64
-        } else if kind == "jumb" || kind == "c2pa" {
-            rep.has_c2pa_jumbf = true
-        } else if kind == "uuid" {
-            scan_mp4_fd_blob_c2pa(fd, body_start, body_len, true, mut rep)
-        } else if kind == "free" || kind == "skip" {
-            scan_mp4_fd_blob_c2pa(fd, body_start, body_len, false, mut rep)
-            if body_len >= 8u64 && !rep.scan_error {
-                let fh = std.sys.Fs.read_exact_at(fd, body_start, 8u64) catch {
-                    std.sys.IoError { .. } => {
-                        set_mp4_scan_error(mut rep, "MP4 read_exact_at failed probing '$kind' at offset $body_start")
-                        []
-                    }
-                }
-                if fh.len() == 8u64 && looks_like_mp4_box_header(fh.view_of(), body_len) {
-                    scan_mp4_fd(fd, body_start, body_end, depth + 1u64, mut rep)
-                }
-            }
-        } else if kind == "mdhd" {
-            if body_len >= 22u64 {
-                let to_read = if body_len > 36u64 { 36u64 } else { body_len }
-                let mbuf = std.sys.Fs.read_exact_at(fd, body_start, to_read) catch {
-                    std.sys.IoError { .. } => {
-                        set_mp4_scan_error(mut rep, "MP4 mdhd read_exact_at failed at offset $body_start")
-                        []
-                    }
-                }
-                if mbuf.len() < to_read {
-                    set_mp4_scan_error(mut rep, "MP4 mdhd short read at offset $body_start")
-                } else if mbuf.len() >= 22u64 {
-                    let ver = mbuf[0]
-                    let lang_off = if ver == 1u8 { 32u64 } else { 20u64 }
-                    if lang_off + 2u64 <= mbuf.len() {
-                        let lang = decode_iso639_lang(be_u16(mbuf.view_of(), lang_off))
-                        rep.mdhd_language = lang.clone()
-                        rep.mdhd_languages.push(lang)
-                    }
-                }
-            }
-        } else if kind == "colr" {
-            if body_len >= 11u64 {
-                let cbuf = std.sys.Fs.read_exact_at(fd, body_start, 11u64) catch {
-                    std.sys.IoError { .. } => {
-                        set_mp4_scan_error(mut rep, "MP4 colr read_exact_at failed at offset $body_start")
-                        []
-                    }
-                }
-                if cbuf.len() < 11u64 {
-                    set_mp4_scan_error(mut rep, "MP4 colr short read at offset $body_start")
-                } else if fourcc_str(cbuf.view_of(), 0u64) == "nclx" {
-                    rep.has_colr_nclx = true
-                    rep.colr_primaries = be_u16(cbuf.view_of(), 4u64)
-                    rep.colr_transfer = be_u16(cbuf.view_of(), 6u64)
-                    rep.colr_matrix = be_u16(cbuf.view_of(), 8u64)
-                    rep.colr_full_range = if cbuf[10u64] >= 128u8 { 1u64 } else { 0u64 }
-                }
-            }
-        } else if kind == "avcC" {
-            if body_len >= 7u64 {
-                let to_read = if body_len > 65536u64 { 65536u64 } else { body_len }
-                let abuf = std.sys.Fs.read_exact_at(fd, body_start, to_read) catch {
-                    std.sys.IoError { .. } => {
-                        set_mp4_scan_error(mut rep, "MP4 avcC read_exact_at failed at offset $body_start")
-                        []
-                    }
-                }
-                if abuf.len() < to_read {
-                    set_mp4_scan_error(mut rep, "MP4 avcC short read at offset $body_start")
-                } else if parse_qc_avcc_cabac(abuf.view_of(), 0u64, abuf.len()) is .Some(cabac) {
-                    rep.avcc_cabac_enabled = .Some(cabac)
-                }
-            }
-        } else if kind == "trak" || kind == "mdia" || kind == "minf" || kind == "stbl" || kind == "edts"
-            || kind == "moof" || kind == "traf" || kind == "meco" || kind == "iprp" || kind == "ipco"
-        {
-            scan_mp4_fd(fd, body_start, body_end, depth + 1u64, mut rep)
-        } else if kind == "stsd" {
-            if body_len >= 8u64 {
-                scan_mp4_fd(fd, body_start + 8u64, body_end, depth + 1u64, mut rep)
-            }
-        } else if kind == "hvc1" || kind == "hev1" || kind == "avc1" || kind == "avc3" {
-            if body_len >= 78u64 {
-                scan_mp4_fd(fd, body_start + 78u64, body_end, depth + 1u64, mut rep)
-            }
-        }
-
-        off += box_size
-    }
-    if off < end && !rep.scan_error {
-        set_mp4_scan_error(mut rep, "trailing partial MP4 box header at offset $off")
-    }
-}
-
-/// Inspects an MP4 file on disk using streaming file-offset reads (`read_exact_at`),
+/// Inspects an MP4 file on disk via canonical streaming `bs.standards.inspect_mp4_file`,
 /// skipping `mdat` payloads so multi-gigabyte 8K60 files use bounded RAM.
 /// Returns `(Mp4BoxReport, file_byte_len)`.
 pub fn inspect_mp4_file(path: str) -> (Mp4BoxReport, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
-    defer {
-        std.sys.Fs.close_quiet(move fd)
-    }
-    let st = std.sys.Fs.stat_fd(fd)?
-    if st.len <= 65536u64 {
-        let small = std.sys.Fs.read_exact_at(fd, 0u64, st.len)?
-        return (inspect_mp4_bytes(small.view_of()), st.len)
-    }
-    let rep = Mp4BoxReport {}
-    scan_mp4_fd(fd, 0u64, st.len, 0u64, mut rep)
-    (rep, st.len)
+    let (shared, len) = bs.standards.inspect_mp4_file(path)?
+    (from_shared_mp4_report(shared), len)
 }

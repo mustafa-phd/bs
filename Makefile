@@ -316,7 +316,7 @@ qc: qc-bins preflight
 	  "$(QC_BIN_DIR)/bs_standards_qc" check-video-probe "$${VIDEO_PROBE_PLATFORM:-youtube}" "$$VIDEO_PROBE_JSON" $${VIDEO_PROBE_MP4:+--mp4 "$$VIDEO_PROBE_MP4"}; \
 	fi
 	@if [ -n "$${AUDIO_PROBE_JSON:-}" ] && [ -n "$${AUDIO_LOUDNESS_JSON:-}" ]; then \
-	  "$(QC_BIN_DIR)/bs_standards_qc" check-audio-probe "$${AUDIO_PROBE_PLATFORM:-youtube}" --ffprobe "$$AUDIO_PROBE_JSON" --loudness "$$AUDIO_LOUDNESS_JSON" --speech-sep "$${AUDIO_SPEECH_SEP:-22.0}" --standard "ITU-R BS.1770-6" --ebu-r128 true --resampler soxr --resampler-precision 28; \
+	  "$(QC_BIN_DIR)/bs_standards_qc" check-audio-probe "$${AUDIO_PROBE_PLATFORM:-youtube}" --ffprobe "$$AUDIO_PROBE_JSON" --loudness "$$AUDIO_LOUDNESS_JSON" --speech-sep "$${AUDIO_SPEECH_SEP:-22.0}" --standard "ITU-R BS.1770-6" --ebu-r128 true --resampler soxr --resampler-precision 28 $${AUDIO_STEM_WAV:+--stem-wav "$$AUDIO_STEM_WAV"} $${AUDIO_PRE_AAC_TP:+--pre-aac-tp "$$AUDIO_PRE_AAC_TP"}; \
 	fi
 	@if [ -n "$${PERCEPTUAL_JSON:-}" ]; then \
 	  "$(QC_BIN_DIR)/bs_standards_qc" check-perceptual "$$PERCEPTUAL_JSON"; \

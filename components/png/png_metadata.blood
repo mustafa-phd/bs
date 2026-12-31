@@ -12,6 +12,9 @@ pub struct PngMetadataInfo {
     pub height: u64 = 0u64
     pub bit_depth: u8 = 0u8
     pub color_type: u8 = 0u8
+    pub compression_method: u8 = 0u8
+    pub filter_method: u8 = 0u8
+    pub interlace_method: u8 = 0u8
     pub byte_size: u64 = 0u64
     pub has_cicp: bool = false
     pub cicp_srgb_bt709: bool = false
@@ -27,6 +30,9 @@ pub struct PngMetadataInfo {
     pub iccp_profile_size: u64 = 0u64
     pub has_srgb: bool = false
     pub has_idat: bool = false
+    pub has_iend: bool = false
+    pub trailing_bytes: u64 = 0u64
+    pub inflate_budget_exhausted: bool = false
     pub color_before_idat: bool = true
     pub has_c2pa: bool = false
     pub crc_valid: bool = true
@@ -115,6 +121,7 @@ pub fn inspect_png_metadata(data: [u8]) -> PngMetadataInfo {
     info.valid_signature = true
 
     let pos: u64 = 8u64
+    let saw_plte = false
     let saw_idat = false
     let saw_iend = false
     let inflate_budget = PNG_METADATA_TOTAL_INFLATE_BUDGET
@@ -156,12 +163,21 @@ pub fn inspect_png_metadata(data: [u8]) -> PngMetadataInfo {
             info.height = read_u32_be(data, body_off + 4u64)
             info.bit_depth = data[body_off + 8u64]
             info.color_type = data[body_off + 9u64]
+            info.compression_method = data[body_off + 10u64]
+            info.filter_method = data[body_off + 11u64]
+            info.interlace_method = data[body_off + 12u64]
         } else if !info.has_ihdr {
             info.valid_signature = false
             info.error = "PNG chunk encountered before IHDR at offset $pos"
             break
         } else if tag_eq(data, tag_off, 99u8, 73u8, 67u8, 80u8) {
-            // cICP
+            // cICP: at most one, must precede PLTE and IDAT
+            if info.has_cicp {
+                info.valid_signature = false
+                if info.error.is_empty() {
+                    info.error = "duplicate cICP chunk at offset $pos"
+                }
+            }
             info.has_cicp = true
             if clen == 4u64 {
                 info.cicp_primaries = data[body_off]
@@ -173,13 +189,31 @@ pub fn inspect_png_metadata(data: [u8]) -> PngMetadataInfo {
                     && info.cicp_matrix == 0u8
                     && info.cicp_full_range == 1u8
             }
-            if saw_idat {
+            if saw_idat || saw_plte {
                 info.color_before_idat = false
+                if saw_plte {
+                    info.valid_signature = false
+                    if info.error.is_empty() {
+                        info.error = "cICP chunk encountered after PLTE at offset $pos"
+                    }
+                }
             }
-        } else if tag_eq(data, tag_off, 105u8, 67u8, 67u8, 80u8) && clen > 0u64 {
-            // iCCP
+        } else if tag_eq(data, tag_off, 105u8, 67u8, 67u8, 80u8) {
+            // iCCP: at most one, non-empty, must precede PLTE and IDAT
+            if info.has_iccp {
+                info.valid_signature = false
+                if info.error.is_empty() {
+                    info.error = "duplicate iCCP chunk at offset $pos"
+                }
+            }
             info.has_iccp = true
-            if !budget_exhausted {
+            if clen == 0u64 {
+                info.iccp_valid = false
+                info.valid_signature = false
+                if info.error.is_empty() {
+                    info.error = "empty iCCP chunk at offset $pos"
+                }
+            } else if !budget_exhausted {
                 let (name, valid_icc, is_rgb, major_v, prof_sz, exhausted) =
                     parse_iccp_payload_budgeted(data[body_off..(body_off + clen)], mut inflate_budget)
                 info.iccp_name = name
@@ -190,25 +224,79 @@ pub fn inspect_png_metadata(data: [u8]) -> PngMetadataInfo {
                 if exhausted {
                     budget_exhausted = true
                     inflate_budget = 0u64
+                    info.inflate_budget_exhausted = true
                     info.valid_signature = false
                     if info.error.is_empty() {
                         info.error = "PNG iCCP decompression failed or budget exhausted"
                     }
                 }
             }
-            if saw_idat {
+            if saw_idat || saw_plte {
                 info.color_before_idat = false
+                if saw_plte {
+                    info.valid_signature = false
+                    if info.error.is_empty() {
+                        info.error = "iCCP chunk encountered after PLTE at offset $pos"
+                    }
+                }
             }
         } else if tag_eq(data, tag_off, 115u8, 82u8, 71u8, 66u8) {
-            // sRGB
-            info.has_srgb = true
-            if saw_idat {
-                info.color_before_idat = false
+            // sRGB: at most one, must precede PLTE and IDAT
+            if info.has_srgb {
+                info.valid_signature = false
+                if info.error.is_empty() {
+                    info.error = "duplicate sRGB chunk at offset $pos"
+                }
             }
-        } else if tag_eq(data, tag_off, 73u8, 68u8, 65u8, 84u8) && clen > 0u64 {
-            // IDAT
-            info.has_idat = true
-            saw_idat = true
+            info.has_srgb = true
+            if saw_idat || saw_plte {
+                info.color_before_idat = false
+                if saw_plte {
+                    info.valid_signature = false
+                    if info.error.is_empty() {
+                        info.error = "sRGB chunk encountered after PLTE at offset $pos"
+                    }
+                }
+            }
+        } else if tag_eq(data, tag_off, 80u8, 76u8, 84u8, 69u8) {
+            // PLTE: at most one, must precede IDAT, length 3..=768 divisible by 3
+            if saw_plte {
+                info.valid_signature = false
+                if info.error.is_empty() {
+                    info.error = "duplicate PLTE chunk at offset $pos"
+                }
+            }
+            if saw_idat {
+                info.valid_signature = false
+                if info.error.is_empty() {
+                    info.error = "PLTE chunk encountered after IDAT at offset $pos"
+                }
+            }
+            if clen == 0u64 || clen % 3u64 != 0u64 || clen > 768u64 {
+                info.valid_signature = false
+                if info.error.is_empty() {
+                    info.error = "invalid PLTE chunk length $clen at offset $pos"
+                }
+            }
+            saw_plte = true
+        } else if tag_eq(data, tag_off, 73u8, 68u8, 65u8, 84u8) {
+            // IDAT: reject 0-byte IDAT chunks
+            if clen == 0u64 {
+                info.valid_signature = false
+                if info.error.is_empty() {
+                    info.error = "0-byte IDAT chunk at offset $pos"
+                }
+            } else {
+                info.has_idat = true
+                saw_idat = true
+            }
+        } else if tag_eq(data, tag_off, 101u8, 88u8, 73u8, 102u8) {
+            // eXIf: scan EXIF payload for C2PA ASCII tokens or JUMBF structure
+            if range_has_c2pa_ascii(data, body_off, body_off + clen)
+                || has_c2pa_jumbf_structure(data[body_off..(body_off + clen)])
+            {
+                info.has_c2pa = true
+            }
         } else if tag_eq(data, tag_off, 99u8, 97u8, 66u8, 88u8)
             || tag_eq(data, tag_off, 106u8, 117u8, 109u8, 98u8)
         {
@@ -233,6 +321,7 @@ pub fn inspect_png_metadata(data: [u8]) -> PngMetadataInfo {
             if exhausted {
                 budget_exhausted = true
                 inflate_budget = 0u64
+                info.inflate_budget_exhausted = true
                 info.has_c2pa = true
                 info.valid_signature = false
                 if info.error.is_empty() {
@@ -251,6 +340,7 @@ pub fn inspect_png_metadata(data: [u8]) -> PngMetadataInfo {
             if exhausted {
                 budget_exhausted = true
                 inflate_budget = 0u64
+                info.inflate_budget_exhausted = true
                 info.has_c2pa = true
                 info.valid_signature = false
                 if info.error.is_empty() {
@@ -258,7 +348,7 @@ pub fn inspect_png_metadata(data: [u8]) -> PngMetadataInfo {
                 }
             }
         } else if tag_eq(data, tag_off, 73u8, 69u8, 78u8, 68u8) {
-            // IEND must have length 0
+            // IEND must have length 0 and no trailing bytes
             if clen != 0u64 {
                 info.valid_signature = false
                 if info.error.is_empty() {
@@ -266,6 +356,15 @@ pub fn inspect_png_metadata(data: [u8]) -> PngMetadataInfo {
                 }
             }
             saw_iend = true
+            info.has_iend = true
+            pos = chunk_end
+            if pos < data.len() {
+                info.trailing_bytes = data.len() - pos
+                info.valid_signature = false
+                if info.error.is_empty() {
+                    info.error = "trailing bytes (${info.trailing_bytes}) after IEND chunk"
+                }
+            }
             break
         }
         pos = chunk_end

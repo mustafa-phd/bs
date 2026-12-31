@@ -1,9 +1,9 @@
-/// Fail-closed native `ffprobe` audio stream and FFmpeg `loudnorm`/`ebur128` loudness parsers
-/// for `bs.audio_master`. Zero cross-package dependencies.
+/// Fail-closed native `ffprobe` audio stream and FFmpeg `loudnorm`/`ebur128` loudness wrappers
+/// for `bs.audio_master`, delegating all parsing directly to Tier-0 `bs.audio_qc_core`.
 namespace bs.audio_master
 
 /// Loudness parsing mode: `InputAudit` (default, reads `input_i`/`input_tp` or `ebur128`)
-/// vs `Pass2Output` (explicit opt-in, reads `output_i`/`output_tp` or `Output Integrated/True Peak`).
+/// vs `Pass2Output` (explicit opt-in, reads last `output_i`/`output_tp` with `"normalization_type": "linear"`).
 @derive(Copy, Eq, std.Json)
 pub enum LoudnessMode {
     InputAudit
@@ -38,318 +38,45 @@ pub struct LoudnessMetrics {
     pub true_peak_dbtp: f64
 }
 
-priv fn json_u64_field(v: view std.json.Value, key: str) -> Option<u64> {
-    let .Some(fv) = v.get_view(key) else { return .None }
-    if fv.as_u64() is .Some(n) {
-        return .Some(n)
+priv fn to_core_mode(mode: LoudnessMode) -> bs.audio_qc_core.LoudnessMode {
+    match mode {
+        .InputAudit => bs.audio_qc_core.LoudnessMode.InputAudit
+        .Pass2Output => bs.audio_qc_core.LoudnessMode.Pass2Output
     }
-    if fv.as_str() is .Some(s) {
-        let parsed: Option<u64> = try std.num.parse_u64(s.trim())
-        if parsed is .Some(n) {
-            return .Some(n)
-        }
-    }
-    .None
-}
-
-priv fn json_str_field(v: view std.json.Value, key: str) -> Option<str> {
-    let .Some(fv) = v.get_view(key) else { return .None }
-    fv.as_str()
 }
 
 /// Detects whether a `--loudness` CLI argument is inline FFmpeg stderr/JSON/summary text
-/// rather than a filesystem path.
+/// rather than a filesystem path (delegates to `bs.audio_qc_core.is_inline_loudness_text`).
 pub fn is_inline_loudness_text(arg: str) -> bool {
-    let trimmed = arg.trim()
-    trimmed.starts_with("{")
-        || arg.contains("[Parsed_loudnorm")
-        || arg.contains("\"input_i\"")
-        || arg.contains("\"output_i\"")
-        || arg.contains("Output Integrated:")
-        || arg.contains("Input Integrated:")
-        || arg.contains("LUFS")
-        || arg.contains("True peak:")
+    bs.audio_qc_core.is_inline_loudness_text(arg)
 }
 
-/// Parses native `ffprobe -v error -show_streams -show_format -print_format json` output
-/// and extracts the first audio stream's compliance fields. Fails closed on missing or invalid fields.
-/// Refuses `format.bit_rate` fallback on muxed containers (any video stream or `streams.len() > 1`),
-/// and rounds bitrate to nearest kbps (`(br_bps + 500) / 1000`).
+/// Delegates native `ffprobe` audio stream parsing to `bs.audio_qc_core.parse_ffprobe_audio_json`.
 pub fn parse_ffprobe_audio_json(json_text: str) -> FfprobeAudioStream fails { AudioError } {
-    let root = std.json.Value.parse(json_text) catch {
-        std.json.Bad { .. } => fail AudioError {
-            code: "FFPROBE_JSON",
-            message: "malformed ffprobe JSON output",
-        }
+    let st = bs.audio_qc_core.parse_ffprobe_audio_json(json_text) catch {
+        e => fail AudioError { code: e.code, message: e.message }
     }
-    let .Some(streams) = root.get_view("streams") else {
-        fail AudioError {
-            code: "FFPROBE_NO_STREAMS",
-            message: "ffprobe JSON missing 'streams' array",
-        }
-    }
-    if !streams.is_array() {
-        fail AudioError {
-            code: "FFPROBE_NO_STREAMS",
-            message: "ffprobe JSON 'streams' field is not an array",
-        }
-    }
-
-    let audio_idx: Option<u64> = .None
-    let has_video = false
-    for i in 0u64..streams.len() {
-        let .Some(st) = streams.at_view(i) else { continue }
-        if json_str_field(st, "codec_type") is .Some(ct) {
-            if ct == "video" {
-                has_video = true
-            }
-            if ct == "audio" && audio_idx.is_none() {
-                audio_idx = .Some(i)
-            }
-        }
-    }
-    let .Some(idx) = audio_idx else {
-        fail AudioError {
-            code: "FFPROBE_NO_AUDIO",
-            message: "ffprobe JSON contains no audio stream",
-        }
-    }
-    let .Some(st) = streams.at_view(idx) else {
-        fail AudioError { code: "FFPROBE_NO_AUDIO", message: "missing audio stream entry" }
-    }
-    let .Some(codec) = json_str_field(st, "codec_name") else {
-        fail AudioError { code: "FFPROBE_FIELD", message: "audio stream missing codec_name" }
-    }
-    let .Some(profile) = json_str_field(st, "profile") else {
-        fail AudioError { code: "FFPROBE_FIELD", message: "audio stream missing profile" }
-    }
-    let .Some(sr) = json_u64_field(st, "sample_rate") else {
-        fail AudioError { code: "FFPROBE_FIELD", message: "audio stream missing or invalid sample_rate" }
-    }
-    let .Some(ch) = json_u64_field(st, "channels") else {
-        fail AudioError { code: "FFPROBE_FIELD", message: "audio stream missing or invalid channels" }
-    }
-    let is_muxed = has_video || streams.len() > 1u64
-    let br_bps = if json_u64_field(st, "bit_rate") is .Some(b) {
-        b
-    } else if !is_muxed {
-        if root.get_view("format") is .Some(fmt) {
-            if json_u64_field(fmt, "bit_rate") is .Some(fb) {
-                fb
-            } else {
-                fail AudioError { code: "FFPROBE_FIELD", message: "audio stream and format missing bit_rate" }
-            }
-        } else {
-            fail AudioError { code: "FFPROBE_FIELD", message: "audio stream missing bit_rate" }
-        }
-    } else {
-        fail AudioError {
-            code: "FFPROBE_FIELD",
-            message: "audio stream missing bit_rate on muxed container (refusing format.bit_rate fallback)",
-        }
-    }
-    if codec.is_empty() || profile.is_empty() || sr == 0u64 || ch == 0u64 || br_bps == 0u64 {
-        fail AudioError { code: "FFPROBE_FIELD", message: "ffprobe audio stream has empty or zero compliance field" }
-    }
-
-    let language = ""
-    if st.get_view("tags") is .Some(tags) {
-        if json_str_field(tags, "language") is .Some(raw_lang) {
-            let norm_lang = std.text.ascii_lower_str(raw_lang.trim())
-            if norm_lang != "ara" && norm_lang != "eng" {
-                fail AudioError {
-                    code: "FFPROBE_LANGUAGE",
-                    message: "audio stream tags.language '$raw_lang' must be ISO 639-2 'ara' or 'eng'",
-                }
-            }
-            language = norm_lang
-        }
-    }
-
     FfprobeAudioStream {
-        codec,
-        profile,
-        sample_rate_hz: sr,
-        channels: ch,
-        bitrate_kbps: (br_bps + 500u64) / 1000u64,
-        language,
+        codec: st.codec,
+        profile: st.profile,
+        sample_rate_hz: st.sample_rate_hz,
+        channels: st.channels,
+        bitrate_kbps: st.bitrate_kbps,
+        language: st.language,
     }
 }
 
-priv fn is_num_char(b: u8) -> bool {
-    (b >= 48u8 && b <= 57u8) || b == 46u8 || b == 45u8 || b == 43u8
-}
-
-priv fn parse_first_f64_after(text: str, start: u64) -> Option<f64> {
-    let i = start
-    while i < text.len() && !is_num_char(text.byte(i)) {
-        i += 1u64
-    }
-    if i >= text.len() {
-        return .None
-    }
-    let j = i
-    while j < text.len() && is_num_char(text.byte(j)) {
-        j += 1u64
-    }
-    let tok = text[i..j]
-    let parsed: Option<f64> = try std.num.parse_f64(tok)
-    parsed
-}
-
-priv fn json_f64_field(v: view std.json.Value, key: str) -> Option<f64> {
-    let .Some(fv) = v.get_view(key) else { return .None }
-    if fv.as_f64() is .Some(n) {
-        return .Some(n)
-    }
-    if fv.as_str() is .Some(s) {
-        let parsed: Option<f64> = try std.num.parse_f64(s.trim())
-        if parsed is .Some(n) {
-            return .Some(n)
-        }
-    }
-    .None
-}
-
-priv fn extract_json_object_around(text: str, key: str) -> Option<str> {
-    let key_pos = text.find(key) catch { NotFound { .. } => return .None }
-    let start = key_pos
-    let found_open = false
-    while true {
-        if text.byte(start) == 123u8 {
-            found_open = true
-            break
-        }
-        if start == 0u64 {
-            break
-        }
-        start -= 1u64
-    }
-    if !found_open {
-        return .None
-    }
-    let end = key_pos
-    let found_close = false
-    while end < text.len() {
-        if text.byte(end) == 125u8 {
-            found_close = true
-            break
-        }
-        end += 1u64
-    }
-    if !found_close {
-        return .None
-    }
-    .Some(text[start..(end + 1u64)].clone())
-}
-
-/// Parses integrated loudness (LUFS) and true peak (dBTP) from FFmpeg `loudnorm` JSON/summary
-/// or section-aware `ebur128` stderr according to `mode`:
-/// - `InputAudit` (default): reads `input_i`/`input_tp` (JSON), `Input Integrated:`/`Input True Peak:`
-///   (summary), or section-aware `ebur128` (`Peak:` accepted ONLY inside `True peak:` section).
-/// - `Pass2Output`: reads `output_i`/`output_tp` (JSON) or `Output Integrated:`/`Output True Peak:` (summary).
+/// Delegates loudness parsing to `bs.audio_qc_core.parse_loudness_metrics_with_mode`.
 pub fn parse_loudness_metrics_with_mode(
     text: str,
     mode: LoudnessMode,
 ) -> LoudnessMetrics fails { AudioError } {
-    let i_key = match mode {
-        .InputAudit => "input_i"
-        .Pass2Output => "output_i"
+    let m = bs.audio_qc_core.parse_loudness_metrics_with_mode(text, to_core_mode(mode)) catch {
+        e => fail AudioError { code: e.code, message: e.message }
     }
-    let tp_key = match mode {
-        .InputAudit => "input_tp"
-        .Pass2Output => "output_tp"
-    }
-    let quoted_i = "\"$i_key\""
-
-    // 1. Try FFmpeg loudnorm JSON block matching the requested mode strictly
-    if text.contains(quoted_i) {
-        if extract_json_object_around(text, quoted_i) is .Some(block) {
-            if (try std.json.Value.parse(block)) is .Ok(root) {
-                let lufs_opt = json_f64_field(root, i_key)
-                let tp_opt = json_f64_field(root, tp_key)
-                if lufs_opt is .Some(lufs) {
-                    if tp_opt is .Some(tp) {
-                        return LoudnessMetrics { integrated_lufs: lufs, true_peak_dbtp: tp }
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. Try FFmpeg loudnorm print_format=summary lines matching the requested mode
-    let sum_i_prefix = match mode {
-        .InputAudit => "Input Integrated:"
-        .Pass2Output => "Output Integrated:"
-    }
-    let sum_tp_prefix = match mode {
-        .InputAudit => "Input True Peak:"
-        .Pass2Output => "Output True Peak:"
-    }
-    let found_sum_lufs: Option<f64> = .None
-    let found_sum_tp: Option<f64> = .None
-    for raw_line in text.lines() {
-        let line = raw_line.trim()
-        if line.starts_with(sum_i_prefix) {
-            if parse_first_f64_after(line, sum_i_prefix.len()) is .Some(v) {
-                found_sum_lufs = .Some(v)
-            }
-        } else if line.starts_with(sum_tp_prefix) {
-            if parse_first_f64_after(line, sum_tp_prefix.len()) is .Some(v) {
-                found_sum_tp = .Some(v)
-            }
-        }
-    }
-    if found_sum_lufs is .Some(lufs) {
-        if found_sum_tp is .Some(tp) {
-            return LoudnessMetrics { integrated_lufs: lufs, true_peak_dbtp: tp }
-        }
-    }
-
-    // 3. In InputAudit mode, parse section-aware FFmpeg ebur128 summary stderr:
-    //    accept `Peak:` ONLY inside a `True peak:` section; ignore `Sample peak:` sections.
-    if mode is .InputAudit {
-        let found_lufs: Option<f64> = .None
-        let found_tp: Option<f64> = .None
-        let in_true_peak = false
-        for raw_line in text.lines() {
-            let line = raw_line.trim()
-            if line.starts_with("True peak:") {
-                in_true_peak = true
-                if (line.contains("dBFS") || line.contains("dBTP"))
-                    && parse_first_f64_after(line, 10u64) is .Some(v)
-                {
-                    found_tp = .Some(v)
-                }
-            } else if line.starts_with("Sample peak:")
-                || line.starts_with("Integrated loudness:")
-                || line.starts_with("Loudness range:")
-                || line.starts_with("Summary:")
-            {
-                in_true_peak = false
-            } else if line.starts_with("I:") && line.contains("LUFS") {
-                if parse_first_f64_after(line, 2u64) is .Some(v) {
-                    found_lufs = .Some(v)
-                }
-            } else if in_true_peak
-                && line.starts_with("Peak:")
-                && (line.contains("dBFS") || line.contains("dBTP"))
-            {
-                if parse_first_f64_after(line, 5u64) is .Some(v) {
-                    found_tp = .Some(v)
-                }
-            }
-        }
-        if found_lufs is .Some(lufs) {
-            if found_tp is .Some(tp) {
-                return LoudnessMetrics { integrated_lufs: lufs, true_peak_dbtp: tp }
-            }
-        }
-    }
-
-    fail AudioError {
-        code: "LOUDNESS_PARSE",
-        message: "unable to parse integrated LUFS and true peak from FFmpeg loudnorm/ebur128 output",
+    LoudnessMetrics {
+        integrated_lufs: m.integrated_lufs,
+        true_peak_dbtp: m.true_peak_dbtp,
     }
 }
 
@@ -359,13 +86,15 @@ pub fn parse_loudness_metrics(text: str) -> LoudnessMetrics fails { AudioError }
 }
 
 /// Builds a fail-closed `AudioTelemetry` from native `ffprobe` JSON, FFmpeg `loudnorm`/`ebur128`
-/// output, explicit `LoudnessMode`, explicit `MasteringProvenance`, speech separation, and ADM flag.
+/// output, explicit `LoudnessMode`, explicit `MasteringProvenance`, speech separation,
+/// pre-AAC true peak headroom, and ADM flag.
 pub fn parse_native_audio_telemetry(
     ffprobe_json: str,
     loudness_text: str,
     mode: LoudnessMode,
     provenance: MasteringProvenance,
     speech_separation_db: f64,
+    pre_aac_true_peak_dbtp: Option<f64>,
     has_adm_metadata: bool,
 ) -> AudioTelemetry fails { AudioError } {
     let stream = parse_ffprobe_audio_json(ffprobe_json)?
@@ -387,6 +116,7 @@ pub fn parse_native_audio_telemetry(
         profile: stream.profile,
         bitrate_kbps: stream.bitrate_kbps,
         has_adm_metadata,
+        pre_aac_true_peak_dbtp,
         language: stream.language,
     }
 }

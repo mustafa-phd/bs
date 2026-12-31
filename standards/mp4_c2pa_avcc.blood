@@ -1,0 +1,246 @@
+/// Shared ISO/IEC 14496-15 `avcC` PPS CABAC parser and bounded streaming C2PA/JUMBF
+/// scanner for ISO BMFF MP4 boxes (`bs.standards`, Tier 3).
+namespace bs.standards
+
+/// Maximum bytes scanned inside a single `uuid`, `free`, or `skip` MP4 box (16 MiB).
+pub const MP4_UUID_SCAN_CAP: u64 = 16777216u64
+
+pub fn mp4_be_u16(data: [u8], off: u64) -> u64 {
+    data[off].to_u64() * 256u64 + data[off + 1u64].to_u64()
+}
+
+pub fn mp4_be_u32(data: [u8], off: u64) -> u64 {
+    data[off].to_u64() * 16777216u64
+        + data[off + 1u64].to_u64() * 65536u64
+        + data[off + 2u64].to_u64() * 256u64
+        + data[off + 3u64].to_u64()
+}
+
+pub fn mp4_fourcc(data: [u8], off: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(data[off])
+    b.push_byte(data[off + 1u64])
+    b.push_byte(data[off + 2u64])
+    b.push_byte(data[off + 3u64])
+    b.to_str() catch { std.Malformed { .. } => "????" }
+}
+
+/// Decodes 15-bit packed ISO 639-2/T language code from `mdhd` (5 bits per char + 0x60).
+pub fn decode_mp4_iso639_lang(packed: u64) -> str {
+    let c1 = ((packed / 1024u64) % 32u64) + 96u64
+    let c2 = ((packed / 32u64) % 32u64) + 96u64
+    let c3 = (packed % 32u64) + 96u64
+    if c1 < 97u64 || c1 > 122u64 || c2 < 97u64 || c2 > 122u64 || c3 < 97u64 || c3 > 122u64 {
+        return "und"
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_byte(c1.to_u8())
+    b.push_byte(c2.to_u8())
+    b.push_byte(c3.to_u8())
+    b.to_str() catch { std.Malformed { .. } => "und" }
+}
+
+priv fn rbsp_read_bit(rbsp: [u8], bit_pos: u64) -> Option<u8> {
+    let byte_idx = bit_pos / 8u64
+    if byte_idx >= rbsp.len() {
+        return .None
+    }
+    let shift = (7u64 - (bit_pos % 8u64)).to_u8()
+    .Some((rbsp[byte_idx] >> shift) & 1u8)
+}
+
+priv fn rbsp_skip_ue(rbsp: [u8], mut bit_pos: u64) -> bool {
+    let zeros: u64 = 0u64
+    while true {
+        let .Some(bit) = rbsp_read_bit(rbsp, bit_pos) else { return false }
+        bit_pos += 1u64
+        if bit == 1u8 { break }
+        zeros += 1u64
+        if zeros > 31u64 { return false }
+    }
+    if bit_pos + zeros > rbsp.len() * 8u64 {
+        return false
+    }
+    bit_pos += zeros
+    true
+}
+
+/// Parses an ISO/IEC 14496-15 `AVCDecoderConfigurationRecord` (`avcC`) payload to extract
+/// ITU-T H.264 §7.3.2.2 `entropy_coding_mode_flag` (CABAC=1, CAVLC=0) from the PPS NAL RBSP.
+pub fn parse_avcc_cabac_flag(data: [u8], start: u64, end: u64) -> Option<bool> {
+    if end < start + 7u64 { return .None }
+    let num_sps = (data[start + 5u64] & 0x1Fu8).to_u64()
+    let p = start + 6u64
+    for _ in 0u64..num_sps {
+        if p + 2u64 > end { return .None }
+        let sps_len = mp4_be_u16(data, p)
+        p += 2u64
+        if p + sps_len > end { return .None }
+        p += sps_len
+    }
+    if p >= end { return .None }
+    let num_pps = data[p].to_u64()
+    p += 1u64
+    if num_pps == 0u64 { return .None }
+    let found_any = false
+    let all_cabac = true
+    for _ in 0u64..num_pps {
+        if p + 2u64 > end { return .None }
+        let pps_len = mp4_be_u16(data, p)
+        p += 2u64
+        if pps_len < 2u64 || p + pps_len > end { return .None }
+        if (data[p] & 0x1Fu8) == 8u8 {
+            let rbsp: Vec<u8> = Vec.with_capacity(pps_len)
+            let zeros: u64 = 0u64
+            for k in (p + 1u64)..(p + pps_len) {
+                let b = data[k]
+                if zeros >= 2u64 && b == 0x03u8 {
+                    zeros = 0u64
+                    continue
+                }
+                rbsp.push(b)
+                if b == 0u8 { zeros += 1u64 } else { zeros = 0u64 }
+            }
+            let bit_pos: u64 = 0u64
+            if rbsp_skip_ue(rbsp.view_of(), mut bit_pos) && rbsp_skip_ue(rbsp.view_of(), mut bit_pos) {
+                if rbsp_read_bit(rbsp.view_of(), bit_pos) is .Some(flag) {
+                    found_any = true
+                    if flag == 0u8 { all_cabac = false }
+                }
+            }
+        }
+        p += pps_len
+    }
+    if found_any { .Some(all_cabac) } else { .None }
+}
+
+priv fn mp4_is_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn mp4_lower_ascii(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn mp4_match_ci(data: [u8], pos: u64, end: u64, pat: [u8]) -> bool {
+    if pos + pat.len() > end { return false }
+    for i in 0u64..pat.len() {
+        if mp4_lower_ascii(data[pos + i]) != pat[i] { return false }
+    }
+    true
+}
+
+/// Token-bounded case-insensitive scan for `c2pa`, `jumbf`, or standalone `jumb`.
+pub fn mp4_range_has_c2pa_ascii(data: [u8], start: u64, end: u64) -> bool {
+    if end < start + 4u64 { return false }
+    let pat_c2pa: Vec<u8> = [99u8, 50u8, 112u8, 97u8]
+    let pat_jumbf: Vec<u8> = [106u8, 117u8, 109u8, 98u8, 102u8]
+    let pat_jumb: Vec<u8> = [106u8, 117u8, 109u8, 98u8]
+    for i in start..(end - 3u64) {
+        if i > start && mp4_is_alnum(data[i - 1u64]) { continue }
+        if mp4_match_ci(data, i, end, pat_c2pa.view_of()) {
+            let after = i + 4u64
+            if after == end || !mp4_is_alnum(data[after]) { return true }
+        }
+        if mp4_match_ci(data, i, end, pat_jumbf.view_of()) {
+            let after = i + 5u64
+            if after == end || !mp4_is_alnum(data[after]) { return true }
+        }
+        if mp4_match_ci(data, i, end, pat_jumb.view_of()) {
+            let after = i + 4u64
+            if after == end || !mp4_is_alnum(data[after]) { return true }
+        }
+    }
+    false
+}
+
+pub fn mp4_is_c2pa_uuid_16(data: [u8], off: u64) -> bool {
+    if off + 16u64 > data.len() { return false }
+    let manifest_uuid: Vec<u8> = [
+        0x63u8, 0x32u8, 0x70u8, 0x61u8, 0x00u8, 0x11u8, 0x00u8, 0x10u8,
+        0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8,
+    ]
+    let claim_uuid: Vec<u8> = [
+        0xD8u8, 0xFEu8, 0xC3u8, 0xD6u8, 0x1Bu8, 0x0Eu8, 0x48u8, 0x3Cu8,
+        0x92u8, 0x97u8, 0x58u8, 0x28u8, 0x87u8, 0x7Eu8, 0xC4u8, 0x81u8,
+    ]
+    let m_ok = true
+    let c_ok = true
+    for i in 0u64..16u64 {
+        if data[off + i] != manifest_uuid[i] { m_ok = false }
+        if data[off + i] != claim_uuid[i] { c_ok = false }
+    }
+    m_ok || c_ok
+}
+
+priv fn mp4_parse_jumbf_hdr(data: [u8], off: u64, limit: u64) -> (bool, u64, u64) {
+    if off + 8u64 > limit { return (false, 0u64, 0u64) }
+    let size32 = mp4_be_u32(data, off)
+    if size32 == 0u64 {
+        let box_size = limit - off
+        if box_size < 24u64 { return (false, 0u64, 0u64) }
+        return (true, 8u64, box_size)
+    }
+    if size32 == 1u64 {
+        if off + 16u64 > limit { return (false, 0u64, 0u64) }
+        let hi = mp4_be_u32(data, off + 8u64)
+        let lo = mp4_be_u32(data, off + 12u64)
+        let xlbox = (hi << 32u64) | lo
+        if xlbox < 24u64 || xlbox > limit - off { return (false, 0u64, 0u64) }
+        return (true, 16u64, xlbox)
+    }
+    if size32 < 24u64 || size32 > limit - off { return (false, 0u64, 0u64) }
+    (true, 8u64, size32)
+}
+
+priv fn mp4_is_c2pa_jumd_at(data: [u8], off: u64, limit: u64) -> bool {
+    if off + 8u64 > limit || mp4_fourcc(data, off + 4u64) != "jumd" { return false }
+    let (ok, hdr, sz) = mp4_parse_jumbf_hdr(data, off, limit)
+    if !ok { return false }
+    let box_end = off + sz
+    let uuid_off = off + hdr
+    if uuid_off + 16u64 > box_end { return false }
+    if mp4_is_c2pa_uuid_16(data, uuid_off) { return true }
+    if uuid_off + 17u64 < box_end && (data[uuid_off + 16u64] & 0x02u8) != 0u8 {
+        if mp4_range_has_c2pa_ascii(data, uuid_off + 17u64, box_end) { return true }
+    }
+    false
+}
+
+pub fn mp4_has_c2pa_jumbf_structure(payload: [u8]) -> bool {
+    if payload.len() < 24u64 { return false }
+    if mp4_is_c2pa_jumd_at(payload, 0u64, payload.len()) { return true }
+    if payload.len() < 32u64 { return false }
+    let limit = payload.len() - 31u64
+    for off in 0u64..limit {
+        if payload[off + 4u64] == 0x6Au8
+            && payload[off + 5u64] == 0x75u8
+            && payload[off + 6u64] == 0x6Du8
+            && payload[off + 7u64] == 0x62u8
+        {
+            let (j_ok, j_hdr, j_sz) = mp4_parse_jumbf_hdr(payload, off, payload.len())
+            if j_ok && mp4_is_c2pa_jumd_at(payload, off + j_hdr, off + j_sz) { return true }
+        }
+    }
+    false
+}
+
+pub fn mp4_blob_has_c2pa_bytes(buf: [u8], is_uuid: bool) -> bool {
+    if is_uuid && buf.len() >= 4u64
+        && buf[0] == 216u8 && buf[1] == 254u8 && buf[2] == 195u8 && buf[3] == 214u8
+    {
+        return true
+    }
+    mp4_range_has_c2pa_ascii(buf, 0u64, buf.len()) || mp4_has_c2pa_jumbf_structure(buf)
+}
+
+pub fn mp4_looks_like_box_header(hdr: [u8], body_len: u64) -> bool {
+    if hdr.len() < 8u64 || body_len < 8u64 { return false }
+    let sz = mp4_be_u32(hdr, 0u64)
+    if sz < 8u64 || sz > body_len { return false }
+    for i in 4u64..8u64 {
+        let b = hdr[i]
+        if b < 32u8 || b > 126u8 { return false }
+    }
+    true
+}

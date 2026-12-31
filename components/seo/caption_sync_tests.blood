@@ -180,9 +180,9 @@ test "multi-format caption validator checks VTT/TTML parity, CPS, 42-char line, 
     let bundle = generate_captions_bundle(spec, .Some(seg_json.clone()))
 
     // 1. VTT & TTML cue parsing parity with SRT (including chapter-boundary >= 100ms gaps)
-    let srt_ar = parse_srt_cues(bundle.ar_srt)
-    let vtt_ar = parse_vtt_cues(bundle.ar_vtt)
-    let ttml_ar = parse_ttml_cues(bundle.ar_ttml)
+    let srt_ar = parse_srt_cues(bundle.ar_srt)?
+    let vtt_ar = parse_vtt_cues(bundle.ar_vtt)?
+    let ttml_ar = parse_ttml_cues(bundle.ar_ttml)?
     assert srt_ar.len() == vtt_ar.len() && vtt_ar.len() == ttml_ar.len()
     for i in 0u64..srt_ar.len() {
         assert srt_ar[i].start_ns == vtt_ar[i].start_ns && vtt_ar[i].start_ns == ttml_ar[i].start_ns
@@ -218,4 +218,120 @@ test "multi-format caption validator checks VTT/TTML parity, CPS, 42-char line, 
     assert !has_balanced_bidi_isolates("\u{2069}نص عربي\u{2067}", true)
     assert !has_balanced_bidi_isolates("نص عربي بدون عزل", true)
     assert has_balanced_bidi_isolates("\u{2067}نص عربي مع \u{2066}UR\u{2069} معزول\u{2069}", true)
+}
+
+test "single-pass VTT and XML entity decoding is non-recursive and covers all allowed entities" {
+    // WebVTT: &lt; &gt; &amp; &lrm; &rlm; &nbsp;
+    let vtt_in = "A &amp; B &lt;C&gt; &lrm;x&rlm;&nbsp;y &amp;lt;literal&amp;gt;"
+    let vtt_out = unescape_vtt_entities(vtt_in)
+    assert vtt_out == "A & B <C> \u{200E}x\u{200F}\u{00A0}y &lt;literal&gt;"
+    assert !vtt_out.contains("<literal>")
+
+    // XML/TTML: &lt; &gt; &amp; &quot; &apos;
+    let xml_in = "A &amp; B &lt;C&gt; &quot;q&quot; &apos;a&apos; &amp;lt;stay&amp;gt;"
+    let xml_out = unescape_xml_entities(xml_in)
+    assert xml_out == "A & B <C> \"q\" 'a' &lt;stay&gt;"
+    assert !xml_out.contains("<stay>")
+
+    // parse_vtt_cues decodes once
+    let vtt = "WEBVTT\nKind: captions\nLanguage: en\n\nc1\n00:00:00.000 --> 00:00:02.000\n&amp;lt;tag&amp;gt; &lrm;ok&rlm;&nbsp;1\n"
+    let cues = parse_vtt_cues(vtt)?
+    assert cues.len() == 1u64
+    assert cues[0].text == "&lt;tag&gt; \u{200E}ok\u{200F}\u{00A0}1"
+}
+
+test "caption parsers return explicit parse errors instead of silently dropping malformed timestamps" {
+    let bad_srt = "1\n00:65:00,000 --> 00:66:02,000\nInvalid minutes.\n"
+    assert (try parse_srt_cues(bad_srt)).is_err()
+    assert !parse_srt_cues_with_errors(bad_srt).errors.is_empty()
+
+    let bad_vtt = "WEBVTT\nKind: captions\nLanguage: en\n\nc1\n00:00:75.000 --> 00:01:02.000\nInvalid seconds.\n"
+    assert (try parse_vtt_cues(bad_vtt)).is_err()
+    assert !parse_vtt_cues_with_errors(bad_vtt).errors.is_empty()
+
+    let bad_ttml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><tt xml:lang=\"en\" xmlns=\"http://www.w3.org/ns/ttml\"><body><div><p begin=\"00:99:00.000\" end=\"00:99:02.000\">Bad ts</p></div></body></tt>"
+    assert (try parse_ttml_cues(bad_ttml)).is_err()
+    assert !parse_ttml_cues_with_errors(bad_ttml).errors.is_empty()
+
+    let missing_attr_ttml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><tt xml:lang=\"en\" xmlns=\"http://www.w3.org/ns/ttml\"><body><div><p>No begin or end</p></div></body></tt>"
+    assert (try parse_ttml_cues(missing_attr_ttml)).is_err()
+}
+
+test "shared language resolution fails closed and per-line/BiDi helpers enforce limits" {
+    assert resolve_caption_lang("ar", "captions.srt", "") is .Ok("ara")
+    assert resolve_caption_lang("eng", "captions.srt", "") is .Ok("eng")
+    assert resolve_caption_lang("", "captions.vtt", "WEBVTT\nLanguage: ar\n\n") is .Ok("ara")
+    assert resolve_caption_lang("", "captions.ttml", "<tt xml:lang=\"en\" xmlns=\"http://www.w3.org/ns/ttml\"></tt>") is .Ok("eng")
+    assert resolve_caption_lang("", "dir/ar_ep1.srt", "") is .Ok("ara")
+    assert resolve_caption_lang("", "dir/ara.srt", "") is .Ok("ara")
+    assert resolve_caption_lang("", "dir/en_ep1.srt", "") is .Ok("eng")
+    assert resolve_caption_lang("", "dir/eng.srt", "") is .Ok("eng")
+    assert resolve_caption_lang("", "captions.srt", "1\n00:00:00,000 --> 00:00:02,000\nHello\n").is_err()
+    assert resolve_caption_lang("fr", "ar.srt", "").is_err()
+
+    // Per-line 42-char cap: 60 chars on line 1 + 10 chars on line 2 (70 total <= 84) must fail
+    let long_line_cue = ParsedSrtCue {
+        index: 1u64,
+        seq_num: 1u64,
+        start_ns: 0u64,
+        end_ns: 5000000000u64,
+        text: "This first subtitle line has sixty visible characters here!!\nTen chars!",
+        line_count: 2u64,
+    }
+    let q_issues: Vec<SyncDriftIssue> = []
+    validate_caption_track_quality("en.srt", [long_line_cue], false, MAX_CUE_CPS, MIN_CUE_GAP_NS, mut q_issues)
+    assert has_issue_rule(q_issues, "SYNC_CAPTION_LINE_LENGTH")
+
+    // Pure-Arabic cue allowed when require_pure_arabic_isolates=false; unisolated mixed line fails
+    assert validate_arabic_cue_bidi("الخدمات الرقمية تختصر الوقت.", false)
+    assert !validate_arabic_cue_bidi("\u{2067}منصة \u{2066}UR\u{2069}\u{2069}\nمؤشر GTMI 2025", false)
+}
+
+test "validate_script_caption_sync passes escaped SDH cues in VTT/TTML and fails when SDH is absent" {
+    let spec = sample_episode_spec("ep-sdh-esc")
+    spec.chapters[0].start_ns = 0u64
+    spec.chapters[0].duration_ns = 12000000000u64
+    spec.chapters[1].start_ns = 12000000000u64
+    spec.chapters[1].duration_ns = 10000000000u64
+    spec.chapters[2].start_ns = 22000000000u64
+    spec.chapters[2].duration_ns = 5000000000u64
+
+    let seg_json = sample_script_segments_json()
+        .replace("[موسيقى افتتاحية هادئة]", "[صوت & <تنبيه> '1' \\\"هادئ\\\"]")
+        .replace("[Quiet opening music]", "[Sound & <Alert> '1' \\\"soft\\\"]")
+    let script = parse_script_segments(seg_json)?
+    let bundle = generate_captions_bundle(spec, .Some(seg_json.clone()))
+    assert bundle.en_vtt.contains("&amp;") && bundle.en_vtt.contains("&lt;Alert&gt;")
+    assert bundle.en_ttml.contains("&amp;") && bundle.en_ttml.contains("&quot;soft&quot;") && bundle.en_ttml.contains("&apos;1&apos;")
+
+    let arts = SyncArtifacts {
+        metadata_seo_md: "",
+        localization_json: "",
+        ar_srt: bundle.ar_srt.clone(),
+        en_srt: bundle.en_srt.clone(),
+        ar_vtt: bundle.ar_vtt.clone(),
+        en_vtt: bundle.en_vtt.clone(),
+        ar_ttml: bundle.ar_ttml.clone(),
+        en_ttml: bundle.en_ttml.clone(),
+        script_segments_json: seg_json.clone(),
+    }
+    let ok_issues = validate_script_caption_sync(spec, script, arts)
+    assert !has_issue_rule(ok_issues, "SYNC_CAPTION_SDH_MISSING")
+    assert ok_issues.is_empty()
+
+    // Genuinely missing SDH cue still triggers SYNC_CAPTION_SDH_MISSING
+    let missing_en_ttml = bundle.en_ttml.replace("&lt;Alert&gt;", "Silence")
+    let bad_arts = SyncArtifacts {
+        metadata_seo_md: "",
+        localization_json: "",
+        ar_srt: bundle.ar_srt.clone(),
+        en_srt: bundle.en_srt.clone(),
+        ar_vtt: bundle.ar_vtt.clone(),
+        en_vtt: bundle.en_vtt.clone(),
+        ar_ttml: bundle.ar_ttml.clone(),
+        en_ttml: missing_en_ttml,
+        script_segments_json: seg_json,
+    }
+    let bad_issues = validate_script_caption_sync(spec, script, bad_arts)
+    assert has_issue_rule(bad_issues, "SYNC_CAPTION_SDH_MISSING")
 }

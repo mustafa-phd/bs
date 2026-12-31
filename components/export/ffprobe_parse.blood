@@ -1,398 +1,41 @@
-/// Fail-closed native `ffprobe` (`streams` + `format` + `packets`/`frames`) JSON parser for `bs.export`.
-/// Removes all hardcoded passing defaults for GOP, CABAC, `moov_before_mdat`, and `elst_count`.
+/// Thin `bs.export` consumer of canonical `bs.standards.parse_ffprobe_video_core`.
+/// Enforces exact integer FPS, decode-order `packets` GOP telemetry, video stream `bit_rate`,
+/// and MP4 `avcC` PPS CABAC precedence over JSON claims (including flat `FfprobeVideoInfo` decode).
 namespace bs.export
-
-priv fn probe_str(v: view std.json.Value, key: str) -> Option<str> {
-    let .Some(fv) = v.get_view(key) else { return .None }
-    fv.as_str()
-}
-
-priv fn probe_u64(v: view std.json.Value, key: str) -> Option<u64> {
-    let .Some(fv) = v.get_view(key) else { return .None }
-    if fv.as_u64() is .Some(n) {
-        return .Some(n)
-    }
-    if fv.as_str() is .Some(s) {
-        let parsed: Option<u64> = try std.num.parse_u64(s.trim())
-        if parsed is .Some(n) {
-            return .Some(n)
-        }
-    }
-    .None
-}
-
-priv fn probe_i64(v: view std.json.Value, key: str) -> Option<i64> {
-    let .Some(fv) = v.get_view(key) else { return .None }
-    if fv.as_i64() is .Some(n) {
-        return .Some(n)
-    }
-    if fv.as_str() is .Some(s) {
-        let parsed: Option<i64> = try std.num.parse_i64(s.trim())
-        if parsed is .Some(n) {
-            return .Some(n)
-        }
-    }
-    .None
-}
-
-priv fn probe_bool(v: view std.json.Value, key: str) -> Option<bool> {
-    let .Some(fv) = v.get_view(key) else { return .None }
-    if fv.as_bool() is .Some(b) {
-        return .Some(b)
-    }
-    if fv.as_u64() is .Some(n) {
-        if n == 1u64 { return .Some(true) }
-        if n == 0u64 { return .Some(false) }
-    }
-    if fv.as_str() is .Some(s) {
-        let low = std.text.ascii_lower_str(s.trim())
-        if low == "true" || low == "1" { return .Some(true) }
-        if low == "false" || low == "0" { return .Some(false) }
-    }
-    .None
-}
-
-priv fn parse_fps_u64(r_frame_rate: str) -> u64 {
-    let trimmed = r_frame_rate.trim()
-    if trimmed.contains("/") {
-        let parts = trimmed.split("/")
-        if parts.len() == 2u64 {
-            let n_opt: Option<u64> = try std.num.parse_u64(parts[0].trim())
-            let d_opt: Option<u64> = try std.num.parse_u64(parts[1].trim())
-            if n_opt is .Some(n) {
-                if d_opt is .Some(d) {
-                    if d > 0u64 {
-                        return n / d
-                    }
-                }
-            }
-        }
-        return 0u64
-    }
-    let parsed: Option<u64> = try std.num.parse_u64(trimmed)
-    parsed ?? 0u64
-}
-
-/// Derives `(gop_frames, closed_gop)` from `frames` or `packets` telemetry arrays.
-/// Handles short clips (< 2s) accurately: a single keyframe at index 0 with `total < 2*fps`
-/// and no open-GOP PTS inversion yields `(2*fps, true)`. Returns `.None` if unmeasured.
-priv fn derive_gop_from_telemetry(
-    root: view std.json.Value,
-    fps: u64,
-) -> Option<(u64, bool)> {
-    let target_2s = if fps > 0u64 { fps * 2u64 } else { 120u64 }
-    let key_indices: Vec<u64> = []
-    let total_video: u64 = 0u64
-    let closed_ok = true
-    let have_key_pts = false
-    let last_key_pts: i64 = 0i64
-
-    if root.get_view("frames") is .Some(frames) {
-        if frames.is_array() && frames.len() > 0u64 {
-            for i in 0u64..frames.len() {
-                let .Some(fr) = frames.at_view(i) else { continue }
-                if probe_str(fr, "media_type") is .Some(mt) {
-                    if mt != "video" { continue }
-                }
-                let is_key = (probe_u64(fr, "key_frame") ?? 0u64) == 1u64
-                    || (probe_str(fr, "pict_type") ?? "") == "I"
-                let pts_opt = probe_i64(fr, "pts")
-                if is_key {
-                    key_indices.push(total_video)
-                    if pts_opt is .Some(p) {
-                        have_key_pts = true
-                        last_key_pts = p
-                    }
-                } else if have_key_pts {
-                    if pts_opt is .Some(p) {
-                        if p < last_key_pts {
-                            closed_ok = false
-                        }
-                    }
-                }
-                if probe_bool(fr, "closed_gop") is .Some(cg) {
-                    if !cg { closed_ok = false }
-                }
-                total_video += 1u64
-            }
-        }
-    }
-
-    if total_video == 0u64 {
-        if root.get_view("packets") is .Some(pkts) {
-            if pkts.is_array() && pkts.len() > 0u64 {
-                for i in 0u64..pkts.len() {
-                    let .Some(pk) = pkts.at_view(i) else { continue }
-                    if probe_str(pk, "codec_type") is .Some(ct) {
-                        if ct != "video" { continue }
-                    }
-                    let flags = probe_str(pk, "flags") ?? ""
-                    let is_key = flags.contains("K")
-                    let pts_opt = probe_i64(pk, "pts")
-                    if is_key {
-                        key_indices.push(total_video)
-                        if pts_opt is .Some(p) {
-                            have_key_pts = true
-                            last_key_pts = p
-                        }
-                    } else if have_key_pts {
-                        if pts_opt is .Some(p) {
-                            if p < last_key_pts {
-                                closed_ok = false
-                            }
-                        }
-                    }
-                    total_video += 1u64
-                }
-            }
-        }
-    }
-
-    if total_video == 0u64 || key_indices.is_empty() {
-        return .None
-    }
-    if key_indices[0] != 0u64 {
-        return .Some((0u64, false))
-    }
-    if key_indices.len() == 1u64 {
-        // Short clip (< 2s): single IDR at frame 0 is compliant with 2s closed GOP
-        if total_video < target_2s {
-            return .Some((target_2s, closed_ok))
-        }
-        // Clip >= 2s with only 1 keyframe violates 2s GOP cadence
-        return .Some((total_video, closed_ok))
-    }
-    let first_gap = key_indices[1] - key_indices[0]
-    for k in 2u64..key_indices.len() {
-        let gap = key_indices[k] - key_indices[k - 1u64]
-        if gap != first_gap {
-            return .Some((0u64, closed_ok))
-        }
-    }
-    let trailing_span = total_video - key_indices[key_indices.len() - 1u64]
-    if trailing_span > first_gap || trailing_span > target_2s {
-        return .Some((trailing_span, closed_ok))
-    }
-    .Some((first_gap, closed_ok))
-}
 
 /// Parses native `ffprobe` JSON with optional real MP4 container box measurements.
 /// Fails closed if any compliance field (`gop_frames`, `closed_gop`, `cabac_enabled`,
-/// `moov_before_mdat`, `elst_count`) is unmeasured.
+/// `moov_before_mdat`, `elst_count`, `bit_rate`, exact FPS) is unmeasured or invalid.
 pub fn parse_ffprobe_video_json_with_mp4(
     json_text: str,
     mp4_boxes: Option<ExportMp4Boxes>,
 ) -> FfprobeVideoInfo fails { ExportError } {
-    let root = std.json.Value.parse(json_text) catch {
-        std.json.Bad { .. } => fail ExportError {
-            code: "PROBE_JSON",
-            message: "malformed ffprobe JSON output",
-        }
-    }
-    let .Some(streams) = root.get_view("streams") else {
-        fail ExportError {
-            code: "PROBE_NO_STREAMS",
-            message: "ffprobe JSON missing 'streams' array",
-        }
-    }
-    if !streams.is_array() {
-        fail ExportError {
-            code: "PROBE_NO_STREAMS",
-            message: "ffprobe JSON 'streams' field is not an array",
-        }
-    }
-
-    let video_idx: Option<u64> = .None
-    for i in 0u64..streams.len() {
-        let .Some(st) = streams.at_view(i) else { continue }
-        if probe_str(st, "codec_type") is .Some(ct) {
-            if ct == "video" {
-                video_idx = .Some(i)
-                break
-            }
-        }
-    }
-    let .Some(idx) = video_idx else {
-        fail ExportError {
-            code: "PROBE_NO_VIDEO",
-            message: "ffprobe JSON contains no video stream",
-        }
-    }
-    let .Some(st) = streams.at_view(idx) else {
-        fail ExportError { code: "PROBE_NO_VIDEO", message: "missing video stream entry" }
-    }
-
-    let .Some(codec_name) = probe_str(st, "codec_name") else {
-        fail ExportError { code: "PROBE_FIELD", message: "ffprobe video stream missing codec_name" }
-    }
-    let .Some(codec_tag_string) = probe_str(st, "codec_tag_string") else {
-        fail ExportError { code: "PROBE_FIELD", message: "ffprobe video stream missing codec_tag_string" }
-    }
-    let .Some(profile) = probe_str(st, "profile") else {
-        fail ExportError { code: "PROBE_FIELD", message: "ffprobe video stream missing profile" }
-    }
-    let .Some(level) = probe_u64(st, "level") else {
-        fail ExportError { code: "PROBE_FIELD", message: "ffprobe video stream missing or invalid level" }
-    }
-    let .Some(width) = probe_u64(st, "width") else {
-        fail ExportError { code: "PROBE_FIELD", message: "ffprobe video stream missing or invalid width" }
-    }
-    let .Some(height) = probe_u64(st, "height") else {
-        fail ExportError { code: "PROBE_FIELD", message: "ffprobe video stream missing or invalid height" }
-    }
-    let .Some(r_frame_rate) = probe_str(st, "r_frame_rate") else {
-        fail ExportError { code: "PROBE_FIELD", message: "ffprobe video stream missing r_frame_rate" }
-    }
-    let .Some(pix_fmt) = probe_str(st, "pix_fmt") else {
-        fail ExportError { code: "PROBE_FIELD", message: "ffprobe video stream missing pix_fmt" }
-    }
-    let .Some(color_range) = probe_str(st, "color_range") else {
-        fail ExportError { code: "PROBE_FIELD", message: "ffprobe video stream missing color_range" }
-    }
-    let .Some(color_primaries) = probe_str(st, "color_primaries") else {
-        fail ExportError { code: "PROBE_FIELD", message: "ffprobe video stream missing color_primaries" }
-    }
-    let .Some(color_transfer) = probe_str(st, "color_transfer") else {
-        fail ExportError { code: "PROBE_FIELD", message: "ffprobe video stream missing color_transfer" }
-    }
-    let .Some(color_space) = probe_str(st, "color_space") else {
-        fail ExportError { code: "PROBE_FIELD", message: "ffprobe video stream missing color_space" }
-    }
-
-    let bit_rate_bps = if probe_u64(st, "bit_rate") is .Some(b) {
-        b
-    } else if root.get_view("format") is .Some(fmt) {
-        if probe_u64(fmt, "bit_rate") is .Some(fb) {
-            fb
-        } else {
-            fail ExportError { code: "PROBE_FIELD", message: "ffprobe video stream and format missing bit_rate" }
-        }
-    } else {
-        fail ExportError { code: "PROBE_FIELD", message: "ffprobe video stream missing bit_rate" }
-    }
-
-    if codec_name.is_empty()
-        || codec_tag_string.is_empty()
-        || profile.is_empty()
-        || level == 0u64
-        || width == 0u64
-        || height == 0u64
-        || bit_rate_bps == 0u64
-    {
-        fail ExportError { code: "PROBE_FIELD", message: "ffprobe video stream has empty or zero compliance field" }
-    }
-
-    // Derive GOP cadence & closure from explicit fields or packet/frame telemetry (fail closed if unmeasured)
-    let fps = parse_fps_u64(r_frame_rate)
-    let derived_gop = derive_gop_from_telemetry(root, fps)
-    let gop_opt: Option<u64> = if probe_u64(st, "gop_frames") is .Some(g) {
-        .Some(g)
-    } else if probe_u64(root, "gop_frames") is .Some(g) {
-        .Some(g)
-    } else if derived_gop is .Some(pair) {
-        .Some(pair.0)
-    } else {
-        .None
-    }
-    let .Some(gop_frames) = gop_opt else {
-        fail ExportError {
-            code: "PROBE_UNMEASURED",
-            message: "ffprobe JSON missing GOP cadence measurement (supply frames/packets telemetry or explicit gop_frames)",
-        }
-    }
-    let closed_opt: Option<bool> = if probe_bool(st, "closed_gop") is .Some(c) {
-        .Some(c)
-    } else if probe_bool(root, "closed_gop") is .Some(c) {
-        .Some(c)
-    } else if derived_gop is .Some(pair) {
-        .Some(pair.1)
-    } else {
-        .None
-    }
-    let .Some(closed_gop) = closed_opt else {
-        fail ExportError {
-            code: "PROBE_UNMEASURED",
-            message: "ffprobe JSON missing closed_gop measurement",
-        }
-    }
-
-    // Derive CABAC state: honor explicit JSON if present, then MP4 avcC PPS entropy_coding_mode_flag,
-    // then HEVC default true; fail closed with PROBE_UNMEASURED if unmeasured.
-    let mp4_avcc_cabac: Option<bool> = match mp4_boxes {
-        .Some(b) => b.avcc_cabac_enabled
+    let shared_opt: Option<bs.standards.SharedMp4Boxes> = match mp4_boxes {
+        .Some(b) => .Some(to_shared_mp4_boxes(b))
         .None => .None
     }
-    let cabac_opt: Option<bool> = if probe_bool(st, "cabac_enabled") is .Some(c) {
-        .Some(c)
-    } else if probe_bool(root, "cabac_enabled") is .Some(c) {
-        .Some(c)
-    } else if probe_bool(st, "cabac") is .Some(c) {
-        .Some(c)
-    } else if probe_bool(st, "entropy_coding_mode_flag") is .Some(c) {
-        .Some(c)
-    } else if mp4_avcc_cabac is .Some(c) {
-        .Some(c)
-    } else if codec_name == "hevc" {
-        .Some(true)
-    } else {
-        .None
+    let parsed = bs.standards.parse_ffprobe_video_core(json_text, shared_opt, true) catch {
+        e => fail ExportError { code: e.code, message: e.message }
     }
-    let .Some(cabac_enabled) = cabac_opt else {
-        fail ExportError {
-            code: "PROBE_UNMEASURED",
-            message: "ffprobe H.264 video stream missing CABAC entropy coding telemetry (supply MP4 with avcC PPS or explicit cabac_enabled)",
-        }
-    }
-
-    // Container box layout (`moov_before_mdat` & `elst_count`): from real MP4 scan or explicit JSON (fail closed)
-    let (moov_before_mdat, elst_count) = match mp4_boxes {
-        .Some(b) => (b.has_moov && b.has_mdat && b.moov_before_mdat, b.elst_count)
-        .None => {
-            let moov_opt: Option<bool> = if probe_bool(st, "moov_before_mdat") is .Some(m) {
-                .Some(m)
-            } else {
-                probe_bool(root, "moov_before_mdat")
-            }
-            let .Some(moov_ok) = moov_opt else {
-                fail ExportError {
-                    code: "PROBE_UNMEASURED",
-                    message: "ffprobe JSON missing MP4 container moov_before_mdat measurement (inspect MP4 file or supply --mp4)",
-                }
-            }
-            let elst_opt: Option<u64> = if probe_u64(st, "elst_count") is .Some(e) {
-                .Some(e)
-            } else {
-                probe_u64(root, "elst_count")
-            }
-            let .Some(elst_n) = elst_opt else {
-                fail ExportError {
-                    code: "PROBE_UNMEASURED",
-                    message: "ffprobe JSON missing MP4 container elst_count measurement (inspect MP4 file or supply --mp4)",
-                }
-            }
-            (moov_ok, elst_n)
-        }
-    }
-
     FfprobeVideoInfo {
-        codec_name,
-        codec_tag_string,
-        profile,
-        level,
-        width,
-        height,
-        r_frame_rate,
-        pix_fmt,
-        color_range,
-        color_primaries,
-        color_transfer,
-        color_space,
-        bit_rate_bps,
-        gop_frames,
-        closed_gop,
-        cabac_enabled,
-        moov_before_mdat,
-        elst_count,
+        codec_name: parsed.codec_name,
+        codec_tag_string: parsed.codec_tag,
+        profile: parsed.profile,
+        level: parsed.level,
+        width: parsed.width,
+        height: parsed.height,
+        r_frame_rate: parsed.r_frame_rate,
+        pix_fmt: parsed.pix_fmt,
+        color_range: parsed.color_range,
+        color_primaries: parsed.color_primaries,
+        color_transfer: parsed.color_transfer,
+        color_space: parsed.color_space,
+        bit_rate_bps: parsed.bit_rate_bps,
+        gop_frames: parsed.gop_frames,
+        closed_gop: parsed.closed_gop,
+        cabac_enabled: parsed.cabac_enabled,
+        moov_before_mdat: parsed.moov_before_mdat,
+        elst_count: parsed.elst_count,
     }
 }
 
@@ -402,7 +45,9 @@ pub fn parse_ffprobe_video_json(json_text: str) -> FfprobeVideoInfo fails { Expo
     parse_ffprobe_video_json_with_mp4(json_text, .None)?
 }
 
-/// Decodes either native `ffprobe` JSON (with optional real MP4 box measurements) or a complete flat `FfprobeVideoInfo` JSON.
+/// Decodes either native `ffprobe` JSON (with optional real MP4 box measurements) or a complete
+/// flat `FfprobeVideoInfo` JSON. When `mp4_boxes` is supplied, real MP4 `moov_before_mdat`,
+/// `elst_count`, and `avcc_cabac_enabled` override JSON claims.
 pub fn decode_video_probe_input_with_mp4(
     json_text: str,
     mp4_boxes: Option<ExportMp4Boxes>,
@@ -423,6 +68,9 @@ pub fn decode_video_probe_input_with_mp4(
     if mp4_boxes is .Some(b) {
         info.moov_before_mdat = b.has_moov && b.has_mdat && b.moov_before_mdat
         info.elst_count = b.elst_count
+        if b.avcc_cabac_enabled is .Some(cabac) {
+            info.cabac_enabled = cabac
+        }
     }
     info
 }

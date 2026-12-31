@@ -1,0 +1,408 @@
+/// Shared fail-closed `ffprobe` video stream, exact-integer FPS, decode-order `packets` GOP,
+/// bitrate, and MP4 `avcC`-prioritized CABAC parser (`bs.standards`, Tier 3).
+namespace bs.standards
+
+/// Error returned when native `ffprobe` JSON is malformed or missing compliance telemetry.
+@derive(Eq, std.Json)
+pub struct VideoProbeError {
+    pub code: str
+    pub message: str
+}
+
+/// Parsed video stream telemetry shared by `bs.export` and `bs.standards_qc`.
+@derive(Eq, std.Json)
+pub struct ParsedVideoProbe {
+    pub codec_name: str
+    pub codec_tag: str
+    pub profile: str
+    pub level: u64
+    pub width: u64
+    pub height: u64
+    pub r_frame_rate: str
+    pub fps: u64
+    pub pix_fmt: str
+    pub color_range: str
+    pub color_primaries: str
+    pub color_transfer: str
+    pub color_space: str
+    pub bit_rate_bps: u64
+    pub gop_frames: u64
+    pub closed_gop: bool
+    pub cabac_enabled: bool
+    pub moov_before_mdat: bool
+    pub elst_count: u64
+    pub hdr_tags_present: bool
+    pub imf_package: bool
+}
+
+pub fn probe_json_str(v: view std.json.Value, key: str) -> Option<str> {
+    let .Some(fv) = v.get_view(key) else { return .None }
+    fv.as_str()
+}
+
+pub fn probe_json_u64(v: view std.json.Value, key: str) -> Option<u64> {
+    let .Some(fv) = v.get_view(key) else { return .None }
+    if fv.as_u64() is .Some(n) {
+        return .Some(n)
+    }
+    if fv.as_str() is .Some(s) {
+        let parsed: Option<u64> = try std.num.parse_u64(s.trim())
+        if parsed is .Some(n) {
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+pub fn probe_json_i64(v: view std.json.Value, key: str) -> Option<i64> {
+    let .Some(fv) = v.get_view(key) else { return .None }
+    if fv.as_i64() is .Some(n) {
+        return .Some(n)
+    }
+    if fv.as_str() is .Some(s) {
+        let parsed: Option<i64> = try std.num.parse_i64(s.trim())
+        if parsed is .Some(n) {
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+pub fn probe_json_bool(v: view std.json.Value, key: str) -> Option<bool> {
+    let .Some(fv) = v.get_view(key) else { return .None }
+    if fv.as_bool() is .Some(b) {
+        return .Some(b)
+    }
+    if fv.as_u64() is .Some(n) {
+        if n == 1u64 { return .Some(true) }
+        if n == 0u64 { return .Some(false) }
+    }
+    if fv.as_str() is .Some(s) {
+        let low = std.text.ascii_lower_str(s.trim())
+        if low == "true" || low == "1" { return .Some(true) }
+        if low == "false" || low == "0" { return .Some(false) }
+    }
+    .None
+}
+
+/// Parses an exact positive integer FPS ratio (`num % den == 0` with `den > 0`).
+/// Rejects fractional frame rates such as `60000/1001` instead of truncating via integer division.
+pub fn parse_exact_fps(r_frame_rate: str) -> Option<u64> {
+    let trimmed = r_frame_rate.trim()
+    if trimmed.contains("/") {
+        let parts = trimmed.split("/")
+        if parts.len() != 2u64 {
+            return .None
+        }
+        let num_opt: Option<u64> = try std.num.parse_u64(parts[0].trim())
+        let .Some(num) = num_opt else { return .None }
+        let den_opt: Option<u64> = try std.num.parse_u64(parts[1].trim())
+        let .Some(den) = den_opt else { return .None }
+        if num == 0u64 || den == 0u64 || (num % den) != 0u64 {
+            return .None
+        }
+        return .Some(num / den)
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(trimmed)
+    match parsed {
+        .Some(n) => if n > 0u64 { .Some(n) } else { .None }
+        .None => .None
+    }
+}
+
+/// Derives `(gop_frames, closed_gop)` strictly from decode-order `packets` telemetry.
+/// Fails closed (returns `.None`) if `packets` is absent or empty (never falls back to
+/// display-order `frames`, which hide open-GOP B-frame PTS inversions).
+/// Flags `closed_gop = false` if any non-keyframe packet has `pts < last_key_pts` or if
+/// packet DTS order is non-monotonic.
+pub fn derive_gop_from_packets(
+    root: view std.json.Value,
+    fps: u64,
+) -> Option<(u64, bool)> {
+    let target_2s = if fps > 0u64 { fps * 2u64 } else { 120u64 }
+    let key_indices: Vec<u64> = []
+    let total_video: u64 = 0u64
+    let closed_ok = true
+    let have_key_pts = false
+    let last_key_pts: i64 = 0i64
+    let have_prev_dts = false
+    let prev_dts: i64 = 0i64
+
+    let .Some(pkts) = root.get_view("packets") else { return .None }
+    if !pkts.is_array() || pkts.len() == 0u64 {
+        return .None
+    }
+    for i in 0u64..pkts.len() {
+        let .Some(pk) = pkts.at_view(i) else { continue }
+        if probe_json_str(pk, "codec_type") is .Some(ct) {
+            if ct != "video" { continue }
+        }
+        if probe_json_i64(pk, "dts") is .Some(dts) {
+            if have_prev_dts && dts < prev_dts {
+                return .None
+            }
+            have_prev_dts = true
+            prev_dts = dts
+        }
+        let flags = probe_json_str(pk, "flags") ?? ""
+        let is_key = flags.contains("K")
+        let pts_opt = probe_json_i64(pk, "pts")
+        if is_key {
+            key_indices.push(total_video)
+            if pts_opt is .Some(p) {
+                have_key_pts = true
+                last_key_pts = p
+            }
+        } else if have_key_pts {
+            if pts_opt is .Some(p) {
+                if p < last_key_pts {
+                    closed_ok = false
+                }
+            }
+        }
+        total_video += 1u64
+    }
+
+    if total_video == 0u64 || key_indices.is_empty() {
+        return .None
+    }
+    if key_indices[0] != 0u64 {
+        return .Some((0u64, false))
+    }
+    if key_indices.len() == 1u64 {
+        if total_video < target_2s {
+            return .Some((target_2s, closed_ok))
+        }
+        return .Some((total_video, closed_ok))
+    }
+    let first_gap = key_indices[1] - key_indices[0]
+    for k in 2u64..key_indices.len() {
+        if key_indices[k] - key_indices[k - 1u64] != first_gap {
+            return .Some((0u64, closed_ok))
+        }
+    }
+    let trailing_span = total_video - key_indices[key_indices.len() - 1u64]
+    if trailing_span > first_gap || trailing_span > target_2s {
+        return .Some((trailing_span, closed_ok))
+    }
+    .Some((first_gap, closed_ok))
+}
+
+/// Core fail-closed `ffprobe` video stream parser shared by `bs.export` and `bs.standards_qc`.
+/// Enforces:
+/// - exact integer FPS (`parse_exact_fps`, rejecting `60000/1001`)
+/// - video stream `bit_rate` (no fallback to muxed `format.bit_rate`)
+/// - decode-order `packets` GOP telemetry (rejecting display-order `frames`-only probes)
+/// - real MP4 `avcC` PPS `avcc_cabac_enabled` taking precedence over JSON CABAC fields
+pub fn parse_ffprobe_video_core(
+    json_text: str,
+    mp4_boxes: Option<SharedMp4Boxes>,
+    require_container_metrics: bool,
+) -> ParsedVideoProbe fails { VideoProbeError } {
+    let root = std.json.Value.parse(json_text) catch {
+        std.json.Bad { .. } => fail VideoProbeError {
+            code: "PROBE_JSON",
+            message: "malformed ffprobe JSON output",
+        }
+    }
+    let .Some(streams) = root.get_view("streams") else {
+        fail VideoProbeError { code: "PROBE_NO_STREAMS", message: "ffprobe JSON missing 'streams' array" }
+    }
+    if !streams.is_array() {
+        fail VideoProbeError { code: "PROBE_NO_STREAMS", message: "ffprobe JSON 'streams' field is not an array" }
+    }
+
+    let video_idx: Option<u64> = .None
+    for i in 0u64..streams.len() {
+        let .Some(st) = streams.at_view(i) else { continue }
+        if probe_json_str(st, "codec_type") is .Some(ct) {
+            if ct == "video" {
+                video_idx = .Some(i)
+                break
+            }
+        }
+    }
+    let .Some(idx) = video_idx else {
+        fail VideoProbeError { code: "PROBE_NO_VIDEO", message: "ffprobe JSON contains no video stream" }
+    }
+    let .Some(st) = streams.at_view(idx) else {
+        fail VideoProbeError { code: "PROBE_NO_VIDEO", message: "missing video stream entry" }
+    }
+
+    let .Some(codec_name) = probe_json_str(st, "codec_name") else {
+        fail VideoProbeError { code: "PROBE_FIELD", message: "ffprobe video stream missing codec_name" }
+    }
+    let .Some(codec_tag) = probe_json_str(st, "codec_tag_string") else {
+        fail VideoProbeError { code: "PROBE_FIELD", message: "ffprobe video stream missing codec_tag_string" }
+    }
+    let .Some(profile) = probe_json_str(st, "profile") else {
+        fail VideoProbeError { code: "PROBE_FIELD", message: "ffprobe video stream missing profile" }
+    }
+    let .Some(level) = probe_json_u64(st, "level") else {
+        fail VideoProbeError { code: "PROBE_FIELD", message: "ffprobe video stream missing or invalid level" }
+    }
+    let .Some(width) = probe_json_u64(st, "width") else {
+        fail VideoProbeError { code: "PROBE_FIELD", message: "ffprobe video stream missing or invalid width" }
+    }
+    let .Some(height) = probe_json_u64(st, "height") else {
+        fail VideoProbeError { code: "PROBE_FIELD", message: "ffprobe video stream missing or invalid height" }
+    }
+    let .Some(r_frame_rate) = probe_json_str(st, "r_frame_rate") else {
+        fail VideoProbeError { code: "PROBE_FIELD", message: "ffprobe video stream missing r_frame_rate" }
+    }
+    let .Some(fps) = parse_exact_fps(r_frame_rate) else {
+        fail VideoProbeError { code: "PROBE_FPS", message: "non-integer or invalid r_frame_rate '$r_frame_rate'" }
+    }
+    let .Some(pix_fmt) = probe_json_str(st, "pix_fmt") else {
+        fail VideoProbeError { code: "PROBE_FIELD", message: "ffprobe video stream missing pix_fmt" }
+    }
+    let .Some(color_range) = probe_json_str(st, "color_range") else {
+        fail VideoProbeError { code: "PROBE_FIELD", message: "ffprobe video stream missing color_range" }
+    }
+    let .Some(color_primaries) = probe_json_str(st, "color_primaries") else {
+        fail VideoProbeError { code: "PROBE_FIELD", message: "ffprobe video stream missing color_primaries" }
+    }
+    let .Some(color_transfer) = probe_json_str(st, "color_transfer") else {
+        fail VideoProbeError { code: "PROBE_FIELD", message: "ffprobe video stream missing color_transfer" }
+    }
+    let .Some(color_space) = probe_json_str(st, "color_space") else {
+        fail VideoProbeError { code: "PROBE_FIELD", message: "ffprobe video stream missing color_space" }
+    }
+    let .Some(bit_rate_bps) = probe_json_u64(st, "bit_rate") else {
+        fail VideoProbeError {
+            code: "PROBE_FIELD",
+            message: "ffprobe video stream missing bit_rate (muxed format.bit_rate fallback is forbidden)",
+        }
+    }
+
+    if codec_name.is_empty()
+        || codec_tag.is_empty()
+        || profile.is_empty()
+        || level == 0u64
+        || width == 0u64
+        || height == 0u64
+        || bit_rate_bps == 0u64
+    {
+        fail VideoProbeError { code: "PROBE_FIELD", message: "ffprobe video stream has empty or zero compliance field" }
+    }
+
+    let derived_gop = derive_gop_from_packets(root, fps)
+    let gop_opt: Option<u64> = if probe_json_u64(st, "gop_frames") is .Some(g) {
+        .Some(g)
+    } else if probe_json_u64(root, "gop_frames") is .Some(g) {
+        .Some(g)
+    } else if derived_gop is .Some(pair) {
+        .Some(pair.0)
+    } else {
+        .None
+    }
+    let .Some(gop_frames) = gop_opt else {
+        fail VideoProbeError {
+            code: "PROBE_UNMEASURED",
+            message: "ffprobe JSON missing decode-order packets GOP telemetry (or explicit gop_frames)",
+        }
+    }
+    let closed_opt: Option<bool> = if probe_json_bool(st, "closed_gop") is .Some(c) {
+        .Some(c)
+    } else if probe_json_bool(root, "closed_gop") is .Some(c) {
+        .Some(c)
+    } else if derived_gop is .Some(pair) {
+        .Some(pair.1)
+    } else {
+        .None
+    }
+    let .Some(closed_gop) = closed_opt else {
+        fail VideoProbeError {
+            code: "PROBE_UNMEASURED",
+            message: "ffprobe JSON missing closed_gop measurement",
+        }
+    }
+
+    // Prioritize real MP4 avcC PPS entropy_coding_mode_flag over JSON CABAC claims.
+    let mp4_avcc_cabac: Option<bool> = match mp4_boxes {
+        .Some(b) => b.avcc_cabac_enabled
+        .None => .None
+    }
+    let cabac_opt: Option<bool> = if mp4_avcc_cabac is .Some(c) {
+        .Some(c)
+    } else if probe_json_bool(st, "cabac_enabled") is .Some(c) {
+        .Some(c)
+    } else if probe_json_bool(root, "cabac_enabled") is .Some(c) {
+        .Some(c)
+    } else if probe_json_bool(st, "cabac") is .Some(c) {
+        .Some(c)
+    } else if probe_json_bool(st, "entropy_coding_mode_flag") is .Some(c) {
+        .Some(c)
+    } else if codec_name == "hevc" {
+        .Some(true)
+    } else {
+        .None
+    }
+    let .Some(cabac_enabled) = cabac_opt else {
+        fail VideoProbeError {
+            code: "PROBE_UNMEASURED",
+            message: "ffprobe H.264 video stream missing CABAC entropy coding telemetry (supply --mp4 with avcC PPS or explicit cabac_enabled)",
+        }
+    }
+
+    let (moov_before_mdat, elst_count) = match mp4_boxes {
+        .Some(b) => (b.has_moov && b.has_mdat && b.moov_before_mdat, b.elst_count)
+        .None => {
+            if require_container_metrics {
+                let moov_opt: Option<bool> = match probe_json_bool(st, "moov_before_mdat") {
+                    .Some(v) => .Some(v)
+                    .None => probe_json_bool(root, "moov_before_mdat")
+                }
+                let .Some(moov_ok) = moov_opt else {
+                    fail VideoProbeError {
+                        code: "PROBE_UNMEASURED",
+                        message: "ffprobe JSON missing MP4 container moov_before_mdat measurement (inspect MP4 file or supply --mp4)",
+                    }
+                }
+                let elst_opt: Option<u64> = match probe_json_u64(st, "elst_count") {
+                    .Some(v) => .Some(v)
+                    .None => probe_json_u64(root, "elst_count")
+                }
+                let .Some(elst_n) = elst_opt else {
+                    fail VideoProbeError {
+                        code: "PROBE_UNMEASURED",
+                        message: "ffprobe JSON missing MP4 container elst_count measurement (inspect MP4 file or supply --mp4)",
+                    }
+                }
+                (moov_ok, elst_n)
+            } else {
+                (false, 0u64)
+            }
+        }
+    }
+
+    let trc_low = std.text.ascii_lower_str(color_transfer)
+    let cs_low = std.text.ascii_lower_str(color_space)
+    let inferred_hdr = trc_low == "smpte2084" || trc_low == "arib-std-b67" || cs_low.contains("2020")
+    let hdr_tags_present = probe_json_bool(st, "hdr_tags_present") ?? (probe_json_bool(root, "hdr_tags_present") ?? inferred_hdr)
+    let imf_package = probe_json_bool(st, "imf_package") ?? (probe_json_bool(root, "imf_package") ?? false)
+
+    ParsedVideoProbe {
+        codec_name,
+        codec_tag,
+        profile,
+        level,
+        width,
+        height,
+        r_frame_rate,
+        fps,
+        pix_fmt,
+        color_range,
+        color_primaries,
+        color_transfer,
+        color_space,
+        bit_rate_bps,
+        gop_frames,
+        closed_gop,
+        cabac_enabled,
+        moov_before_mdat,
+        elst_count,
+        hdr_tags_present,
+        imf_package,
+    }
+}

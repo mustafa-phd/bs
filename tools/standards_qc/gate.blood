@@ -4,6 +4,7 @@
 namespace bs.standards_qc
 
 /// Bloodshot CPU preflight, QA, measure, 720p preview, and WCAG 2.3.1 flash-safety input (Q10).
+/// All safety fields are required (no silent passing defaults).
 @derive(Copy, Eq, std.Json)
 pub struct BloodshotPreflightInput {
     pub verify_clean: bool
@@ -12,9 +13,58 @@ pub struct BloodshotPreflightInput {
     pub measure_ok: bool
     pub preview_720p_exists: bool
     pub flashes_per_sec: u64
-    pub red_flashes_per_sec: u64 = 0u64
-    pub pass_saturated_red: bool = true
-    pub pixel_flash_checked: bool = true
+    pub red_flashes_per_sec: u64
+    pub pass_saturated_red: bool
+    pub pixel_flash_checked: bool
+}
+
+/// Decoded JSON output from `bloodshot image flash-limit --mode contrast --json`.
+@derive(Copy, Eq, std.Json)
+pub struct Q10FlashLimitOutput {
+    pub passed: bool
+    pub flashes_per_sec: u64
+    pub red_flashes_per_sec: u64
+    pub pass_saturated_red: bool
+    pub pixel_flash_checked: bool
+}
+
+/// Executes real `bloodshot image flash-limit --in <media_path> --mode contrast --json`
+/// and merges the measured WCAG 2.3.1 flash telemetry into `base`.
+/// Fails closed (`pixel_flash_checked = false`, `pass_saturated_red = false`) if `bloodshot`
+/// is unavailable, exits non-zero, or emits malformed JSON.
+pub fn run_q10_flash_limit(
+    bloodshot_bin: str,
+    media_path: str,
+    base: BloodshotPreflightInput,
+) -> BloodshotPreflightInput needs { std.sys.Process } {
+    let out_in = base
+    let cmd = std.sys.command(bloodshot_bin)
+    cmd.args.push("image")
+    cmd.args.push("flash-limit")
+    cmd.args.push("--in")
+    cmd.args.push(media_path.clone())
+    cmd.args.push("--mode")
+    cmd.args.push("contrast")
+    cmd.args.push("--json")
+    let proc = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => {
+            out_in.pass_saturated_red = false
+            out_in.pixel_flash_checked = false
+            return out_in
+        }
+    }
+    let parsed = std.json.decode<Q10FlashLimitOutput>(proc.stdout) catch {
+        std.json.Bad { .. } => {
+            out_in.pass_saturated_red = false
+            out_in.pixel_flash_checked = false
+            return out_in
+        }
+    }
+    out_in.flashes_per_sec = parsed.flashes_per_sec
+    out_in.red_flashes_per_sec = parsed.red_flashes_per_sec
+    out_in.pass_saturated_red = parsed.passed && parsed.pass_saturated_red
+    out_in.pixel_flash_checked = parsed.passed && parsed.pixel_flash_checked
+    out_in
 }
 
 /// Complete episode delivery bundle evaluated across all 10 standards QC gates (Q1–Q10).
@@ -116,46 +166,58 @@ pub struct ExtendedQcPaths {
 }
 
 /// Evaluates Q1–Q10 plus optional extended gates (perceptual, episode PNGs, episode MP4s, captions, SVG) when supplied.
+/// Applies `gate_filter` (e.g. `"Q5"`, `"Q9"`, `"Q10"`, `"PERCEPTUAL"`) across both core and extended gates.
 pub fn run_extended_qc_gates(
     bundle: QcGateBundle,
     perceptual: Option<PerceptualQcInput>,
     paths: ExtendedQcPaths,
+    gate_filter: str,
     contract_version: str,
 ) -> QcGateReport needs { std.sys.Fs } {
-    let base = run_qc_gates(bundle, "", contract_version)
+    let base = run_qc_gates(bundle, gate_filter, contract_version)
     let gates = base.gates
     let total = base.total_score
     let max_pts = base.max_score
 
     if perceptual is .Some(p) {
-        let gp = eval_gate_perceptual(p)
-        total += gp.points
-        max_pts += gp.max_points
-        gates.push(gp)
+        if gate_filter.is_empty() || gate_filter == "PERCEPTUAL" {
+            let gp = eval_gate_perceptual(p)
+            total += gp.points
+            max_pts += gp.max_points
+            gates.push(gp)
+        }
     }
     if !paths.episode_pngs_root.is_empty() {
-        let gpng = eval_gate_episode_pngs(audit_episode_pngs(paths.episode_pngs_root))
-        total += gpng.points
-        max_pts += gpng.max_points
-        gates.push(gpng)
+        if gate_filter.is_empty() || gate_filter == "EPISODE_PNGS" {
+            let gpng = eval_gate_episode_pngs(audit_episode_pngs(paths.episode_pngs_root))
+            total += gpng.points
+            max_pts += gpng.max_points
+            gates.push(gpng)
+        }
     }
     if !paths.episode_mp4s_root.is_empty() {
-        let gmp4 = eval_gate_episode_mp4s(audit_episode_mp4s(paths.episode_mp4s_root))
-        total += gmp4.points
-        max_pts += gmp4.max_points
-        gates.push(gmp4)
+        if gate_filter.is_empty() || gate_filter == "EPISODE_MP4S" {
+            let gmp4 = eval_gate_episode_mp4s(audit_episode_mp4s(paths.episode_mp4s_root))
+            total += gmp4.points
+            max_pts += gmp4.max_points
+            gates.push(gmp4)
+        }
     }
     if !paths.captions_dir.is_empty() {
-        let gc = eval_gate_captions(audit_captions_dir(paths.captions_dir))
-        total += gc.points
-        max_pts += gc.max_points
-        gates.push(gc)
+        if gate_filter.is_empty() || gate_filter == "CAPTIONS" {
+            let gc = eval_gate_captions(audit_captions_dir(paths.captions_dir))
+            total += gc.points
+            max_pts += gc.max_points
+            gates.push(gc)
+        }
     }
     if !paths.svg_root.is_empty() {
-        let gs = eval_gate_svg(audit_svg_path(paths.svg_root))
-        total += gs.points
-        max_pts += gs.max_points
-        gates.push(gs)
+        if gate_filter.is_empty() || gate_filter == "SVG" {
+            let gs = eval_gate_svg(audit_svg_path(paths.svg_root))
+            total += gs.points
+            max_pts += gs.max_points
+            gates.push(gs)
+        }
     }
 
     QcGateReport {

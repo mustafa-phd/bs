@@ -59,98 +59,44 @@ pub fn validate_caption_track_quality(
     min_gap_ns: u64,
     mut issues: Vec<SyncDriftIssue>,
 ) {
-    let prev_end: u64 = 0u64
-    for i in 0..cues.len() {
-        let c = cues[i]
-        if i > 0u64 {
-            if c.start_ns < prev_end {
-                issues.push(SyncDriftIssue {
-                    rule_id: "SYNC_CAPTION_OVERLAP",
-                    file: file.clone(),
-                    message: "$file cue #${c.index} overlaps previous cue (${c.start_ns} < $prev_end)",
-                    hint: "ensure caption cues are strictly non-overlapping",
-                })
-            } else if c.start_ns - prev_end < min_gap_ns {
-                let gap_ms = (c.start_ns - prev_end) / 1000000u64
-                issues.push(SyncDriftIssue {
-                    rule_id: "SYNC_CAPTION_GAP",
-                    file: file.clone(),
-                    message: "$file cue #${c.index} inter-cue gap ${gap_ms}ms below ${min_gap_ns / 1000000u64}ms minimum",
-                    hint: "reserve >= 100ms gap between consecutive cues including chapter boundaries",
-                })
-            }
-        }
-        prev_end = c.end_ns
-        let dur = if c.end_ns >= c.start_ns { c.end_ns - c.start_ns } else { 0u64 }
-        if dur < MIN_CUE_DURATION_NS || dur > MAX_CUE_DURATION_NS {
-            issues.push(SyncDriftIssue {
-                rule_id: "SYNC_CAPTION_DURATION",
-                file: file.clone(),
-                message: "$file cue #${c.index} duration ${dur / 1000000u64}ms outside 1000..7000ms bounds",
-                hint: "segment narration cues so every cue is between 1.0s and 7.0s",
-            })
-        }
-        let chars = visible_char_count(c.text)
-        if chars > MAX_CUE_CHARS || c.line_count > 2u64 {
-            issues.push(SyncDriftIssue {
-                rule_id: "SYNC_CAPTION_LENGTH",
-                file: file.clone(),
-                message: "$file cue #${c.index} exceeds limits ($chars chars, ${c.line_count} lines; max 84 chars / 2 lines)",
-                hint: "wrap and segment cues to <= 84 characters across <= 2 lines",
-            })
-        }
-        if dur > 0u64 {
-            let cps = chars.to_f64() / (dur.to_f64() / 1000000000.0)
-            if cps > max_cps {
-                issues.push(SyncDriftIssue {
-                    rule_id: "SYNC_CAPTION_CPS",
-                    file: file.clone(),
-                    message: "$file cue #${c.index} reading speed $cps CPS exceeds $max_cps CPS cap",
-                    hint: "rebalance or split dense cues so reading speed stays within CPS limit",
-                })
-            }
-        }
-        for ln in c.text.split("\n") {
-            let line_chars = visible_char_count(ln)
-            if line_chars > MAX_LINE_CHARS {
-                issues.push(SyncDriftIssue {
-                    rule_id: "SYNC_CAPTION_LINE_LENGTH",
-                    file: file.clone(),
-                    message: "$file cue #${c.index} line exceeds 42-char cap ($line_chars visible chars)",
-                    hint: "wrap every caption line to <= 42 visible characters",
-                })
-            }
-            if is_arabic && !has_balanced_bidi_isolates(ln, true) {
-                issues.push(SyncDriftIssue {
-                    rule_id: "SYNC_CAPTION_BIDI",
-                    file: file.clone(),
-                    message: "$file cue #${c.index} has missing or unbalanced UAX #9 BiDi isolates",
-                    hint: "wrap every Arabic caption line in balanced U+2067/U+2066..U+2069 BiDi isolates",
-                })
-            }
-        }
-        if ends_with_dangling_punct(c.text) {
-            issues.push(SyncDriftIssue {
-                rule_id: "SYNC_CAPTION_DANGLING_PUNCT",
-                file: file.clone(),
-                message: "$file cue #${c.index} ends mid-sentence on a dangling comma or semicolon",
-                hint: "split at natural sentence/clause boundaries without trailing commas or semicolons",
-            })
-        }
-    }
+    validate_cue_list_quality(
+        file,
+        "",
+        cues,
+        CueValidationConfig {
+            max_cps,
+            min_gap_ns,
+            is_arabic,
+            require_pure_arabic_isolates: true,
+            check_srt_seq: false,
+            check_dangling_punct: true,
+        },
+        mut issues,
+    )
 }
 
-/// Strips UAX #9 BiDi isolate controls (U+2066..U+2069) for text matching.
+/// Strips UAX #9 BiDi isolate & directional mark controls (U+2066..U+2069, U+200E, U+200F) for text matching.
 pub fn strip_bidi_controls(raw: str) -> str {
     let buf = std.bytes.Bytes.with_capacity(raw.len())
     for c in raw.chars() {
         let cp: u32 = c
-        if cp >= 0x2066u32 && cp <= 0x2069u32 {
+        if (cp >= 0x2066u32 && cp <= 0x2069u32) || cp == 0x200Eu32 || cp == 0x200Fu32 {
             continue
         }
         push_cp_utf8(mut buf, cp)
     }
     buf.to_str() catch { std.Malformed { .. } => raw.clone() }
+}
+
+priv fn push_parse_issues(file: str, parse_errors: Vec<str>, mut issues: Vec<SyncDriftIssue>) {
+    for err in parse_errors {
+        issues.push(SyncDriftIssue {
+            rule_id: "SYNC_CAPTION_PARSE",
+            file: file.clone(),
+            message: "$file parse error: $err",
+            hint: "fix malformed caption cue timestamps or TTML <p> begin/end attributes",
+        })
+    }
 }
 
 priv fn check_chapter_word_coverage(
@@ -197,7 +143,7 @@ priv fn check_chapter_word_coverage(
 
 /// Validates emitted Arabic & English SRT, WebVTT, and TTML 1.0 captions against `script_segments.json`:
 /// - >= 98% Arabic & English word coverage per chapter across all 6 tracks
-/// - 100% SDH cues present in AR & EN SRT, VTT, and TTML
+/// - 100% SDH cues present in AR & EN SRT, VTT, and TTML (matched on decoded, BiDi-stripped cue text)
 /// - format headers, zero overlaps, >= 100ms gaps, 1.0..7.0s duration, <= 20.0 CPS, <= 42 chars/line, balanced BiDi
 pub fn validate_script_caption_sync(
     spec: EpisodeSpec,
@@ -205,12 +151,26 @@ pub fn validate_script_caption_sync(
     artifacts: SyncArtifacts,
 ) -> Vec<SyncDriftIssue> {
     let issues: Vec<SyncDriftIssue> = []
-    let ar_srt_cues = parse_srt_cues(artifacts.ar_srt)
-    let en_srt_cues = parse_srt_cues(artifacts.en_srt)
-    let ar_vtt_cues = parse_vtt_cues(artifacts.ar_vtt)
-    let en_vtt_cues = parse_vtt_cues(artifacts.en_vtt)
-    let ar_ttml_cues = parse_ttml_cues(artifacts.ar_ttml)
-    let en_ttml_cues = parse_ttml_cues(artifacts.en_ttml)
+    let ar_srt_res = parse_srt_cues_with_errors(artifacts.ar_srt)
+    let en_srt_res = parse_srt_cues_with_errors(artifacts.en_srt)
+    let ar_vtt_res = parse_vtt_cues_with_errors(artifacts.ar_vtt)
+    let en_vtt_res = parse_vtt_cues_with_errors(artifacts.en_vtt)
+    let ar_ttml_res = parse_ttml_cues_with_errors(artifacts.ar_ttml)
+    let en_ttml_res = parse_ttml_cues_with_errors(artifacts.en_ttml)
+
+    push_parse_issues("captions/ar.srt", ar_srt_res.errors, mut issues)
+    push_parse_issues("captions/en.srt", en_srt_res.errors, mut issues)
+    push_parse_issues("captions/ar.vtt", ar_vtt_res.errors, mut issues)
+    push_parse_issues("captions/en.vtt", en_vtt_res.errors, mut issues)
+    push_parse_issues("captions/ar.ttml", ar_ttml_res.errors, mut issues)
+    push_parse_issues("captions/en.ttml", en_ttml_res.errors, mut issues)
+
+    let ar_srt_cues = ar_srt_res.cues
+    let en_srt_cues = en_srt_res.cues
+    let ar_vtt_cues = ar_vtt_res.cues
+    let en_vtt_cues = en_vtt_res.cues
+    let ar_ttml_cues = ar_ttml_res.cues
+    let en_ttml_cues = en_ttml_res.cues
 
     validate_caption_format_header("captions/ar.vtt", "vtt", true, artifacts.ar_vtt, mut issues)
     validate_caption_format_header("captions/en.vtt", "vtt", false, artifacts.en_vtt, mut issues)
@@ -224,16 +184,16 @@ pub fn validate_script_caption_sync(
     validate_caption_track_quality("captions/ar.ttml", ar_ttml_cues, true, MAX_CUE_CPS, MIN_CUE_GAP_NS, mut issues)
     validate_caption_track_quality("captions/en.ttml", en_ttml_cues, false, MAX_CUE_CPS, MIN_CUE_GAP_NS, mut issues)
 
-    // Verify 100% SDH cues appear in AR & EN SRT, VTT, and TTML
-    let ar_srt_clean = strip_bidi_controls(artifacts.ar_srt)
-    let ar_vtt_clean = strip_bidi_controls(artifacts.ar_vtt)
-    let ar_ttml_clean = strip_bidi_controls(artifacts.ar_ttml)
+    // Verify 100% SDH cues appear in AR & EN SRT, VTT, and TTML using decoded, BiDi-stripped cue text
     for seg in script.segments {
         if seg.kind == "sdh" {
             let sdh_ar = seg.ar.trim()
             let sdh_en = seg.en.trim()
             if !sdh_ar.is_empty() {
-                if !ar_srt_clean.contains(sdh_ar) || !ar_vtt_clean.contains(sdh_ar) || !ar_ttml_clean.contains(sdh_ar) {
+                if !cues_contain_sdh(ar_srt_cues, sdh_ar)
+                    || !cues_contain_sdh(ar_vtt_cues, sdh_ar)
+                    || !cues_contain_sdh(ar_ttml_cues, sdh_ar)
+                {
                     issues.push(SyncDriftIssue {
                         rule_id: "SYNC_CAPTION_SDH_MISSING",
                         file: "captions/ar.*",
@@ -243,7 +203,10 @@ pub fn validate_script_caption_sync(
                 }
             }
             if !sdh_en.is_empty() {
-                if !artifacts.en_srt.contains(sdh_en) || !artifacts.en_vtt.contains(sdh_en) || !artifacts.en_ttml.contains(sdh_en) {
+                if !cues_contain_sdh(en_srt_cues, sdh_en)
+                    || !cues_contain_sdh(en_vtt_cues, sdh_en)
+                    || !cues_contain_sdh(en_ttml_cues, sdh_en)
+                {
                     issues.push(SyncDriftIssue {
                         rule_id: "SYNC_CAPTION_SDH_MISSING",
                         file: "captions/en.*",
