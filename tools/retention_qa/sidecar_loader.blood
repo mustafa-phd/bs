@@ -3,10 +3,7 @@
 namespace bs.retention_qa
 
 @derive(std.Json)
-priv struct R5ExemptCueRule {
-    pub segment_id: str
-    pub cta_kind: str = ""
-}
+priv struct R5ExemptCueRule { pub segment_id: str, pub cta_kind: str = "" }
 
 @derive(std.Json)
 priv struct RetentionCadenceFile {
@@ -24,22 +21,14 @@ priv struct RetentionCadenceFile {
     pub camera_lighting_shifts: Vec<CameraLightingShiftCue> = []
     pub ending_guard_s: u64 = 8u64
     pub r5_exempt_cues: Vec<R5ExemptCueRule> = []
+    pub r5_editorial_waivers: Vec<R5EditorialWaiver> = []
 }
 
 @derive(std.Json)
-priv struct EpisodeManifestChapter {
-    pub id: str
-    pub start_ns: u64
-    pub duration_ns: u64
-}
+priv struct EpisodeManifestChapter { pub id: str, pub start_ns: u64, pub duration_ns: u64 }
 
 @derive(std.Json)
-priv struct EpisodeManifestFile {
-    pub slug: str
-    pub bpm: f64 = 120.0
-    pub fps: u64 = 60u64
-    pub chapters: Vec<EpisodeManifestChapter> = []
-}
+priv struct EpisodeManifestFile { pub slug: str, pub bpm: f64 = 120.0, pub fps: u64 = 60u64, pub chapters: Vec<EpisodeManifestChapter> = [] }
 
 @derive(std.Json)
 priv struct ScriptSegmentItem {
@@ -52,34 +41,108 @@ priv struct ScriptSegmentItem {
 }
 
 @derive(std.Json)
-priv struct ScriptSegmentsFile {
-    pub segments: Vec<ScriptSegmentItem> = []
-}
+priv struct ScriptSegmentsFile { pub segments: Vec<ScriptSegmentItem> = [] }
 
 @derive(std.Json)
-priv struct ShotGateCategoryItem {
-    pub category: str = ""
-    pub measured: str = ""
-}
+priv struct ShotGateCategoryItem { pub category: str = "", pub measured: str = "" }
 
 @derive(std.Json)
-priv struct ShotGateShotItem {
-    pub shot_id: str = ""
-    pub categories: Vec<ShotGateCategoryItem> = []
-}
+priv struct ShotGateShotItem { pub shot_id: str = "", pub categories: Vec<ShotGateCategoryItem> = [] }
 
 @derive(std.Json)
-priv struct ShotGateReportFile {
-    pub shots: Vec<ShotGateShotItem> = []
-}
+priv struct ShotGateReportFile { pub shots: Vec<ShotGateShotItem> = [] }
 
 /// Error returned when loading an episode directory for retention QA auditing.
-pub struct EpisodeLoadError {
-    pub message: str
+pub struct EpisodeLoadError { pub message: str }
+
+priv fn read_guarded_or_fail(path: str) -> str needs { std.sys.Fs } fails { EpisodeLoadError } {
+    bs.security.read_text_guarded(path) catch {
+        bs.security.GuardedReadError { message, .. } => {
+            fail EpisodeLoadError { message: "cannot read $path: $message" }
+        }
+    }
 }
 
 priv fn abs_f64(x: f64) -> f64 {
     if x < 0.0 { -x } else { x }
+}
+
+priv struct SrtCue { pub start_ns: u64, pub norm_text: str }
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(s.trim())?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+priv fn parse_srt_ts_ns(raw: str) -> Option<u64> {
+    let parts = raw.trim().split(":")
+    if parts.len() != 3u64 { return .None }
+    let .Some(hh) = parse_u64_opt(parts[0]) else { return .None }
+    let .Some(mm) = parse_u64_opt(parts[1]) else { return .None }
+    let sec_part = parts[2].trim().replace(".", ",")
+    let sm = sec_part.split(",")
+    if sm.len() != 2u64 { return .None }
+    let .Some(ss) = parse_u64_opt(sm[0]) else { return .None }
+    let .Some(ms) = parse_u64_opt(sm[1]) else { return .None }
+    .Some((((hh * 3600u64 + mm * 60u64 + ss) * 1000u64) + ms) * 1000000u64)
+}
+
+priv fn normalize_srt_text(raw: str) -> str {
+    let s = raw.replace("\u{2066}", "").replace("\u{2067}", "").replace("\u{2068}", "").replace("\u{2069}", "").replace("\u{200e}", "").replace("\u{200f}", "").replace("\u{feff}", "").replace("\r", " ").replace("\n", " ")
+    let out: Vec<str> = []
+    for tok in s.split(" ") {
+        let t = tok.trim()
+        if !t.is_empty() { out.push(t) }
+    }
+    let joined = std.text.join(out, " ")
+    while joined.ends_with("،") || joined.ends_with(".") || joined.ends_with(",") || joined.ends_with("؛") || joined.ends_with(":") {
+        let cut = if joined.ends_with("،") || joined.ends_with("؛") { 2u64 } else { 1u64 }
+        joined = joined[0..joined.len() - cut].trim()
+    }
+    joined
+}
+
+priv fn parse_srt_cues(raw: str) -> Vec<SrtCue> {
+    let cues: Vec<SrtCue> = []
+    let has_ts = false
+    let cur_ns = 0u64
+    let cur_lines: Vec<str> = []
+    for line in raw.lines() {
+        let t = line.trim().replace("\u{feff}", "")
+        if t.is_empty() {
+            if has_ts {
+                cues.push(SrtCue { start_ns: cur_ns, norm_text: normalize_srt_text(std.text.join(cur_lines, " ")) })
+                has_ts = false
+                cur_lines = []
+            }
+        } else if t.contains("-->") {
+            let lr = t.split("-->")
+            if lr.len() >= 2u64 {
+                if parse_srt_ts_ns(lr[0]) is .Some(ns) {
+                    cur_ns = ns
+                    has_ts = true
+                    cur_lines = []
+                }
+            }
+        } else if has_ts {
+            cur_lines.push(t)
+        }
+    }
+    if has_ts {
+        cues.push(SrtCue { start_ns: cur_ns, norm_text: normalize_srt_text(std.text.join(cur_lines, " ")) })
+    }
+    cues
+}
+
+priv fn match_srt_start_ns(seg_idx: u64, seg_text: str, srt_cues: Vec<SrtCue>) -> Option<u64> {
+    let needle = normalize_srt_text(seg_text)
+    if needle.is_empty() { return .None }
+    if seg_idx < srt_cues.len() && srt_cues[seg_idx].norm_text == needle {
+        return .Some(srt_cues[seg_idx].start_ns)
+    }
+    for c in srt_cues {
+        if c.norm_text == needle { return .Some(c.start_ns) }
+    }
+    .None
 }
 
 priv fn parse_shot_gate_contrast(raw: str) -> Option<ContrastQaMetrics> fails { std.json.Bad } {
@@ -143,11 +206,7 @@ priv fn parse_shot_gate_contrast(raw: str) -> Option<ContrastQaMetrics> fails { 
 /// synthetic defaults) when `lint`, `audio`, or `contrast` measurements are absent.
 pub fn load_episode_bundle(episode_dir: str) -> RetentionQaBundle needs { std.sys.Fs } fails { EpisodeLoadError } {
     let cadence_path = std.path.join(episode_dir, "retention_cadence.json")
-    let cadence_raw = bs.security.read_text_guarded(cadence_path) catch {
-        bs.security.GuardedReadError { message, .. } => {
-            fail EpisodeLoadError { message: "cannot read $cadence_path: $message" }
-        }
-    }
+    let cadence_raw = read_guarded_or_fail(cadence_path)?
 
     let cad = std.json.decode<RetentionCadenceFile>(cadence_raw) catch {
         std.json.Bad { .. } => {
@@ -173,11 +232,7 @@ pub fn load_episode_bundle(episode_dir: str) -> RetentionQaBundle needs { std.sy
     } else {
         let lint_sidecar = std.path.join(episode_dir, "lint_report.json")
         if (std.sys.Fs.exists(lint_sidecar) ?? false) {
-            let l_raw = bs.security.read_text_guarded(lint_sidecar) catch {
-                bs.security.GuardedReadError { message, .. } => {
-                    fail EpisodeLoadError { message: "cannot read $lint_sidecar: $message" }
-                }
-            }
+            let l_raw = read_guarded_or_fail(lint_sidecar)?
             lint = parse_lint_json(l_raw) catch {
                 std.json.Bad { .. } => {
                     fail EpisodeLoadError { message: "invalid JSON in $lint_sidecar" }
@@ -195,11 +250,7 @@ pub fn load_episode_bundle(episode_dir: str) -> RetentionQaBundle needs { std.sy
     } else {
         let audio_sidecar = std.path.join(episode_dir, "audio_qa.json")
         if (std.sys.Fs.exists(audio_sidecar) ?? false) {
-            let a_raw = bs.security.read_text_guarded(audio_sidecar) catch {
-                bs.security.GuardedReadError { message, .. } => {
-                    fail EpisodeLoadError { message: "cannot read $audio_sidecar: $message" }
-                }
-            }
+            let a_raw = read_guarded_or_fail(audio_sidecar)?
             audio = std.json.decode<AudioQaMetrics>(a_raw) catch {
                 std.json.Bad { .. } => {
                     fail EpisodeLoadError { message: "invalid JSON in $audio_sidecar" }
@@ -218,11 +269,7 @@ pub fn load_episode_bundle(episode_dir: str) -> RetentionQaBundle needs { std.sy
         let contrast_sidecar = std.path.join(episode_dir, "contrast_qa.json")
         let shot_gate_sidecar = std.path.join(episode_dir, "shot_gate_report.json")
         if (std.sys.Fs.exists(contrast_sidecar) ?? false) {
-            let c_raw = bs.security.read_text_guarded(contrast_sidecar) catch {
-                bs.security.GuardedReadError { message, .. } => {
-                    fail EpisodeLoadError { message: "cannot read $contrast_sidecar: $message" }
-                }
-            }
+            let c_raw = read_guarded_or_fail(contrast_sidecar)?
             contrast = std.json.decode<ContrastQaMetrics>(c_raw) catch {
                 std.json.Bad { .. } => {
                     fail EpisodeLoadError { message: "invalid JSON in $contrast_sidecar" }
@@ -230,11 +277,7 @@ pub fn load_episode_bundle(episode_dir: str) -> RetentionQaBundle needs { std.sy
             }
             contrast_present = true
         } else if (std.sys.Fs.exists(shot_gate_sidecar) ?? false) {
-            let sg_raw = bs.security.read_text_guarded(shot_gate_sidecar) catch {
-                bs.security.GuardedReadError { message, .. } => {
-                    fail EpisodeLoadError { message: "cannot read $shot_gate_sidecar: $message" }
-                }
-            }
+            let sg_raw = read_guarded_or_fail(shot_gate_sidecar)?
             let parsed_sg = parse_shot_gate_contrast(sg_raw) catch {
                 std.json.Bad { .. } => {
                     fail EpisodeLoadError { message: "invalid JSON in $shot_gate_sidecar" }
@@ -251,11 +294,7 @@ pub fn load_episode_bundle(episode_dir: str) -> RetentionQaBundle needs { std.sy
     let ep_path = std.path.join(episode_dir, "episode.json")
     let chapters: Vec<ChapterSpan> = []
     if (std.sys.Fs.exists(ep_path) ?? false) {
-        let ep_raw = bs.security.read_text_guarded(ep_path) catch {
-            bs.security.GuardedReadError { message, .. } => {
-                fail EpisodeLoadError { message: "cannot read $ep_path: $message" }
-            }
-        }
+        let ep_raw = read_guarded_or_fail(ep_path)?
         let ep = std.json.decode<EpisodeManifestFile>(ep_raw) catch {
             std.json.Bad { .. } => {
                 fail EpisodeLoadError { message: "invalid JSON in $ep_path" }
@@ -292,15 +331,24 @@ pub fn load_episode_bundle(episode_dir: str) -> RetentionQaBundle needs { std.sy
     }
     tl.chapters = chapters.clone()
 
-    // Load script_segments.json if present and map narration cues onto chapter timestamps
+    // Load script_segments.json if present and align narration cues to captions/ar.srt
+    // (falling back to uniform chapter interpolation with SRT_FALLBACK_USED warning when absent/unmatched).
+    let warnings: Vec<str> = []
+    if cad.ending_guard_s < MIN_ENDING_GUARD_S || cad.ending_guard_s > MAX_ENDING_GUARD_S {
+        warnings.push("ENDING_GUARD_OUT_OF_RANGE: ending_guard_s=${cad.ending_guard_s}s outside allowed ${MIN_ENDING_GUARD_S}..=${MAX_ENDING_GUARD_S}s")
+    }
+    let srt_path = std.path.join(std.path.join(episode_dir, "captions"), "ar.srt")
+    let srt_cues: Vec<SrtCue> = []
+    let srt_present = std.sys.Fs.exists(srt_path) ?? false
+    if srt_present {
+        let srt_raw = read_guarded_or_fail(srt_path)?
+        srt_cues = parse_srt_cues(srt_raw)
+    }
+
     let script_path = std.path.join(episode_dir, "script_segments.json")
     let script_cues: Vec<ScriptNarrationCue> = []
     if (std.sys.Fs.exists(script_path) ?? false) {
-        let s_raw = bs.security.read_text_guarded(script_path) catch {
-            bs.security.GuardedReadError { message, .. } => {
-                fail EpisodeLoadError { message: "cannot read $script_path: $message" }
-            }
-        }
+        let s_raw = read_guarded_or_fail(script_path)?
         let sf = std.json.decode<ScriptSegmentsFile>(s_raw) catch {
             std.json.Bad { .. } => {
                 fail EpisodeLoadError { message: "invalid JSON in $script_path" }
@@ -314,19 +362,28 @@ pub fn load_episode_bundle(episode_dir: str) -> RetentionQaBundle needs { std.sy
             }
         }
         let per_ch_idx: Vec<u64> = Vec.filled(ch_count + 1u64, 0u64)
-        for seg in sf.segments {
+        let fallback_count: u64 = 0u64
+        for seg_idx in 0u64..sf.segments.len() {
+            let seg = sf.segments[seg_idx]
             if seg.kind == "narration" {
-                let cue_ns: u64 = 0u64
+                let interp_ns: u64 = 0u64
                 if seg.chapter >= 1u64 && seg.chapter <= ch_count {
                     let ch = chapters[seg.chapter - 1u64]
                     let tot = per_ch_total[seg.chapter]
                     let k = per_ch_idx[seg.chapter]
-                    cue_ns = if tot > 0u64 {
-                        ch.start_ns + (ch.duration_ns * k) / tot
-                    } else {
-                        ch.start_ns
-                    }
+                    interp_ns = if tot > 0u64 { ch.start_ns + (ch.duration_ns * k) / tot } else { ch.start_ns }
                     per_ch_idx[seg.chapter] += 1u64
+                }
+                let cue_ns = if !srt_cues.is_empty() {
+                    if match_srt_start_ns(seg_idx, seg.ar, srt_cues) is .Some(ns) {
+                        ns
+                    } else {
+                        fallback_count += 1u64
+                        interp_ns
+                    }
+                } else {
+                    fallback_count += 1u64
+                    interp_ns
                 }
                 let exempt = seg.r5_exempt
                 let cta_kind = seg.cta_kind.clone()
@@ -345,8 +402,14 @@ pub fn load_episode_bundle(episode_dir: str) -> RetentionQaBundle needs { std.sy
                 })
             }
         }
+        if !srt_present {
+            warnings.push("SRT_FALLBACK_USED: captions/ar.srt absent; used uniform chapter interpolation for ${fallback_count} narration segment(s)")
+        } else if fallback_count > 0u64 {
+            warnings.push("SRT_FALLBACK_USED: ${fallback_count} narration segment(s) unmatched in captions/ar.srt; used uniform chapter interpolation")
+        }
     }
     tl.script_cues = script_cues
+    tl.r5_editorial_waivers = cad.r5_editorial_waivers
 
     let slug = if !tl.video_slug.is_empty() { tl.video_slug.clone() } else { cad.video_slug.clone() }
     RetentionQaBundle {
@@ -362,5 +425,6 @@ pub fn load_episode_bundle(episode_dir: str) -> RetentionQaBundle needs { std.sy
         open_loops: cad.open_loops,
         motion_cues: cad.motion_cues,
         camera_lighting_shifts: cad.camera_lighting_shifts,
+        warnings,
     }
 }
