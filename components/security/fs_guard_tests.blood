@@ -167,3 +167,95 @@ test "walk_files_guarded fails closed on missing root and unreadable directories
         assert locked_sub_err
     }
 }
+
+test "read_bytes_guarded_capped enforces regular file, byte cap, and symlink rejection" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "bs_bytes_guard_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let root = tmp.path()
+
+        let bin_path = std.path.join(root, "sample.bin")
+        std.sys.Fs.write(bin_path, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8])?
+        let got = read_bytes_guarded_capped(bin_path, 16u64)?
+        assert got.len() == 6u64 && got[0] == 1u8 && got[5] == 6u8
+
+        let too_big = try { let _ = read_bytes_guarded_capped(bin_path, 4u64)?; false } catch {
+            GuardedReadError { kind, .. } => kind == .TooLarge
+        }
+        assert too_big
+
+        let dir_err = try { let _ = read_bytes_guarded_capped(root, 16u64)?; false } catch {
+            GuardedReadError { kind, .. } => kind == .NonRegular
+        }
+        assert dir_err
+
+        let sym_path = std.path.join(root, "sym.bin")
+        std.sys.Fs.symlink(bin_path, sym_path)?
+        let sym_err = try { let _ = read_bytes_guarded_capped(sym_path, 16u64)?; false } catch {
+            GuardedReadError { kind, .. } => kind == .NonRegular
+        }
+        assert sym_err
+
+        let missing_err = try { let _ = read_bytes_guarded_capped(std.path.join(root, "missing.bin"), 16u64)?; false } catch {
+            GuardedReadError { kind, .. } => kind == .Io
+        }
+        assert missing_err
+    }
+}
+
+test "validate_safe_media_path and validate_safe_media_path_fs enforce lexical, protected, protocol, and symlink guards" {
+    assert validate_safe_media_path("./videos/ep02/exports/out.mp4")? == "videos/ep02/exports/out.mp4"
+    assert (try validate_safe_media_path("../escape.mp4")) is .Err(SecurityError { code: "PATH_TRAVERSAL", .. })
+    assert (try validate_safe_media_path("/tmp/abs.mp4")) is .Err(SecurityError { code: "PATH_TRAVERSAL", .. })
+    assert (try validate_safe_media_path("videos\\ep02\\out.mp4")) is .Err(SecurityError { code: "PATH_TRAVERSAL", .. })
+    assert (try validate_safe_media_path("-y")) is .Err(SecurityError { code: "PATH_LEADING_DASH", .. })
+    assert (try validate_safe_media_path("http://evil.example/a.mp4")) is .Err(SecurityError { code: "PATH_PROTOCOL", .. })
+    assert (try validate_safe_media_path("concat:a.mp4|b.mp4")) is .Err(SecurityError { code: "PATH_PROTOCOL", .. })
+    assert (try validate_safe_media_path("dist/out.mp4")) is .Err(SecurityError { code: "FORBIDDEN_DIST", .. })
+    assert (try validate_safe_media_path("IMAGE-SOURCES.md")) is .Err(SecurityError { code: "PROTECTED_PATH", .. })
+    assert (try validate_safe_media_path("assets/brand/logo.svg")) is .Err(SecurityError { code: "PROTECTED_PATH", .. })
+    assert (try validate_safe_media_path("assets/icons/home.svg")) is .Err(SecurityError { code: "PROTECTED_PATH", .. })
+    assert (try validate_safe_media_path("videos/iraq-digital-govt/clips/ch01_s01.png")) is .Err(SecurityError { code: "FROZEN_OUTPUT", .. })
+
+    let nul_bytes = std.bytes.Bytes.new()
+    nul_bytes.push_str("videos/ep02/a")
+    nul_bytes.push_byte(0u8)
+    nul_bytes.push_str(".mp4")
+    let nul_path = nul_bytes.to_str()?
+    assert (try validate_safe_media_path(nul_path)) is .Err(SecurityError { code: "PATH_NUL", .. })
+
+    let args_file: Vec<str> = ["-y"]
+    push_ffmpeg_protocol_whitelist(mut args_file, false)
+    push_ffmpeg_output_path(mut args_file, "videos/ep02/out.mp4")
+    assert args_file == ["-y", "-protocol_whitelist", "file", "--", "videos/ep02/out.mp4"]
+
+    let args_pipe: Vec<str> = ["-y"]
+    push_ffmpeg_protocol_whitelist(mut args_pipe, true)
+    assert args_pipe == ["-y", "-protocol_whitelist", "file,pipe"]
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "bs_media_sym_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let ws = std.path.join(tmp.path(), "ws")
+        let outside = std.path.join(tmp.path(), "outside")
+        std.sys.Fs.make_dir_all(std.path.join(ws, "videos/ep02/exports"))?
+        std.sys.Fs.make_dir_all(outside)?
+
+        let inside_file = std.path.join(ws, "videos/ep02/exports/ok.mp4")
+        std.sys.write_text(inside_file, "ok")?
+        assert validate_safe_media_path_fs(ws, "videos/ep02/exports/ok.mp4")? == "videos/ep02/exports/ok.mp4"
+        assert validate_safe_media_path_fs(ws, "videos/ep02/exports/new/nested/out.mp4")? == "videos/ep02/exports/new/nested/out.mp4"
+
+        // Direct symlink file escaping workspace
+        let outside_file = std.path.join(outside, "secret.mp4")
+        std.sys.write_text(outside_file, "secret")?
+        let file_link = std.path.join(ws, "videos/ep02/exports/escape.mp4")
+        std.sys.Fs.symlink(outside_file, file_link)?
+        assert (try validate_safe_media_path_fs(ws, "videos/ep02/exports/escape.mp4")) is .Err(SecurityError { code: "SYMLINK_ESCAPE", .. })
+
+        // Non-existent output whose nearest existing ancestor is a symlink escaping workspace
+        let dir_link = std.path.join(ws, "videos/ep02/escaped_dir")
+        std.sys.Fs.symlink(outside, dir_link)?
+        assert (try validate_safe_media_path_fs(ws, "videos/ep02/escaped_dir/subdir/new_out.mp4")) is .Err(SecurityError { code: "SYMLINK_ESCAPE", .. })
+    }
+}
