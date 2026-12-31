@@ -1,0 +1,106 @@
+/// Multi-timestamp camera continuity, spring beat-boundary, and animated SDF motion auditor
+/// for Chapters 2–14 (`bs.iraq_digital_govt`), invoked by `build_live_retention_cadence`.
+namespace bs.iraq_digital_govt
+
+priv fn vec3_dist(a: bs.scene.Vec3, b: bs.scene.Vec3) -> f64 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    let dz = a.z - b.z
+    std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+/// Returns a deterministic animated geometry probe point in SI metres for each of the 6 kits.
+pub fn arch_kit_motion_probe_point(kit_id: str) -> bs.visuals.V3 {
+    match kit_id {
+        "parliament_hemicycle" => bs.visuals.v3(0.0, 1.5, -6.0),
+        "ministry_courtroom" => bs.visuals.v3(0.0, 1.5, -4.55),
+        "financial_ledger_observatory" => bs.visuals.v3(0.0, 2.65, -6.25),
+        "archival_vault" => bs.visuals.v3(-2.85, 1.6, -2.0),
+        "portrait_editorial_hall" => bs.visuals.v3(2.2, 1.15, -5.8),
+        _ => bs.visuals.v3(-3.85, 2.90, -3.0),
+    }
+}
+
+/// Samples rendered camera poses and animated world SDF hit distances at multiple timestamps
+/// (`t = 2.0s`, `t = 15.0s`, `t = duration_s - 2.0s`) for every Ch02–Ch14 shot, plus adjacent
+/// 60fps frames across every `sub_shot_beats` boundary.
+pub fn audit_chapter_motion_continuity(
+    chapters: Vec<ChapterModuleSpec>,
+    controls: bs.params.ShotControls,
+) -> Vec<LiveLintDefect> {
+    let defects: Vec<LiveLintDefect> = []
+    let dt_frame = 1.0 / 60.0
+
+    for ch in chapters {
+        if ch.chapter_index < 2u64 {
+            continue
+        }
+        for spec in ch.shots {
+            let t_early = 2.0
+            let t_mid = if spec.duration_s > 17.0 { 15.0 } else { spec.duration_s * 0.5 }
+            let t_late = std.num.max(t_mid + 2.0, spec.duration_s - 2.0)
+
+            let (cam_12, _) = eval_chapter_motion_at(spec, 12.0, controls)
+            let (cam_end, _) = eval_chapter_motion_at(spec, std.num.max(13.0, spec.duration_s - 1.0), controls)
+            let eye_disp = vec3_dist(cam_12.camera.eye, cam_end.camera.eye)
+            let tgt_disp = vec3_dist(cam_12.camera.target, cam_end.camera.target)
+            if eye_disp < 0.05 || tgt_disp < 0.02 {
+                defects.push(LiveLintDefect {
+                    code: "MOTION_CAMERA_FROZEN_POST_12S",
+                    frame: (ch.start_s + 12u64) * EPISODE_FPS,
+                    message: "${spec.shot_id}: post-12s camera displacement too small (eye=${eye_disp}m, target=${tgt_disp}m)",
+                })
+            }
+
+            // Check adjacent 60fps frames at every sub_shot_beats boundary for spring-bounded continuity
+            for b in spec.sub_shot_beats {
+                if b.start_s <= 0.1 {
+                    continue
+                }
+                let (c_pre, _) = eval_chapter_motion_at(spec, b.start_s - dt_frame, controls)
+                let (c_post, _) = eval_chapter_motion_at(spec, b.start_s + dt_frame, controls)
+                let jump_eye = vec3_dist(c_pre.camera.eye, c_post.camera.eye)
+                let jump_focal = std.f64.abs(c_pre.camera.focal_m - c_post.camera.focal_m)
+                if jump_eye > 0.12 {
+                    defects.push(LiveLintDefect {
+                        code: "MOTION_BEAT_CAMERA_TELEPORT",
+                        frame: (ch.start_s.to_f64() + b.start_s).to_u64() * EPISODE_FPS,
+                        message: "${spec.shot_id}/${b.beat_id}: eye jump ${jump_eye}m exceeds 0.12m spring step limit",
+                    })
+                }
+                if jump_focal > 0.0025 {
+                    defects.push(LiveLintDefect {
+                        code: "MOTION_BEAT_FOCAL_JUMP",
+                        frame: (ch.start_s.to_f64() + b.start_s).to_u64() * EPISODE_FPS,
+                        message: "${spec.shot_id}/${b.beat_id}: focal jump ${jump_focal}m exceeds 0.0025m spring step limit",
+                    })
+                }
+            }
+
+            // Sample animated world SDF at t=2.0s, t=15.0s, and t=duration_s-2.0s
+            let slots = bs.visuals.arch_kit_diegetic_slots(spec.arch_kit_id, bs.visuals.DiegeticMountOptions {
+                show_emblem: spec.show_modeg_emblem,
+                show_brand: spec.show_channel_brand,
+            })
+            let probe = arch_kit_motion_probe_point(spec.arch_kit_id)
+            let (_, b_early) = eval_chapter_motion_at(spec, t_early, controls)
+            let (_, b_mid) = eval_chapter_motion_at(spec, t_mid, controls)
+            let (_, b_late) = eval_chapter_motion_at(spec, t_late, controls)
+            let h_early = eval_chapter_world_sdf(probe, spec.arch_kit_id, slots, t_early, b_early)
+            let h_mid = eval_chapter_world_sdf(probe, spec.arch_kit_id, slots, t_mid, b_mid)
+            let h_late = eval_chapter_world_sdf(probe, spec.arch_kit_id, slots, t_late, b_late)
+            let d12 = std.f64.abs(h_early.d - h_mid.d)
+            let d23 = std.f64.abs(h_mid.d - h_late.d)
+            let d13 = std.f64.abs(h_early.d - h_late.d)
+            let mat_changed = h_early.mat != h_mid.mat || h_mid.mat != h_late.mat
+            if d12 < 0.0005 && d23 < 0.0005 && d13 < 0.0005 && !mat_changed {
+                defects.push(LiveLintDefect {
+                    code: "MOTION_WORLD_SDF_STATIC",
+                    frame: (ch.start_s + 15u64) * EPISODE_FPS,
+                    message: "${spec.shot_id} (${spec.arch_kit_id}): world SDF identical across t=${t_early}s, ${t_mid}s, ${t_late}s",
+                })
+            }
+        }
+    }
+    defects
+}
