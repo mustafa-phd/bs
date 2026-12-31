@@ -1,0 +1,168 @@
+/// Unit tests for `validate_contract` V3/V4/V5/V7 assertions, `fallback_avg_max_bps` parity,
+/// fail-closed truncated `stsz` boxes (< 12 bytes), and Dolby Vision AVC (`dva1`/`dvav`) recursion.
+namespace bs.standards
+
+priv fn cmg_box(kind: str, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be((8u64 + body.len()).to_u32())
+    b.push_str(kind)
+    b.push_bytes(body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn cmg_synth_mp4_truncated_stsz(stsz_len: u64, mdat_bytes: u64) -> Vec<u8> {
+    let mvhd = std.bytes.Bytes.new()
+    for _ in 0..12 { mvhd.push_byte(0u8) }
+    mvhd.push_u32_be(1000u32)
+    mvhd.push_u32_be(2000u32)
+
+    let hdlr = std.bytes.Bytes.new()
+    for _ in 0..8 { hdlr.push_byte(0u8) }
+    hdlr.push_str("vide")
+    for _ in 0..12 { hdlr.push_byte(0u8) }
+
+    let stsz = std.bytes.Bytes.new()
+    for _ in 0u64..stsz_len { stsz.push_byte(0u8) }
+
+    let trak = std.bytes.Bytes.new()
+    trak.push_bytes(cmg_box("hdlr", hdlr.view_of()).view_of())
+    trak.push_bytes(cmg_box("stsz", stsz.view_of()).view_of())
+
+    let moov = std.bytes.Bytes.new()
+    moov.push_bytes(cmg_box("mvhd", mvhd.view_of()).view_of())
+    moov.push_bytes(cmg_box("trak", trak.view_of()).view_of())
+
+    let mp4 = std.bytes.Bytes.new()
+    mp4.push_bytes(cmg_box("ftyp", std.bytes.of_str("isom")).view_of())
+    mp4.push_bytes(cmg_box("moov", moov.view_of()).view_of())
+    mp4.push_u32_be((8u64 + mdat_bytes).to_u32())
+    mp4.push_str("mdat")
+    for _ in 0u64..mdat_bytes { mp4.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move mp4)
+}
+
+priv fn cmg_synth_mp4_dv_avc(entry_fourcc: str, child_hdr_box: str, mdat_bytes: u64) -> Vec<u8> {
+    let colr = std.bytes.Bytes.new()
+    colr.push_str("nclx")
+    colr.push_u16_be(1u16)
+    colr.push_u16_be(1u16)
+    colr.push_u16_be(1u16)
+    colr.push_byte(0u8)
+
+    let se = std.bytes.Bytes.new()
+    for _ in 0..24 { se.push_byte(0u8) }
+    se.push_u16_be(1920u16)
+    se.push_u16_be(1080u16)
+    for _ in 28..78 { se.push_byte(0u8) }
+    se.push_bytes(cmg_box("colr", colr.view_of()).view_of())
+    if !child_hdr_box.is_empty() {
+        let pay: Vec<u8> = [0u8, 1u8, 2u8, 3u8]
+        se.push_bytes(cmg_box(child_hdr_box, pay.view_of()).view_of())
+    }
+
+    let moov = std.bytes.Bytes.new()
+    moov.push_bytes(cmg_box(entry_fourcc, se.view_of()).view_of())
+
+    let mp4 = std.bytes.Bytes.new()
+    mp4.push_bytes(cmg_box("ftyp", std.bytes.of_str("isom")).view_of())
+    mp4.push_bytes(cmg_box("moov", moov.view_of()).view_of())
+    mp4.push_u32_be((8u64 + mdat_bytes).to_u32())
+    mp4.push_str("mdat")
+    for _ in 0u64..mdat_bytes { mp4.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move mp4)
+}
+
+priv fn assert_contract_fails_code(c: StandardsContract, expected_code: str) {
+    let matched = try {
+        validate_contract(c)?
+        false
+    } catch {
+        StandardsError { code, .. } => code == expected_code
+    }
+    assert(matched)
+}
+
+test "profile_bitrate_limits: fallback_avg_max_bps equals video_max_bps across all profiles" {
+    for prof in ["youtube_8k60", "facebook_1080p60", "mobile_preview_720p", "preview_360p15"] {
+        let .Some(lim) = profile_bitrate_limits(prof) else { assert(false); return }
+        assert(lim.fallback_avg_max_bps == lim.video_max_bps)
+    }
+    let .Some(yt) = profile_bitrate_limits("youtube_8k60") else { assert(false); return }
+    assert(yt.video_min_bps == 55000000u64)
+    assert(yt.video_max_bps == 120000000u64)
+    assert(yt.container_max_bps == 125000000u64)
+    assert(yt.fallback_avg_max_bps == 120000000u64)
+}
+
+test "validate_contract: enforces V3 string parity, V4 GOP/movflags, V5 strip_side_data, and V7 flash limits" {
+    let base = provide { std.sys.Host } { load_contract("standards/contract.v1.json")? }
+    validate_contract(base)?
+
+    // V3 string parity mutations (baseline + low/medium/high)
+    let v3_base_t = base.clone(); v3_base_t.video.v3_rate_control.target_bitrate = "75M"; assert_contract_fails_code(v3_base_t, "V3")
+    let v3_base_m = base.clone(); v3_base_m.video.v3_rate_control.maxrate = "125M"; assert_contract_fails_code(v3_base_m, "V3")
+    let v3_base_b = base.clone(); v3_base_b.video.v3_rate_control.bufsize = "200M"; assert_contract_fails_code(v3_base_b, "V3")
+    let v3_low = base.clone(); v3_low.video.v3_rate_control.complexity_tiers.low.target_bitrate = "50M"; assert_contract_fails_code(v3_low, "V3")
+    let v3_med = base.clone(); v3_med.video.v3_rate_control.complexity_tiers.medium.maxrate = "100M"; assert_contract_fails_code(v3_med, "V3")
+    let v3_high = base.clone(); v3_high.video.v3_rate_control.complexity_tiers.high.bufsize = "180M"; assert_contract_fails_code(v3_high, "V3")
+
+    // V4 GOP and movflags mutations
+    let v4_sec = base.clone(); v4_sec.video.v4_gop_and_container.gop_seconds = 4u64; assert_contract_fails_code(v4_sec, "V4")
+    let v4_frm = base.clone(); v4_frm.video.v4_gop_and_container.gop_frames = 240u64; assert_contract_fails_code(v4_frm, "V4")
+    let v4_mov = base.clone(); v4_mov.video.v4_gop_and_container.movflags = "+faststart"; assert_contract_fails_code(v4_mov, "V4")
+
+    // V5 strip_side_data mutation
+    let v5_sd = base.clone(); v5_sd.video.v5_metadata_hygiene.strip_side_data = false; assert_contract_fails_code(v5_sd, "V5")
+
+    // V7 flash limit mutations
+    let v7_fl = base.clone(); v7_fl.video.v7_exclusions.max_flashes_per_sec = 3u64; assert_contract_fails_code(v7_fl, "V7")
+    let v7_wcag = base.clone(); v7_wcag.video.v7_exclusions.wcag_flash_standard = "WCAG 2.0"; assert_contract_fails_code(v7_wcag, "V7")
+}
+
+test "MP4 scanners fail closed on truncated stsz (< 12 bytes) in both in-memory and streaming fd modes" {
+    let small_bad = cmg_synth_mp4_truncated_stsz(8u64, 64u64)
+    let r_mem = inspect_mp4_bytes(small_bad.view_of())
+    assert(r_mem.scan_error && r_mem.error.contains("stsz"))
+
+    // > 65536 bytes forces inspect_mp4_file through scan_shared_mp4_fd -> scan_fd_stsz_box
+    let big_bad = cmg_synth_mp4_truncated_stsz(4u64, 70000u64)
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_trunc_stsz_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let p_small = tmp.join("small_trunc.mp4")?
+        let p_big = tmp.join("big_trunc.mp4")?
+        std.sys.Fs.write(p_small, small_bad)?
+        std.sys.Fs.write(p_big, big_bad)?
+
+        let (rs, _) = inspect_mp4_file(p_small)?
+        assert(rs.scan_error && rs.error.contains("stsz"))
+        let (rb, _) = inspect_mp4_file(p_big)?
+        assert(rb.scan_error && rb.error.contains("stsz"))
+    }
+}
+
+test "MP4 scanners detect Dolby Vision AVC dva1/dvav and recurse into nested child boxes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_dv_avc_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        for entry in ["dva1", "dvav"] {
+            let mem_bytes = cmg_synth_mp4_dv_avc(entry, "dvcC", 64u64)
+            let rm = inspect_mp4_bytes(mem_bytes.view_of())
+            assert(rm.has_dolby_vision_box)
+            assert(rm.forbidden_hdr_boxes.contains(entry))
+            assert(rm.forbidden_hdr_boxes.contains("dvcC"))
+            assert(rm.has_colr_nclx && rm.video_width == 1920u64 && rm.video_height == 1080u64)
+
+            // Streaming fd path (> 64 KiB)
+            let big_bytes = cmg_synth_mp4_dv_avc(entry, "dvvC", 70000u64)
+            let p = tmp.join("big_${entry}.mp4")?
+            std.sys.Fs.write(p, big_bytes)?
+            let (rf, _) = inspect_mp4_file(p)?
+            assert(rf.has_dolby_vision_box)
+            assert(rf.forbidden_hdr_boxes.contains(entry))
+            assert(rf.forbidden_hdr_boxes.contains("dvvC"))
+            assert(rf.has_colr_nclx && rf.video_width == 1920u64 && rf.video_height == 1080u64)
+        }
+    }
+}
