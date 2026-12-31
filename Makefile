@@ -127,7 +127,27 @@ build-release:
 	    $(BLOOD) $(DB_FLAGS) build --release --opt=$(BLOOD_BUILD_OPT) "$$entry" -o "$$out"; \
 	  fi
 
-BLOOD_CORE_SRCS := $(shell find components pipeline standards tools -name '*.blood' 2>/dev/null) workspace.blood $(wildcard package.lock)
+BLOOD_SHARED_SRCS := $(shell find components pipeline standards -name '*.blood' ! -name '*_tests.blood' 2>/dev/null) workspace.blood $(wildcard package.lock)
+TOOL_PREFLIGHT_SRCS := $(shell find tools/preflight -name '*.blood' ! -name '*_tests.blood' 2>/dev/null)
+TOOL_STANDARDS_QC_SRCS := $(shell find tools/standards_qc -name '*.blood' ! -name '*_tests.blood' 2>/dev/null)
+TOOL_LOOKDEV_SRCS := $(shell find tools/lookdev -name '*.blood' ! -name '*_tests.blood' 2>/dev/null)
+TOOL_SHOT_QC_SRCS := $(shell find tools/shot_qc -name '*.blood' ! -name '*_tests.blood' 2>/dev/null)
+TOOL_SEO_QC_SRCS := $(shell find tools/seo_qc -name '*.blood' ! -name '*_tests.blood' 2>/dev/null)
+TOOL_BRAND_QC_SRCS := $(shell find tools/brand_qc -name '*.blood' ! -name '*_tests.blood' 2>/dev/null)
+TOOL_RETENTION_QA_SRCS := $(shell find tools/retention_qa -name '*.blood' ! -name '*_tests.blood' 2>/dev/null)
+
+CH01_PINNED_WAIVER_FLAGS := \
+	--allow-waived videos/iraq-digital-govt/chapters/ch01_ishtar_reliefs_tex.blood:file_size_25kb \
+	--allow-waived videos/iraq-digital-govt/chapters/ch01_ishtar_reliefs_tex.blood:line_count_450 \
+	--allow-waived videos/iraq-digital-govt/chapters/ch01_overlays.blood:file_size_25kb \
+	--allow-waived videos/iraq-digital-govt/chapters/ch01_props3d.blood:file_size_25kb \
+	--allow-waived videos/iraq-digital-govt/chapters/ch01_render.blood:line_count_450 \
+	--allow-waived videos/iraq-digital-govt/chapters/ch01_scene3d.blood:line_count_450 \
+	--allow-waived videos/iraq-digital-govt/chapters/ch01_tests.blood:file_size_25kb \
+	--allow-waived videos/iraq-digital-govt/chapters/ch01_tests.blood:line_count_450 \
+	--allow-waived videos/iraq-digital-govt/chapters/chapter_overlays.blood:line_count_450 \
+	--allow-waived videos/iraq-digital-govt/chapters/main.blood:line_count_450
+
 PREFLIGHT_BIN_FILES := \
 	$(QC_BIN_DIR)/bs_preflight \
 	$(QC_BIN_DIR)/bs_standards_qc \
@@ -141,45 +161,55 @@ QC_BIN_FILES := \
 	$(QC_BIN_DIR)/bs_seo_qc \
 	$(QC_BIN_DIR)/bs_brand_qc
 
-$(QC_BIN_DIR)/bs_preflight: $(BLOOD_CORE_SRCS)
+$(QC_BIN_DIR)/bs_preflight: $(BLOOD_SHARED_SRCS) $(TOOL_PREFLIGHT_SRCS)
 	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
 	@$(BLOOD) $(DB_FLAGS) build --release bs.preflight.main -o "$@"
+	@touch "$@"
 
-$(QC_BIN_DIR)/bs_standards_qc: $(BLOOD_CORE_SRCS)
+$(QC_BIN_DIR)/bs_standards_qc: $(BLOOD_SHARED_SRCS) $(TOOL_STANDARDS_QC_SRCS)
 	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
 	@$(BLOOD) $(DB_FLAGS) build --release bs.standards_qc.main -o "$@"
+	@touch "$@"
 
-$(QC_BIN_DIR)/bs_lookdev: $(BLOOD_CORE_SRCS)
+$(QC_BIN_DIR)/bs_lookdev: $(BLOOD_SHARED_SRCS) $(TOOL_LOOKDEV_SRCS)
 	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
 	@$(BLOOD) $(DB_FLAGS) build --release bs.lookdev.main -o "$@"
+	@touch "$@"
 
-$(QC_BIN_DIR)/bs_shot_qc: $(BLOOD_CORE_SRCS)
+$(QC_BIN_DIR)/bs_shot_qc: $(BLOOD_SHARED_SRCS) $(TOOL_SHOT_QC_SRCS)
 	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
 	@$(BLOOD) $(DB_FLAGS) build --release bs.shot_qc.main -o "$@"
+	@touch "$@"
 
-$(QC_BIN_DIR)/bs_export: $(BLOOD_CORE_SRCS)
+$(QC_BIN_DIR)/bs_export: $(BLOOD_SHARED_SRCS)
 	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
 	@$(BLOOD) $(DB_FLAGS) build --release bs.export.main -o "$@"
+	@touch "$@"
 
-$(QC_BIN_DIR)/bs_audio_master: $(BLOOD_CORE_SRCS)
+$(QC_BIN_DIR)/bs_audio_master: $(BLOOD_SHARED_SRCS)
 	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
 	@$(BLOOD) $(DB_FLAGS) build --release bs.audio_master.main -o "$@"
+	@touch "$@"
 
-$(QC_BIN_DIR)/bs_media: $(BLOOD_CORE_SRCS)
+$(QC_BIN_DIR)/bs_media: $(BLOOD_SHARED_SRCS)
 	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
 	@$(BLOOD) $(DB_FLAGS) build --release bs.media.main -o "$@"
+	@touch "$@"
 
-$(QC_BIN_DIR)/bs_seo_qc: $(BLOOD_CORE_SRCS)
+$(QC_BIN_DIR)/bs_seo_qc: $(BLOOD_SHARED_SRCS) $(TOOL_SEO_QC_SRCS)
 	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
 	@$(BLOOD) $(DB_FLAGS) build --release bs.seo_qc.main -o "$@"
+	@touch "$@"
 
-$(QC_BIN_DIR)/bs_brand_qc: $(BLOOD_CORE_SRCS)
+$(QC_BIN_DIR)/bs_brand_qc: $(BLOOD_SHARED_SRCS) $(TOOL_BRAND_QC_SRCS)
 	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
 	@$(BLOOD) $(DB_FLAGS) build --release bs.brand_qc.main -o "$@"
+	@touch "$@"
 
-$(QC_BIN_DIR)/bs_retention_qa: $(BLOOD_CORE_SRCS)
+$(QC_BIN_DIR)/bs_retention_qa: $(BLOOD_SHARED_SRCS) $(TOOL_RETENTION_QA_SRCS)
 	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
 	@$(BLOOD) $(DB_FLAGS) build --release bs.retention_qa.main -o "$@"
+	@touch "$@"
 
 preflight-bins: $(PREFLIGHT_BIN_FILES)
 	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
@@ -189,8 +219,12 @@ preflight-bins: $(PREFLIGHT_BIN_FILES)
 	  ep_entry=$$(sed -n 's/^[[:space:]]*entry:[[:space:]]*"\([^"]*\)".*/\1/p' "$$pkg" | head -n1); \
 	  if [ -n "$$ep_entry" ]; then \
 	    ep_bin="$(QC_BIN_DIR)/ep_$$(printf '%s' "$$ep_entry" | tr '.-' '__')"; \
-	    if [ ! -f "$$ep_bin" ] || [ -n "$$(find "$$ep_dir" -name '*.blood' -newer "$$ep_bin" 2>/dev/null)" ]; then \
+	    if [ ! -f "$$ep_bin" ] \
+	      || [ workspace.blood -nt "$$ep_bin" ] \
+	      || { [ -f package.lock ] && [ package.lock -nt "$$ep_bin" ]; } \
+	      || [ -n "$$(find "$$ep_dir" components pipeline standards -name '*.blood' ! -name '*_tests.blood' -newer "$$ep_bin" 2>/dev/null)" ]; then \
 	      $(BLOOD) $(DB_FLAGS) build --release "$$ep_entry" -o "$$ep_bin"; \
+	      touch "$$ep_bin"; \
 	    fi; \
 	  fi; \
 	done
@@ -221,7 +255,7 @@ standards: preflight-bins
 	@if [ "$${STRICT_ENV:-0}" = "1" ]; then \
 	  "$(QC_BIN_DIR)/bs_preflight" check-env --strict; \
 	else \
-	  "$(QC_BIN_DIR)/bs_preflight" check-env --strict --allow-waived-dir videos/iraq-digital-govt/ --allow-legacy-waiver; \
+	  "$(QC_BIN_DIR)/bs_preflight" check-env --strict $(CH01_PINNED_WAIVER_FLAGS) --allow-legacy-waiver; \
 	fi
 
 py-check:
@@ -261,7 +295,7 @@ check: py-check
 	      exit 1; \
 	    fi; \
 	  else \
-	    unexpected_lint=$$(printf '%s\n' "$$lint_out" | grep 'advice lint\[' | grep -Ev '^videos/iraq-digital-govt/' || true); \
+	    unexpected_lint=$$(printf '%s\n' "$$lint_out" | grep 'advice lint\[' | grep -Ev '^videos/iraq-digital-govt/chapters/ch01_papers_html\.blood:151:1: advice lint\[swappable_str_params\] \(bs\.iraq_digital_govt\.build_paper_tex_doc\):' || true); \
 	    if [ -n "$$unexpected_lint" ]; then \
 	      echo "ERROR: blood lint reported advisories:" >&2; \
 	      printf '%s\n' "$$unexpected_lint" >&2; \
@@ -327,11 +361,17 @@ preflight: standards test geom-qa
 	        live_lint=$$(mktemp); \
 	        live_layout=$$(mktemp); \
 	        live_timeline=$$(mktemp); \
-	        trap 'rm -f "$$live_lint" "$$live_layout" "$$live_timeline"' EXIT; \
+	        live_qa_glb=$$(mktemp); \
+	        trap 'rm -f "$$live_lint" "$$live_layout" "$$live_timeline" "$$live_qa_glb"' EXIT; \
 	        "$$ep_bin" --lint --json >"$$live_lint"; \
 	        "$$ep_bin" --dump-layout f0 --json >"$$live_layout"; \
 	        "$$ep_bin" --dump-retention-timeline >"$$live_timeline"; \
 	        "$$ep_bin" --params --json >/dev/null; \
+	        if ! "$$ep_bin" qa-glb >"$$live_qa_glb"; then \
+	          cat "$$live_qa_glb" >&2; \
+	          exit 1; \
+	        fi; \
+	        echo "CLEAN: $$ep_entry qa-glb passed"; \
 	        "$(QC_BIN_DIR)/bs_retention_qa" audit --episode "$$ep_dir" --live-lint "$$live_lint" --live-layout "$$live_layout" --live-timeline "$$live_timeline"; \
 	      ); \
 	    fi; \
@@ -392,7 +432,7 @@ qc: qc-bins preflight
 	    digests_file=$$(mktemp); \
 	    trap 'rm -f "$$digests_file"' EXIT; \
 	    lookdev_flags=(); \
-	    if [ "$${STRICT_MEDIA:-0}" = "1" ]; then \
+	    if [ "$${STRICT_MEDIA:-0}" = "1" ] || command -v "$(BLOODSHOT)" >/dev/null 2>&1; then \
 	      lookdev_flags+=(--require-bloodshot-cli); \
 	    fi; \
 	    "$(QC_BIN_DIR)/bs_lookdev" gate --at "$(PREVIEW_STILLS)" --episode "$$ep_dir" "$${lookdev_flags[@]}"; \
