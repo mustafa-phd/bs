@@ -173,3 +173,228 @@ pub fn eval_shot_motion_bundle(
         shading: eval_shading_transition(grid, bundle.shading_spec, t_ns),
     }
 }
+
+priv fn eval_bspline_scalar(pts: Vec<f64>, duration_s: f64, t_in: f64) -> f64 {
+    let n = pts.len()
+    if n == 0u64 { return 0.0 }
+    if n < 4u64 { return pts[0] }
+    let safe_dur = if duration_s > 1e-6 { duration_s } else { 1.0 }
+    let seg_count = n - 3u64
+    let t = std.num.clamp(t_in, 0.0, safe_dur)
+    let s = (t / safe_dur) * seg_count.to_f64()
+    let seg_raw = std.f64.floor(s).to_u64()
+    let seg = if seg_raw >= seg_count { seg_count - 1u64 } else { seg_raw }
+    let u = std.num.clamp(s - seg.to_f64(), 0.0, 1.0)
+    let u2 = u * u
+    let u3 = u2 * u
+    let om = 1.0 - u
+    let b0 = (om * om * om) / 6.0
+    let b1 = (3.0 * u3 - 6.0 * u2 + 4.0) / 6.0
+    let b2 = (-3.0 * u3 + 3.0 * u2 + 3.0 * u + 1.0) / 6.0
+    let b3 = u3 / 6.0
+    b0 * pts[seg] + b1 * pts[seg + 1u64] + b2 * pts[seg + 2u64] + b3 * pts[seg + 3u64]
+}
+
+priv fn eval_bspline_vec3(pts: Vec<bs.scene.Vec3>, duration_s: f64, t_in: f64) -> bs.scene.Vec3 {
+    let xs: Vec<f64> = []
+    let ys: Vec<f64> = []
+    let zs: Vec<f64> = []
+    for p in pts {
+        xs.push(p.x)
+        ys.push(p.y)
+        zs.push(p.z)
+    }
+    bs.scene.Vec3.new(
+        eval_bspline_scalar(xs, duration_s, t_in),
+        eval_bspline_scalar(ys, duration_s, t_in),
+        eval_bspline_scalar(zs, duration_s, t_in),
+    )
+}
+
+/// Evaluates a standalone uniform C2-continuous cubic B-spline camera over `t_s in [0, duration_s]`.
+/// Guarantees continuous position, velocity, and acceleration across every internal segment knot.
+///
+/// Follow-up retirement note:
+///   Promotes the C2 cubic B-spline camera math from `videos/iraq-digital-govt/chapters/ch01_arch3d.blood`
+///   into capability-free `bs.motion` without modifying frozen Chapter 1 sources.
+pub fn eval_bspline_camera(
+    waypoints: Vec<CameraWaypoint>,
+    duration_s: f64,
+    sensor_height_m: f64,
+    t_s: f64,
+) -> CameraChoreographySample {
+    let safe_dur = if duration_s > 1e-6 { duration_s } else { 1.0 }
+    let t = std.num.clamp(t_s, 0.0, safe_dur)
+    let t_ns = std.f64.round(t * 1000000000.0).to_u64()
+    let n = waypoints.len()
+    if n == 0u64 {
+        let cam = Camera3D.photograph(
+            bs.scene.Vec3.new(0.0, 2.0, 6.0),
+            bs.scene.Vec3.zero(),
+            bs.scene.Vec3.zero(),
+            sensor_height_m,
+            0.060,
+            2.8,
+        )
+        return CameraChoreographySample { t_ns, segment_index: 0u64, segment_progress: 0.0, camera: cam }
+    }
+    if n == 1u64 {
+        let w0 = waypoints[0]
+        let stop = if w0.f_stop > 0.0 { w0.f_stop } else { 2.8 }
+        let cam = Camera3D.photograph(w0.eye, w0.target, w0.target, sensor_height_m, w0.focal_m, stop)
+        return CameraChoreographySample { t_ns, segment_index: 0u64, segment_progress: 1.0, camera: cam }
+    }
+    if n < 4u64 {
+        let seg_count = n - 1u64
+        let s = (t / safe_dur) * seg_count.to_f64()
+        let seg_raw = std.f64.floor(s).to_u64()
+        let seg = if seg_raw >= seg_count { seg_count - 1u64 } else { seg_raw }
+        let u = std.num.clamp(s - seg.to_f64(), 0.0, 1.0)
+        let a = waypoints[seg]
+        let b = waypoints[seg + 1u64]
+        let eye = lerp_vec3(a.eye, b.eye, u)
+        let target = lerp_vec3(a.target, b.target, u)
+        let focal = lerp_f64(a.focal_m, b.focal_m, u)
+        let stop = lerp_f64(if a.f_stop > 0.0 { a.f_stop } else { 2.8 }, if b.f_stop > 0.0 { b.f_stop } else { 2.8 }, u)
+        let cam = Camera3D.photograph(eye, target, target, sensor_height_m, focal, stop)
+        return CameraChoreographySample { t_ns, segment_index: seg, segment_progress: u, camera: cam }
+    }
+
+    let eye_pts: Vec<bs.scene.Vec3> = []
+    let tgt_pts: Vec<bs.scene.Vec3> = []
+    let focal_pts: Vec<f64> = []
+    let stop_pts: Vec<f64> = []
+    for wp in waypoints {
+        eye_pts.push(wp.eye)
+        tgt_pts.push(wp.target)
+        focal_pts.push(wp.focal_m)
+        stop_pts.push(if wp.f_stop > 0.0 { wp.f_stop } else { 2.8 })
+    }
+    let seg_count = n - 3u64
+    let s = (t / safe_dur) * seg_count.to_f64()
+    let seg_raw = std.f64.floor(s).to_u64()
+    let seg = if seg_raw >= seg_count { seg_count - 1u64 } else { seg_raw }
+    let u = std.num.clamp(s - seg.to_f64(), 0.0, 1.0)
+
+    let eye = eval_bspline_vec3(eye_pts, safe_dur, t)
+    let target = eval_bspline_vec3(tgt_pts, safe_dur, t)
+    let focal = eval_bspline_scalar(focal_pts, safe_dur, t)
+    let stop = std.num.max(1.0, eval_bspline_scalar(stop_pts, safe_dur, t))
+    let cam = Camera3D.photograph(eye, target, target, sensor_height_m, focal, stop)
+    CameraChoreographySample { t_ns, segment_index: seg, segment_progress: u, camera: cam }
+}
+
+/// Single 3D camera pose for five-phase hold/glide choreography.
+@derive(Copy, std.Json)
+pub struct HoldGlidePose {
+    pub eye: bs.scene.Vec3
+    pub target: bs.scene.Vec3
+    pub focal_m: f64 = 0.060
+    pub f_stop: f64 = 2.8
+}
+
+/// Five-phase hold/glide camera specification with deterministic micro-breathing:
+///   Phase 0 (`[0, phase1_end_s)`): subtle establishing settle (`pose_start -> pose_settle`)
+///   Phase 1 (`[phase1_end_s, phase2_end_s)`): Bezier glide (`pose_settle -> pose_mid -> pose_hold_a`)
+///   Phase 2 (`[phase2_end_s, phase3_end_s)`): steady Hold A with subtle micro-breathing
+///   Phase 3 (`[phase3_end_s, phase4_end_s)`): arced lateral transit (`pose_hold_a -> pose_hold_b`)
+///   Phase 4 (`[phase4_end_s, duration_s]`): steady Hold B with subtle micro-breathing
+@derive(std.Json)
+pub struct HoldGlideCameraSpec {
+    pub duration_s: f64 = 15.0
+    pub sensor_height_m: f64 = 0.024
+    pub phase1_end_s: f64 = 0.6
+    pub phase2_end_s: f64 = 4.0
+    pub phase3_end_s: f64 = 9.5
+    pub phase4_end_s: f64 = 10.6
+    pub pose_start: HoldGlidePose
+    pub pose_settle: HoldGlidePose
+    pub pose_mid: HoldGlidePose
+    pub pose_hold_a: HoldGlidePose
+    pub pose_hold_b: HoldGlidePose
+    pub breath_amp_x_m: f64 = 0.022
+    pub breath_amp_y_m: f64 = 0.012
+    pub breath_freq_x: f64 = 1.10
+    pub breath_freq_y: f64 = 0.85
+    pub transit_arc_y_m: f64 = 0.24
+    pub transit_focal_dip_m: f64 = 0.002
+}
+
+priv fn ease_quint_c2(x: f64) -> f64 {
+    let u = std.num.clamp(x, 0.0, 1.0)
+    u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+}
+
+/// Evaluates a standalone five-phase hold/glide camera with deterministic micro-breathing
+/// and exact backward/forward seeking at any `t_s in [0, spec.duration_s]`.
+pub fn eval_hold_glide_camera(spec: HoldGlideCameraSpec, t_s: f64) -> CameraChoreographySample {
+    let safe_dur = if spec.duration_s > 1e-6 { spec.duration_s } else { 15.0 }
+    let t = std.num.clamp(t_s, 0.0, safe_dur)
+    let t_ns = std.f64.round(t * 1000000000.0).to_u64()
+
+    let p1 = std.num.clamp(spec.phase1_end_s, 0.01, safe_dur)
+    let p2 = std.num.clamp(spec.phase2_end_s, p1 + 0.01, safe_dur)
+    let p3 = std.num.clamp(spec.phase3_end_s, p2 + 0.01, safe_dur)
+    let p4 = std.num.clamp(spec.phase4_end_s, p3 + 0.01, safe_dur)
+
+    let seg = 0u64
+    let prog = 0.0
+    let eye = spec.pose_start.eye
+    let target = spec.pose_start.target
+    let focal = spec.pose_start.focal_m
+    let stop = spec.pose_start.f_stop
+
+    if t < p1 {
+        seg = 0u64
+        prog = ease_quint_c2(t / p1)
+        eye = lerp_vec3(spec.pose_start.eye, spec.pose_settle.eye, prog)
+        target = lerp_vec3(spec.pose_start.target, spec.pose_settle.target, prog)
+        focal = lerp_f64(spec.pose_start.focal_m, spec.pose_settle.focal_m, prog)
+        stop = lerp_f64(spec.pose_start.f_stop, spec.pose_settle.f_stop, prog)
+    } else if t < p2 {
+        seg = 1u64
+        prog = ease_quint_c2((t - p1) / (p2 - p1))
+        let e1 = lerp_vec3(spec.pose_settle.eye, spec.pose_mid.eye, prog)
+        let e2 = lerp_vec3(spec.pose_mid.eye, spec.pose_hold_a.eye, prog)
+        let t1 = lerp_vec3(spec.pose_settle.target, spec.pose_mid.target, prog)
+        let t2 = lerp_vec3(spec.pose_mid.target, spec.pose_hold_a.target, prog)
+        eye = lerp_vec3(e1, e2, prog)
+        target = lerp_vec3(t1, t2, prog)
+        focal = lerp_f64(spec.pose_settle.focal_m, spec.pose_hold_a.focal_m, prog)
+        stop = lerp_f64(spec.pose_settle.f_stop, spec.pose_hold_a.f_stop, prog)
+    } else if t < p3 {
+        seg = 2u64
+        let dt = t - p2
+        prog = std.num.clamp(dt / (p3 - p2), 0.0, 1.0)
+        let bx = spec.breath_amp_x_m * std.f64.sin(dt * spec.breath_freq_x)
+        let by = spec.breath_amp_y_m * std.f64.sin(dt * spec.breath_freq_y)
+        eye = bs.scene.Vec3.new(spec.pose_hold_a.eye.x + bx, spec.pose_hold_a.eye.y + by, spec.pose_hold_a.eye.z)
+        target = spec.pose_hold_a.target
+        focal = spec.pose_hold_a.focal_m
+        stop = spec.pose_hold_a.f_stop
+    } else if t < p4 {
+        seg = 3u64
+        prog = ease_quint_c2((t - p3) / (p4 - p3))
+        let arc_sin = std.f64.sin(3.141592653589793 * prog)
+        let e = lerp_vec3(spec.pose_hold_a.eye, spec.pose_hold_b.eye, prog)
+        eye = bs.scene.Vec3.new(e.x, e.y + spec.transit_arc_y_m * arc_sin, e.z)
+        target = lerp_vec3(spec.pose_hold_a.target, spec.pose_hold_b.target, prog)
+        focal = lerp_f64(spec.pose_hold_a.focal_m, spec.pose_hold_b.focal_m, prog) - spec.transit_focal_dip_m * arc_sin
+        stop = lerp_f64(spec.pose_hold_a.f_stop, spec.pose_hold_b.f_stop, prog)
+    } else {
+        seg = 4u64
+        let dt = t - p4
+        let rem = std.num.max(0.01, safe_dur - p4)
+        prog = std.num.clamp(dt / rem, 0.0, 1.0)
+        let bx = spec.breath_amp_x_m * std.f64.sin(dt * spec.breath_freq_x)
+        let by = spec.breath_amp_y_m * std.f64.sin(dt * spec.breath_freq_y)
+        eye = bs.scene.Vec3.new(spec.pose_hold_b.eye.x + bx, spec.pose_hold_b.eye.y + by, spec.pose_hold_b.eye.z)
+        target = spec.pose_hold_b.target
+        focal = spec.pose_hold_b.focal_m
+        stop = spec.pose_hold_b.f_stop
+    }
+
+    let safe_stop = if stop > 0.0 { stop } else { 2.8 }
+    let cam = Camera3D.photograph(eye, target, target, spec.sensor_height_m, focal, safe_stop)
+    CameraChoreographySample { t_ns, segment_index: seg, segment_progress: prog, camera: cam }
+}
