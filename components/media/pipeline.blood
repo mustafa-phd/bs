@@ -66,6 +66,14 @@ pub fn builtin_provider_adapters() -> Vec<ProviderAdapter> {
             supports_hdri: false,
             default_license: "Public-Domain",
         },
+        ProviderAdapter {
+            id: "library_of_congress",
+            base_url: "https://www.loc.gov/photos/",
+            api_key_env: "",
+            requires_api_key: false,
+            supports_hdri: false,
+            default_license: "Public-Domain",
+        },
     ]
 }
 
@@ -99,7 +107,7 @@ pub fn is_valid_asset_license(role: str, license: str) -> bool {
     false
 }
 
-/// Checks if a provider ID is one of the 6 supported adapters.
+/// Checks if a provider ID is one of the 7 supported adapters.
 pub fn is_supported_provider(provider: str) -> bool {
     provider == "pexels"
         || provider == "pixabay"
@@ -107,6 +115,7 @@ pub fn is_supported_provider(provider: str) -> bool {
         || provider == "wikimedia_commons"
         || provider == "poly_haven"
         || provider == "nasa_images"
+        || provider == "library_of_congress"
 }
 
 /// Per-shot sourcing request inside `videos/<video-name>/shot_plan.json`.
@@ -148,6 +157,7 @@ pub struct MediaCandidate {
     pub sharpness_score: f64
     pub byte_size: u64 = 0u64
     pub redirect_hops: Vec<str> = []
+    pub cluster_id: str = ""
 }
 
 /// Deterministic content-addressed cache path under `assets/` (never touches `assets/icons/` or `assets/brand/`).
@@ -290,93 +300,10 @@ pub fn count_tag_overlap(required_tags: Vec<str>, cand_tags: Vec<str>) -> u64 {
     hits
 }
 
-/// Internal candidate selector supporting exact role matching, minimum tag overlap,
-/// and optional per-plate reuse caps.
-priv fn select_best_candidate_internal(
-    req: ShotRequest,
-    candidates: Vec<MediaCandidate>,
-    usage_counts: Map<str, u64>,
-    max_reuse: u64,
-    require_tag_match: bool,
-) -> Option<ShotMapping> {
-    let best_idx: Option<u64> = .None
-    let best_score: f64 = -1.0
-
-    for i in 0..candidates.len() {
-        let c = candidates[i]
-        if !candidate_matches_shot_role(req.role, c.role) {
-            continue
-        }
-        if filter_candidate(c) is .Some(_) {
-            continue
-        }
-        if check_candidate_policy(c) is .Some(_) {
-            continue
-        }
-        let path_key = cache_path_for_candidate(c)
-        let used = usage_counts.lookup(path_key) ?? 0u64
-        if max_reuse > 0u64 && c.role != "environment_hdri" && used >= max_reuse {
-            continue
-        }
-        // Check negative exclusion tags
-        let excluded = false
-        for neg in req.negative_tags {
-            for t in c.tags {
-                if std.text.eq_ignore_ascii_case(t, neg) {
-                    excluded = true
-                }
-            }
-        }
-        if excluded {
-            continue
-        }
-
-        // Compute tag overlap ratio
-        let hits = count_tag_overlap(req.required_tags, c.tags)
-        if require_tag_match && !req.required_tags.is_empty() && hits == 0u64 {
-            continue
-        }
-        let tag_ratio = if req.required_tags.is_empty() {
-            1.0
-        } else {
-            hits.to_f64() / req.required_tags.len().to_f64()
-        }
-        let res_bonus = if req.prefer_8k && c.width == 7680u64 && c.height == 4320u64 { 0.25 } else { 0.0 }
-        let diversity_penalty = if max_reuse > 0u64 && c.role != "environment_hdri" {
-            (used.to_f64() / max_reuse.to_f64()) * 0.12
-        } else {
-            0.0
-        }
-        let score = tag_ratio * 0.60 + c.sharpness_score * 0.15 + res_bonus - diversity_penalty
-
-        if score > best_score {
-            best_score = score
-            best_idx = .Some(i)
-        }
-    }
-
-    let .Some(idx) = best_idx else { return .None }
-    let chosen = candidates[idx]
-    .Some(ShotMapping {
-        shot_id: req.shot_id.clone(),
-        asset_path: cache_path_for_candidate(chosen),
-        bloodshot_interface: bloodshot_interface_for_role(chosen.role),
-        provider: chosen.provider.clone(),
-        source_url: chosen.source_url.clone(),
-        creator: chosen.creator.clone(),
-        license: chosen.license.clone(),
-        sha256: chosen.sha256.clone(),
-        width: chosen.width,
-        height: chosen.height,
-        color_space: chosen.color_space.clone(),
-        is_8k: chosen.width == 7680u64 && chosen.height == 4320u64,
-    })
-}
-
 /// Ranks eligible candidates for a `ShotRequest` (enforcing exact role match, minimum tag overlap,
 /// 8K preference, and sharpness) and returns the best compliant `ShotMapping`, or `.None`.
 pub fn select_best_candidate(req: ShotRequest, candidates: Vec<MediaCandidate>) -> Option<ShotMapping> {
-    select_best_candidate_internal(req, candidates, Map.new(), 0u64, true)
+    select_best_candidate_with_opts(req, candidates, Map.new(), Map.new(), CandidateSelectOpts {})
 }
 
 /// Computes the per-plate reuse cap for an episode shot count and plate pool size.
@@ -412,7 +339,35 @@ pub fn build_media_manifest(plan: ShotPlan, pool: Vec<MediaCandidate>) -> MediaM
     let max_reuse = compute_plate_reuse_cap(plate_shots, unique_plate_paths.len())
 
     for req in plan.shots {
-        if select_best_candidate_internal(req, pool, usage_counts, max_reuse, true) is .Some(m) {
+        let cluster_opt = select_best_candidate_with_opts(
+            req,
+            pool,
+            usage_counts,
+            Map.new(),
+            CandidateSelectOpts {
+                max_reuse,
+                require_tag_match: true,
+                require_cluster_match: true,
+                min_vlm_similarity: 0.0,
+            },
+        )
+        let chosen_opt: Option<ShotMapping> = if cluster_opt is .Some(m) {
+            .Some(m)
+        } else {
+            select_best_candidate_with_opts(
+                req,
+                pool,
+                usage_counts,
+                Map.new(),
+                CandidateSelectOpts {
+                    max_reuse,
+                    require_tag_match: true,
+                    require_cluster_match: false,
+                    min_vlm_similarity: 0.0,
+                },
+            )
+        }
+        if chosen_opt is .Some(m) {
             let prev = usage_counts.lookup(m.asset_path) ?? 0u64
             usage_counts.insert(m.asset_path.clone(), prev + 1u64)
             if (m.width >= 3840u64 && m.height >= 2160u64 && is_aspect_16_9(m.width, m.height))
