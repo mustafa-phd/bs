@@ -1,0 +1,80 @@
+/// Wave 9 regression tests for `bs.seo` thumbnail PNG and upload JPEG delegation onto `bs.png`.
+namespace bs.seo
+
+priv fn w9_seo_errs_contain(items: Vec<str>, needle: str) -> bool {
+    for item in items {
+        if item.contains(needle) { return true }
+    }
+    false
+}
+
+test "Wave 9: verify_thumbnail_png_strict rejects 0-byte IDAT, eXIf C2PA, malformed zTXt, and non-zero IHDR interlace via bs.png" {
+    let rgb = Vec.filled(4u64 * 4u64 * 3u64, 128u8)
+    let clean = encode_strict_rgb_png(4u64, 4u64, rgb)
+    assert verify_thumbnail_png_strict(clean.view_of(), 4u64, 4u64, "clean.png").is_empty()
+
+    // 1. eXIf chunk with C2PA payload is rejected
+    let exif_png = std.bytes.Bytes.new()
+    exif_png.push_bytes(clean[0u64..(clean.len() - 12u64)])
+    bs.png.push_png_chunk(mut exif_png, "eXIf", std.bytes.of_str("EXIF c2pa manifest").view_of())
+    bs.png.push_png_chunk(mut exif_png, "IEND", [])
+    let exif_errs = verify_thumbnail_png_strict(exif_png.view_of(), 4u64, 4u64, "exif.png")
+    assert w9_seo_errs_contain(exif_errs, "THUMB_PNG_C2PA")
+
+    // 2. Malformed zTXt framing (missing NUL) fails closed
+    let bad_ztxt = std.bytes.Bytes.new()
+    bad_ztxt.push_bytes(clean[0u64..(clean.len() - 12u64)])
+    bs.png.push_png_chunk(mut bad_ztxt, "zTXt", std.bytes.of_str("MalformedNoNul").view_of())
+    bs.png.push_png_chunk(mut bad_ztxt, "IEND", [])
+    let z_errs = verify_thumbnail_png_strict(bad_ztxt.view_of(), 4u64, 4u64, "bad_ztxt.png")
+    assert w9_seo_errs_contain(z_errs, "THUMB_PNG_INFLATE_BUDGET")
+
+    // 3. 0-byte IDAT rejected
+    let sig: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    let z_idat = std.bytes.Bytes.new()
+    z_idat.push_bytes(sig.view_of())
+    let ihdr = std.bytes.Bytes.new()
+    ihdr.push_u32_be(4u32)
+    ihdr.push_u32_be(4u32)
+    ihdr.push_bytes([8u8, 2u8, 0u8, 0u8, 1u8]) // interlace = 1
+    bs.png.push_png_chunk(mut z_idat, "IHDR", ihdr.view_of())
+    bs.png.push_png_chunk(mut z_idat, "cICP", [1u8, 13u8, 0u8, 1u8])
+    bs.png.push_png_chunk(mut z_idat, "IDAT", [])
+    bs.png.push_png_chunk(mut z_idat, "IEND", [])
+    let z_idat_errs = verify_thumbnail_png_strict(z_idat.view_of(), 4u64, 4u64, "z_idat.png")
+    assert w9_seo_errs_contain(z_idat_errs, "THUMB_PNG_IHDR_FLAGS")
+    assert w9_seo_errs_contain(z_idat_errs, "THUMB_PNG_NO_IDAT")
+}
+
+test "Wave 9: inspect_upload_jpeg_bytes delegates to bs.png for post-SOS C2PA, missing EOI, and multi-chunk ICC ordering" {
+    let icc = bs.png.srgb_icc_profile_bytes()
+
+    // 1. Out-of-order multi-chunk ICC (2/2 then 1/2) with SOS + stuffed entropy + EOI passes
+    let ok = std.bytes.Bytes.new()
+    ok.push_bytes([0xFFu8, 0xD8u8])
+    ok.push_bytes([0xFFu8, 0xE2u8])
+    ok.push_u16_be((2u64 + 14u64 + (icc.len() - 200u64)).to_u16())
+    ok.push_str("ICC_PROFILE")
+    ok.push_bytes([0u8, 2u8, 2u8])
+    ok.push_bytes(icc[200u64..icc.len()])
+    ok.push_bytes([0xFFu8, 0xE2u8])
+    ok.push_u16_be((2u64 + 14u64 + 200u64).to_u16())
+    ok.push_str("ICC_PROFILE")
+    ok.push_bytes([0u8, 1u8, 2u8])
+    ok.push_bytes(icc[0u64..200u64])
+    ok.push_bytes([0xFFu8, 0xC0u8, 0x00u8, 0x0Bu8, 8u8, 0x02u8, 0xD0u8, 0x05u8, 0x00u8, 1u8, 1u8, 0x11u8, 0u8])
+    ok.push_bytes([0xFFu8, 0xDAu8, 0x00u8, 0x08u8, 1u8, 1u8, 0u8, 0u8, 0x3Fu8, 0u8, 0xFFu8, 0x00u8, 0x42u8])
+    ok.push_bytes([0xFFu8, 0xD9u8])
+    let r_ok = inspect_upload_jpeg_bytes(ok.view_of())
+    assert r_ok.valid_jpeg && r_ok.has_icc && r_ok.icc_valid && !r_ok.has_c2pa
+
+    // 2. Missing EOI fails closed
+    let no_eoi = ok.view_of()[0u64..(ok.len() - 2u64)]
+    assert !inspect_upload_jpeg_bytes(no_eoi).valid_jpeg
+
+    // 3. Post-SOS C2PA COM segment is detected
+    let post_c2pa = std.bytes.Bytes.new()
+    post_c2pa.push_bytes(no_eoi)
+    post_c2pa.push_bytes([0xFFu8, 0xFEu8, 0x00u8, 0x06u8, 0x63u8, 0x32u8, 0x70u8, 0x61u8, 0xFFu8, 0xD9u8])
+    assert inspect_upload_jpeg_bytes(post_c2pa.view_of()).has_c2pa
+}

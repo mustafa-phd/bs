@@ -1,0 +1,170 @@
+/// Wave 9 regression tests for `bs.png`:
+/// - JPEG post-SOS entropy-coded scanning (0xFF00 byte stuffing, RST0..RST7, EOI requirement, post-SOS C2PA/malformed markers)
+/// - PNG metadata hardening (0-byte IDAT, PLTE ordering, duplicate color chunks, eXIf C2PA, post-IEND trailing bytes, IHDR flags)
+/// - Fail-closed `zTXt` and `iTXt` framing in `ztxt_payload_has_c2pa_budgeted` / `itxt_payload_has_c2pa_budgeted`
+namespace bs.png
+
+priv fn w9_push_sof0(mut out: std.bytes.Bytes) {
+    out.push_bytes([0xFFu8, 0xC0u8, 0x00u8, 0x0Bu8, 8u8, 0x02u8, 0xD0u8, 0x05u8, 0x00u8, 1u8, 1u8, 0x11u8, 0u8])
+}
+
+priv fn w9_push_sos(mut out: std.bytes.Bytes) {
+    // Minimal 1-component SOS segment (len = 8)
+    out.push_bytes([0xFFu8, 0xDAu8, 0x00u8, 0x08u8, 0x01u8, 0x01u8, 0x00u8, 0x00u8, 0x3Fu8, 0x00u8])
+}
+
+test "Wave 9: inspect_jpeg_bytes scans past SOS with 0xFF00 stuffing and RST markers, requires EOI, and catches post-SOS C2PA" {
+    // 1. Valid JPEG with SOS, 0xFF00 byte stuffing, RST0/RST7 markers, and EOI passes
+    let ok_jpg = std.bytes.Bytes.new()
+    ok_jpg.push_bytes([0xFFu8, 0xD8u8])
+    w9_push_sof0(mut ok_jpg)
+    w9_push_sos(mut ok_jpg)
+    ok_jpg.push_bytes([0x12u8, 0xFFu8, 0x00u8, 0x34u8, 0xFFu8, 0xD0u8, 0x56u8, 0xFFu8, 0xFFu8, 0xD7u8, 0x78u8])
+    ok_jpg.push_bytes([0xFFu8, 0xD9u8])
+    let r_ok = inspect_jpeg_bytes(ok_jpg.view_of())
+    assert r_ok.valid_jpeg && !r_ok.has_c2pa && r_ok.error.is_empty()
+
+    // 2. Truncated JPEG missing EOI after SOS fails closed
+    let no_eoi = std.bytes.Bytes.new()
+    no_eoi.push_bytes([0xFFu8, 0xD8u8])
+    w9_push_sof0(mut no_eoi)
+    w9_push_sos(mut no_eoi)
+    no_eoi.push_bytes([0x12u8, 0xFFu8, 0x00u8, 0x34u8])
+    let r_trunc = inspect_jpeg_bytes(no_eoi.view_of())
+    assert !r_trunc.valid_jpeg && !r_trunc.error.is_empty()
+
+    // 3. Progressive JPEG with post-SOS COM/APP11 C2PA payload before EOI is flagged
+    let post_sos_c2pa = std.bytes.Bytes.new()
+    post_sos_c2pa.push_bytes([0xFFu8, 0xD8u8])
+    w9_push_sof0(mut post_sos_c2pa)
+    w9_push_sos(mut post_sos_c2pa)
+    post_sos_c2pa.push_bytes([0x12u8, 0xFFu8, 0x00u8, 0x34u8])
+    // Post-SOS COM marker carrying "c2pa"
+    post_sos_c2pa.push_bytes([0xFFu8, 0xFEu8, 0x00u8, 0x06u8, 0x63u8, 0x32u8, 0x70u8, 0x61u8])
+    post_sos_c2pa.push_bytes([0xFFu8, 0xD9u8])
+    let r_c2pa = inspect_jpeg_bytes(post_sos_c2pa.view_of())
+    assert r_c2pa.has_c2pa
+
+    // 4. Post-SOS malformed segment length fails closed
+    let post_sos_bad = std.bytes.Bytes.new()
+    post_sos_bad.push_bytes([0xFFu8, 0xD8u8])
+    w9_push_sof0(mut post_sos_bad)
+    w9_push_sos(mut post_sos_bad)
+    post_sos_bad.push_bytes([0x12u8, 0xFFu8, 0xE1u8, 0x00u8, 0x50u8, 0x00u8])
+    let r_bad = inspect_jpeg_bytes(post_sos_bad.view_of())
+    assert !r_bad.valid_jpeg && !r_bad.error.is_empty()
+}
+
+priv fn w9_make_ihdr(w: u32, h: u32, color_type: u8, comp: u8, filt: u8, interlace: u8) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(13u64)
+    b.push_u32_be(w)
+    b.push_u32_be(h)
+    b.push_bytes([8u8, color_type, comp, filt, interlace])
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "Wave 9: inspect_png_metadata rejects 0-byte IDAT, bad PLTE order, duplicate color chunks, eXIf C2PA, trailing bytes, and exposes IHDR flags" {
+    let sig: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    let empty: Vec<u8> = []
+    let cicp: Vec<u8> = [1u8, 13u8, 0u8, 1u8]
+    let idat_ok = std.compress.deflate.deflate_zlib([0u8, 10u8, 20u8, 30u8])
+
+    // 1. 0-byte IDAT chunk rejected
+    let zero_idat = std.bytes.Bytes.new()
+    zero_idat.push_bytes(sig.view_of())
+    push_png_chunk(mut zero_idat, "IHDR", w9_make_ihdr(1u32, 1u32, 2u8, 0u8, 0u8, 0u8).view_of())
+    push_png_chunk(mut zero_idat, "IDAT", empty.view_of())
+    push_png_chunk(mut zero_idat, "IEND", empty.view_of())
+    let m_z = inspect_png_metadata(zero_idat.view_of())
+    assert !m_z.valid_signature && m_z.error.contains("0-byte IDAT")
+
+    // 2. Color chunk after PLTE and PLTE after IDAT rejected
+    let color_after_plte = std.bytes.Bytes.new()
+    color_after_plte.push_bytes(sig.view_of())
+    push_png_chunk(mut color_after_plte, "IHDR", w9_make_ihdr(1u32, 1u32, 3u8, 0u8, 0u8, 0u8).view_of())
+    push_png_chunk(mut color_after_plte, "PLTE", [255u8, 0u8, 0u8])
+    push_png_chunk(mut color_after_plte, "cICP", cicp.view_of())
+    push_png_chunk(mut color_after_plte, "IDAT", idat_ok.view_of())
+    push_png_chunk(mut color_after_plte, "IEND", empty.view_of())
+    let m_plte_c = inspect_png_metadata(color_after_plte.view_of())
+    assert !m_plte_c.valid_signature && !m_plte_c.color_before_idat
+
+    let plte_after_idat = std.bytes.Bytes.new()
+    plte_after_idat.push_bytes(sig.view_of())
+    push_png_chunk(mut plte_after_idat, "IHDR", w9_make_ihdr(1u32, 1u32, 2u8, 0u8, 0u8, 0u8).view_of())
+    push_png_chunk(mut plte_after_idat, "IDAT", idat_ok.view_of())
+    push_png_chunk(mut plte_after_idat, "PLTE", [255u8, 0u8, 0u8])
+    push_png_chunk(mut plte_after_idat, "IEND", empty.view_of())
+    let m_plte_i = inspect_png_metadata(plte_after_idat.view_of())
+    assert !m_plte_i.valid_signature && m_plte_i.error.contains("PLTE")
+
+    // 3. Duplicate cICP / sRGB chunks rejected
+    let dup_cicp = std.bytes.Bytes.new()
+    dup_cicp.push_bytes(sig.view_of())
+    push_png_chunk(mut dup_cicp, "IHDR", w9_make_ihdr(1u32, 1u32, 2u8, 0u8, 0u8, 0u8).view_of())
+    push_png_chunk(mut dup_cicp, "cICP", cicp.view_of())
+    push_png_chunk(mut dup_cicp, "cICP", cicp.view_of())
+    push_png_chunk(mut dup_cicp, "IDAT", idat_ok.view_of())
+    push_png_chunk(mut dup_cicp, "IEND", empty.view_of())
+    let m_dup = inspect_png_metadata(dup_cicp.view_of())
+    assert !m_dup.valid_signature && m_dup.error.contains("duplicate cICP")
+
+    // 4. eXIf chunk with C2PA payload sets has_c2pa = true
+    let exif_c2pa = std.bytes.Bytes.new()
+    exif_c2pa.push_bytes(sig.view_of())
+    push_png_chunk(mut exif_c2pa, "IHDR", w9_make_ihdr(1u32, 1u32, 2u8, 0u8, 0u8, 0u8).view_of())
+    push_png_chunk(mut exif_c2pa, "eXIf", std.bytes.of_str("MM\0*c2pa.claim").view_of())
+    push_png_chunk(mut exif_c2pa, "IDAT", idat_ok.view_of())
+    push_png_chunk(mut exif_c2pa, "IEND", empty.view_of())
+    assert inspect_png_metadata(exif_c2pa.view_of()).has_c2pa
+
+    // 5. Post-IEND trailing bytes rejected
+    let trailing = std.bytes.Bytes.new()
+    trailing.push_bytes(sig.view_of())
+    push_png_chunk(mut trailing, "IHDR", w9_make_ihdr(1u32, 1u32, 2u8, 0u8, 0u8, 0u8).view_of())
+    push_png_chunk(mut trailing, "IDAT", idat_ok.view_of())
+    push_png_chunk(mut trailing, "IEND", empty.view_of())
+    trailing.push_bytes([0xDEu8, 0xADu8])
+    let m_tr = inspect_png_metadata(trailing.view_of())
+    assert !m_tr.valid_signature && m_tr.trailing_bytes == 2u64
+
+    // 6. IHDR compression/filter/interlace flags exposed
+    let interlaced = std.bytes.Bytes.new()
+    interlaced.push_bytes(sig.view_of())
+    push_png_chunk(mut interlaced, "IHDR", w9_make_ihdr(1u32, 1u32, 2u8, 0u8, 0u8, 1u8).view_of())
+    push_png_chunk(mut interlaced, "IDAT", idat_ok.view_of())
+    push_png_chunk(mut interlaced, "IEND", empty.view_of())
+    let m_int = inspect_png_metadata(interlaced.view_of())
+    assert m_int.compression_method == 0u8 && m_int.filter_method == 0u8 && m_int.interlace_method == 1u8
+}
+
+test "Wave 9: ztxt_payload_has_c2pa_budgeted and itxt_payload_has_c2pa_budgeted fail closed on malformed framing" {
+    let b1 = PNG_METADATA_CHUNK_INFLATE_CAP
+    // zTXt: missing NUL, empty keyword, truncated header, unsupported compression method
+    let (zc1, ze1) = ztxt_payload_has_c2pa_budgeted(std.bytes.of_str("NoNullHere").view_of(), mut b1)
+    assert zc1 && ze1
+    let (zc2, ze2) = ztxt_payload_has_c2pa_budgeted([0u8, 0u8, 0x78u8, 0x9Cu8], mut b1)
+    assert zc2 && ze2
+    let (zc3, ze3) = ztxt_payload_has_c2pa_budgeted(std.bytes.of_str("Key\0").view_of(), mut b1)
+    assert zc3 && ze3
+    let (zc4, ze4) = ztxt_payload_has_c2pa_budgeted([75u8, 0u8, 1u8, 0x78u8, 0x9Cu8], mut b1)
+    assert zc4 && ze4
+
+    // iTXt: missing NUL, truncated header, invalid comp_flag=2, invalid comp_method=1, missing lang/trans NUL, empty compressed text
+    let (ic1, ie1) = itxt_payload_has_c2pa_budgeted(std.bytes.of_str("NoNull").view_of(), mut b1)
+    assert ic1 && ie1
+    let (ic2, ie2) = itxt_payload_has_c2pa_budgeted([75u8, 0u8, 0u8], mut b1)
+    assert ic2 && ie2
+    let (ic3, ie3) = itxt_payload_has_c2pa_budgeted([75u8, 0u8, 2u8, 0u8, 0u8, 0u8, 65u8], mut b1)
+    assert ic3 && ie3
+    let (ic4, ie4) = itxt_payload_has_c2pa_budgeted([75u8, 0u8, 0u8, 1u8, 0u8, 0u8, 65u8], mut b1)
+    assert ic4 && ie4
+    let (ic5, ie5) = itxt_payload_has_c2pa_budgeted([75u8, 0u8, 0u8, 0u8, 101u8, 110u8], mut b1)
+    assert ic5 && ie5
+    let (ic6, ie6) = itxt_payload_has_c2pa_budgeted([75u8, 0u8, 1u8, 0u8, 0u8, 0u8], mut b1)
+    assert ic6 && ie6
+
+    // Valid empty uncompressed iTXt text passes cleanly
+    let (ic_ok, ie_ok) = itxt_payload_has_c2pa_budgeted([75u8, 0u8, 0u8, 0u8, 0u8, 0u8], mut b1)
+    assert !ic_ok && !ie_ok
+}
