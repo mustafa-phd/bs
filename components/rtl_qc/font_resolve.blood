@@ -1,23 +1,69 @@
-/// OpenType `OS/2 usWeightClass` parser and Noto Kufi Arabic Bold font resolver for `bs.rtl_qc`.
+/// OpenType `OS/2 usWeightClass` + `fvar` `wght` axis parser and Arabic bold font resolver for `bs.rtl_qc`.
 namespace bs.rtl_qc
 
-/// Minimum OpenType `OS/2 usWeightClass` required for Noto Kufi Arabic Bold.
+/// Minimum OpenType weight required for bold Arabic typography (`OS/2.usWeightClass` or `fvar` `wght` max).
 pub const NOTO_KUFI_MIN_WEIGHT_CLASS: u16 = 700u16
+pub const ARABIC_BOLD_MIN_WEIGHT_F64: f64 = 700.0
 
-/// Resolved OpenType font face validated for Noto Kufi Arabic Bold.
+/// Supported bundled Arabic typography families.
+@derive(Copy, Eq, std.Json)
+pub enum ArabicFontFamily {
+    NotoKufiArabic
+    Kufam
+}
+
+/// Parsed OpenType `fvar` `wght` variation axis range (16.16 Fixed decoded to `f64`).
+@derive(Copy, Eq, std.Json)
+pub struct FvarWghtAxis {
+    pub min_value: f64
+    pub default_value: f64
+    pub max_value: f64
+}
+
+/// Resolved OpenType font face validated for bold weight support (`OS/2 >= 700` or `fvar wght max >= 700.0`).
 @derive(Eq, std.Json)
 pub struct FontFace {
     pub family: str
     pub path: str
     pub weight_class: u16
     pub is_bold: bool
+    pub fvar_wght_max: f64 = 0.0
 }
 
-/// Error returned when OpenType font resolution or `OS/2` validation fails.
+/// Error returned when OpenType font resolution or `OS/2`/`fvar` validation fails.
 @derive(Eq, std.Json)
 pub struct FontResolveError {
     pub code: str
     pub message: str
+}
+
+/// Parses a family display name from `episode.json` (accepting `"Noto Kufi Arabic"`, `"Noto Kufi"`, or `"Kufam"`).
+pub fn parse_arabic_font_family(name: str) -> ArabicFontFamily fails { FontResolveError } {
+    let trimmed = std.text.ascii_lower_str(name.trim())
+    match trimmed {
+        "noto kufi arabic" | "noto kufi" | "notokufiarabic" => .NotoKufiArabic
+        "kufam" => .Kufam
+        _ => fail FontResolveError {
+            code: "FONT_UNSUPPORTED_FAMILY",
+            message: "unsupported Arabic font family '$name' (expected 'Noto Kufi Arabic' or 'Kufam')",
+        }
+    }
+}
+
+/// Returns the canonical display name for an `ArabicFontFamily`.
+pub fn arabic_font_family_name(family: ArabicFontFamily) -> str {
+    match family {
+        .NotoKufiArabic => "Noto Kufi Arabic"
+        .Kufam => "Kufam"
+    }
+}
+
+/// Returns the repository-relative bundled `.ttf` asset path for an `ArabicFontFamily`.
+pub fn bundled_font_rel_path(family: ArabicFontFamily) -> str {
+    match family {
+        .NotoKufiArabic => "assets/fonts/NotoKufiArabic[wght].ttf"
+        .Kufam => "assets/fonts/Kufam[wght].ttf"
+    }
 }
 
 priv fn read_u16_be(bytes: [u8], off: u64) -> u16 {
@@ -34,8 +80,17 @@ priv fn read_u32_be(bytes: [u8], off: u64) -> u32 {
     b0 * 16777216u32 + b1 * 65536u32 + b2 * 256u32 + b3
 }
 
-/// Parses OpenType/TrueType `sfnt` bytes and extracts `OS/2.usWeightClass` (big-endian `u16` at offset 4).
-pub fn parse_os2_weight_class(bytes: [u8]) -> u16 fails { FontResolveError } {
+priv fn read_fixed_16_16_be(bytes: [u8], off: u64) -> f64 {
+    let raw = read_u32_be(bytes, off)
+    let signed: i64 = if raw >= 2147483648u32 {
+        raw.to_i64() - 4294967296i64
+    } else {
+        raw.to_i64()
+    }
+    signed.to_f64() / 65536.0
+}
+
+priv fn validate_sfnt_dir(bytes: [u8]) -> u64 fails { FontResolveError } {
     if bytes.len() < 12u64 {
         fail FontResolveError {
             code: "FONT_TRUNCATED",
@@ -50,13 +105,19 @@ pub fn parse_os2_weight_class(bytes: [u8]) -> u16 fails { FontResolveError } {
             message: "font buffer too small for $num_tables table records",
         }
     }
+    num_tables
+}
+
+/// Parses OpenType/TrueType `sfnt` bytes and extracts `OS/2.usWeightClass` (big-endian `u16` at offset 4).
+pub fn parse_os2_weight_class(bytes: [u8]) -> u16 fails { FontResolveError } {
+    let num_tables = validate_sfnt_dir(bytes)?
     for i in 0..num_tables {
         let rec = 12u64 + i * 16u64
         // Tag "OS/2" = 0x4F, 0x53, 0x2F, 0x32
         if bytes[rec] == 79u8 && bytes[rec + 1] == 83u8 && bytes[rec + 2] == 47u8 && bytes[rec + 3] == 50u8 {
             let tbl_off = read_u32_be(bytes, rec + 8u64).to_u64()
             let tbl_len = read_u32_be(bytes, rec + 12u64).to_u64()
-            if tbl_len < 6u64 || tbl_off + 6u64 > bytes.len() {
+            if tbl_len < 6u64 || tbl_off > bytes.len() || bytes.len() - tbl_off < 6u64 {
                 fail FontResolveError {
                     code: "FONT_OS2_TRUNCATED",
                     message: "OS/2 table truncated at offset $tbl_off",
@@ -71,39 +132,127 @@ pub fn parse_os2_weight_class(bytes: [u8]) -> u16 fails { FontResolveError } {
     }
 }
 
-/// Validates a Noto Kufi Arabic Bold font from raw OpenType bytes and path/family metadata.
-/// Requires `OS/2 usWeightClass >= 700`.
-pub fn validate_noto_kufi_bold_bytes(path: str, bytes: [u8]) -> FontFace fails { FontResolveError } {
+/// Parses the OpenType `fvar` table and extracts the `wght` variation axis if present.
+/// Returns `.None` for static fonts without an `fvar` table or without a `wght` axis.
+/// Fails closed with `FONT_FVAR_TRUNCATED` on truncated or malformed `fvar` headers/axis records.
+pub fn parse_fvar_wght_axis(bytes: [u8]) -> Option<FvarWghtAxis> fails { FontResolveError } {
+    let num_tables = validate_sfnt_dir(bytes)?
+    for i in 0..num_tables {
+        let rec = 12u64 + i * 16u64
+        // Tag "fvar" = 0x66, 0x76, 0x61, 0x72
+        if bytes[rec] == 102u8 && bytes[rec + 1] == 118u8 && bytes[rec + 2] == 97u8 && bytes[rec + 3] == 114u8 {
+            let tbl_off = read_u32_be(bytes, rec + 8u64).to_u64()
+            let tbl_len = read_u32_be(bytes, rec + 12u64).to_u64()
+            if tbl_len < 16u64 || tbl_off > bytes.len() || tbl_len > bytes.len() - tbl_off {
+                fail FontResolveError {
+                    code: "FONT_FVAR_TRUNCATED",
+                    message: "fvar table truncated at offset $tbl_off (len $tbl_len)",
+                }
+            }
+            let major_ver = read_u16_be(bytes, tbl_off)
+            let axes_off = read_u16_be(bytes, tbl_off + 4u64).to_u64()
+            let axis_count = read_u16_be(bytes, tbl_off + 8u64).to_u64()
+            let axis_size = read_u16_be(bytes, tbl_off + 10u64).to_u64()
+            if major_ver != 1u16 || axes_off < 16u64 || (axis_count > 0u64 && axis_size < 20u64) {
+                fail FontResolveError {
+                    code: "FONT_FVAR_TRUNCATED",
+                    message: "invalid fvar header (version=$major_ver, axesOffset=$axes_off, axisSize=$axis_size)",
+                }
+            }
+            let axes_bytes = axis_count * axis_size
+            if axes_off > tbl_len || axes_bytes > tbl_len - axes_off {
+                fail FontResolveError {
+                    code: "FONT_FVAR_TRUNCATED",
+                    message: "fvar axis array exceeds table bounds ($axis_count axes x $axis_size B > $tbl_len B)",
+                }
+            }
+            for a in 0u64..axis_count {
+                let a_off = tbl_off + axes_off + a * axis_size
+                // Tag "wght" = 0x77, 0x67, 0x68, 0x74
+                if bytes[a_off] == 119u8
+                    && bytes[a_off + 1] == 103u8
+                    && bytes[a_off + 2] == 104u8
+                    && bytes[a_off + 3] == 116u8
+                {
+                    return .Some(FvarWghtAxis {
+                        min_value: read_fixed_16_16_be(bytes, a_off + 4u64),
+                        default_value: read_fixed_16_16_be(bytes, a_off + 8u64),
+                        max_value: read_fixed_16_16_be(bytes, a_off + 12u64),
+                    })
+                }
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn path_matches_family(family: ArabicFontFamily, path: str) -> bool {
     let lower = std.text.ascii_lower_str(path)
-    let is_noto_kufi = lower.contains("notokufiarabic") || lower.contains("noto-kufi-arabic") || lower.contains("noto_kufi_arabic")
-    if !is_noto_kufi {
-        fail FontResolveError {
-            code: "FONT_WRONG_FAMILY",
-            message: "expected Noto Kufi Arabic font face, got: $path",
+    match family {
+        .NotoKufiArabic => {
+            lower.contains("notokufiarabic")
+                || lower.contains("noto-kufi-arabic")
+                || lower.contains("noto_kufi_arabic")
         }
-    }
-    let weight = parse_os2_weight_class(bytes)?
-    if weight < NOTO_KUFI_MIN_WEIGHT_CLASS {
-        fail FontResolveError {
-            code: "FONT_WEIGHT_TOO_LIGHT",
-            message: "Noto Kufi Arabic requires OS/2 usWeightClass >= 700, got $weight",
-        }
-    }
-    FontFace {
-        family: "Noto Kufi Arabic",
-        path: path.clone(),
-        weight_class: weight,
-        is_bold: weight >= NOTO_KUFI_MIN_WEIGHT_CLASS,
+        .Kufam => lower.contains("kufam")
     }
 }
 
-/// Resolves and validates a Noto Kufi Arabic Bold font file on disk (`OS/2 usWeightClass >= 700`).
-pub fn resolve_noto_kufi_bold(path: str) -> FontFace needs { std.sys.Fs } fails { FontResolveError } {
+/// Validates an Arabic bold font from raw OpenType bytes and path/family metadata.
+/// Accepts the font when either `OS/2.usWeightClass >= 700` or `fvar` `wght` `max_value >= 700.0`.
+pub fn validate_arabic_bold_font_bytes(
+    family: ArabicFontFamily,
+    path: str,
+    bytes: [u8],
+) -> FontFace fails { FontResolveError } {
+    let fam_name = arabic_font_family_name(family)
+    if !path_matches_family(family, path) {
+        fail FontResolveError {
+            code: "FONT_WRONG_FAMILY",
+            message: "expected $fam_name font face, got: $path",
+        }
+    }
+    let weight = parse_os2_weight_class(bytes)?
+    let fvar_wght = parse_fvar_wght_axis(bytes)?
+    let fvar_max = if fvar_wght is .Some(ax) { ax.max_value } else { 0.0 }
+    let supports_bold = weight >= NOTO_KUFI_MIN_WEIGHT_CLASS || fvar_max >= ARABIC_BOLD_MIN_WEIGHT_F64
+    if !supports_bold {
+        fail FontResolveError {
+            code: "FONT_WEIGHT_TOO_LIGHT",
+            message: "$fam_name requires OS/2 usWeightClass >= 700 or fvar wght max >= 700.0, got OS/2=$weight fvar_wght_max=$fvar_max",
+        }
+    }
+    FontFace {
+        family: fam_name,
+        path: path.clone(),
+        weight_class: weight,
+        is_bold: true,
+        fvar_wght_max: fvar_max,
+    }
+}
+
+/// Resolves and validates an Arabic bold font file on disk (`OS/2 >= 700` or `fvar wght max >= 700.0`).
+pub fn resolve_arabic_bold_font(
+    family: ArabicFontFamily,
+    path: str,
+) -> FontFace needs { std.sys.Fs } fails { FontResolveError } {
     let data = bs.security.read_bytes_guarded_capped(path, bs.security.DEFAULT_MAX_TEXT_READ_BYTES) catch {
         bs.security.GuardedReadError { message, .. } => fail FontResolveError {
             code: "FONT_IO_ERROR",
             message: "unable to read font file: $path ($message)",
         }
     }
-    validate_noto_kufi_bold_bytes(path, data.view_of())?
+    validate_arabic_bold_font_bytes(family, path, data.view_of())?
+}
+
+/// Validates a Noto Kufi Arabic Bold font from raw OpenType bytes and path/family metadata.
+/// Requires `OS/2 usWeightClass >= 700` or `fvar` `wght` `max_value >= 700.0`.
+pub fn validate_noto_kufi_bold_bytes(path: str, bytes: [u8]) -> FontFace fails { FontResolveError } {
+    validate_arabic_bold_font_bytes(.NotoKufiArabic, path, bytes)?
+}
+
+/// Resolves and validates a Noto Kufi Arabic Bold font file on disk (`OS/2 >= 700` or `fvar wght max >= 700.0`).
+pub fn resolve_noto_kufi_bold(path: str) -> FontFace needs { std.sys.Fs } fails { FontResolveError } {
+    resolve_arabic_bold_font(.NotoKufiArabic, path)?
 }

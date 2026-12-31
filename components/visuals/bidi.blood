@@ -53,10 +53,89 @@ priv fn match_ascii_tag_prefix(cps: Vec<u32>, pos: u64, prefix: str) -> bool {
     true
 }
 
+priv fn is_ascii_hex_cp(cp: u32) -> bool {
+    is_ascii_digit_cp(cp) || (cp >= 65u32 && cp <= 70u32) || (cp >= 97u32 && cp <= 102u32)
+}
+
+priv fn find_html_tag_end(cps: Vec<u32>, pos: u64) -> Option<u64> {
+    let n = cps.len()
+    if pos + 2u64 >= n || cps[pos] != 60u32 {
+        return .None
+    }
+    let first = cps[pos + 1u64]
+    if !(is_ascii_latin_cp(first) || first == 47u32 || first == 33u32 || first == 63u32) {
+        return .None
+    }
+    let j = pos + 2u64
+    while j < n {
+        let c = cps[j]
+        if c == 62u32 {
+            return .Some(j)
+        }
+        if c == 60u32 {
+            return .None
+        }
+        j += 1u64
+    }
+    .None
+}
+
+priv fn find_html_entity_end(cps: Vec<u32>, pos: u64) -> Option<u64> {
+    let n = cps.len()
+    if pos + 2u64 >= n || cps[pos] != 38u32 {
+        return .None
+    }
+    let j = pos + 1u64
+    if cps[j] == 35u32 {
+        j += 1u64
+        if j >= n { return .None }
+        let is_hex = cps[j] == 120u32 || cps[j] == 88u32
+        if is_hex { j += 1u64 }
+        let start = j
+        while j < n && (j - start) < 10u64 {
+            let c = cps[j]
+            if c == 59u32 {
+                return if j > start { .Some(j) } else { .None }
+            }
+            if is_hex {
+                if !is_ascii_hex_cp(c) { return .None }
+            } else if !is_ascii_digit_cp(c) {
+                return .None
+            }
+            j += 1u64
+        }
+        return .None
+    }
+    let start = j
+    while j < n && (j - start) < 32u64 {
+        let c = cps[j]
+        if c == 59u32 {
+            return if j > start { .Some(j) } else { .None }
+        }
+        if !(is_ascii_latin_cp(c) || is_ascii_digit_cp(c)) {
+            return .None
+        }
+        j += 1u64
+    }
+    .None
+}
+
+priv fn is_ltr_run_start(cps: Vec<u32>, pos: u64) -> bool {
+    let cp = cps[pos]
+    if is_ascii_latin_cp(cp) || is_ascii_digit_cp(cp) {
+        return true
+    }
+    if (cp == 43u32 || cp == 45u32) && pos + 1u64 < cps.len() {
+        let nxt = cps[pos + 1u64]
+        return is_ascii_digit_cp(nxt) || is_ascii_latin_cp(nxt)
+    }
+    false
+}
+
 /// Pure zero-capability RTL HTML BiDi wrapper for diegetic Arabic surfaces.
-/// Wraps `\u{2066}...\u{2069}` LRI spans and unisolated Latin runs in balanced
-/// `<bdi dir="ltr">...</bdi>` tags without double-wrapping existing `<bdi>` tags
-/// or wrapping bare digit runs like `1048 خدمة`.
+/// Skips all valid `<...>` HTML tags and `&...;` character entities verbatim,
+/// wraps `\u{2066}...\u{2069}` LRI spans and unisolated Latin/numeric/percentage/signed/range
+/// runs in balanced `<bdi dir="ltr">...</bdi>` tags without double-wrapping.
 pub fn wrap_rtl_html_bidi(raw: str) -> str {
     let cps: Vec<u32> = []
     for ch in raw.chars() {
@@ -72,17 +151,16 @@ pub fn wrap_rtl_html_bidi(raw: str) -> str {
         let cp = cps[i]
         // Preserve existing <bdi ...> and </bdi> tags without double-wrapping
         if cp == 60u32 && match_ascii_tag_prefix(cps, i, "<bdi") {
-            let j = i + 4u64
-            while j < n && cps[j] != 62u32 {
-                j += 1u64
-            }
-            if j < n {
-                for k in i..=j {
-                    std.text.push_scalar(mut out, cps[k])
+            let after_bdi = if i + 4u64 < n { cps[i + 4u64] } else { 0u32 }
+            if after_bdi == 62u32 || after_bdi == 32u32 || after_bdi == 9u32 {
+                if find_html_tag_end(cps, i) is .Some(j) {
+                    for k in i..=j {
+                        std.text.push_scalar(mut out, cps[k])
+                    }
+                    bdi_depth += 1u64
+                    i = j + 1u64
+                    continue
                 }
-                bdi_depth += 1u64
-                i = j + 1u64
-                continue
             }
         }
         if cp == 60u32 && match_ascii_tag_prefix(cps, i, "</bdi>") {
@@ -92,6 +170,26 @@ pub fn wrap_rtl_html_bidi(raw: str) -> str {
             }
             i += 6u64
             continue
+        }
+        // Skip any other valid <...> HTML tag verbatim
+        if cp == 60u32 {
+            if find_html_tag_end(cps, i) is .Some(j) {
+                for k in i..=j {
+                    std.text.push_scalar(mut out, cps[k])
+                }
+                i = j + 1u64
+                continue
+            }
+        }
+        // Skip valid &...; HTML character entities verbatim
+        if cp == 38u32 {
+            if find_html_entity_end(cps, i) is .Some(j) {
+                for k in i..=j {
+                    std.text.push_scalar(mut out, cps[k])
+                }
+                i = j + 1u64
+                continue
+            }
         }
         if cp == BIDI_CHAR_LRI {
             if bdi_depth == 0u64 {
@@ -117,7 +215,7 @@ pub fn wrap_rtl_html_bidi(raw: str) -> str {
                 }
             }
             i += 1u64
-        } else if bdi_depth == 0u64 && is_ascii_latin_cp(cp) {
+        } else if bdi_depth == 0u64 && is_ltr_run_start(cps, i) {
             let start = i
             i += 1u64
             while i < n {
