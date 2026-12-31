@@ -67,6 +67,81 @@ def build_standard_door_mesh(
     return mb
 
 
+def build_safety_lock_door_mesh(
+    name: str,
+    width: float = 0.90,
+    height: float = 2.15,
+    wall_thickness: float = 0.20,
+    axis: str = "z",
+) -> MeshBuilder:
+    """Build a reinforced lockable rooftop safety door (standard human-scale 0.90 x 2.15 m).
+
+    Features reinforced charcoal-steel & walnut frame, heavy lock escutcheon plate,
+    visible deadbolt/key cylinder, horizontal safety slide-bolt/latch bar, and lever handle.
+    """
+    if not (0.78 <= width <= 1.02):
+        raise ValueError(f"Safety door '{name}' width {width}m outside human-scale range [0.78, 1.02]")
+    if not (2.05 <= height <= 2.22):
+        raise ValueError(f"Safety door '{name}' height {height}m outside human-scale range [2.05, 2.22]")
+
+    mb = MeshBuilder(name)
+    hw = width * 0.5
+    ft = 0.055  # reinforced steel frame thickness
+    hd = wall_thickness * 0.5
+    leaf_t = 0.054
+
+    def box(s0: float, y0: float, d0: float, s1: float, y1: float, d1: float, mat: str) -> None:
+        if axis == "x":
+            mb.add_box(s0, y0, d0, s1, y1, d1, mat)
+        else:
+            mb.add_box(d0, y0, s0, d1, y1, s1, mat)
+
+    # Reinforced charcoal-steel outer jambs, head frame, and threshold sill
+    box(-hw, 0.0, -hd, -hw + ft, height, hd, "charcoal_metal")
+    box(hw - ft, 0.0, -hd, hw, height, hd, "charcoal_metal")
+    box(-hw + ft, height - ft, -hd, hw - ft, height, hd, "charcoal_metal")
+    box(-hw + ft, 0.0, -hd * 0.6, hw - ft, 0.025, hd * 0.6, "brushed_aluminum")
+
+    # Heavy reinforced steel-clad walnut door leaf
+    ls0, ls1 = -hw + ft + 0.004, hw - ft - 0.004
+    ly0, ly1 = 0.025, height - ft - 0.004
+    box(ls0, ly0, -leaf_t * 0.5, ls1, ly1, leaf_t * 0.5, "walnut_wood")
+    # Perimeter steel armor edge bands & horizontal security stiffening ribs
+    box(ls0, ly0, -leaf_t * 0.5 - 0.004, ls0 + 0.04, ly1, leaf_t * 0.5 + 0.004, "charcoal_metal")
+    box(ls1 - 0.04, ly0, -leaf_t * 0.5 - 0.004, ls1, ly1, leaf_t * 0.5 + 0.004, "charcoal_metal")
+    for ry in (0.45, 1.05, 1.65):
+        box(ls0 + 0.04, ry - 0.015, -leaf_t * 0.5 - 0.005, ls1 - 0.04, ry + 0.015, leaf_t * 0.5 + 0.005, "charcoal_metal")
+
+    # Heavy lock escutcheon plate + deadbolt/key cylinder + lever handle on both sides
+    h_s = ls1 - 0.09
+    for sign in (-1.0, 1.0):
+        d0 = sign * (leaf_t * 0.5)
+        d_esc = sign * (leaf_t * 0.5 + 0.016)
+        # Heavy metallic escutcheon backplate (Y = 0.88 .. 1.24)
+        box(h_s - 0.042, 0.88, min(d0, d_esc), h_s + 0.042, 1.24, max(d0, d_esc), "charcoal_metal")
+        # Visible brass deadbolt cylinder & keyhole boss at Y = 1.16
+        d_cyl = sign * (leaf_t * 0.5 + 0.036)
+        box(h_s - 0.022, 1.13, min(d_esc, d_cyl), h_s + 0.022, 1.19, max(d_esc, d_cyl), "brushed_brass")
+        # Ergonomic heavy-duty lever handle at Y = 1.00
+        d_tip = sign * (leaf_t * 0.5 + 0.068)
+        box(h_s - 0.018, 0.975, min(d_esc, d_tip), h_s + 0.018, 1.025, max(d_esc, d_tip), "brushed_brass")
+        box(h_s - 0.125, 0.99, d_tip - 0.014 * sign, h_s + 0.012, 1.015, d_tip, "brushed_brass")
+
+    # Visible interior/exterior horizontal safety slide-bolt / latch bar at Y = 1.38
+    for sign in (-1.0, 1.0):
+        d0 = sign * (leaf_t * 0.5)
+        d_bar0 = sign * (leaf_t * 0.5 + 0.012)
+        d_bar1 = sign * (leaf_t * 0.5 + 0.034)
+        # Mounting plate + guide brackets + heavy steel slide-bolt bar engaging the jamb
+        box(ls1 - 0.24, 1.33, min(d0, d_bar0), ls1 + 0.03, 1.43, max(d0, d_bar0), "charcoal_metal")
+        box(ls1 - 0.22, 1.365, min(d_bar0, d_bar1), ls1 + 0.04, 1.395, max(d_bar0, d_bar1), "brushed_aluminum")
+        # Bolt knob
+        d_knob = sign * (leaf_t * 0.5 + 0.056)
+        box(ls1 - 0.18, 1.355, min(d_bar1, d_knob), ls1 - 0.14, 1.405, max(d_bar1, d_knob), "brushed_brass")
+
+    return mb
+
+
 def build_shared_tree_mesh(name: str, trunk_h: float, canopy_r: float, palm: bool = False) -> MeshBuilder:
     """Multi-part botanical tree mesh (trunk, branches, layered foliage) centered at local (0,0,0)."""
     mb = MeshBuilder(name)
@@ -275,7 +350,7 @@ def build_bathroom_fixtures(
 
     # Wall-hung ceramic toilet along North wall (z1)
     tx = (x0 + x1) * 0.52
-    mb.add_box(tx - 0.22, y_floor + 0.30, z1 - 0.14, tx + 0.22, y_floor + 0.96, z1, "white_wall")
+    mb.add_box(tx - 0.22, y_floor + 0.30, z1 - 0.14, tx + 0.22, y_floor + 0.96, z1, "white_cabinet")
     mb.add_box(tx - 0.18, y_floor + 0.34, z1 - 0.58, tx + 0.18, y_floor + 0.44, z1 - 0.14, "ceramic_white")
     mb.add_cylinder(tx, y_floor + 0.24, z1 - 0.40, 0.15, 0.18, 0.18, 10, "ceramic_white")
 
@@ -293,6 +368,61 @@ def build_bathroom_fixtures(
         mb.add_box(x1 - 0.88, y_floor, tub_z0, x1 - 0.12, y_floor + 0.56, tub_z1, "ceramic_white")
         mb.add_box(x1 - 0.80, y_floor + 0.54, tub_z0 + 0.08, x1 - 0.20, y_floor + 0.57, tub_z1 - 0.08, "flowing_water")
         mb.add_cylinder(x1 - 0.14, y_floor, (tub_z0 + tub_z1) * 0.5, 0.022, 0.018, 0.72, 8, "brushed_brass")
+
+
+def build_wc_fixture(
+    mb: MeshBuilder,
+    x0: float,
+    z0: float,
+    x1: float,
+    z1: float,
+    y_floor: float,
+) -> None:
+    """Build a dedicated mirror-free WC/toilet enclosure interior (wall-hung toilet + flush cistern + niche)."""
+    cx = (x0 + x1) * 0.5
+    # Concealed flush cistern box + dual-flush brass plate along West wall (x0)
+    mb.add_box(x0, y_floor + 0.24, z0 + 0.25, x0 + 0.16, y_floor + 1.04, z1 - 0.25, "white_cabinet")
+    mb.add_box(x0 + 0.16, y_floor + 0.84, (z0 + z1) * 0.5 - 0.10, x0 + 0.175, y_floor + 0.96, (z0 + z1) * 0.5 + 0.10, "brushed_brass")
+    # Wall-hung ceramic toilet bowl
+    zc = (z0 + z1) * 0.5
+    mb.add_box(x0 + 0.16, y_floor + 0.34, zc - 0.18, x0 + 0.62, y_floor + 0.44, zc + 0.18, "ceramic_white")
+    mb.add_cylinder(x0 + 0.42, y_floor + 0.24, zc, 0.15, 0.18, 0.18, 10, "ceramic_white")
+    # Brass hand-bidet sprayer (shattaf) & holder
+    mb.add_cylinder(x0 + 0.18, y_floor + 0.52, zc + 0.32, 0.016, 0.016, 0.14, 6, "brushed_brass")
+    # Subtle backlit travertine accent niche above cistern (STRICTLY NO MIRROR!)
+    mb.add_box(x0, y_floor + 1.24, zc - 0.28, x0 + 0.05, y_floor + 1.80, zc + 0.28, "travertine_stone")
+    mb.add_box(x0 + 0.02, y_floor + 1.75, zc - 0.24, x0 + 0.06, y_floor + 1.78, zc + 0.24, "warm_led_glow")
+    # Small travertine floor threshold tile
+    mb.add_box(cx - 0.35, y_floor + 0.002, zc - 0.35, cx + 0.35, y_floor + 0.012, zc + 0.35, "travertine_stone")
+
+
+def build_washbasin_station(
+    mb: MeshBuilder,
+    x_wall: float,
+    z0: float,
+    z1: float,
+    y_floor: float,
+    outdoor_stone: bool = False,
+) -> None:
+    """Build a dedicated mirror-free washbasin/handwash station (internal or external).
+
+    STRICTLY ZERO MIRRORS: uses a backlit travertine & turquoise carved niche above the basin.
+    """
+    zc = (z0 + z1) * 0.5
+    counter_mat = "travertine_stone" if outdoor_stone else "light_oak"
+    top_mat = "travertine_stone" if outdoor_stone else "marble_white"
+
+    # Floating vanity/stone counter against West wall (x_wall)
+    mb.add_box(x_wall, y_floor + 0.38, z0 + 0.06, x_wall + 0.48, y_floor + 0.78, z1 - 0.06, counter_mat)
+    mb.add_box(x_wall, y_floor + 0.78, z0 + 0.04, x_wall + 0.52, y_floor + 0.83, z1 - 0.04, top_mat)
+    # Ceramic vessel basin + brushed brass gooseneck faucet
+    mb.add_cylinder(x_wall + 0.28, y_floor + 0.83, zc, 0.17, 0.20, 0.14, 12, "ceramic_white")
+    mb.add_cylinder(x_wall + 0.10, y_floor + 0.83, zc, 0.016, 0.014, 0.24, 8, "brushed_brass")
+    mb.add_tube((x_wall + 0.10, y_floor + 1.05, zc), (x_wall + 0.24, y_floor + 1.02, zc), 0.012, 6, "brushed_brass")
+    # Recessed backlit stone & turquoise ceramic decorative niche above sink (NO MIRROR!)
+    mb.add_box(x_wall, y_floor + 1.20, z0 + 0.12, x_wall + 0.05, y_floor + 1.96, z1 - 0.12, "travertine_stone")
+    mb.add_box(x_wall + 0.01, y_floor + 1.24, z0 + 0.16, x_wall + 0.06, y_floor + 1.92, z1 - 0.16, "ceramic_turquoise")
+    mb.add_box(x_wall + 0.02, y_floor + 1.89, z0 + 0.18, x_wall + 0.06, y_floor + 1.93, z1 - 0.18, "warm_led_glow")
 
 
 def build_floating_staircase(mb: MeshBuilder, x_wall: float, z_start: float, y_bottom: float, y_top: float) -> None:
@@ -337,7 +467,7 @@ def build_work_studio(
     parent_node: int,
     y_floor: float,
 ) -> None:
-    """Build the First-Floor Dedicated Work / Studio Room (X: 4.80..9.80, Z: 13.60..19.80).
+    """Build the First-Floor Dedicated Work / Studio Room (X: 4.90..9.80, Z: 15.20..19.80).
 
     Includes:
     1. Recessed full-height library / bookshelves with individually modeled books, binders & architectural scale models.
@@ -352,12 +482,12 @@ def build_work_studio(
     studio_root = scene.add_node("FF_Work_Studio", parent=parent_node)
 
     # ------------------------------------------------------------------
-    # 1. RECESSED LIBRARY / BOOKSHELVES (flush into East wall X = 9.36..9.80, Z = 14.30..19.10)
+    # 1. RECESSED LIBRARY / BOOKSHELVES (flush into East wall X = 9.36..9.80, Z = 15.50..19.40)
     # ------------------------------------------------------------------
     lib_mb = MeshBuilder("Studio_Recessed_Library_Mesh")
     x_back = 9.78
     x_front = 9.36
-    z0_lib, z1_lib = 14.30, 19.10
+    z0_lib, z1_lib = 15.50, 19.40
     # Flush walnut casing + back panel
     lib_mb.add_box(x_back - 0.03, y_floor, z0_lib, x_back, y_floor + 3.05, z1_lib, "walnut_wood")
     lib_mb.add_box(x_front, y_floor, z0_lib, x_back, y_floor + 3.05, z0_lib + 0.04, "walnut_wood")
@@ -387,7 +517,7 @@ def build_work_studio(
                 # Architectural scale model: miniature Islamic dome pavilion on walnut plinth
                 mz = (bz0 + bz1) * 0.5
                 lib_mb.add_box(x_front + 0.06, sy, mz - 0.24, x_back - 0.06, sy + 0.03, mz + 0.24, "travertine_stone")
-                lib_mb.add_box(x_front + 0.11, sy + 0.03, mz - 0.16, x_back - 0.11, sy + 0.20, mz + 0.16, "white_wall")
+                lib_mb.add_box(x_front + 0.11, sy + 0.03, mz - 0.16, x_back - 0.11, sy + 0.20, mz + 0.16, "white_cabinet")
                 lib_mb.add_ellipsoid((x_front + x_back) * 0.5, sy + 0.22, mz, 0.11, 0.12, 0.11, "brushed_brass", 4, 8)
                 continue
             if b == 2 and s_idx == 2:
@@ -419,11 +549,11 @@ def build_work_studio(
     scene.add_mesh_node("Studio_Recessed_Library", lib_mb, parent=studio_root)
 
     # ------------------------------------------------------------------
-    # 2. HIGH-PRECISION COMPUTER WORKSTATION (X: 5.50..7.90, Z: 17.80..19.30)
+    # 2. HIGH-PRECISION COMPUTER WORKSTATION (X: 5.50..7.85, Z: 18.45..19.35)
     # ------------------------------------------------------------------
     pc_mb = MeshBuilder("Studio_Computer_Workstation_Mesh")
     dx0, dx1 = 5.55, 7.85
-    dz0, dz1 = 18.25, 19.15
+    dz0, dz1 = 18.45, 19.35
     desk_y = y_floor + 0.75
     desk_cx = (dx0 + dx1) * 0.5
 
@@ -550,11 +680,11 @@ def build_work_studio(
     scene.add_mesh_node("Studio_Computer_Workstation", pc_mb, parent=studio_root)
 
     # ------------------------------------------------------------------
-    # 3. 3D PRINTER ON DEDICATED FABRICATION BENCH (X: 5.20..7.20, Z: 14.05..14.95)
+    # 3. 3D PRINTER ON DEDICATED FABRICATION BENCH (X: 5.20..7.15, Z: 15.40..16.20)
     # ------------------------------------------------------------------
     pr_mb = MeshBuilder("Studio_3D_Printer_Bench_Mesh")
     bx0, bx1 = 5.25, 7.15
-    bz0, bz1 = 14.05, 14.85
+    bz0, bz1 = 15.40, 16.20
     bench_y = y_floor + 0.84
 
     # Sturdy fabrication workbench with lower storage shelf
@@ -564,9 +694,9 @@ def build_work_studio(
         for lz in (bz0 + 0.04, bz1 - 0.09):
             pr_mb.add_box(lx, y_floor, lz, lx + 0.05, bench_y - 0.045, lz + 0.05, "charcoal_metal")
 
-    # CoreXY Enclosed 3D Printer (centered at X=5.85, Z=14.45, size 0.48 x 0.56 x 0.48 m)
+    # CoreXY Enclosed 3D Printer (centered at X=5.85, Z=15.80, size 0.48 x 0.56 x 0.48 m)
     px0, px1 = 5.60, 6.08
-    pz0, pz1 = 14.20, 14.68
+    pz0, pz1 = 15.55, 16.03
     py0, py1 = bench_y, bench_y + 0.56
     ext = 0.024  # 2020 aluminum extrusion profile
 
