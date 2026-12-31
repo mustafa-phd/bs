@@ -1,0 +1,231 @@
+/// Unit tests for unified Q1 YouTube 120 Mbps cap, aligned `preview` -> `preview_360p15` alias,
+/// `video_bitrate_bps >= video_min_bps` in `validate_mp4_stream_profile`, and strict SDR `colr nclx`
+/// + `dva1`/`dvav` + truncated `stsz` enforcement in `run_check_mp4`.
+namespace bs.standards_qc
+
+priv fn ug_box(tag: str, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be((8u64 + body.len()).to_u32())
+    b.push_str(tag)
+    b.push_bytes(body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn ug_colr_box(prim: u16, trc: u16, mat: u16, full_byte: u8) -> Vec<u8> {
+    let c = std.bytes.Bytes.new()
+    c.push_str("nclx")
+    c.push_u16_be(prim)
+    c.push_u16_be(trc)
+    c.push_u16_be(mat)
+    c.push_byte(full_byte)
+    ug_box("colr", c.view_of())
+}
+
+priv fn ug_mp4_with_colr(
+    entry_fourcc: str,
+    colr1: Option<Vec<u8>>,
+    colr2: Option<Vec<u8>>,
+    truncate_stsz: bool,
+) -> Vec<u8> {
+    let mvhd = std.bytes.Bytes.new()
+    for _ in 0..12 { mvhd.push_byte(0u8) }
+    mvhd.push_u32_be(1000u32)
+    mvhd.push_u32_be(2000u32)
+
+    let mdhd = std.bytes.Bytes.new()
+    for _ in 0..12 { mdhd.push_byte(0u8) }
+    mdhd.push_u32_be(60000u32)
+    mdhd.push_u32_be(120000u32)
+    mdhd.push_u16_be(1601u16) // "ara"
+    mdhd.push_u16_be(0u16)
+
+    let stsz = std.bytes.Bytes.new()
+    if truncate_stsz {
+        stsz.push_u32_be(0u32) // only 4 bytes (< 12)
+    } else {
+        stsz.push_u32_be(0u32)
+        stsz.push_u32_be(8000u32)
+        stsz.push_u32_be(120u32)
+    }
+
+    let se = std.bytes.Bytes.new()
+    for _ in 0..24 { se.push_byte(0u8) }
+    se.push_u16_be(1280u16)
+    se.push_u16_be(720u16)
+    for _ in 28..78 { se.push_byte(0u8) }
+    if colr1 is .Some(c1) { se.push_bytes(c1.view_of()) }
+    if colr2 is .Some(c2) { se.push_bytes(c2.view_of()) }
+
+    let moov = std.bytes.Bytes.new()
+    moov.push_bytes(ug_box("mvhd", mvhd.view_of()).view_of())
+    moov.push_bytes(ug_box("mdhd", mdhd.view_of()).view_of())
+    moov.push_bytes(ug_box(entry_fourcc, se.view_of()).view_of())
+    moov.push_bytes(ug_box("stsz", stsz.view_of()).view_of())
+
+    let mp4 = std.bytes.Bytes.new()
+    mp4.push_bytes(ug_box("ftyp", std.bytes.of_str("isom")).view_of())
+    mp4.push_bytes(ug_box("moov", moov.view_of()).view_of())
+    mp4.push_bytes(ug_box("mdat", [0u8, 0u8, 0u8, 0u8]).view_of())
+    std.bytes.Bytes.into_vec(move mp4)
+}
+
+test "eval_gate_q1 enforces 120 Mbps YouTube 8K60 ceiling and aligns preview alias with Q7 preview_360p15" {
+    let yt = VideoStreamSpec {
+        target_platform: "youtube",
+        codec_name: "hevc",
+        codec_tag: "hvc1",
+        profile: "Main",
+        level: 186u64,
+        width: 7680u64,
+        height: 4320u64,
+        fps: 60u64,
+        pix_fmt: "yuv420p",
+        color_range: "tv",
+        color_primaries: "bt709",
+        color_transfer: "bt709",
+        color_space: "bt709",
+        bit_rate_bps: 120000000u64,
+        cabac_enabled: true,
+        gop_frames: 120u64,
+        closed_gop: true,
+        hdr_tags_present: false,
+        imf_package: false,
+    }
+    let q1_ok = eval_gate_q1(yt)
+    assert(q1_ok.passed && q1_ok.threshold.contains("55-120Mbps"))
+
+    let yt_over = yt.clone()
+    yt_over.bit_rate_bps = 120000001u64
+    assert(!eval_gate_q1(yt_over).passed)
+
+    // `preview` and `preview_360p15` both validate 640x360@15fps High@30 (aligned with Q7 128k)
+    let p360 = VideoStreamSpec {
+        target_platform: "preview",
+        codec_name: "h264",
+        codec_tag: "avc1",
+        profile: "High",
+        level: 30u64,
+        width: 640u64,
+        height: 360u64,
+        fps: 15u64,
+        pix_fmt: "yuv420p",
+        color_range: "tv",
+        color_primaries: "bt709",
+        color_transfer: "bt709",
+        color_space: "bt709",
+        bit_rate_bps: 1500000u64,
+        cabac_enabled: true,
+        gop_frames: 30u64,
+        closed_gop: true,
+        hdr_tags_present: false,
+        imf_package: false,
+    }
+    assert(eval_gate_q1(p360).passed)
+    let p360_explicit = p360.clone()
+    p360_explicit.target_platform = "preview_360p15"
+    assert(eval_gate_q1(p360_explicit).passed)
+
+    let q7_prev = AudioQcInput {
+        standard: "ITU-R BS.1770-6",
+        ebu_r128_compliant: true,
+        resampler: "soxr",
+        resampler_precision: 28u64,
+        target_platform: "preview",
+        integrated_lufs: -14.0,
+        true_peak_dbtp: -1.1,
+        aac_headroom_dbtp: -1.6,
+        pre_aac_headroom_measured: true,
+        codec: "aac",
+        profile: "aac_low",
+        sample_rate_hz: 48000u64,
+        channels: 2u64,
+        bitrate_kbps: 121u64,
+        speech_separation_db: 22.0,
+        stem_codec: "pcm_s24le",
+        stem_sample_rate_hz: 48000u64,
+        stem_bit_depth: 24u64,
+        stem_channels: 2u64,
+        has_adm_metadata: false,
+        language: "ara",
+    }
+    assert(eval_gate_q7(q7_prev).passed)
+}
+
+test "validate_mp4_stream_profile rejects starved video_bitrate_bps below video_min_bps even with padded avg_bitrate_bps" {
+    let starved_yt = bs.standards.SharedMp4Boxes {
+        has_codec_config: true,
+        video_codec: "hevc",
+        video_sample_entry_fourcc: "hvc1",
+        video_width: 7680u64,
+        video_height: 4320u64,
+        video_fps: 60u64,
+        codec_profile_idc: 1u64,
+        codec_level_idc: 186u64,
+        has_stss: true,
+        max_gop_frames: 120u64,
+        duration_ms: 2000u64,
+        avg_bitrate_bps: 70000000u64,
+        video_bitrate_bps: 54999999u64,
+        has_colr_nclx: true,
+        colr_primaries: 1u64,
+        colr_transfer: 1u64,
+        colr_matrix: 1u64,
+        colr_full_range: 0u64,
+    }
+    let (_, ok_starved, _) = validate_mp4_stream_profile(starved_yt.clone(), true)
+    assert(!ok_starved)
+
+    let ok_yt = starved_yt
+    ok_yt.video_bitrate_bps = 55000000u64
+    let (_, ok_min, _) = validate_mp4_stream_profile(ok_yt, true)
+    assert(ok_min)
+}
+
+test "run_check_mp4 enforces SDR BT.709 colr nclx (1/1/1/0), rejects HDR/conflict/missing colr, dva1/dvav, and truncated stsz" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_check_mp4_sdr_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let sdr_colr = ug_colr_box(1u16, 1u16, 1u16, 0u8)
+        let clean = tmp.join("clean_sdr.mp4")?
+        std.sys.Fs.write(clean, ug_mp4_with_colr("avc1", .Some(sdr_colr.clone()), .None, false))?
+        assert(run_check_mp4(["check-mp4", clean]) == 0u8)
+
+        // Missing colr
+        let no_colr = tmp.join("no_colr.mp4")?
+        std.sys.Fs.write(no_colr, ug_mp4_with_colr("avc1", .None, .None, false))?
+        assert(run_check_mp4(["check-mp4", no_colr]) == 1u8)
+
+        // HLG (9/18/9/0)
+        let hlg = tmp.join("hlg.mp4")?
+        std.sys.Fs.write(hlg, ug_mp4_with_colr("avc1", .Some(ug_colr_box(9u16, 18u16, 9u16, 0u8)), .None, false))?
+        assert(run_check_mp4(["check-mp4", hlg]) == 1u8)
+
+        // Unboxed PQ (9/16/9/0)
+        let pq = tmp.join("pq.mp4")?
+        std.sys.Fs.write(pq, ug_mp4_with_colr("avc1", .Some(ug_colr_box(9u16, 16u16, 9u16, 0u8)), .None, false))?
+        assert(run_check_mp4(["check-mp4", pq]) == 1u8)
+
+        // Full range (1/1/1/1)
+        let full_r = tmp.join("full_range.mp4")?
+        std.sys.Fs.write(full_r, ug_mp4_with_colr("avc1", .Some(ug_colr_box(1u16, 1u16, 1u16, 0x80u8)), .None, false))?
+        assert(run_check_mp4(["check-mp4", full_r]) == 1u8)
+
+        // Conflicting colr
+        let conflict = tmp.join("conflict_colr.mp4")?
+        std.sys.Fs.write(conflict, ug_mp4_with_colr("avc1", .Some(sdr_colr.clone()), .Some(ug_colr_box(9u16, 16u16, 9u16, 0u8)), false))?
+        assert(run_check_mp4(["check-mp4", conflict]) == 1u8)
+
+        // Dolby Vision AVC dva1 / dvav
+        for entry in ["dva1", "dvav"] {
+            let dvp = tmp.join("bad_${entry}.mp4")?
+            std.sys.Fs.write(dvp, ug_mp4_with_colr(entry, .Some(sdr_colr.clone()), .None, false))?
+            assert(run_check_mp4(["check-mp4", dvp]) == 1u8)
+        }
+
+        // Truncated stsz
+        let trunc = tmp.join("trunc_stsz.mp4")?
+        std.sys.Fs.write(trunc, ug_mp4_with_colr("avc1", .Some(sdr_colr), .None, true))?
+        assert(run_check_mp4(["check-mp4", trunc]) == 1u8)
+    }
+}

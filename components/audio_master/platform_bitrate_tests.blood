@@ -1,0 +1,154 @@
+/// Unit tests for canonical `bs.audio_qc_core` platform tags, 192k mobile / 128k preview
+/// mastering plans, `validate_audio_telemetry`, and `validate_run_telemetry` in `bs.audio_master`.
+namespace bs.audio_master
+
+priv fn pb_sample_telemetry(bitrate_kbps: u64) -> AudioTelemetry {
+    AudioTelemetry {
+        standard: "ITU-R BS.1770-6",
+        ebu_r128_compliant: true,
+        resampler: "soxr",
+        resampler_precision: 28u64,
+        integrated_lufs: -14.0,
+        true_peak_dbtp: -1.2,
+        speech_separation_db: 22.0,
+        sample_rate_hz: 48000u64,
+        channels: 2u64,
+        codec: "aac",
+        profile: "aac_low",
+        bitrate_kbps,
+        has_adm_metadata: false,
+        pre_aac_true_peak_dbtp: .Some(-1.6),
+        language: "ara",
+    }
+}
+
+priv fn pb_sample_run_telemetry(
+    with_mobile: bool,
+    with_preview: bool,
+) -> AudioMasterRunTelemetry {
+    let ok_pm = PlatformPostAacMetrics { integrated_lufs: -14.05, true_peak_dbtp: -1.15 }
+    AudioMasterRunTelemetry {
+        episode: "ep_pb",
+        standard: "ITU-R BS.1770-6",
+        ebu_r128_compliant: true,
+        resampler: "soxr",
+        resampler_precision: 28u64,
+        master_wav: "videos/ep_pb/stems/master_bs1770_6.wav",
+        pass2_integrated_lufs: -14.0,
+        pre_aac_true_peak_dbtp: -1.6,
+        mobile_post_aac: if with_mobile { .Some(ok_pm) } else { .None },
+        preview_post_aac: if with_preview { .Some(ok_pm) } else { .None },
+        speech_separation_db: 23.0,
+        active_speech_frames: 40u64,
+        mean_dialogue_lufs: -15.0,
+        mean_background_lufs: -38.0,
+    }
+}
+
+test "AudioMasterSpec: canonical bitrates and validate_master_spec enforce 192k mobile and 128k preview" {
+    let spec = AudioMasterSpec.canonical()
+    assert(spec.mobile_bitrate == "192k")
+    assert(spec.preview_bitrate == "128k")
+    validate_master_spec(spec)?
+
+    let bad_mob = spec.clone()
+    bad_mob.mobile_bitrate = "256k"
+    assert((try validate_master_spec(bad_mob)) is .Err(e) && e.code == "A1_BITRATES")
+
+    let bad_prev = spec.clone()
+    bad_prev.preview_bitrate = "96k"
+    assert((try validate_master_spec(bad_prev)) is .Err(e) && e.code == "A1_BITRATES")
+}
+
+test "validate_audio_telemetry: accepts all canonical tags with 192k/182k mobile and 128k/121k preview floors" {
+    let spec = AudioMasterSpec.canonical()
+    for tag in ["mobile", "mobile_preview", "mobile_preview_720p"] {
+        validate_audio_telemetry(spec, pb_sample_telemetry(192u64), tag)?
+        validate_audio_telemetry(spec, pb_sample_telemetry(182u64), tag)?
+        let r_low = try validate_audio_telemetry(spec, pb_sample_telemetry(181u64), tag)
+        assert(r_low is .Err(e) && e.code == "Q7_BITRATE")
+    }
+    for tag in ["preview", "preview_360p15"] {
+        validate_audio_telemetry(spec, pb_sample_telemetry(128u64), tag)?
+        validate_audio_telemetry(spec, pb_sample_telemetry(121u64), tag)?
+        let r_low = try validate_audio_telemetry(spec, pb_sample_telemetry(120u64), tag)
+        assert(r_low is .Err(e) && e.code == "Q7_BITRATE")
+    }
+    let r_unk = try validate_audio_telemetry(spec, pb_sample_telemetry(384u64), "unknown_tag")
+    assert(r_unk is .Err(e) && e.code == "Q7_PLATFORM")
+}
+
+test "validate_run_telemetry: supports mobile/preview aliases, preview_post_aac, and legacy JSON decode" {
+    let spec = AudioMasterSpec.canonical()
+    let mob_rt = pb_sample_run_telemetry(true, false)
+    for tag in ["mobile", "mobile_preview", "mobile_preview_720p", "all"] {
+        validate_run_telemetry(spec, mob_rt, tag)?
+    }
+    assert((try validate_run_telemetry(spec, mob_rt, "preview")) is .Err(e) && e.code == "Q7_PLATFORM")
+
+    let prev_rt = pb_sample_run_telemetry(false, true)
+    for tag in ["preview", "preview_360p15", "all"] {
+        validate_run_telemetry(spec, prev_rt, tag)?
+    }
+    assert((try validate_run_telemetry(spec, prev_rt, "mobile")) is .Err(e) && e.code == "Q7_PLATFORM")
+    assert((try validate_run_telemetry(spec, mob_rt, "tiktok")) is .Err(e) && e.code == "Q7_PLATFORM")
+
+    // Backward-compatible JSON decode without preview_post_aac field
+    let legacy_json = "{\"episode\":\"ep1\",\"standard\":\"ITU-R BS.1770-6\",\"ebu_r128_compliant\":true,\"resampler\":\"soxr\",\"resampler_precision\":28,\"master_wav\":\"m.wav\",\"pass2_integrated_lufs\":-14.0,\"pre_aac_true_peak_dbtp\":-1.6,\"mobile_post_aac\":{\"integrated_lufs\":-14.0,\"true_peak_dbtp\":-1.2},\"speech_separation_db\":22.0,\"active_speech_frames\":10,\"mean_dialogue_lufs\":-15.0,\"mean_background_lufs\":-37.0}"
+    let decoded = std.json.decode<AudioMasterRunTelemetry>(legacy_json)?
+    assert(decoded.preview_post_aac.is_none())
+    validate_run_telemetry(spec, decoded, "mobile_preview_720p")?
+}
+
+test "build_audio_master_plan_cmds and CLI plan accept mobile_preview_720p (192k) and preview_360p15 (128k)" {
+    let bins = AudioToolchainBins { ffmpeg_bin: "ffmpeg", ffprobe_bin: "ffprobe", bloodshot_bin: "bloodshot" }
+    let stems = StemSet.for_episode("ep_pb")?
+    let mix = DuckMixPaths {
+        dialogue_wav: stems.dialogue_wav.clone(),
+        music_wav: stems.me_stem_wav.clone(),
+        sfx_wav: "",
+        out_mix_wav: "videos/ep_pb/stems/mix_unmastered_48khz.wav",
+        music_is_pre_attenuated: true,
+    }
+    let p1 = LoudnormMeasurement {
+        input_i: "-18.0", input_tp: "-3.0", input_lra: "7.0", input_thresh: "-28.0", target_offset: "0.0",
+    }
+
+    for tag in ["mobile", "mobile_preview", "mobile_preview_720p"] {
+        let cmds = build_audio_master_plan_cmds(
+            bins, "ep_pb", mix, DuckingConfig.wcag_default(), AudioMasterSpec.canonical(), p1, tag, "in.mp4", "out_mob.mp4",
+        )?
+        let has_enc = for c in cmds {
+            if c.stage == "ffmpeg_aac_encode_192k" && c.args.contains("videos/ep_pb/stems/audio_mobile_192k.m4a") { break true }
+        } else { false }
+        let has_mux = for c in cmds {
+            if c.stage == "ffmpeg_mux_audio_copy" && c.args.contains("videos/ep_pb/stems/audio_mobile_192k.m4a") { break true }
+        } else { false }
+        assert(has_enc && has_mux)
+    }
+
+    for tag in ["preview", "preview_360p15"] {
+        let cmds = build_audio_master_plan_cmds(
+            bins, "ep_pb", mix, DuckingConfig.wcag_default(), AudioMasterSpec.canonical(), p1, tag, "in.mp4", "out_prev.mp4",
+        )?
+        let has_enc = for c in cmds {
+            if c.stage == "ffmpeg_aac_encode_128k" && c.args.contains("videos/ep_pb/stems/audio_preview_128k.m4a") { break true }
+        } else { false }
+        let has_mux = for c in cmds {
+            if c.stage == "ffmpeg_mux_audio_copy" && c.args.contains("videos/ep_pb/stems/audio_preview_128k.m4a") { break true }
+        } else { false }
+        assert(has_enc && has_mux)
+    }
+
+    let r_bad = try build_audio_master_plan_cmds(
+        bins, "ep_pb", mix, DuckingConfig.wcag_default(), AudioMasterSpec.canonical(), p1, "unknown", "", "",
+    )
+    assert(r_bad is .Err(e) && e.code == "Q7_PLATFORM")
+
+    provide { std.sys.Host } {
+        assert(run_audio_master_cli(["plan", "ep_pb", "--platform", "mobile_preview_720p"], bins) == 0u8)
+        assert(run_audio_master_cli(["plan", "ep_pb", "--platform", "preview_360p15"], bins) == 0u8)
+        assert(run_audio_master_cli(["plan", "ep_pb", "--platform", "preview"], bins) == 0u8)
+        assert(run_audio_master_cli(["plan", "ep_pb", "--platform", "invalid_plat"], bins) == 2u8)
+    }
+}
