@@ -216,41 +216,42 @@ pub fn validate_asset_entry_secure(
                     } else {
                         let v = raw.view_of()
                         let has_c2pa = bs.security.has_c2pa_jumbf_marker(v)
-                        let is_png_magic = v.len() >= 4u64 && v[0] == 0x89u8 && v[1] == 0x50u8 && v[2] == 0x4Eu8 && v[3] == 0x47u8
-                        let is_jpeg_magic = v.len() >= 2u64 && v[0] == 0xFFu8 && v[1] == 0xD8u8
-                        let is_raster_ext = lower_path.ends_with(".png") || lower_path.ends_with(".jpg") || lower_path.ends_with(".jpeg")
+                        let is_raster = is_raster_image_ext(lower_path)
                         let adm_w: u64 = 0u64
                         let adm_h: u64 = 0u64
-                        if is_png_magic {
-                            let info = bs.png.inspect_png_metadata(v)
-                            if info.has_c2pa { has_c2pa = true }
-                            if !info.valid_signature || !info.has_ihdr || info.width == 0u64 || info.height == 0u64 {
-                                diags.push(PreflightDiagnostic { code: "IMAGE_HEADER_INVALID", asset_id: a.id.clone(), message: "unreadable PNG header for '${a.path}': ${info.error}", remediation: "Provide a valid PNG file with a readable IHDR header" })
+                        if looks_like_svg_or_xml(v) {
+                            let emitted_svg_fail = false
+                            if raw.len() > bs.security.XML_MAX_BYTES {
+                                diags.push(PreflightDiagnostic { code: "SVG_SECURITY_FAIL", asset_id: a.id.clone(), message: "[XML_TOO_LARGE] disguised SVG/XML payload in '${a.path}' (${raw.len()} bytes) exceeds XML_MAX_BYTES (${bs.security.XML_MAX_BYTES})", remediation: "Remove disguised SVG/XML payloads or store clean sanitized SVG with .svg extension" })
+                                emitted_svg_fail = true
                             } else {
-                                adm_w = info.width
-                                adm_h = info.height
-                                if a.width != info.width || a.height != info.height {
-                                    diags.push(PreflightDiagnostic { code: "IMAGE_DIMENSIONS_MISMATCH", asset_id: a.id.clone(), message: "manifest dimensions ${a.width}x${a.height} do not match PNG header ${info.width}x${info.height} for '${a.path}'", remediation: "Update manifest width/height to match actual PNG header dimensions" })
+                                let svg_res = try std.text.from_utf8_slice(v)
+                                if svg_res is .Err(_) {
+                                    diags.push(PreflightDiagnostic { code: "SVG_SECURITY_FAIL", asset_id: a.id.clone(), message: "disguised XML/SVG payload in '${a.path}' is not valid UTF-8", remediation: "Replace '${a.path}' with a valid raster asset matching its extension" })
+                                    emitted_svg_fail = true
+                                } else if svg_res is .Ok(svg_text) {
+                                    if (try bs.security.validate_svg(svg_text)) is .Err(e) {
+                                        diags.push(PreflightDiagnostic { code: "SVG_SECURITY_FAIL", asset_id: a.id.clone(), message: "[${e.code}] ${e.message}", remediation: "Remove disguised SVG/XML payload and provide a valid asset matching '${a.path}'" })
+                                        emitted_svg_fail = true
+                                    }
                                 }
                             }
-                        } else if is_jpeg_magic {
-                            let jinfo = bs.png.inspect_jpeg_bytes(v)
-                            if jinfo.has_c2pa { has_c2pa = true }
-                            if !jinfo.valid_jpeg || jinfo.width == 0u64 || jinfo.height == 0u64 {
-                                diags.push(PreflightDiagnostic { code: "IMAGE_HEADER_INVALID", asset_id: a.id.clone(), message: "unreadable JPEG header for '${a.path}': ${jinfo.error}", remediation: "Provide a valid JPEG file with a readable SOF header" })
-                            } else {
-                                adm_w = jinfo.width
-                                adm_h = jinfo.height
-                                if a.width != jinfo.width || a.height != jinfo.height {
-                                    diags.push(PreflightDiagnostic { code: "IMAGE_DIMENSIONS_MISMATCH", asset_id: a.id.clone(), message: "manifest dimensions ${a.width}x${a.height} do not match JPEG header ${jinfo.width}x${jinfo.height} for '${a.path}'", remediation: "Update manifest width/height to match actual JPEG header dimensions" })
-                                }
+                            if !emitted_svg_fail {
+                                diags.push(PreflightDiagnostic { code: "SVG_SECURITY_FAIL", asset_id: a.id.clone(), message: "disguised SVG/XML payload detected under non-.svg path '${a.path}'", remediation: "Use a .svg extension for sanitized SVG assets or provide a valid raster image" })
                             }
-                        } else if is_raster_ext {
-                            if a.width == 0u64 || a.height == 0u64 {
-                                diags.push(PreflightDiagnostic { code: "IMAGE_HEADER_INVALID", asset_id: a.id.clone(), message: "unreadable raster header for '${a.path}' with zero manifest dimensions", remediation: "Provide a valid PNG or JPEG raster asset with non-zero dimensions" })
+                            if is_raster {
+                                diags.push(PreflightDiagnostic { code: "IMAGE_HEADER_INVALID", asset_id: a.id.clone(), message: "disguised SVG/XML payload does not match raster extension for '${a.path}'", remediation: "Provide a valid raster image matching '${a.path}'" })
+                            }
+                        } else if is_raster {
+                            let rinfo = inspect_raster_header_for_ext(lower_path, v, mut has_c2pa)
+                            if !rinfo.valid || rinfo.width == 0u64 || rinfo.height == 0u64 {
+                                diags.push(PreflightDiagnostic { code: "IMAGE_HEADER_INVALID", asset_id: a.id.clone(), message: "unreadable ${rinfo.format} header for '${a.path}': ${rinfo.error}", remediation: "Provide a valid ${rinfo.format} raster file matching its extension" })
                             } else {
-                                adm_w = a.width
-                                adm_h = a.height
+                                adm_w = rinfo.width
+                                adm_h = rinfo.height
+                                if a.width != adm_w || a.height != adm_h {
+                                    diags.push(PreflightDiagnostic { code: "IMAGE_DIMENSIONS_MISMATCH", asset_id: a.id.clone(), message: "manifest dimensions ${a.width}x${a.height} do not match ${rinfo.format} header ${adm_w}x${adm_h} for '${a.path}'", remediation: "Update manifest width/height to match actual on-disk header dimensions" })
+                                }
                             }
                         }
                         if has_c2pa {
