@@ -23,44 +23,19 @@ pub fn verify_media_manifest(
 ) -> MediaManifestVerifyReport needs { std.sys.Fs } {
     let diags: Vec<PreflightDiagnostic> = []
     if m.schema_version != "1.0.0" {
-        diags.push(PreflightDiagnostic {
-            code: "SCHEMA_VERSION",
-            asset_id: m.video_slug.clone(),
-            message: "unsupported media_manifest schema_version '${m.schema_version}'",
-            remediation: "Set schema_version to '1.0.0'",
-        })
+        diags.push(PreflightDiagnostic { code: "SCHEMA_VERSION", asset_id: m.video_slug.clone(), message: "unsupported media_manifest schema_version '${m.schema_version}'", remediation: "Set schema_version to '1.0.0'" })
     }
     if m.video_slug.is_empty() {
-        diags.push(PreflightDiagnostic {
-            code: "EMPTY_VIDEO_SLUG",
-            asset_id: "",
-            message: "media_manifest video_slug must not be empty",
-            remediation: "Set video_slug to the episode directory name",
-        })
+        diags.push(PreflightDiagnostic { code: "EMPTY_VIDEO_SLUG", asset_id: "", message: "media_manifest video_slug must not be empty", remediation: "Set video_slug to the episode directory name" })
     }
     if m.mappings.is_empty() {
-        diags.push(PreflightDiagnostic {
-            code: "EMPTY_MAPPINGS",
-            asset_id: m.video_slug.clone(),
-            message: "media_manifest contains zero shot mappings",
-            remediation: "Run bs.media fetch-media to populate shot mappings",
-        })
+        diags.push(PreflightDiagnostic { code: "EMPTY_MAPPINGS", asset_id: m.video_slug.clone(), message: "media_manifest contains zero shot mappings", remediation: "Run bs.media fetch-media to populate shot mappings" })
     }
     if m.resolution_compliance_pct < 100.0 {
-        diags.push(PreflightDiagnostic {
-            code: "RESOLUTION_COMPLIANCE_BELOW_100",
-            asset_id: m.video_slug.clone(),
-            message: "resolution_compliance_pct is ${m.resolution_compliance_pct}, expected 100.0",
-            remediation: "Ensure every shot maps to a compliant 4K/8K SDR plate or CC0 HDRI",
-        })
+        diags.push(PreflightDiagnostic { code: "RESOLUTION_COMPLIANCE_BELOW_100", asset_id: m.video_slug.clone(), message: "resolution_compliance_pct is ${m.resolution_compliance_pct}, expected 100.0", remediation: "Ensure every shot maps to a compliant 4K/8K SDR plate or CC0 HDRI" })
     }
     if m.provenance_coverage_pct < 100.0 {
-        diags.push(PreflightDiagnostic {
-            code: "PROVENANCE_COVERAGE_BELOW_100",
-            asset_id: m.video_slug.clone(),
-            message: "provenance_coverage_pct is ${m.provenance_coverage_pct}, expected 100.0",
-            remediation: "Ensure every shot carries verified open-license provenance and SHA-256",
-        })
+        diags.push(PreflightDiagnostic { code: "PROVENANCE_COVERAGE_BELOW_100", asset_id: m.video_slug.clone(), message: "provenance_coverage_pct is ${m.provenance_coverage_pct}, expected 100.0", remediation: "Ensure every shot carries verified open-license provenance and SHA-256" })
     }
 
     // Cache on-disk SHA-256 + PNG chunk verification per unique (asset_path, sha256) pair
@@ -254,16 +229,29 @@ pub fn verify_media_manifest(
     }
 }
 
-/// Inspects a single on-disk plate PNG under `repo_root` using `bs.png.inspect_png_metadata`
-/// and `bs.security.has_c2pa_jumbf_marker`.
-pub fn verify_plate_png_on_disk(
+/// Inspects a single on-disk plate PNG under `repo_root` with path containment, symlink safety,
+/// and an explicit pre-read `Fs.stat()` byte cap before calling `Fs.read`.
+pub fn verify_plate_png_on_disk_capped(
     repo_root: str,
     rel_path: str,
     expected_w: u64,
     expected_h: u64,
+    max_bytes: u64,
 ) -> Option<str> needs { std.sys.Fs } {
     let resolved = bs.security.check_contained_path(repo_root, rel_path) catch {
         e => return .Some("[${e.code}] ${e.message}")
+    }
+    if (try bs.security.check_symlink_target(repo_root, resolved)) is .Err(e) {
+        return .Some("[${e.code}] ${e.message}")
+    }
+    let st = std.sys.Fs.stat(resolved) catch {
+        std.sys.IoError { .. } => return .Some("unable to stat plate PNG '$rel_path'")
+    }
+    if st.kind != std.sys.FileKind.File {
+        return .Some("plate PNG '$rel_path' is not a regular file")
+    }
+    if max_bytes > 0u64 && st.len > max_bytes {
+        return .Some("[IMG_TOO_LARGE_BYTES] plate PNG '$rel_path' size (${st.len} B) exceeds pre-read cap ($max_bytes B)")
     }
     let raw = std.sys.Fs.read(resolved) catch {
         std.sys.IoError { .. } => return .Some("unable to read plate PNG '$rel_path'")
@@ -271,69 +259,81 @@ pub fn verify_plate_png_on_disk(
     validate_tagged_plate_png_bytes(raw.view_of(), expected_w, expected_h)
 }
 
-/// Verifies every `.png` plate under `plates_dir` for 16:9 4K/8K dimensions, W3C `cICP` (1/13/0/1),
-/// valid RGB ICC v2 `iCCP`, absence of conflicting `sRGB`, pre-`IDAT` ordering, and zero C2PA.
-pub fn check_plates_directory(plates_dir: str) -> Vec<PreflightDiagnostic> needs { std.sys.Fs } {
+/// Inspects a single on-disk plate PNG under `repo_root` using `bs.png.inspect_png_metadata`
+/// and `bs.security.has_c2pa_jumbf_marker` under `bs.security.DEFAULT_MAX_IMAGE_BYTES`.
+pub fn verify_plate_png_on_disk(
+    repo_root: str,
+    rel_path: str,
+    expected_w: u64,
+    expected_h: u64,
+) -> Option<str> needs { std.sys.Fs } {
+    verify_plate_png_on_disk_capped(repo_root, rel_path, expected_w, expected_h, bs.security.DEFAULT_MAX_IMAGE_BYTES)
+}
+
+/// Verifies every `.png` plate under `plates_dir` with path containment, symlink safety,
+/// and an explicit pre-read `Fs.stat()` byte cap before reading into memory.
+pub fn check_plates_directory_with_cap(plates_dir: str, max_bytes: u64) -> Vec<PreflightDiagnostic> needs { std.sys.Fs } {
     let diags: Vec<PreflightDiagnostic> = []
     let entries = std.sys.Fs.list(plates_dir) catch {
         std.sys.IoError { .. } => {
-            diags.push(PreflightDiagnostic {
-                code: "PLATES_DIR_UNREADABLE",
-                asset_id: plates_dir.clone(),
-                message: "cannot list plates directory '$plates_dir'",
-                remediation: "Ensure assets/plates/ exists and is readable",
-            })
+            diags.push(PreflightDiagnostic { code: "PLATES_DIR_UNREADABLE", asset_id: plates_dir.clone(), message: "cannot list plates directory '$plates_dir'", remediation: "Ensure assets/plates/ exists and is readable" })
             return diags
         }
     }
     let checked: u64 = 0u64
     for e in entries {
-        if !std.text.ascii_lower_str(e.name).ends_with(".png") {
+        if !std.text.ascii_lower_str(e.name).ends_with(".png") { continue }
+        checked += 1u64
+        let full = bs.security.check_contained_path(plates_dir, e.name) catch {
+            err => {
+                diags.push(PreflightDiagnostic { code: "PATH_SECURITY_FAIL", asset_id: e.name.clone(), message: "[${err.code}] ${err.message}", remediation: "Keep all plate PNGs contained inside '$plates_dir'" })
+                continue
+            }
+        }
+        if (try bs.security.check_symlink_target(plates_dir, full)) is .Err(err) {
+            diags.push(PreflightDiagnostic { code: "PATH_SECURITY_FAIL", asset_id: full.clone(), message: "[${err.code}] ${err.message}", remediation: "Remove external symlinks from '$plates_dir'" })
             continue
         }
-        checked += 1u64
-        let full = std.path.join(plates_dir, e.name)
+        let st = std.sys.Fs.stat(full) catch {
+            std.sys.IoError { .. } => {
+                diags.push(PreflightDiagnostic { code: "PLATE_READ_FAIL", asset_id: full.clone(), message: "cannot stat plate PNG '$full'", remediation: "Restore readable PNG at '$full'" })
+                continue
+            }
+        }
+        if st.kind != std.sys.FileKind.File {
+            diags.push(PreflightDiagnostic { code: "PLATE_READ_FAIL", asset_id: full.clone(), message: "plate PNG '$full' is not a regular file", remediation: "Replace '$full' with a regular PNG file" })
+            continue
+        }
+        if max_bytes > 0u64 && st.len > max_bytes {
+            diags.push(PreflightDiagnostic { code: "IMAGE_ADMISSION_FAIL", asset_id: full.clone(), message: "[IMG_TOO_LARGE_BYTES] plate PNG '$full' size (${st.len} B) exceeds pre-read cap ($max_bytes B)", remediation: "Keep plate PNGs within max_bytes ($max_bytes B)" })
+            continue
+        }
         let raw = std.sys.Fs.read(full) catch {
             std.sys.IoError { .. } => {
-                diags.push(PreflightDiagnostic {
-                    code: "PLATE_READ_FAIL",
-                    asset_id: full.clone(),
-                    message: "cannot read plate PNG '$full'",
-                    remediation: "Restore readable PNG at '$full'",
-                })
+                diags.push(PreflightDiagnostic { code: "PLATE_READ_FAIL", asset_id: full.clone(), message: "cannot read plate PNG '$full'", remediation: "Restore readable PNG at '$full'" })
                 continue
             }
         }
         if validate_tagged_plate_png_bytes(raw.view_of(), 0u64, 0u64) is .Some(err) {
-            diags.push(PreflightDiagnostic {
-                code: "PLATE_PNG_NONCOMPLIANT",
-                asset_id: full.clone(),
-                message: err,
-                remediation: "Re-normalize '$full' via bs.media store_normalized_plate (sRGB cICP+iCCP, zero C2PA)",
-            })
+            diags.push(PreflightDiagnostic { code: "PLATE_PNG_NONCOMPLIANT", asset_id: full.clone(), message: err, remediation: "Re-normalize '$full' via bs.media store_normalized_plate (sRGB cICP+iCCP, zero C2PA)" })
             continue
         }
         let info = bs.png.inspect_png_metadata(raw.view_of())
-        let is_4k_or_8k = (info.width == 3840u64 && info.height == 2160u64)
-            || (info.width == 7680u64 && info.height == 4320u64)
+        let is_4k_or_8k = (info.width == 3840u64 && info.height == 2160u64) || (info.width == 7680u64 && info.height == 4320u64)
         if !is_4k_or_8k {
-            diags.push(PreflightDiagnostic {
-                code: "PLATE_RESOLUTION_INVALID",
-                asset_id: full.clone(),
-                message: "plate '$full' is ${info.width}x${info.height}, expected 3840x2160 or 7680x4320",
-                remediation: "Normalize plate to 16:9 4K or 8K SDR PNG",
-            })
+            diags.push(PreflightDiagnostic { code: "PLATE_RESOLUTION_INVALID", asset_id: full.clone(), message: "plate '$full' is ${info.width}x${info.height}, expected 3840x2160 or 7680x4320", remediation: "Normalize plate to 16:9 4K or 8K SDR PNG" })
         }
     }
     if checked == 0u64 {
-        diags.push(PreflightDiagnostic {
-            code: "PLATES_DIR_EMPTY",
-            asset_id: plates_dir.clone(),
-            message: "no PNG plates found under '$plates_dir'",
-            remediation: "Run bs.media fetch-media to populate compliant plates under assets/plates/",
-        })
+        diags.push(PreflightDiagnostic { code: "PLATES_DIR_EMPTY", asset_id: plates_dir.clone(), message: "no PNG plates found under '$plates_dir'", remediation: "Run bs.media fetch-media to populate compliant plates under assets/plates/" })
     }
     diags
+}
+
+/// Verifies every `.png` plate under `plates_dir` for 16:9 4K/8K dimensions, W3C `cICP` (1/13/0/1),
+/// valid RGB ICC v2 `iCCP`, absence of conflicting `sRGB`, pre-`IDAT` ordering, and zero C2PA.
+pub fn check_plates_directory(plates_dir: str) -> Vec<PreflightDiagnostic> needs { std.sys.Fs } {
+    check_plates_directory_with_cap(plates_dir, bs.security.DEFAULT_MAX_IMAGE_BYTES)
 }
 
 /// CLI handler for `bs.media check-plates <plates_dir> [--json]`.

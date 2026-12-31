@@ -1,0 +1,202 @@
+/// Bounded streaming `uuid` / `free` / `skip` box C2PA scanners for `bs.export`.
+/// Parses ISO/IEC 19566-5 `jumb` superboxes directly from `fd` across 64 KiB chunk boundaries
+/// up to the enclosing box end (capped at `MP4_UUID_SCAN_CAP`), avoiding false positives on
+/// benign studio padding in `free`/`skip` boxes.
+namespace bs.export
+
+/// Maximum bytes scanned inside a single `uuid`, `free`, or `skip` MP4 box (16 MiB).
+pub const MP4_UUID_SCAN_CAP: u64 = 16777216u64
+
+priv fn set_export_mp4_scan_error(mut rep: ExportMp4Boxes, msg: str) {
+    rep.scan_error = true
+    if rep.error.is_empty() {
+        rep.error = msg.clone()
+    }
+}
+
+priv fn export_is_c2pa_uuid_16(data: [u8], off: u64) -> bool {
+    if off + 16u64 > data.len() { return false }
+    let manifest_uuid: Vec<u8> = [
+        0x63u8, 0x32u8, 0x70u8, 0x61u8, 0x00u8, 0x11u8, 0x00u8, 0x10u8,
+        0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8,
+    ]
+    let claim_uuid: Vec<u8> = [
+        0xD8u8, 0xFEu8, 0xC3u8, 0xD6u8, 0x1Bu8, 0x0Eu8, 0x48u8, 0x3Cu8,
+        0x92u8, 0x97u8, 0x58u8, 0x28u8, 0x87u8, 0x7Eu8, 0xC4u8, 0x81u8,
+    ]
+    let m_ok = true
+    let c_ok = true
+    for i in 0u64..16u64 {
+        if data[off + i] != manifest_uuid[i] { m_ok = false }
+        if data[off + i] != claim_uuid[i] { c_ok = false }
+    }
+    m_ok || c_ok
+}
+
+priv fn export_read_fd_box_hdr(
+    fd: std.os.Fd,
+    off: u64,
+    limit: u64,
+    mut rep: ExportMp4Boxes,
+) -> (bool, u64, u64, str) needs { std.sys.Fs } {
+    if off + 8u64 > limit {
+        return (false, 0u64, 0u64, "")
+    }
+    let hdr = std.sys.Fs.read_exact_at(fd, off, 8u64) catch {
+        std.sys.IoError { .. } => {
+            set_export_mp4_scan_error(mut rep, "MP4 read_exact_at failed probing JUMBF header at offset $off")
+            return (false, 0u64, 0u64, "")
+        }
+    }
+    if hdr.len() < 8u64 {
+        set_export_mp4_scan_error(mut rep, "MP4 short read probing JUMBF header at offset $off")
+        return (false, 0u64, 0u64, "")
+    }
+    let size32 = mp4_be_u32(hdr.view_of(), 0u64)
+    let kind = mp4_fourcc(hdr.view_of(), 4u64)
+    if size32 == 0u64 {
+        let box_size = limit - off
+        if box_size < 24u64 { return (false, 0u64, 0u64, kind) }
+        return (true, 8u64, box_size, kind)
+    }
+    if size32 == 1u64 {
+        if off + 16u64 > limit { return (false, 0u64, 0u64, kind) }
+        let ext = std.sys.Fs.read_exact_at(fd, off + 8u64, 8u64) catch {
+            std.sys.IoError { .. } => {
+                set_export_mp4_scan_error(mut rep, "MP4 read_exact_at failed probing 64-bit JUMBF header at offset $off")
+                return (false, 0u64, 0u64, "")
+            }
+        }
+        if ext.len() < 8u64 {
+            set_export_mp4_scan_error(mut rep, "MP4 short read probing 64-bit JUMBF header at offset $off")
+            return (false, 0u64, 0u64, "")
+        }
+        let hi = mp4_be_u32(ext.view_of(), 0u64)
+        let lo = mp4_be_u32(ext.view_of(), 4u64)
+        let xlbox = (hi << 32u64) | lo
+        if xlbox < 24u64 || xlbox > limit - off { return (false, 0u64, 0u64, kind) }
+        return (true, 16u64, xlbox, kind)
+    }
+    if size32 < 24u64 || size32 > limit - off {
+        return (false, 0u64, 0u64, kind)
+    }
+    (true, 8u64, size32, kind)
+}
+
+/// Structurally validates a `jumb` + nested `jumd` C2PA superbox directly from `fd` against the
+/// full enclosing box boundary `body_end`, so superboxes spanning 64 KiB chunk boundaries are never split.
+priv fn export_probe_fd_c2pa_jumbf_at(
+    fd: std.os.Fd,
+    box_off: u64,
+    body_end: u64,
+    mut rep: ExportMp4Boxes,
+) -> bool needs { std.sys.Fs } {
+    let (j_ok, j_hdr, j_sz, j_kind) = export_read_fd_box_hdr(fd, box_off, body_end, mut rep)
+    if !j_ok || j_kind != "jumb" || rep.scan_error { return false }
+    let jumb_end = box_off + j_sz
+    let child_off = box_off + j_hdr
+    let (d_ok, d_hdr, d_sz, d_kind) = export_read_fd_box_hdr(fd, child_off, jumb_end, mut rep)
+    if !d_ok || d_kind != "jumd" || rep.scan_error { return false }
+    let uuid_off = child_off + d_hdr
+    let jumd_end = child_off + d_sz
+    if uuid_off + 16u64 > jumd_end { return false }
+    let pay_len = jumd_end - uuid_off
+    let to_read = if pay_len > 65536u64 { 65536u64 } else { pay_len }
+    let dbuf = std.sys.Fs.read_exact_at(fd, uuid_off, to_read) catch {
+        std.sys.IoError { .. } => {
+            set_export_mp4_scan_error(mut rep, "MP4 read_exact_at failed reading jumd payload at offset $uuid_off")
+            return false
+        }
+    }
+    if dbuf.len() < 16u64 {
+        set_export_mp4_scan_error(mut rep, "MP4 short read reading jumd payload at offset $uuid_off")
+        return false
+    }
+    if export_is_c2pa_uuid_16(dbuf.view_of(), 0u64) { return true }
+    if dbuf.len() > 17u64 && (dbuf[16u64] & 0x02u8) != 0u8
+        && bs.png.range_has_c2pa_ascii(dbuf.view_of(), 17u64, dbuf.len())
+    {
+        return true
+    }
+    false
+}
+
+priv fn export_blob_has_c2pa_bytes(buf: [u8], is_uuid: bool) -> bool {
+    if is_uuid && buf.len() >= 4u64
+        && buf[0] == 216u8 && buf[1] == 254u8 && buf[2] == 195u8 && buf[3] == 214u8
+    {
+        return true
+    }
+    bs.png.range_has_c2pa_ascii(buf, 0u64, buf.len())
+        || bs.security.has_c2pa_jumbf_marker(buf)
+        || bs.png.has_c2pa_jumbf_structure(buf)
+}
+
+/// Streams a `uuid`, `free`, or `skip` box payload from `fd` in bounded 64 KiB overlapping chunks
+/// (capped at `MP4_UUID_SCAN_CAP`), probing every `jumb` superbox header directly against `fd` up
+/// to `body_end` so multi-chunk superboxes are never split. Fails closed on I/O or cap overflow.
+priv fn scan_export_mp4_fd_blob_c2pa(
+    fd: std.os.Fd,
+    body_start: u64,
+    body_len: u64,
+    is_uuid: bool,
+    mut rep: ExportMp4Boxes,
+) needs { std.sys.Fs } {
+    if body_len == 0u64 { return }
+    if body_len > MP4_UUID_SCAN_CAP {
+        set_export_mp4_scan_error(mut rep, "MP4 box payload ($body_len B) exceeds ${MP4_UUID_SCAN_CAP}-byte streaming scan cap")
+        return
+    }
+    let body_end = body_start + body_len
+    let chunk_sz: u64 = 65536u64
+    let overlap: u64 = 64u64
+    let pos: u64 = 0u64
+    while pos < body_len {
+        let rem = body_len - pos
+        let to_read = if rem > chunk_sz { chunk_sz } else { rem }
+        let buf = std.sys.Fs.read_exact_at(fd, body_start + pos, to_read) catch {
+            std.sys.IoError { .. } => {
+                set_export_mp4_scan_error(mut rep, "MP4 read_exact_at failed inside box at offset ${body_start + pos}")
+                return
+            }
+        }
+        if buf.len() < to_read {
+            set_export_mp4_scan_error(mut rep, "MP4 short read inside box at offset ${body_start + pos}")
+            return
+        }
+        let v = buf.view_of()
+        if is_uuid && pos == 0u64 && v.len() >= 4u64
+            && v[0] == 216u8 && v[1] == 254u8 && v[2] == 195u8 && v[3] == 214u8
+        {
+            rep.has_c2pa_jumbf = true
+        }
+        if !rep.has_c2pa_jumbf && bs.png.range_has_c2pa_ascii(v, 0u64, v.len()) {
+            rep.has_c2pa_jumbf = true
+        }
+        if !rep.has_c2pa_jumbf && v.len() >= 8u64 {
+            let lim = v.len() - 7u64
+            for i in 0u64..lim {
+                if v[i + 4u64] == 0x6Au8 && v[i + 5u64] == 0x75u8 && v[i + 6u64] == 0x6Du8 && v[i + 7u64] == 0x62u8 {
+                    if export_probe_fd_c2pa_jumbf_at(fd, body_start + pos + i, body_end, mut rep) {
+                        rep.has_c2pa_jumbf = true
+                        break
+                    }
+                    if rep.scan_error { return }
+                }
+            }
+        }
+        if pos + to_read >= body_len { break }
+        pos += chunk_sz - overlap
+    }
+}
+
+priv fn export_looks_like_mp4_box_header(hdr: [u8], body_len: u64) -> bool {
+    if hdr.len() < 8u64 || body_len < 8u64 { return false }
+    let sz = mp4_be_u32(hdr, 0u64)
+    if sz < 8u64 || sz > body_len { return false }
+    for i in 4u64..8u64 {
+        let b = hdr[i]
+        if b < 32u8 || b > 126u8 { return false }
+    }
+    true
+}
