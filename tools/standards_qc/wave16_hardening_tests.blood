@@ -1,0 +1,205 @@
+/// Wave 16 unit tests for `bs.standards_qc`:
+/// - CLI flag/arity enforcement (exit code 2) on check-contract, check-mp4, check-jpeg, check-png, gate
+/// - Emblem JPEG square aspect ratio and >= 512px minimum dimension enforcement
+/// - MP4 stream profile dimension/fps enforcement and eval_gate_q1 preview_360p15 branch
+/// - Frozen Chapter 1 clips classified as 640x360@15fps, failing raw preview_360p15, waived=true
+namespace bs.standards_qc
+
+priv fn w16_make_jpeg(width: u16, height: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([0xFFu8, 0xD8u8]) // SOI
+    // Real APP2 ICC_PROFILE marker with canonical sRGB ICC profile
+    let icc_body = std.bytes.Bytes.new()
+    icc_body.push_str("ICC_PROFILE")
+    icc_body.push_bytes([0u8, 1u8, 1u8])
+    icc_body.push_bytes(bs.png.srgb_icc_profile_bytes().view_of())
+    b.push_bytes([0xFFu8, 0xE2u8])
+    b.push_u16_be((2u64 + icc_body.len()).to_u16())
+    b.push_bytes(icc_body.view_of())
+    // SOF0 with height, width
+    b.push_bytes([0xFFu8, 0xC0u8, 0x00u8, 0x0Bu8, 0x08u8])
+    b.push_u16_be(height)
+    b.push_u16_be(width)
+    b.push_bytes([0x01u8, 0x01u8, 0x11u8, 0x00u8])
+    b.push_bytes([0xFFu8, 0xD9u8]) // EOI
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "Wave 16 standards_qc: CLI subcommands return exit code 2 on unknown flags or extra positional args" {
+    provide { std.sys.Host } {
+        // reject_unknown_flags rejects --* on check-contract and check-mp4
+        assert(reject_unknown_flags("check-contract", ["check-contract", "--bogus"], 1u64).is_err())
+        assert(reject_unknown_flags("check-mp4", ["check-mp4", "--bogus", "foo.mp4"], 1u64).is_err())
+        // check-jpeg
+        assert(run_check_jpeg(["check-jpeg", "--bogus", "foo.jpg"]) == 2u8)
+        assert(run_check_jpeg(["check-jpeg", "a.jpg", "b.jpg"]) == 2u8)
+        // check-png (<file.png> [role] => 3rd positional arg is extra)
+        assert(run_check_png(["check-png", "--bogus", "foo.png"]) == 2u8)
+        assert(run_check_png(["check-png", "a.png", "thumb_4k", "extra"]) == 2u8)
+        // gate
+        assert(run_gate_cli(["gate", "--bogus"]) == 2u8)
+        assert(run_gate_cli(["gate", "a.json", "b.json"]) == 2u8)
+    }
+}
+
+test "Wave 16 standards_qc: check-jpeg enforces square >= 512px on assets/emblems/ and passes modeg-icon.jpg" {
+    provide { std.sys.Host } {
+        // Real ministry emblem passes
+        assert(run_check_jpeg(["check-jpeg", "assets/emblems/modeg-icon.jpg"]) == 0u8)
+
+        let tmp = std.r#test.TempDir.with_prefix("bs_w16_emblem_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let emb_dir = tmp.join("assets/emblems")?
+        std.sys.Fs.make_dir_all(emb_dir)?
+
+        let p_rect = tmp.join("assets/emblems/non_square.jpg")?
+        std.sys.Fs.write(p_rect, w16_make_jpeg(640u16, 480u16))?
+        assert(run_check_jpeg(["check-jpeg", p_rect]) != 0u8)
+
+        let p_small = tmp.join("assets/emblems/too_small.jpg")?
+        std.sys.Fs.write(p_small, w16_make_jpeg(256u16, 256u16))?
+        assert(run_check_jpeg(["check-jpeg", p_small]) != 0u8)
+
+        let p_ok = tmp.join("assets/emblems/valid_512.jpg")?
+        std.sys.Fs.write(p_ok, w16_make_jpeg(512u16, 512u16))?
+        assert(run_check_jpeg(["check-jpeg", p_ok]) == 0u8)
+    }
+}
+
+test "Wave 16 standards_qc: validate_mp4_stream_profile enforces exact dims and fps on all 4 profiles" {
+    let base_yt = bs.standards.SharedMp4Boxes {
+        has_codec_config: true,
+        video_codec: "hevc",
+        video_sample_entry_fourcc: "hvc1",
+        codec_profile_idc: 1u64,
+        codec_level_idc: 186u64,
+        has_stss: true,
+        max_gop_frames: 120u64,
+        video_width: 7680u64,
+        video_height: 4320u64,
+        video_fps: 60u64,
+        duration_ms: 1000u64,
+        avg_bitrate_bps: 80000000u64,
+        has_colr_nclx: true,
+        colr_primaries: 1u64,
+        colr_transfer: 1u64,
+        colr_matrix: 1u64,
+        colr_full_range: 0u64,
+    }
+    assert(validate_mp4_stream_profile(base_yt.clone(), true).1)
+    let bad_yt_dim = base_yt.clone()
+    bad_yt_dim.video_width = 3840u64
+    assert(!validate_mp4_stream_profile(bad_yt_dim, true).1)
+    let bad_yt_fps = base_yt.clone()
+    bad_yt_fps.video_fps = 30u64
+    assert(!validate_mp4_stream_profile(bad_yt_fps, true).1)
+
+    let base_fb = bs.standards.SharedMp4Boxes {
+        has_codec_config: true,
+        video_codec: "h264",
+        video_sample_entry_fourcc: "avc1",
+        codec_profile_idc: 100u64,
+        codec_level_idc: 42u64,
+        has_stss: true,
+        max_gop_frames: 120u64,
+        video_width: 1920u64,
+        video_height: 1080u64,
+        video_fps: 60u64,
+        duration_ms: 1000u64,
+        avg_bitrate_bps: 10000000u64,
+        has_colr_nclx: true,
+        colr_primaries: 1u64,
+        colr_transfer: 1u64,
+        colr_matrix: 1u64,
+        colr_full_range: 0u64,
+        avcc_cabac_enabled: .Some(true),
+    }
+    assert(validate_mp4_stream_profile(base_fb.clone(), true).1)
+    let bad_fb_dim = base_fb.clone()
+    bad_fb_dim.video_height = 720u64
+    assert(!validate_mp4_stream_profile(bad_fb_dim, true).1)
+    let bad_fb_fps = base_fb.clone()
+    bad_fb_fps.video_fps = 30u64
+    assert(!validate_mp4_stream_profile(bad_fb_fps, true).1)
+
+    let base_720 = base_fb.clone()
+    base_720.codec_level_idc = 32u64
+    base_720.video_width = 1280u64
+    base_720.video_height = 720u64
+    base_720.avg_bitrate_bps = 4500000u64
+    assert(validate_mp4_stream_profile(base_720, false).1)
+    let bad_720_dim = base_720.clone()
+    bad_720_dim.video_width = 640u64
+    bad_720_dim.video_height = 360u64
+    assert(!validate_mp4_stream_profile(bad_720_dim, false).1)
+
+    let base_360 = base_fb.clone()
+    base_360.codec_level_idc = 30u64
+    base_360.max_gop_frames = 30u64
+    base_360.video_width = 640u64
+    base_360.video_height = 360u64
+    base_360.video_fps = 15u64
+    base_360.avg_bitrate_bps = 1500000u64
+    assert(validate_mp4_stream_profile(base_360, false).1)
+    let bad_360_fps = base_360.clone()
+    bad_360_fps.video_fps = 30u64
+    assert(!validate_mp4_stream_profile(bad_360_fps, false).1)
+}
+
+test "Wave 16 standards_qc: eval_gate_q1 validates preview_360p15 and frozen ch01 clips pass only via waiver" {
+    let ok_360 = VideoStreamSpec {
+        target_platform: "preview_360p15",
+        codec_name: "h264",
+        codec_tag: "avc1",
+        profile: "High",
+        level: 30u64,
+        width: 640u64,
+        height: 360u64,
+        fps: 15u64,
+        pix_fmt: "yuv420p",
+        color_range: "tv",
+        color_primaries: "bt709",
+        color_transfer: "bt709",
+        color_space: "bt709",
+        bit_rate_bps: 1500000u64,
+        cabac_enabled: true,
+        gop_frames: 30u64,
+        closed_gop: true,
+        hdr_tags_present: false,
+        imf_package: false,
+    }
+    assert(eval_gate_q1(ok_360).passed)
+
+    let bad_dim = ok_360.clone()
+    bad_dim.width = 1280u64
+    assert(!eval_gate_q1(bad_dim).passed)
+
+    let bad_fps = ok_360.clone()
+    bad_fps.fps = 30u64
+    assert(!eval_gate_q1(bad_fps).passed)
+
+    let bad_gop = ok_360.clone()
+    bad_gop.gop_frames = 31u64
+    assert(!eval_gate_q1(bad_gop).passed)
+
+    let bad_br = ok_360.clone()
+    bad_br.bit_rate_bps = 3500000u64
+    assert(!eval_gate_q1(bad_br).passed)
+
+    // Frozen Chapter 1 clips must parse as 640x360@15fps, fail raw preview_360p15, and pass via waiver
+    provide { std.sys.Host } {
+        let rep = audit_episode_mp4s("videos/iraq-digital-govt")
+        assert(rep.passed && rep.failed_count == 0u64)
+        let ch01_waived: u64 = 0u64
+        for e in rep.entries {
+            if e.path.contains("ch01_s01_hook.mp4") || e.path.contains("ch01_s02_no_law.mp4") {
+                assert(e.stream_profile_checked == "preview_360p15")
+                assert(!e.stream_profile_ok)
+                assert(e.waived && e.passed)
+                assert(e.video_width == 640u64 && e.video_height == 360u64 && e.video_fps == 15u64)
+                ch01_waived += 1u64
+            }
+        }
+        assert(ch01_waived == 2u64)
+    }
+}

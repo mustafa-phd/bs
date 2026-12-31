@@ -72,9 +72,7 @@ priv fn find_wav_data_chunk(data: [u8]) -> (u64, u64) fails { AudioError } {
     fail AudioError { code: "WAV_DATA", message: "WAV file missing 'data' chunk" }
 }
 
-/// Decodes PCM samples (`pcm_s16le` or `pcm_s24le`) from a RIFF/WAVE buffer into
-/// per-channel normalized `f64` arrays in `[-1.0, 1.0]`.
-pub fn decode_wav_pcm_channels(data: [u8]) -> Vec<Vec<f64>> fails { AudioError } {
+priv fn decode_wav_pcm_channels_with_rate(data: [u8]) -> (Vec<Vec<f64>>, u64) fails { AudioError } {
     let info = inspect_wav_bytes(data)?
     if info.channels == 0u64 {
         fail AudioError { code: "WAV_PCM", message: "WAV has zero channels" }
@@ -86,10 +84,30 @@ pub fn decode_wav_pcm_channels(data: [u8]) -> Vec<Vec<f64>> fails { AudioError }
             message: "unsupported WAV PCM format (expected 16-bit or 24-bit PCM, got fmt=${info.audio_format}, bits=${info.bits_per_sample})",
         }
     }
+    let container_bits = if info.container_bits_per_sample > 0u64 {
+        info.container_bits_per_sample
+    } else {
+        info.bits_per_sample
+    }
+    let container_bytes = container_bits / 8u64
+    let valid_container = (info.bits_per_sample == 16u64 && container_bits == 16u64)
+        || (info.bits_per_sample == 24u64 && (container_bits == 24u64 || container_bits == 32u64))
+    if !valid_container || container_bytes == 0u64 {
+        fail AudioError {
+            code: "WAV_PCM",
+            message: "unsupported WAV PCM container_bits_per_sample=$container_bits for bits_per_sample=${info.bits_per_sample}",
+        }
+    }
+    let expected_frame = container_bytes * info.channels
+    let frame_bytes = if info.block_align > 0u64 { info.block_align } else { expected_frame }
+    if frame_bytes != expected_frame || frame_bytes == 0u64 {
+        fail AudioError {
+            code: "WAV_PCM",
+            message: "WAV block_align=$frame_bytes does not match expected frame size $expected_frame",
+        }
+    }
     let (data_off, data_len) = find_wav_data_chunk(data)?
-    let bytes_per_sample = info.bits_per_sample / 8u64
-    let frame_bytes = bytes_per_sample * info.channels
-    if frame_bytes == 0u64 || data_len < frame_bytes {
+    if data_len < frame_bytes {
         fail AudioError { code: "WAV_PCM", message: "WAV data chunk contains zero complete PCM frames" }
     }
     let num_frames = data_len / frame_bytes
@@ -100,11 +118,12 @@ pub fn decode_wav_pcm_channels(data: [u8]) -> Vec<Vec<f64>> fails { AudioError }
     for f in 0u64..num_frames {
         let f_off = data_off + f * frame_bytes
         for ch in 0u64..info.channels {
-            let s_off = f_off + ch * bytes_per_sample
-            let sample = if bytes_per_sample == 3u64 {
-                let b0 = data[s_off].to_u64()
-                let b1 = data[s_off + 1u64].to_u64()
-                let b2 = data[s_off + 2u64].to_u64()
+            let s_off = f_off + ch * container_bytes
+            let sample = if info.bits_per_sample == 24u64 {
+                let b_start = if container_bytes == 4u64 { s_off + 1u64 } else { s_off }
+                let b0 = data[b_start].to_u64()
+                let b1 = data[b_start + 1u64].to_u64()
+                let b2 = data[b_start + 2u64].to_u64()
                 let raw24 = b0 | (b1 << 8u64) | (b2 << 16u64)
                 let signed = if (raw24 & 0x800000u64) != 0u64 {
                     (raw24.to_i64()) - 16777216i64
@@ -126,7 +145,14 @@ pub fn decode_wav_pcm_channels(data: [u8]) -> Vec<Vec<f64>> fails { AudioError }
             out[ch].push(sample)
         }
     }
-    out
+    (out, info.sample_rate_hz)
+}
+
+/// Decodes PCM samples (`pcm_s16le`, `pcm_s24le`, or 24-in-32-bit extensible PCM) from a RIFF/WAVE
+/// buffer into per-channel normalized `f64` arrays in `[-1.0, 1.0]`.
+pub fn decode_wav_pcm_channels(data: [u8]) -> Vec<Vec<f64>> fails { AudioError } {
+    let (channels, _) = decode_wav_pcm_channels_with_rate(data)?
+    channels
 }
 
 @derive(std.Json)
@@ -155,9 +181,15 @@ pub fn parse_beat_grid_manifest_json(json_text: str) -> BeatGridManifest fails {
     let ep = std.json.decode<EpisodeBeatFallback>(json_text) catch {
         std.json.Bad { .. } => fail AudioError { code: "BEAT_GRID_JSON", message: "invalid beat-grid manifest JSON" }
     }
-    let bpm = if ep.bpm > 0.0 && std.f64.is_finite(ep.bpm) {
+    if !std.f64.is_finite(ep.bpm) || ep.bpm < 0.0 {
+        fail AudioError { code: "BPM", message: "fallback manifest bpm must be finite and >= 0" }
+    }
+    if !std.f64.is_finite(ep.beat_grid_bpm) || ep.beat_grid_bpm < 0.0 {
+        fail AudioError { code: "BPM", message: "fallback manifest beat_grid_bpm must be finite and >= 0" }
+    }
+    let bpm = if ep.bpm > 0.0 {
         ep.bpm
-    } else if ep.beat_grid_bpm > 0.0 && std.f64.is_finite(ep.beat_grid_bpm) {
+    } else if ep.beat_grid_bpm > 0.0 {
         ep.beat_grid_bpm
     } else {
         120.0
@@ -165,6 +197,9 @@ pub fn parse_beat_grid_manifest_json(json_text: str) -> BeatGridManifest fails {
     let cues: Vec<BeatGridCueSpec> = []
     let period_s = 60.0 / bpm
     for ch in ep.chapters {
+        if !std.f64.is_finite(ch.start_s) || ch.start_s < 0.0 {
+            fail AudioError { code: "BEAT_GRID_TIME", message: "chapter start_s must be finite and >= 0" }
+        }
         let name = if !ch.id.is_empty() { ch.id.clone() } else if !ch.chapter_id.is_empty() { ch.chapter_id.clone() } else { "chapter" }
         let start_s = if ch.start_s > 0.0 { ch.start_s } else if ch.start_ns > 0u64 { ch.start_ns.to_f64() / 1000000000.0 } else { 0.0 }
         let beat = std.f64.round(start_s / period_s).to_u64()
@@ -184,6 +219,15 @@ pub fn verify_beat_grid_manifest(
     if !std.f64.is_finite(manifest.bpm) || manifest.bpm <= 0.0 {
         fail AudioError { code: "BPM", message: "beat-grid BPM must be finite and > 0" }
     }
+    if !std.f64.is_finite(manifest.max_loop_step_delta) || manifest.max_loop_step_delta < 0.0 {
+        fail AudioError { code: "BEAT_GRID_TOL", message: "max_loop_step_delta must be finite and >= 0" }
+    }
+    if wav_bytes.is_none() && (!manifest.silence_windows.is_empty() || !manifest.loop_windows.is_empty()) {
+        fail AudioError {
+            code: "BEAT_GRID_WAV_REQUIRED",
+            message: "beat-grid manifest declares silence_windows or loop_windows but --wav was omitted",
+        }
+    }
     let clock = BeatClock.new(manifest.bpm)
     if manifest.sample_rate_hz > 0u64 {
         clock.sample_rate_hz = manifest.sample_rate_hz
@@ -196,12 +240,25 @@ pub fn verify_beat_grid_manifest(
     let sil_checked: u64 = 0u64
     let loop_checked: u64 = 0u64
     if wav_bytes is .Some(bytes) {
+        let wav_info = inspect_wav_bytes(bytes)?
+        if manifest.sample_rate_hz != wav_info.sample_rate_hz {
+            fail AudioError {
+                code: "BEAT_GRID_SAMPLE_RATE",
+                message: "manifest sample_rate_hz (${manifest.sample_rate_hz}) does not match WAV header sample_rate_hz (${wav_info.sample_rate_hz})",
+            }
+        }
         let channels = decode_wav_pcm_channels(bytes)?
         wav_checked = true
         for win in manifest.silence_windows {
+            if win.length_samples == 0u64 || win.start_sample > std.u64.MAX - win.length_samples {
+                fail AudioError {
+                    code: "BEAT_GRID_SILENCE",
+                    message: "silence window start=${win.start_sample} length=${win.length_samples} invalid or overflows u64",
+                }
+            }
             let end_s = win.start_sample + win.length_samples
             for ch in channels {
-                if win.length_samples == 0u64 || end_s > ch.len() {
+                if end_s > ch.len() {
                     fail AudioError { code: "BEAT_GRID_SILENCE", message: "silence window [${win.start_sample}..$end_s) out of bounds (len=${ch.len()})" }
                 }
                 let sl = ch.slice(win.start_sample, end_s)
@@ -220,9 +277,15 @@ pub fn verify_beat_grid_manifest(
             loop_checked = 1u64
         } else {
             for win in manifest.loop_windows {
+                if win.length_samples < 2u64 || win.start_sample > std.u64.MAX - win.length_samples {
+                    fail AudioError {
+                        code: "BEAT_GRID_LOOP",
+                        message: "loop window start=${win.start_sample} length=${win.length_samples} invalid or overflows u64",
+                    }
+                }
                 let end_s = win.start_sample + win.length_samples
                 for ch in channels {
-                    if win.length_samples < 2u64 || end_s > ch.len() {
+                    if end_s > ch.len() {
                         fail AudioError { code: "BEAT_GRID_LOOP", message: "loop window [${win.start_sample}..$end_s) out of bounds (len=${ch.len()})" }
                     }
                     let sl = ch.slice(win.start_sample, end_s)

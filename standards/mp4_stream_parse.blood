@@ -78,6 +78,65 @@ pub fn parse_mdhd_body(body: [u8]) -> Option<(str, u64)> {
     .None
 }
 
+priv fn parse_mdhd_timescale(body: [u8]) -> u64 {
+    if body.len() < 22u64 { return 0u64 }
+    let ver = body[0]
+    if ver == 0u8 {
+        return mp4_be_u32(body, 12u64)
+    }
+    if ver == 1u8 && body.len() >= 34u64 {
+        return mp4_be_u32(body, 20u64)
+    }
+    0u64
+}
+
+/// Parses `stts` (Time-to-Sample Box) payload into `(total_samples, total_delta)`.
+pub fn parse_stts_body(body: [u8]) -> Option<(u64, u64)> {
+    if body.len() < 8u64 { return .None }
+    let count = mp4_be_u32(body, 4u64)
+    if count == 0u64 || count > 1000000u64 { return .None }
+    let needed = 8u64 + count * 8u64
+    if body.len() < needed { return .None }
+    let total_samples: u64 = 0u64
+    let total_delta: u64 = 0u64
+    for i in 0u64..count {
+        let sc = mp4_be_u32(body, 8u64 + i * 8u64)
+        let sd = mp4_be_u32(body, 12u64 + i * 8u64)
+        if sc > std.u64.MAX - total_samples { return .None }
+        total_samples += sc
+        if sd > 0u64 && sc > (std.u64.MAX - total_delta) / sd { return .None }
+        total_delta += sc * sd
+    }
+    if total_samples == 0u64 || total_delta == 0u64 { return .None }
+    .Some((total_samples, total_delta))
+}
+
+priv fn compute_stts_fps(timescale: u64, samples: u64, total_delta: u64) -> u64 {
+    if timescale == 0u64 || samples == 0u64 || total_delta == 0u64 { return 0u64 }
+    if timescale > std.u64.MAX / samples {
+        let avg_delta = total_delta / samples
+        if avg_delta == 0u64 { return 0u64 }
+        return (timescale + avg_delta / 2u64) / avg_delta
+    }
+    let num = timescale * samples
+    let half = total_delta / 2u64
+    if num > std.u64.MAX - half { return num / total_delta }
+    (num + half) / total_delta
+}
+
+priv fn record_video_dims(mut rep: SharedMp4Boxes, width: u64, height: u64) {
+    if width == 0u64 || height == 0u64 { return }
+    if rep.video_width == 0u64 && rep.video_height == 0u64 {
+        rep.video_width = width
+        rep.video_height = height
+    } else if rep.video_width != width || rep.video_height != height {
+        set_shared_mp4_error(
+            mut rep,
+            "conflicting MP4 VisualSampleEntry dimensions (${rep.video_width}x${rep.video_height} vs ${width}x${height})",
+        )
+    }
+}
+
 /// Parses `stss` (Sync Sample Box) payload into `(max_gap_between_keyframes, last_sync_sample)`.
 /// Fails closed (returns `.None`) on truncated payload, zero entries, or non-monotonic sample numbers.
 pub fn parse_stss_body(body: [u8]) -> Option<(u64, u64)> {
@@ -144,17 +203,30 @@ priv fn record_codec_config(
     }
 }
 
-/// Per-track state for scoping `stsz` sample-count tracking to the active video track.
+/// Per-track state for scoping `stsz`, `mdhd` timescale, and `stts` tracking to the active video track.
 @derive(Copy)
 priv struct Mp4TrackState {
     pub in_trak: bool = false
     pub is_video_trak: bool = false
     pub stsz_count: u64 = 0u64
+    pub mdhd_timescale: u64 = 0u64
+    pub stts_samples: u64 = 0u64
+    pub stts_duration: u64 = 0u64
 }
 
 priv fn commit_track_stsz(mut rep: SharedMp4Boxes, trk: Mp4TrackState) {
-    if trk.is_video_trak && trk.stsz_count > 0u64 && rep.video_sample_count == 0u64 {
-        rep.video_sample_count = trk.stsz_count
+    if trk.is_video_trak {
+        if trk.stsz_count > 0u64 && rep.video_sample_count == 0u64 {
+            rep.video_sample_count = trk.stsz_count
+        }
+        let fps = compute_stts_fps(trk.mdhd_timescale, trk.stts_samples, trk.stts_duration)
+        if fps > 0u64 {
+            if rep.video_fps == 0u64 {
+                rep.video_fps = fps
+            } else if rep.video_fps != fps {
+                set_shared_mp4_error(mut rep, "conflicting MP4 video stts fps (${rep.video_fps} vs $fps)")
+            }
+        }
     }
 }
 
@@ -205,7 +277,7 @@ priv fn expected_mp4_profile_idc(codec_name: str, profile: str) -> Option<u64> {
     .None
 }
 
-/// Cross-checks binary MP4 box telemetry against `ffprobe` JSON claims (fail-closed on any mismatch).
+/// Cross-checks binary MP4 box telemetry against `ffprobe` JSON claims (fail-closed on missing boxes or any mismatch).
 pub fn verify_mp4_probe_crosscheck(
     b: SharedMp4Boxes,
     codec_name: str,
@@ -220,37 +292,75 @@ pub fn verify_mp4_probe_crosscheck(
             message: "MP4 binary box scan failed or detected conflict: ${b.error}",
         }
     }
-    if b.has_codec_config && !b.video_codec.is_empty() && b.video_codec != codec_name {
+    if !b.has_codec_config || b.video_codec.is_empty() {
+        fail VideoProbeError {
+            code: "PROBE_MP4_MISMATCH",
+            message: "MP4 binary missing required video codec configuration box (avcC/hvcC)",
+        }
+    }
+    if b.video_sample_entry_fourcc.is_empty() {
+        fail VideoProbeError {
+            code: "PROBE_MP4_MISMATCH",
+            message: "MP4 binary missing required video sample-entry FourCC (hvc1/avc1)",
+        }
+    }
+    if !b.has_stss {
+        fail VideoProbeError {
+            code: "PROBE_MP4_MISMATCH",
+            message: "MP4 binary missing required stss sync-sample box",
+        }
+    }
+    if b.video_width == 0u64 || b.video_height == 0u64 {
+        fail VideoProbeError {
+            code: "PROBE_MP4_MISMATCH",
+            message: "MP4 binary missing VisualSampleEntry video dimensions",
+        }
+    }
+    if b.video_codec != codec_name {
         fail VideoProbeError {
             code: "PROBE_MP4_MISMATCH",
             message: "MP4 binary video_codec '${b.video_codec}' disagrees with ffprobe codec_name '$codec_name'",
         }
     }
-    if !b.video_sample_entry_fourcc.is_empty() && b.video_sample_entry_fourcc != codec_tag {
+    if b.video_sample_entry_fourcc != codec_tag {
         fail VideoProbeError {
             code: "PROBE_MP4_MISMATCH",
             message: "MP4 binary sample-entry FourCC '${b.video_sample_entry_fourcc}' disagrees with ffprobe codec_tag_string '$codec_tag'",
         }
     }
-    if b.has_codec_config && b.codec_profile_idc > 0u64 {
-        let exp_prof = expected_mp4_profile_idc(codec_name, profile)
-        if exp_prof != .Some(b.codec_profile_idc) {
-            fail VideoProbeError {
-                code: "PROBE_MP4_MISMATCH",
-                message: "MP4 binary profile_idc ${b.codec_profile_idc} disagrees with ffprobe profile '$profile' for '$codec_name'",
-            }
+    let exp_prof = expected_mp4_profile_idc(codec_name, profile)
+    if b.codec_profile_idc == 0u64 || exp_prof != .Some(b.codec_profile_idc) {
+        fail VideoProbeError {
+            code: "PROBE_MP4_MISMATCH",
+            message: "MP4 binary profile_idc ${b.codec_profile_idc} disagrees with ffprobe profile '$profile' for '$codec_name'",
         }
     }
-    if b.has_codec_config && b.codec_level_idc > 0u64 && b.codec_level_idc != level {
+    if b.codec_level_idc == 0u64 || b.codec_level_idc != level {
         fail VideoProbeError {
             code: "PROBE_MP4_MISMATCH",
             message: "MP4 binary level_idc ${b.codec_level_idc} disagrees with ffprobe level $level",
         }
     }
-    if b.has_stss && b.max_gop_frames > 0u64 && b.max_gop_frames > gop_frames {
+    if b.max_gop_frames > 0u64 && b.max_gop_frames > gop_frames {
         fail VideoProbeError {
             code: "PROBE_MP4_MISMATCH",
             message: "MP4 binary stss max_gop_frames ${b.max_gop_frames} exceeds ffprobe gop_frames $gop_frames",
+        }
+    }
+}
+
+/// Cross-checks parsed binary MP4 `VisualSampleEntry` dimensions against `ffprobe` width and height.
+pub fn verify_mp4_probe_dims(b: SharedMp4Boxes, width: u64, height: u64) fails { VideoProbeError } {
+    if b.video_width == 0u64 || b.video_height == 0u64 {
+        fail VideoProbeError {
+            code: "PROBE_MP4_MISMATCH",
+            message: "MP4 binary missing VisualSampleEntry video dimensions",
+        }
+    }
+    if b.video_width != width || b.video_height != height {
+        fail VideoProbeError {
+            code: "PROBE_MP4_MISMATCH",
+            message: "MP4 binary dimensions ${b.video_width}x${b.video_height} disagree with ffprobe ${width}x${height}",
         }
     }
 }
