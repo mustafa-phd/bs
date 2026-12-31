@@ -1,0 +1,151 @@
+/// Wave 16 Bundle 3 unit tests for `bs.standards`:
+/// - `VisualSampleEntry` width/height and `stts` frame rate parsing (in-memory and streaming fd)
+/// - Audio-track `stts` isolation, multi-entry `stts`, and fractional NTSC fail-closed behavior
+/// - Fail-closed `verify_mp4_probe_crosscheck` on `vp09`/`av01`/`mp4v` and missing `hvcC`/`avcC`/`stss`/dimensions
+namespace bs.standards
+
+priv fn w16_box(tag: str, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be((8u64 + body.len()).to_u32())
+    b.push_str(tag)
+    b.push_bytes(body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn w16_mdhd(ts: u32, dur: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for _ in 0..12 { b.push_byte(0u8) }
+    b.push_u32_be(ts)
+    b.push_u32_be(dur)
+    b.push_u16_be(1601u16) // "ara"
+    b.push_u16_be(0u16)
+    w16_box("mdhd", b.view_of())
+}
+
+priv fn w16_stts(entries: [(u32, u32)]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(0u32)
+    b.push_u32_be(entries.len().to_u32())
+    for e in entries {
+        b.push_u32_be(e.0)
+        b.push_u32_be(e.1)
+    }
+    w16_box("stts", b.view_of())
+}
+
+priv fn w16_visual_entry(fourcc: str, w: u16, h: u16, child: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for _ in 0..24 { b.push_byte(0u8) }
+    b.push_u16_be(w)
+    b.push_u16_be(h)
+    for _ in 28..78 { b.push_byte(0u8) }
+    b.push_bytes(child)
+    w16_box(fourcc, b.view_of())
+}
+
+test "Wave 16 standards: VisualSampleEntry dimensions and stts fps parse identically in memory and streaming fd" {
+    let hvcc = std.bytes.Bytes.new()
+    hvcc.push_byte(1u8)
+    hvcc.push_byte(1u8)
+    for _ in 0..10 { hvcc.push_byte(0u8) }
+    hvcc.push_byte(186u8)
+    for _ in 0..10 { hvcc.push_byte(0u8) }
+
+    // Audio track (48kHz / 1024 delta) must NOT pollute video_fps
+    let audio_trak = std.bytes.Bytes.new()
+    audio_trak.push_bytes(w16_mdhd(48000u32, 48000u32).view_of())
+    audio_trak.push_bytes(w13_hdlr("soun").view_of())
+    audio_trak.push_bytes(w16_stts([(47u32, 1024u32)]).view_of())
+
+    // Video track: 7680x4320 @ 60fps (ts=15360, dominant delta=256)
+    let stbl = std.bytes.Bytes.new()
+    stbl.push_bytes(w13_stsd(w16_visual_entry("hvc1", 7680u16, 4320u16, w16_box("hvcC", hvcc.view_of()).view_of()).view_of()).view_of())
+    stbl.push_bytes(w16_stts([(1u32, 512u32), (119u32, 256u32)]).view_of())
+    stbl.push_bytes(w13_stss([1u32, 61u32]).view_of())
+    stbl.push_bytes(w13_stsz(120u32).view_of())
+
+    let video_trak = std.bytes.Bytes.new()
+    video_trak.push_bytes(w16_mdhd(15360u32, 30720u32).view_of())
+    video_trak.push_bytes(w13_hdlr("vide").view_of())
+    video_trak.push_bytes(w16_box("stbl", stbl.view_of()).view_of())
+
+    let moov = std.bytes.Bytes.new()
+    moov.push_bytes(w16_box("trak", audio_trak.view_of()).view_of())
+    moov.push_bytes(w16_box("trak", video_trak.view_of()).view_of())
+
+    let mdat = Vec.filled(70000u64, 0u8)
+    let mp4 = std.bytes.Bytes.new()
+    mp4.push_bytes(w16_box("ftyp", std.bytes.of_str("isom")).view_of())
+    mp4.push_bytes(w16_box("moov", moov.view_of()).view_of())
+    mp4.push_bytes(w16_box("mdat", mdat.view_of()).view_of())
+    let mp4_vec = std.bytes.Bytes.into_vec(move mp4)
+
+    let r_mem = inspect_mp4_bytes(mp4_vec.view_of())
+    assert(!r_mem.scan_error)
+    assert(r_mem.video_width == 7680u64 && r_mem.video_height == 4320u64 && r_mem.video_fps == 60u64)
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("w16_scan")?
+        std.sys.Fs.write("w16_scan/8k60.mp4", mp4_vec)?
+        let (r_fd, _) = inspect_mp4_file("w16_scan/8k60.mp4")?
+        assert(!r_fd.scan_error)
+        assert(r_fd.video_width == 7680u64 && r_fd.video_height == 4320u64 && r_fd.video_fps == 60u64)
+    }
+
+    // Fractional NTSC (60000 / 1001) fails closed to 0fps
+    assert(mp4_stts_fps(60000u64, 60u64, 60060u64, 1001u64) == 0u64)
+    assert(mp4_stts_fps(15360u64, 90u64, 94208u64, 1024u64) == 15u64)
+}
+
+test "Wave 16 standards: verify_mp4_probe_crosscheck fails closed on vp09/av01/mp4v and missing boxes" {
+    let ok = SharedMp4Boxes {
+        has_ftyp: true,
+        has_moov: true,
+        has_mdat: true,
+        moov_before_mdat: true,
+        has_codec_config: true,
+        video_codec: "hevc",
+        video_sample_entry_fourcc: "hvc1",
+        video_width: 7680u64,
+        video_height: 4320u64,
+        codec_profile_idc: 1u64,
+        codec_level_idc: 186u64,
+        has_stss: true,
+        max_gop_frames: 120u64,
+    }
+    verify_mp4_probe_crosscheck(ok.clone(), "hevc", "hvc1", "Main", 186u64, 120u64)?
+
+    // Missing hvcC/avcC (has_codec_config=false) fails closed
+    let no_cfg = ok.clone()
+    no_cfg.has_codec_config = false
+    assert((try verify_mp4_probe_crosscheck(no_cfg, "hevc", "hvc1", "Main", 186u64, 120u64)).is_err())
+
+    // Missing sample-entry FourCC fails closed
+    let no_fourcc = ok.clone()
+    no_fourcc.video_sample_entry_fourcc = ""
+    assert((try verify_mp4_probe_crosscheck(no_fourcc, "hevc", "hvc1", "Main", 186u64, 120u64)).is_err())
+
+    // Missing stss fails closed
+    let no_stss = ok.clone()
+    no_stss.has_stss = false
+    assert((try verify_mp4_probe_crosscheck(no_stss, "hevc", "hvc1", "Main", 186u64, 120u64)).is_err())
+
+    // Missing parsed dimensions fails closed
+    let no_dim = ok.clone()
+    no_dim.video_width = 0u64
+    assert((try verify_mp4_probe_crosscheck(no_dim, "hevc", "hvc1", "Main", 186u64, 120u64)).is_err())
+
+    // Raw MP4s containing vp09, av01, or mp4v sample entries (no hvcC/avcC/hvc1/avc1) fail closed
+    for alien in ["vp09", "av01", "mp4v"] {
+        let moov = std.bytes.Bytes.new()
+        moov.push_bytes(w16_mdhd(60000u32, 60000u32).view_of())
+        moov.push_bytes(w13_stsd(w16_visual_entry(alien, 1920u16, 1080u16, []).view_of()).view_of())
+        moov.push_bytes(w13_stss([1u32]).view_of())
+        let mp4 = std.bytes.Bytes.new()
+        mp4.push_bytes(w16_box("ftyp", std.bytes.of_str("isom")).view_of())
+        mp4.push_bytes(w16_box("moov", moov.view_of()).view_of())
+        mp4.push_bytes(w16_box("mdat", [0u8, 0u8, 0u8, 0u8]).view_of())
+        let boxes = inspect_mp4_bytes(std.bytes.Bytes.into_vec(move mp4).view_of())
+        assert((try verify_mp4_probe_crosscheck(boxes, "hevc", "hvc1", "Main", 186u64, 120u64)).is_err())
+    }
+}
