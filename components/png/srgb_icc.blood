@@ -42,3 +42,126 @@ pub fn srgb_icc_profile_bytes() -> Vec<u8> {
         233u8, 81u8, 255u8, 255u8,
     ]
 }
+
+priv fn icc_extract_desc_lower(icc: [u8], off: u64, sz: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    if sz >= 12u64 && tag_eq(icc, off, 100u8, 101u8, 115u8, 99u8) {
+        // ICC v2 'desc' textDescriptionType: 4B sig + 4B reserved + 4B count + ASCII string
+        let count = read_u32_be(icc, off + 8u64)
+        let str_start = off + 12u64
+        let avail = off + sz - str_start
+        let take = if count < avail { count } else { avail }
+        for i in 0u64..take {
+            let b = icc[str_start + i]
+            if b == 0u8 { break }
+            if b >= 32u8 && b < 127u8 { out.push_byte(b) }
+        }
+    } else if sz >= 16u64 && tag_eq(icc, off, 109u8, 108u8, 117u8, 99u8) {
+        // ICC v4 'mluc' multiLocalizedUnicodeType: extract printable UTF-16BE ASCII chars
+        let rec_count = read_u32_be(icc, off + 8u64)
+        let rec_size = read_u32_be(icc, off + 12u64)
+        if rec_size >= 12u64 && rec_count > 0u64 && rec_count <= (sz - 16u64) / rec_size {
+            for r in 0u64..rec_count {
+                let roff = off + 16u64 + r * rec_size
+                let slen = read_u32_be(icc, roff + 4u64)
+                let soff = read_u32_be(icc, roff + 8u64)
+                if soff <= sz && slen <= sz - soff {
+                    let p = off + soff
+                    let end = p + slen
+                    while p + 1u64 < end {
+                        let hi = icc[p]
+                        let lo = icc[p + 1u64]
+                        if hi == 0u8 && lo >= 32u8 && lo < 127u8 {
+                            out.push_byte(lo)
+                        }
+                        p += 2u64
+                    }
+                    out.push_byte(32u8)
+                }
+            }
+        }
+    } else {
+        for i in 0u64..sz {
+            let b = icc[off + i]
+            if b >= 32u8 && b < 127u8 { out.push_byte(b) }
+        }
+    }
+    let s = out.to_str() catch { std.Malformed { .. } => "malformed-icc-desc" }
+    std.text.ascii_lower_str(s)
+}
+
+priv fn icc_desc_is_srgb(desc_lower: str) -> bool {
+    if desc_lower.contains("adobe")
+        || desc_lower.contains("display p3")
+        || desc_lower.contains("dci-p3")
+        || desc_lower.contains("prophoto")
+        || desc_lower.contains("rec2020")
+        || desc_lower.contains("rec.2020")
+        || desc_lower.contains("bt2020")
+        || desc_lower.contains("bt.2020")
+    {
+        return false
+    }
+    desc_lower.contains("srgb")
+        || desc_lower.contains("iec61966")
+        || desc_lower.contains("iec 61966")
+}
+
+/// Canonical sRGB ICC profile validator shared by JPEG (`APP2 ICC_PROFILE`) and PNG (`iCCP`).
+/// Verifies:
+/// 1. Minimum 128-byte header length and exact declared header profile size (`read_u32_be(icc, 0) == icc.len()`)
+/// 2. ICC major version 2 or 4, `RGB ` color space (bytes 16..20), and `acsp` signature (bytes 36..40)
+/// 3. Valid tag table bounds and sRGB profile identity in the `desc` tag (rejecting AdobeRGB, Display P3, etc.).
+/// When `icc.len() == 128` (header-only minimal profile), requires `profile_name` to be `"sRGB"` (case-insensitive).
+pub fn is_valid_srgb_icc_profile_named(icc: [u8], profile_name: str) -> bool {
+    let n = icc.len()
+    if n < 128u64 {
+        return false
+    }
+    let declared_size = read_u32_be(icc, 0u64)
+    if declared_size != n {
+        return false
+    }
+    let ver = icc[8u64]
+    if ver != 2u8 && ver != 4u8 {
+        return false
+    }
+    let rgb = icc[16u64] == 82u8 && icc[17u64] == 71u8 && icc[18u64] == 66u8 && icc[19u64] == 32u8
+    let acsp = icc[36u64] == 97u8 && icc[37u64] == 99u8 && icc[38u64] == 115u8 && icc[39u64] == 112u8
+    if !rgb || !acsp {
+        return false
+    }
+    if n == 128u64 {
+        return std.text.ascii_lower_str(profile_name.trim()) == "srgb"
+    }
+    if n < 132u64 {
+        return false
+    }
+    let tag_count = read_u32_be(icc, 128u64)
+    if tag_count == 0u64 || tag_count > (n - 132u64) / 12u64 {
+        return false
+    }
+    let saw_srgb_desc = false
+    for i in 0u64..tag_count {
+        let entry_off = 132u64 + i * 12u64
+        let t_off = read_u32_be(icc, entry_off + 4u64)
+        let t_sz = read_u32_be(icc, entry_off + 8u64)
+        if t_off > n || t_sz > n - t_off {
+            return false
+        }
+        if tag_eq(icc, entry_off, 100u8, 101u8, 115u8, 99u8) {
+            let desc_lower = icc_extract_desc_lower(icc, t_off, t_sz)
+            if icc_desc_is_srgb(desc_lower) {
+                saw_srgb_desc = true
+            } else {
+                return false
+            }
+        }
+    }
+    saw_srgb_desc
+}
+
+/// Canonical sRGB ICC profile validator (requires full ICC tag table with sRGB `desc` identity).
+pub fn is_valid_srgb_icc_profile(icc: [u8]) -> bool {
+    is_valid_srgb_icc_profile_named(icc, "")
+}
