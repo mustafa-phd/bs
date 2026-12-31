@@ -1,0 +1,145 @@
+/// Private `0700` temporary directory allocation (`mktemp -d`) and recursive cleanup for `bs.security`.
+namespace bs.security
+
+/// Validates a temp-directory prefix, allowing only non-empty ASCII alphanumerics, `_`, and `-`.
+/// Rejects path separators, `..`, NUL bytes, whitespace, and any other special characters.
+pub fn validate_temp_dir_prefix(prefix: str) -> str fails { SecurityError } {
+    if prefix.is_empty() {
+        fail SecurityError {
+            code: "TMPDIR_PREFIX",
+            message: "temp dir prefix must not be empty",
+        }
+    }
+    if prefix.contains("..") {
+        fail SecurityError {
+            code: "TMPDIR_PREFIX",
+            message: "temp dir prefix must not contain '..': '$prefix'",
+        }
+    }
+    for i in 0u64..prefix.len() {
+        let b = prefix.byte(i)
+        let is_digit = b >= 48u8 && b <= 57u8
+        let is_upper = b >= 65u8 && b <= 90u8
+        let is_lower = b >= 97u8 && b <= 122u8
+        let is_sep = b == 95u8 || b == 45u8
+        if !is_digit && !is_upper && !is_lower && !is_sep {
+            fail SecurityError {
+                code: "TMPDIR_PREFIX",
+                message: "temp dir prefix contains invalid character: '$prefix'",
+            }
+        }
+    }
+    prefix.clone()
+}
+
+/// Allocates a unique private (`0700`) temporary directory under `/tmp` via `mktemp -d`.
+/// Validates `prefix` strictly and fails closed with `TMPDIR_FAIL` on command failure or empty output.
+pub fn create_private_temp_dir(prefix: str) -> str needs { std.sys.Process } fails { SecurityError } {
+    let safe_prefix = validate_temp_dir_prefix(prefix)?
+    let tmpl = if safe_prefix.ends_with("_") || safe_prefix.ends_with("-") {
+        "/tmp/${safe_prefix}XXXXXX"
+    } else {
+        "/tmp/${safe_prefix}_XXXXXX"
+    }
+    let cmd = std.sys.command("mktemp")
+    cmd.args.push("-d")
+    cmd.args.push(tmpl)
+    let out = std.sys.Process.run(cmd) catch {
+        _ => fail SecurityError {
+            code: "TMPDIR_FAIL",
+            message: "mktemp -d failed for prefix '$safe_prefix'",
+        }
+    }
+    let dir = out.stdout.trim()
+    if dir.is_empty() || !dir.starts_with("/tmp/") {
+        fail SecurityError {
+            code: "TMPDIR_FAIL",
+            message: "mktemp -d returned empty or invalid path",
+        }
+    }
+    dir
+}
+
+/// Allocates a unique private (`0700`) temporary directory under `parent_dir` via `mktemp -d`.
+/// Validates `parent_dir` and `prefix` strictly, creating `parent_dir` if absent.
+pub fn create_private_temp_dir_in(parent_dir: str, prefix: str) -> str needs { std.sys.Fs, std.sys.Process } fails { SecurityError } {
+    let safe_prefix = validate_temp_dir_prefix(prefix)?
+    let raw_parent = parent_dir.trim()
+    if raw_parent.is_empty() || raw_parent.contains("..") || raw_parent.starts_with("-") || raw_parent.contains("\0") {
+        fail SecurityError {
+            code: "TMPDIR_PARENT",
+            message: "invalid temp parent directory: '$parent_dir'",
+        }
+    }
+    let norm_parent = std.path.normalize(raw_parent)
+    if norm_parent.is_empty() || norm_parent == "/" {
+        fail SecurityError {
+            code: "TMPDIR_PARENT",
+            message: "refusing root or empty temp parent directory: '$parent_dir'",
+        }
+    }
+    std.sys.Fs.make_dir_all(norm_parent) catch {
+        std.sys.IoError { .. } => fail SecurityError {
+            code: "TMPDIR_FAIL",
+            message: "unable to create temp parent directory '$norm_parent'",
+        }
+    }
+    let suffix = if safe_prefix.ends_with("_") || safe_prefix.ends_with("-") {
+        "${safe_prefix}XXXXXX"
+    } else {
+        "${safe_prefix}_XXXXXX"
+    }
+    let tmpl = std.path.join(norm_parent, suffix)
+    let cmd = std.sys.command("mktemp")
+    cmd.args.push("-d")
+    cmd.args.push(tmpl)
+    let out = std.sys.Process.run(cmd) catch {
+        _ => fail SecurityError {
+            code: "TMPDIR_FAIL",
+            message: "mktemp -d failed for prefix '$safe_prefix' in '$norm_parent'",
+        }
+    }
+    let dir = out.stdout.trim()
+    let norm_dir = std.path.normalize(dir)
+    let want_prefix = "$norm_parent/"
+    if dir.is_empty() || !norm_dir.starts_with(want_prefix) || norm_dir.len() <= want_prefix.len() {
+        fail SecurityError {
+            code: "TMPDIR_FAIL",
+            message: "mktemp -d returned empty or uncontained path",
+        }
+    }
+    dir
+}
+
+/// Recursively removes a private temporary directory under `/tmp`, refusing empty paths,
+/// `/tmp` itself, or paths containing `..`. Returns `true` if removed and `false` otherwise.
+pub fn remove_private_temp_dir(dir: str) -> bool needs { std.sys.Fs } {
+    remove_private_temp_dir_in("/tmp", dir)
+}
+
+/// Recursively removes a private temporary directory strictly contained under `parent_dir`,
+/// refusing empty paths, `parent_dir` itself, `/` or paths containing `..`.
+pub fn remove_private_temp_dir_in(parent_dir: str, dir: str) -> bool needs { std.sys.Fs } {
+    let raw_parent = parent_dir.trim()
+    if raw_parent.is_empty() || raw_parent.contains("..") || dir.contains("..") {
+        return false
+    }
+    let norm_parent = std.path.normalize(raw_parent)
+    if norm_parent.is_empty() || norm_parent == "/" {
+        return false
+    }
+    let norm_dir = std.path.normalize(dir.trim())
+    let want_prefix = "$norm_parent/"
+    if !norm_dir.starts_with(want_prefix) || norm_dir.len() <= want_prefix.len() {
+        return false
+    }
+    if !(std.sys.Fs.exists(norm_dir) ?? false) {
+        return false
+    }
+    try {
+        std.sys.Fs.remove_tree(norm_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}

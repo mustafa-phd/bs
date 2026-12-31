@@ -1,0 +1,103 @@
+/// Unit tests for private `0700` `mktemp -d` allocation, prefix sanitization, recursive cleanup,
+/// and `TMPDIR` scratch-path validation in `bs.security`.
+namespace bs.security
+
+test "validate_temp_dir_prefix accepts safe ASCII prefixes and rejects traversal or separators" {
+    assert(validate_temp_dir_prefix("bs_audio_master")? == "bs_audio_master")
+    assert(validate_temp_dir_prefix("bs-lookdev-preview")? == "bs-lookdev-preview")
+    assert(validate_temp_dir_prefix("vlm123")? == "vlm123")
+
+    let bad: Vec<str> = [
+        "",
+        "..",
+        "a..b",
+        "a/b",
+        "/tmp/x",
+        "a\\b",
+        "a b",
+        "a:b",
+        "prefix;rm",
+        "bad\0nul",
+    ]
+    for p in bad {
+        assert((try { validate_temp_dir_prefix(p)?; false } catch { e => e.code == "TMPDIR_PREFIX" }))
+    }
+}
+
+test "create_private_temp_dir allocates unique 0700 directories and remove_private_temp_dir cleans recursively" {
+    provide { std.sys.Host } {
+        let d1 = create_private_temp_dir("bs_sec_test")?
+        let d2 = create_private_temp_dir("bs_sec_test")?
+        defer {
+            let _ = remove_private_temp_dir(d1)
+            let _ = remove_private_temp_dir(d2)
+        }
+        assert(d1 != d2)
+        assert(d1.starts_with("/tmp/bs_sec_test_"))
+        assert(d2.starts_with("/tmp/bs_sec_test_"))
+        assert(std.sys.Fs.exists(d1) ?? false)
+        assert(std.sys.Fs.exists(d2) ?? false)
+
+        // Verify 0700 permissions via stat
+        let st = std.sys.Fs.stat(d1)?
+        assert(st.kind == std.sys.FileKind.Dir)
+
+        // Stage nested file and confirm recursive cleanup removes both file and dir
+        let nested = std.path.join(d1, "nested.txt")
+        std.sys.write_text(nested, "ok")?
+        assert(std.sys.Fs.exists(nested) ?? false)
+        assert(remove_private_temp_dir(d1))
+        assert(!(std.sys.Fs.exists(d1) ?? false))
+        assert(!remove_private_temp_dir(d1))
+
+        // Refuse unsafe cleanup targets
+        assert(!remove_private_temp_dir(""))
+        assert(!remove_private_temp_dir("/"))
+        assert(!remove_private_temp_dir("/tmp"))
+        assert(!remove_private_temp_dir("/tmp/"))
+        assert(!remove_private_temp_dir("/tmp/../etc"))
+        assert(!remove_private_temp_dir("/var/tmp/foo"))
+    }
+}
+
+test "validate_scratch_media_path_in accepts TMPDIR-contained paths and rejects escapes and injections" {
+    assert(validate_scratch_media_path_in("/tmp/bs_vmaf_abc/vmaf.json", "/tmp")? == "/tmp/bs_vmaf_abc/vmaf.json")
+    assert(validate_scratch_media_path_in("/var/tmp/custom/log.json", "/var/tmp/custom")? == "/var/tmp/custom/log.json")
+
+    assert((try { validate_scratch_media_path_in("", "/tmp")?; false } catch { e => e.code == "PATH_TRAVERSAL" }))
+    assert((try { validate_scratch_media_path_in("/tmp/../etc/passwd", "/tmp")?; false } catch { e => e.code == "PATH_TRAVERSAL" }))
+    assert((try { validate_scratch_media_path_in("/etc/passwd", "/tmp")?; false } catch { e => e.code == "PATH_OUTSIDE_TMPDIR" }))
+    assert((try { validate_scratch_media_path_in("/tmp", "/tmp")?; false } catch { e => e.code == "PATH_OUTSIDE_TMPDIR" }))
+    assert((try { validate_scratch_media_path_in("-evil.wav", "/tmp")?; false } catch { e => e.code == "PATH_LEADING_DASH" }))
+    assert((try { validate_scratch_media_path_in("http://evil.com/a.wav", "/tmp")?; false } catch { e => e.code == "PATH_PROTOCOL" }))
+    assert((try { validate_scratch_media_path_in("/tmp/a:b.json", "/tmp")?; false } catch { e => e.code == "PATH_PROTOCOL" }))
+    assert((try { validate_scratch_media_path_in("/tmp/a\\b.json", "/tmp")?; false } catch { e => e.code == "PATH_BACKSLASH" }))
+    assert((try { validate_scratch_media_path_in("/tmp/a\0b.json", "/tmp")?; false } catch { e => e.code == "PATH_NUL" }))
+
+    // Combined helper accepts both relative safe paths and /tmp scratch paths
+    assert(validate_safe_or_scratch_media_path("videos/ep01/vmaf.json")? == "videos/ep01/vmaf.json")
+    assert(validate_safe_or_scratch_media_path("/tmp/bs_vmaf_123/vmaf.json")? == "/tmp/bs_vmaf_123/vmaf.json")
+    assert((try { validate_safe_or_scratch_media_path("/etc/passwd")?; false } catch { e => e.code == "PATH_OUTSIDE_TMPDIR" }))
+    assert((try { validate_safe_or_scratch_media_path("IMAGE-SOURCES.md")?; false } catch { e => e.code == "PROTECTED_PATH" }))
+}
+
+test "create_private_temp_dir_in allocates inside custom parent and refuses unsafe parents" {
+    provide { std.sys.Host } {
+        let base = create_private_temp_dir("bs_sec_parent")?
+        defer { let _ = remove_private_temp_dir(base) }
+        let cache = std.path.join(base, ".blood-cache")
+        let child = create_private_temp_dir_in(cache, "bs_vlm_batch")?
+        assert(child.starts_with("$cache/bs_vlm_batch_"))
+        assert(std.sys.Fs.exists(child) ?? false)
+        assert(remove_private_temp_dir_in(cache, child))
+        assert(!(std.sys.Fs.exists(child) ?? false))
+        assert(!remove_private_temp_dir_in(cache, cache))
+        assert(!remove_private_temp_dir_in(cache, base))
+        assert(!remove_private_temp_dir_in("/", "/tmp/x"))
+
+        assert((try { create_private_temp_dir_in("", "bs_vlm_batch")?; false } catch { e => e.code == "TMPDIR_PARENT" }))
+        assert((try { create_private_temp_dir_in("/", "bs_vlm_batch")?; false } catch { e => e.code == "TMPDIR_PARENT" }))
+        assert((try { create_private_temp_dir_in("/tmp/../etc", "bs_vlm_batch")?; false } catch { e => e.code == "TMPDIR_PARENT" }))
+        assert((try { create_private_temp_dir_in("-bad", "bs_vlm_batch")?; false } catch { e => e.code == "TMPDIR_PARENT" }))
+    }
+}

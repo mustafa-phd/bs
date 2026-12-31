@@ -16,8 +16,16 @@ pub struct PerceptualSubprocessResult {
     pub raw_output: str
 }
 
-pub fn build_vmaf_cmd_with_log(spec: bs.standards.VmafCmdSpec) -> bs.cli_guard.CommandSpec {
-    let c = bs.standards.build_vmaf_cmd(spec)
+pub fn build_vmaf_cmd_with_log(
+    spec: bs.standards.VmafCmdSpec,
+) -> bs.cli_guard.CommandSpec fails { SubprocessError } {
+    let c = bs.standards.build_vmaf_cmd(spec) catch {
+        bs.security.SecurityError { code, message } => fail SubprocessError {
+            program: spec.ffmpeg_bin.clone(),
+            message: "unsafe VMAF path [$code]: $message",
+            missing_binary: false,
+        }
+    }
     bs.cli_guard.CommandSpec { program: c.program, args: c.args }
 }
 
@@ -26,61 +34,103 @@ priv fn build_vmaf_cmd_with_model(
     distorted: str,
     reference: str,
     model: bs.standards.VmafModel,
-) -> bs.cli_guard.CommandSpec {
+) -> bs.cli_guard.CommandSpec fails { SubprocessError } {
     build_vmaf_cmd_with_log(bs.standards.VmafCmdSpec {
         ffmpeg_bin: ffmpeg_bin.clone(),
         distorted_path: distorted.clone(),
         reference_path: reference.clone(),
         log_json_path: "vmaf.json",
         model,
-    })
+    })?
 }
 
-priv fn build_vmaf_cmd(ffmpeg_bin: str, distorted: str, reference: str) -> bs.cli_guard.CommandSpec {
-    build_vmaf_cmd_with_model(ffmpeg_bin, distorted, reference, bs.standards.VmafModel.Hd1080p)
+priv fn build_vmaf_cmd(
+    ffmpeg_bin: str,
+    distorted: str,
+    reference: str,
+) -> bs.cli_guard.CommandSpec fails { SubprocessError } {
+    build_vmaf_cmd_with_model(ffmpeg_bin, distorted, reference, bs.standards.VmafModel.Hd1080p)?
 }
 
-pub fn build_xpsnr_cmd(ffmpeg_bin: str, distorted: str, reference: str) -> bs.cli_guard.CommandSpec {
-    let c = bs.standards.build_xpsnr_cmd(ffmpeg_bin, reference, distorted)
-    bs.cli_guard.CommandSpec { program: c.program, args: c.args }
-}
-
-pub fn build_ssimulacra2_cmd(bin: str, ref_png: str, dist_png: str) -> bs.cli_guard.CommandSpec {
-    let c = bs.standards.build_ssimulacra2_cmd(bin, ref_png, dist_png)
-    bs.cli_guard.CommandSpec { program: c.program, args: c.args }
-}
-
-priv fn make_temp_vmaf_log_path() -> str needs { std.sys.Env, std.sys.Random } {
-    let tmp_dir = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
-    let suffix = match (try std.sys.Random.bytes(8u64)) {
-        .Ok(raw) => std.enc.hex_str(raw.view_of())
-        .Err(_) => "0000000000000000"
+pub fn build_xpsnr_cmd(
+    ffmpeg_bin: str,
+    distorted: str,
+    reference: str,
+) -> bs.cli_guard.CommandSpec fails { SubprocessError } {
+    let c = bs.standards.build_xpsnr_cmd(ffmpeg_bin, reference, distorted) catch {
+        bs.security.SecurityError { code, message } => fail SubprocessError {
+            program: ffmpeg_bin.clone(),
+            message: "unsafe XPSNR path [$code]: $message",
+            missing_binary: false,
+        }
     }
-    std.path.join(tmp_dir, "bs_vmaf_${suffix}.json")
+    bs.cli_guard.CommandSpec { program: c.program, args: c.args }
 }
 
-/// Runs FFmpeg `libvmaf` with an explicit `VmafModel` and temporary `log_path`, parses
-/// `pooled_metrics.vmaf.mean` from the written JSON file (falling back to stderr `VMAF score:`),
-/// cleans up the temp file, and fails closed with `SubprocessError` if no valid VMAF score is present.
+pub fn build_ssimulacra2_cmd(
+    bin: str,
+    ref_png: str,
+    dist_png: str,
+) -> bs.cli_guard.CommandSpec fails { SubprocessError } {
+    let c = bs.standards.build_ssimulacra2_cmd(bin, ref_png, dist_png) catch {
+        bs.security.SecurityError { code, message } => fail SubprocessError {
+            program: bin.clone(),
+            message: "unsafe SSIMULACRA2 path [$code]: $message",
+            missing_binary: false,
+        }
+    }
+    bs.cli_guard.CommandSpec { program: c.program, args: c.args }
+}
+
+/// Reads a VMAF JSON log file via `bs.security.read_text_guarded`, failing closed on
+/// oversized (`TooLarge`) or non-regular (`NonRegular`) files while returning `.None`
+/// only when the log file was not created (`Io`).
+pub fn read_vmaf_log_guarded(
+    ffmpeg_bin: str,
+    log_path: str,
+) -> Option<str> needs { std.sys.Fs } fails { SubprocessError } {
+    match (try bs.security.read_text_guarded(log_path)) {
+        .Ok(text) => .Some(text)
+        .Err(bs.security.GuardedReadError { kind: .Io, .. }) => .None
+        .Err(bs.security.GuardedReadError { message, .. }) => fail SubprocessError {
+            program: ffmpeg_bin.clone(),
+            message: "unsafe VMAF log '$log_path': $message",
+            missing_binary: false,
+        }
+    }
+}
+
+/// Runs FFmpeg `libvmaf` with an explicit `VmafModel` and private `0700` temp directory for `log_path`,
+/// parses `pooled_metrics.vmaf.mean` from the written JSON file (falling back to stderr `VMAF score:`
+/// only when no log file was produced), cleans up the temp directory, and fails closed with
+/// `SubprocessError` on unsafe paths, oversized/non-regular logs, or missing scores.
 pub fn run_vmaf_metric_with_model(
     ffmpeg_bin: str,
     distorted: str,
     reference: str,
     model: bs.standards.VmafModel,
-) -> PerceptualSubprocessResult needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random } fails { SubprocessError } {
-    let log_path = make_temp_vmaf_log_path()
-    defer {
-        let _ = try std.sys.Fs.remove(log_path)
+) -> PerceptualSubprocessResult needs { std.sys.Process, std.sys.Fs } fails { SubprocessError } {
+    let tmp_dir = bs.security.create_private_temp_dir("bs_vmaf") catch {
+        bs.security.SecurityError { code, message } => fail SubprocessError {
+            program: ffmpeg_bin.clone(),
+            message: "unable to allocate private VMAF temp dir [$code]: $message",
+            missing_binary: false,
+        }
     }
-    let out = exec_command_output(build_vmaf_cmd_with_log(bs.standards.VmafCmdSpec {
+    defer {
+        let _ = bs.security.remove_private_temp_dir(tmp_dir)
+    }
+    let log_path = std.path.join(tmp_dir, "vmaf.json")
+    let cmd = build_vmaf_cmd_with_log(bs.standards.VmafCmdSpec {
         ffmpeg_bin: ffmpeg_bin.clone(),
         distorted_path: distorted.clone(),
         reference_path: reference.clone(),
         log_json_path: log_path.clone(),
         model,
-    }))?
+    })?
+    let out = exec_command_output(cmd)?
     let combined = if out.stderr.is_empty() { out.stdout.clone() } else { out.stderr.clone() }
-    let log_opt: Option<str> = try bs.security.read_text_guarded(log_path)
+    let log_opt = read_vmaf_log_guarded(ffmpeg_bin, log_path)?
     let score = if log_opt is .Some(log_json) {
         bs.standards.parse_vmaf_json(log_json) catch {
             _ => bs.standards.parse_vmaf_stderr(combined) catch {
@@ -119,7 +169,7 @@ pub fn run_vmaf_metric(
     ffmpeg_bin: str,
     distorted: str,
     reference: str,
-) -> PerceptualSubprocessResult needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random } fails { SubprocessError } {
+) -> PerceptualSubprocessResult needs { std.sys.Process, std.sys.Fs } fails { SubprocessError } {
     run_vmaf_metric_with_model(ffmpeg_bin, distorted, reference, bs.standards.VmafModel.Hd1080p)?
 }
 
@@ -130,7 +180,8 @@ pub fn run_xpsnr_metric(
     distorted: str,
     reference: str,
 ) -> PerceptualSubprocessResult needs { std.sys.Process } fails { SubprocessError } {
-    let out = exec_command_output(build_xpsnr_cmd(ffmpeg_bin, distorted, reference))?
+    let cmd = build_xpsnr_cmd(ffmpeg_bin, distorted, reference)?
+    let out = exec_command_output(cmd)?
     let combined = if out.stderr.is_empty() { out.stdout.clone() } else { out.stderr.clone() }
     let score = bs.standards.parse_xpsnr_stderr(combined) catch {
         e => fail SubprocessError {
@@ -155,7 +206,8 @@ pub fn run_ssimulacra2_metric(
     ref_png: str,
     dist_png: str,
 ) -> PerceptualSubprocessResult needs { std.sys.Process } fails { SubprocessError } {
-    let out = exec_command_output(build_ssimulacra2_cmd(bin, ref_png, dist_png))?
+    let cmd = build_ssimulacra2_cmd(bin, ref_png, dist_png)?
+    let out = exec_command_output(cmd)?
     let score = bs.standards.parse_ssimulacra2_stdout(out.stdout) catch {
         e => fail SubprocessError {
             program: bin.clone(),
