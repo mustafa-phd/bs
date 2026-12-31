@@ -1,0 +1,144 @@
+/// Unit tests for `bs.audio_qc_core`: inline loudness path detection, last-block linear loudnorm
+/// parsing, mandatory ISO 639-2 language checks, and strict RIFF/WAVE extensible header validation.
+namespace bs.audio_qc_core
+
+priv fn make_ext_wav(
+    cb_size: u16,
+    valid_bits: u16,
+    subformat_b0: u8,
+    data_len: u32,
+    riff_size_delta: i64,
+    trailing_bytes: u64,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let base_riff: i64 = 4 + 48 + 8 + data_len.to_i64() + trailing_bytes.to_i64()
+    let riff_size = (base_riff + riff_size_delta).to_u32()
+    b.push_str("RIFF")
+    b.push_u32_le(riff_size)
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    b.push_u32_le(40u32)
+    b.push_u16_le(65534u16)
+    b.push_u16_le(2u16)
+    b.push_u32_le(48000u32)
+    b.push_u32_le(288000u32)
+    b.push_u16_le(6u16)
+    b.push_u16_le(24u16)
+    b.push_u16_le(cb_size)
+    b.push_u16_le(valid_bits)
+    b.push_u32_le(3u32)
+    let guid: Vec<u8> = [
+        subformat_b0, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x10u8, 0x00u8,
+        0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8,
+    ]
+    b.push_bytes(guid.view_of())
+    b.push_str("data")
+    b.push_u32_le(data_len)
+    for _ in 0u32..data_len { b.push_byte(0u8) }
+    for _ in 0u64..trailing_bytes { b.push_byte(0x41u8) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "is_inline_loudness_text rejects LUFS file paths and accepts structured FFmpeg output" {
+    assert(!is_inline_loudness_text("tmp/ep1_LUFS.log"))
+    assert(!is_inline_loudness_text("/var/tmp/master_LUFS_report.txt"))
+    assert(!is_inline_loudness_text("logs/loudness_report.txt"))
+
+    assert(is_inline_loudness_text("{\"input_i\":\"-14.0\",\"input_tp\":\"-1.6\"}"))
+    assert(is_inline_loudness_text("[Parsed_loudnorm_0 @ 0x1] {\n\"input_i\": \"-14.0\"\n}"))
+    assert(is_inline_loudness_text("Output Integrated: -14.0 LUFS"))
+    assert(is_inline_loudness_text("  Integrated loudness:\n    I:         -14.0 LUFS\n  True peak:\n    Peak:       -1.4 dBFS\n"))
+}
+
+test "Pass2Output selects last valid JSON block and requires normalization_type=linear" {
+    let combined = "[Parsed_loudnorm_0] {\"input_i\":\"-18.0\",\"input_tp\":\"-3.0\",\"output_i\":\"-14.2\",\"output_tp\":\"-1.5\",\"normalization_type\":\"dynamic\"}\n[Parsed_loudnorm_0] {\"input_i\":\"-18.0\",\"input_tp\":\"-3.0\",\"output_i\":\"-14.0\",\"output_tp\":\"-1.6\",\"normalization_type\":\"linear\"}\n"
+    let m = parse_loudness_metrics_with_mode(combined, LoudnessMode.Pass2Output)?
+    assert(m.integrated_lufs > -14.05 && m.integrated_lufs < -13.95)
+    assert(m.true_peak_dbtp > -1.65 && m.true_peak_dbtp < -1.55)
+
+    // Dynamic fallback in Pass2Output fails closed
+    let dyn_only = "{\"input_i\":\"-18.0\",\"input_tp\":\"-3.0\",\"output_i\":\"-14.0\",\"output_tp\":\"-1.6\",\"normalization_type\":\"dynamic\"}"
+    let dyn_err = try { let _ = parse_loudness_metrics_with_mode(dyn_only, LoudnessMode.Pass2Output)?; false } catch { e => e.code == "LOUDNORM_NOT_LINEAR" }
+    assert(dyn_err)
+
+    // Missing normalization_type in Pass2Output fails closed
+    let no_norm = "{\"output_i\":\"-14.0\",\"output_tp\":\"-1.6\"}"
+    let no_norm_err = try { let _ = parse_loudness_metrics_with_mode(no_norm, LoudnessMode.Pass2Output)?; false } catch { e => e.code == "LOUDNORM_NOT_LINEAR" }
+    assert(no_norm_err)
+
+    // Pass-1-only JSON without output_i fails closed in Pass2Output
+    let p1_only = "{\"input_i\":\"-18.0\",\"input_tp\":\"-3.0\"}"
+    let p1_err = try { let _ = parse_loudness_metrics_with_mode(p1_only, LoudnessMode.Pass2Output)?; false } catch { e => e.code == "LOUDNESS_PARSE" }
+    assert(p1_err)
+}
+
+test "parse_ffprobe_audio_json requires ISO 639-2 tags.language ara or eng" {
+    let ok_ara = "{\"streams\":[{\"codec_type\":\"audio\",\"codec_name\":\"aac\",\"profile\":\"LC\",\"sample_rate\":\"48000\",\"channels\":2,\"bit_rate\":\"384000\",\"tags\":{\"language\":\"ara\"}}]}"
+    let st = parse_ffprobe_audio_json(ok_ara)?
+    assert(st.language == "ara" && st.bitrate_kbps == 384u64)
+
+    let ok_eng = "{\"streams\":[{\"codec_type\":\"audio\",\"codec_name\":\"aac\",\"profile\":\"LC\",\"sample_rate\":\"48000\",\"channels\":2,\"bit_rate\":\"256000\",\"tags\":{\"language\":\"ENG\"}}]}"
+    assert(parse_ffprobe_audio_json(ok_eng)?.language == "eng")
+
+    // Missing tags fails closed
+    let no_tags = "{\"streams\":[{\"codec_type\":\"audio\",\"codec_name\":\"aac\",\"profile\":\"LC\",\"sample_rate\":\"48000\",\"channels\":2,\"bit_rate\":\"384000\"}]}"
+    let no_tags_err = try { let _ = parse_ffprobe_audio_json(no_tags)?; false } catch { e => e.code == "FFPROBE_LANGUAGE" }
+    assert(no_tags_err)
+
+    // Undetermined language fails closed
+    let und_lang = "{\"streams\":[{\"codec_type\":\"audio\",\"codec_name\":\"aac\",\"profile\":\"LC\",\"sample_rate\":\"48000\",\"channels\":2,\"bit_rate\":\"384000\",\"tags\":{\"language\":\"und\"}}]}"
+    let und_err = try { let _ = parse_ffprobe_audio_json(und_lang)?; false } catch { e => e.code == "FFPROBE_LANGUAGE" }
+    assert(und_err)
+}
+
+test "inspect_wav_bytes enforces RIFF bounds, trailing header, cbSize, wValidBitsPerSample, reset, and 6-byte alignment" {
+    let ok_wav = make_ext_wav(22u16, 24u16, 0x01u8, 12u32, 0, 0u64)
+    let info = inspect_wav_bytes(ok_wav.view_of())?
+    assert(info.is_extensible_pcm && info.bits_per_sample == 24u64)
+    validate_stem_wav(info)?
+
+    // wValidBitsPerSample = 16 inside 24-bit container rejected
+    let packed_16 = make_ext_wav(22u16, 16u16, 0x01u8, 12u32, 0, 0u64)
+    let err_16 = try { let _ = inspect_wav_bytes(packed_16.view_of())?; false } catch { e => e.code == "WAV_BAD_FMT" }
+    assert(err_16)
+
+    // Out-of-bounds cbSize (> chunk_size - 18 = 22) rejected
+    let bad_cb = make_ext_wav(30u16, 24u16, 0x01u8, 12u32, 0, 0u64)
+    let err_cb = try { let _ = inspect_wav_bytes(bad_cb.view_of())?; false } catch { e => e.code == "WAV_BAD_FMT" }
+    assert(err_cb)
+
+    // Mismatched RIFF container size (< buffer len) rejected
+    let bad_riff = make_ext_wav(22u16, 24u16, 0x01u8, 12u32, -4, 0u64)
+    let err_riff = try { let _ = inspect_wav_bytes(bad_riff.view_of())?; false } catch { e => e.code == "WAV_RIFF_SIZE" }
+    assert(err_riff)
+
+    // Trailing truncated chunk header (4 bytes) rejected
+    let trailing = make_ext_wav(22u16, 24u16, 0x01u8, 12u32, 0, 4u64)
+    let err_trail = try { let _ = inspect_wav_bytes(trailing.view_of())?; false } catch { e => e.code == "WAV_TRUNCATED" }
+    assert(err_trail)
+
+    // Unaligned data_bytes (10 % 6 != 0) rejected
+    let unaligned = make_ext_wav(22u16, 24u16, 0x01u8, 10u32, 0, 0u64)
+    let err_align = try { let _ = inspect_wav_bytes(unaligned.view_of())?; false } catch { e => e.code == "WAV_ALIGNMENT" }
+    assert(err_align)
+
+    // Second non-extensible fmt chunk resets is_extensible_pcm = false
+    let b = std.bytes.Bytes.new()
+    let data_len: u32 = 12u32
+    b.push_str("RIFF")
+    b.push_u32_le(4u32 + 48u32 + 24u32 + 8u32 + data_len)
+    b.push_str("WAVE")
+    // First fmt: valid 0xFFFE PCM
+    b.push_str("fmt "); b.push_u32_le(40u32); b.push_u16_le(65534u16); b.push_u16_le(2u16)
+    b.push_u32_le(48000u32); b.push_u32_le(288000u32); b.push_u16_le(6u16); b.push_u16_le(24u16)
+    b.push_u16_le(22u16); b.push_u16_le(24u16); b.push_u32_le(3u32)
+    b.push_bytes([0x01u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x10u8, 0u8, 0x80u8, 0u8, 0u8, 0xAAu8, 0u8, 0x38u8, 0x9Bu8, 0x71u8])
+    // Second fmt: IEEE float (format 3)
+    b.push_str("fmt "); b.push_u32_le(16u32); b.push_u16_le(3u16); b.push_u16_le(2u16)
+    b.push_u32_le(48000u32); b.push_u32_le(384000u32); b.push_u16_le(8u16); b.push_u16_le(32u16)
+    b.push_str("data"); b.push_u32_le(data_len)
+    for _ in 0u32..data_len { b.push_byte(0u8) }
+    let two_fmt = std.bytes.Bytes.into_vec(move b)
+    let info2 = inspect_wav_bytes(two_fmt.view_of())?
+    assert(info2.audio_format == 3u64 && !info2.is_extensible_pcm)
+}

@@ -1,0 +1,219 @@
+/// Pure-Blood RIFF/WAVE and `WAVE_FORMAT_EXTENSIBLE` (`0xFFFE`) archival stem inspector
+/// shared by `bs.audio_master` and `bs.standards_qc`. Zero capabilities, zero external deps.
+namespace bs.audio_qc_core
+
+/// Parsed RIFF/WAVE header inspection result.
+@derive(Copy, Eq, std.Json)
+pub struct WavHeaderInfo {
+    pub audio_format: u64
+    pub channels: u64
+    pub sample_rate_hz: u64
+    pub bits_per_sample: u64
+    pub data_bytes: u64
+    pub has_adm_chunk: bool
+    pub is_extensible_pcm: bool = false
+}
+
+priv fn read_u16_le(data: [u8], off: u64) -> u64 {
+    data[off].to_u64() + data[off + 1u64].to_u64() * 256u64
+}
+
+priv fn read_u32_le(data: [u8], off: u64) -> u64 {
+    data[off].to_u64()
+        + data[off + 1u64].to_u64() * 256u64
+        + data[off + 2u64].to_u64() * 65536u64
+        + data[off + 3u64].to_u64() * 16777216u64
+}
+
+priv fn eq_fourcc(data: [u8], off: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    data[off] == a && data[off + 1u64] == b && data[off + 2u64] == c && data[off + 3u64] == d
+}
+
+priv fn is_ksdataformat_subtype_pcm(data: [u8], off: u64) -> bool {
+    // KSDATAFORMAT_SUBTYPE_PCM: 01 00 00 00 00 00 10 00 80 00 00 AA 00 38 9B 71
+    data[off] == 0x01u8
+        && data[off + 1u64] == 0x00u8
+        && data[off + 2u64] == 0x00u8
+        && data[off + 3u64] == 0x00u8
+        && data[off + 4u64] == 0x00u8
+        && data[off + 5u64] == 0x00u8
+        && data[off + 6u64] == 0x10u8
+        && data[off + 7u64] == 0x00u8
+        && data[off + 8u64] == 0x80u8
+        && data[off + 9u64] == 0x00u8
+        && data[off + 10u64] == 0x00u8
+        && data[off + 11u64] == 0xAAu8
+        && data[off + 12u64] == 0x00u8
+        && data[off + 13u64] == 0x38u8
+        && data[off + 14u64] == 0x9Bu8
+        && data[off + 15u64] == 0x71u8
+}
+
+/// Pure-Blood RIFF/WAVE header inspector enforcing:
+/// - RIFF/WAVE magic and RIFF container size bounds (`8 + riff_size == data.len()`),
+/// - No trailing truncated chunk headers,
+/// - Per-`fmt ` reset of `is_extensible_pcm`,
+/// - `WAVE_FORMAT_EXTENSIBLE` (`0xFFFE`): `cbSize >= 22`, `cbSize <= chunk_size - 18`,
+///   `wValidBitsPerSample == 24` at `payload + 18` for PCM subtype,
+/// - 6-byte frame alignment (`data_bytes % 6 == 0`) for 24-bit stereo PCM,
+/// - Detection of forbidden `ITU-R BS.2076-3` ADM chunks (`axml` / `chna`).
+pub fn inspect_wav_bytes(data: [u8]) -> WavHeaderInfo fails { AudioQcError } {
+    if data.len() < 44u64 {
+        fail AudioQcError { code: "WAV_TOO_SHORT", message: "WAV buffer shorter than 44 bytes" }
+    }
+    // "RIFF" = 82, 73, 70, 70; "WAVE" = 87, 65, 86, 69
+    if !eq_fourcc(data, 0u64, 82u8, 73u8, 70u8, 70u8) || !eq_fourcc(data, 8u64, 87u8, 65u8, 86u8, 69u8) {
+        fail AudioQcError { code: "WAV_MAGIC", message: "missing RIFF/WAVE header" }
+    }
+
+    let riff_size = read_u32_le(data, 4u64)
+    let riff_end = 8u64 + riff_size
+    if riff_size < 36u64 || riff_end > data.len() {
+        fail AudioQcError {
+            code: "WAV_TRUNCATED",
+            message: "RIFF container size $riff_size (end $riff_end) is invalid or exceeds buffer len ${data.len()}",
+        }
+    }
+    if riff_end < data.len() {
+        fail AudioQcError {
+            code: "WAV_RIFF_SIZE",
+            message: "RIFF container size $riff_size (end $riff_end) does not match buffer len ${data.len()}",
+        }
+    }
+
+    let found_fmt = false
+    let found_data = false
+    let audio_format: u64 = 0u64
+    let channels: u64 = 0u64
+    let sample_rate_hz: u64 = 0u64
+    let bits_per_sample: u64 = 0u64
+    let data_bytes: u64 = 0u64
+    let has_adm = false
+    let is_extensible_pcm = false
+
+    let off: u64 = 12u64
+    while off + 8u64 <= riff_end {
+        let chunk_size = read_u32_le(data, off + 4u64)
+        let payload = off + 8u64
+        if payload + chunk_size > riff_end {
+            fail AudioQcError {
+                code: "WAV_TRUNCATED",
+                message: "truncated WAV chunk at offset $off (chunk_size=$chunk_size exceeds RIFF end $riff_end)",
+            }
+        }
+        // "fmt " = 102, 109, 116, 32
+        if eq_fourcc(data, off, 102u8, 109u8, 116u8, 32u8) {
+            if chunk_size < 16u64 {
+                fail AudioQcError {
+                    code: "WAV_BAD_FMT",
+                    message: "WAV fmt chunk shorter than 16 bytes ($chunk_size)",
+                }
+            }
+            found_fmt = true
+            is_extensible_pcm = false
+            audio_format = read_u16_le(data, payload)
+            channels = read_u16_le(data, payload + 2u64)
+            sample_rate_hz = read_u32_le(data, payload + 4u64)
+            bits_per_sample = read_u16_le(data, payload + 14u64)
+            if audio_format == 65534u64 {
+                if chunk_size < 40u64 {
+                    fail AudioQcError {
+                        code: "WAV_BAD_FMT",
+                        message: "WAVE_FORMAT_EXTENSIBLE fmt chunk shorter than 40 bytes ($chunk_size)",
+                    }
+                }
+                let cb_size = read_u16_le(data, payload + 16u64)
+                if cb_size < 22u64 || cb_size > chunk_size - 18u64 {
+                    fail AudioQcError {
+                        code: "WAV_BAD_FMT",
+                        message: "WAVE_FORMAT_EXTENSIBLE cbSize=$cb_size out of bounds for chunk_size=$chunk_size",
+                    }
+                }
+                let valid_bits = read_u16_le(data, payload + 18u64)
+                if valid_bits == 0u64 || valid_bits > bits_per_sample {
+                    fail AudioQcError {
+                        code: "WAV_BAD_FMT",
+                        message: "WAVE_FORMAT_EXTENSIBLE wValidBitsPerSample=$valid_bits invalid for container bits=$bits_per_sample",
+                    }
+                }
+                if is_ksdataformat_subtype_pcm(data, payload + 24u64) {
+                    if valid_bits != 24u64 {
+                        fail AudioQcError {
+                            code: "WAV_BAD_FMT",
+                            message: "WAVE_FORMAT_EXTENSIBLE PCM wValidBitsPerSample=$valid_bits must be 24",
+                        }
+                    }
+                    bits_per_sample = valid_bits
+                    is_extensible_pcm = true
+                }
+            }
+        }
+        // "data" = 100, 97, 116, 97
+        if eq_fourcc(data, off, 100u8, 97u8, 116u8, 97u8) {
+            found_data = true
+            data_bytes = chunk_size
+        }
+        // "axml" = 97, 120, 109, 108 | "chna" = 99, 104, 110, 97 (ITU-R BS.2076-3 ADM)
+        if eq_fourcc(data, off, 97u8, 120u8, 109u8, 108u8) || eq_fourcc(data, off, 99u8, 104u8, 110u8, 97u8) {
+            has_adm = true
+        }
+        let pad = if chunk_size % 2u64 == 1u64 { 1u64 } else { 0u64 }
+        off = payload + chunk_size + pad
+    }
+
+    if off != riff_end {
+        fail AudioQcError {
+            code: "WAV_TRUNCATED",
+            message: "trailing truncated WAV chunk header or pad overflow at offset $off (RIFF end $riff_end)",
+        }
+    }
+    if !found_fmt {
+        fail AudioQcError { code: "WAV_NO_FMT", message: "WAV missing fmt chunk" }
+    }
+    if !found_data || data_bytes == 0u64 {
+        fail AudioQcError { code: "WAV_EMPTY_DATA", message: "WAV missing or empty data chunk" }
+    }
+    let is_pcm = audio_format == 1u64 || (audio_format == 65534u64 && is_extensible_pcm)
+    if is_pcm && channels == 2u64 && bits_per_sample == 24u64 && (data_bytes % 6u64 != 0u64) {
+        fail AudioQcError {
+            code: "WAV_ALIGNMENT",
+            message: "24-bit stereo PCM data_bytes ($data_bytes) is not 6-byte frame aligned",
+        }
+    }
+
+    WavHeaderInfo {
+        audio_format,
+        channels,
+        sample_rate_hz,
+        bits_per_sample,
+        data_bytes,
+        has_adm_chunk: has_adm,
+        is_extensible_pcm,
+    }
+}
+
+/// Validates a parsed `WavHeaderInfo` against archival stem clause `A5` and ADM exclusion `A6`.
+pub fn validate_stem_wav(info: WavHeaderInfo) fails { AudioQcError } {
+    if info.has_adm_chunk {
+        fail AudioQcError { code: "A6_ADM_WAV", message: "WAV contains forbidden ITU-R BS.2076-3 ADM chunk (axml/chna)" }
+    }
+    let is_pcm = info.audio_format == 1u64 || (info.audio_format == 65534u64 && info.is_extensible_pcm)
+    if !is_pcm {
+        fail AudioQcError { code: "A5_PCM", message: "stem must be uncompressed PCM (format=1 or 0xFFFE PCM), got ${info.audio_format}" }
+    }
+    if info.data_bytes == 0u64 {
+        fail AudioQcError { code: "WAV_EMPTY_DATA", message: "stem WAV has zero audio data bytes" }
+    }
+    if info.sample_rate_hz != 48000u64 || info.channels != 2u64 || info.bits_per_sample != 24u64 {
+        fail AudioQcError {
+            code: "A5_STEM_SPEC",
+            message: "stem must be 48000 Hz 24-bit stereo, got ${info.sample_rate_hz} Hz ${info.bits_per_sample}-bit ${info.channels}ch",
+        }
+    }
+    if info.data_bytes % 6u64 != 0u64 {
+        fail AudioQcError {
+            code: "WAV_ALIGNMENT",
+            message: "24-bit stereo PCM data_bytes (${info.data_bytes}) is not 6-byte frame aligned",
+        }
+    }
+}
