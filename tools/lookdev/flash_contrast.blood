@@ -142,42 +142,67 @@ pub fn evaluate_all_text_boxes(f: RgbFrame, boxes: Vec<TextContrastBox>) -> Vec<
     out
 }
 
-/// Loads optional declared text bounding boxes from `<episode_dir>/layout.json` for `clip_name`
-/// (falling back to top-level `text_boxes`) and scales them to `frame_w x frame_h`.
-/// Returns `.None` if no layout metadata file exists or no boxes are declared.
-pub fn load_episode_text_boxes_for_clip(
-    episode_dir: str,
+/// Structured status for loading `<episode_dir>/layout.json`, separating missing file
+/// from read/JSON/dimension errors so callers fail closed on corrupt metadata.
+pub enum EpisodeLayoutLoad {
+    Loaded(EpisodeLayoutBoxes)
+    Missing
+    Error(str)
+}
+
+/// Structured status for resolving a clip's text boxes against loaded `EpisodeLayoutBoxes`.
+pub enum ClipBoxesResolve {
+    Boxes(Vec<TextContrastBox>)
+    Unmapped(str)
+    Empty
+}
+
+/// Loads and validates `<episode_dir>/layout.json` once per episode.
+pub fn load_episode_layout(episode_dir: str) -> EpisodeLayoutLoad needs { std.sys.Fs } {
+    let path = std.path.join(episode_dir, "layout.json")
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return .Missing
+    }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .Error("unable to read $path")
+        std.Malformed { .. } => return .Error("non-UTF8 bytes in $path")
+    }
+    let meta = std.json.decode<EpisodeLayoutBoxes>(raw) catch {
+        std.json.Bad { .. } => return .Error("invalid JSON in $path")
+    }
+    if meta.frame_w == 0u64 || meta.frame_h == 0u64 {
+        return .Error("zero frame_w/frame_h (${meta.frame_w}x${meta.frame_h}) in $path")
+    }
+    .Loaded(meta)
+}
+
+/// Resolves text boxes for `clip_name` from `meta` and scales them to `frame_w x frame_h`.
+/// When `meta.clip_text_boxes` is non-empty and `clip_name` is non-empty, an absent clip
+/// returns `.Unmapped(clip_name)` instead of silently falling back to top-level `meta.text_boxes`.
+pub fn resolve_clip_text_boxes(
+    meta: EpisodeLayoutBoxes,
     clip_name: str,
     frame_w: u64,
     frame_h: u64,
-) -> Option<Vec<TextContrastBox>> needs { std.sys.Fs } {
-    let path = std.path.join(episode_dir, "layout.json")
-    if !(std.sys.Fs.exists(path) ?? false) {
-        return .None
-    }
-    let raw = std.sys.Fs.read_text(path) catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => return .None
-    }
-    let meta = std.json.decode<EpisodeLayoutBoxes>(raw) catch {
-        std.json.Bad { .. } => return .None
-    }
-    if meta.frame_w == 0u64 || meta.frame_h == 0u64 {
-        return .None
-    }
+) -> ClipBoxesResolve {
     let selected: Vec<TextContrastBox> = []
-    if !clip_name.is_empty() {
-        for cb in meta.clip_text_boxes {
+    if !clip_name.is_empty() && !meta.clip_text_boxes.is_empty() {
+        let found = for cb in meta.clip_text_boxes {
             if cb.clip_name == clip_name {
                 selected = cb.text_boxes.clone()
-                break
+                break true
             }
+        } else {
+            false
         }
-    }
-    if selected.is_empty() {
+        if !found {
+            return .Unmapped(clip_name.clone())
+        }
+    } else {
         selected = meta.text_boxes.clone()
     }
     if selected.is_empty() {
-        return .None
+        return .Empty
     }
     let sx = frame_w.to_f64() / meta.frame_w.to_f64()
     let sy = frame_h.to_f64() / meta.frame_h.to_f64()
@@ -191,7 +216,25 @@ pub fn load_episode_text_boxes_for_clip(
             h: std.f64.ceil(b.h.to_f64() * sy).to_u64(),
         })
     }
-    .Some(scaled)
+    .Boxes(scaled)
+}
+
+/// Loads optional declared text bounding boxes from `<episode_dir>/layout.json` for `clip_name`
+/// and scales them to `frame_w x frame_h`.
+/// Returns `.None` if no layout metadata file exists, is invalid, or the clip is unmapped.
+pub fn load_episode_text_boxes_for_clip(
+    episode_dir: str,
+    clip_name: str,
+    frame_w: u64,
+    frame_h: u64,
+) -> Option<Vec<TextContrastBox>> needs { std.sys.Fs } {
+    match load_episode_layout(episode_dir) {
+        .Loaded(meta) => match resolve_clip_text_boxes(meta, clip_name, frame_w, frame_h) {
+            .Boxes(scaled) => .Some(scaled)
+            .Unmapped(_) | .Empty => .None
+        }
+        .Missing | .Error(_) => .None
+    }
 }
 
 /// Loads optional declared text bounding boxes from `<episode_dir>/layout.json` and scales

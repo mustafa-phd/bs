@@ -120,3 +120,78 @@ test "Wave 10 lookdev: 2x2 sub-region Pillar 3 flash audit rejects localized 25%
     assert(!rep.pass_wcag_231)
     assert(rep.max_flashes_in_any_second > 2u64)
 }
+
+test "Wave 11 lookdev: audit_frames_2x2 rejects fps < 4 and strict CLI parser rejects bad or value-less flags" {
+    let frames: Vec<RgbFrame> = []
+    for i in 0u64..15u64 {
+        frames.push(make_quadrant_flash_frame(32u64, 18u64, (i % 2u64) == 1u64))
+    }
+    for low_fps in [0u64, 1u64, 3u64] {
+        let low_rep = audit_frames_2x2_wcag_flash_safety(frames, low_fps)
+        assert(!low_rep.pass_recommended && !low_rep.pass_wcag_231 && !low_rep.pass_saturated_red)
+    }
+    let strobe_15 = audit_frames_2x2_wcag_flash_safety(frames, 15u64)
+    assert(!strobe_15.pass_recommended && !strobe_15.pass_wcag_231)
+
+    let ok_cli = parse_lookdev_cli_args(["gate", "--at", "f0,f30", "--episode", "videos/ep1", "--require-bloodshot-cli"])?
+    assert(ok_cli.episode_dir == "videos/ep1" && ok_cli.require_bloodshot_cli)
+    assert((try parse_lookdev_cli_args(["gate", "--bogus"])).is_err())
+    assert((try parse_lookdev_cli_args(["gate", "--episode"])).is_err())
+    assert((try parse_lookdev_cli_args(["gate", "--golden-dir"])).is_err())
+    assert((try parse_lookdev_cli_args(["gate", "--episode", "--require-bloodshot-cli"])).is_err())
+    assert((try parse_lookdev_cli_args(["preflight", "--episode", "videos/ep1"])).is_err())
+}
+
+test "Wave 11 lookdev: corrupt layout.json, zero dims, unmapped clip, and PNG-only flash unverified fail closed" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("ep_bad_json/clips")?
+        std.sys.write_text("ep_bad_json/layout.json", "{ broken json")?
+        assert(load_episode_layout("ep_bad_json") is .Error(_))
+
+        std.sys.Fs.make_dir_all("ep_zero/clips")?
+        std.sys.write_text("ep_zero/layout.json", "{\"frame_w\":0,\"frame_h\":540,\"text_boxes\":[]}")?
+        assert(load_episode_layout("ep_zero") is .Error(_))
+
+        std.sys.Fs.make_dir_all("ep_unmapped/clips")?
+        std.sys.write_text(
+            "ep_unmapped/layout.json",
+            "{\"frame_w\":960,\"frame_h\":540,\"text_boxes\":[{\"label\":\"t\",\"x\":10,\"y\":10,\"w\":100,\"h\":40}],\"clip_text_boxes\":[{\"clip_name\":\"other.png\",\"text_boxes\":[{\"label\":\"t\",\"x\":10,\"y\":10,\"w\":100,\"h\":40}]}]}",
+        )?
+        match load_episode_layout("ep_unmapped") {
+            .Loaded(meta) => {
+                assert(resolve_clip_text_boxes(meta, "missing_clip.png", 1280u64, 720u64) is .Unmapped(_))
+                assert(resolve_clip_text_boxes(meta, "other.png", 1280u64, 720u64) is .Boxes(_))
+            }
+            _ => assert(false)
+        }
+    }
+
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "w11_lookdev_ep_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let clips_dir = std.path.join(td.path(), "clips")
+        std.sys.Fs.make_dir_all(clips_dir)?
+        let frame = make_frame_with_box(1280u64, 720u64, 100u64, 100u64, 200u64, 60u64, (12u8, 14u8, 22u8), (245u8, 248u8, 252u8))
+        let png = bs.png.encode_rgb_png(1280u64, 720u64, frame.pixels)
+        std.sys.Fs.write(std.path.join(clips_dir, "s01.png"), png)?
+        std.sys.write_text(
+            std.path.join(td.path(), "layout.json"),
+            "{\"frame_w\":1280,\"frame_h\":720,\"clip_text_boxes\":[{\"clip_name\":\"s01.png\",\"text_boxes\":[{\"label\":\"title\",\"x\":100,\"y\":100,\"w\":200,\"h\":60}]}]}",
+        )?
+
+        // PNG-only episode reports pixel_flash_checked=false and never uses 1fps pure-Blood fallback
+        let soft = audit_episode_clips_for_lookdev_with_opts(td.path(), false)
+        assert(!soft.pixel_flash_checked)
+        assert(soft.flash_backend == "unverified_stills_only")
+        assert(soft.passed)
+
+        // With require_bloodshot_cli=true, PNG-only episode fails closed with FLASH_CHECK_INCOMPLETE
+        let strict = audit_episode_clips_for_lookdev_with_opts(td.path(), true)
+        assert(!strict.pixel_flash_checked && !strict.passed)
+
+        // Corrupt layout.json fails closed
+        std.sys.write_text(std.path.join(td.path(), "layout.json"), "{ invalid")?
+        let bad_lay = audit_episode_clips_for_lookdev_with_opts(td.path(), false)
+        assert(!bad_lay.passed)
+    }
+}

@@ -30,6 +30,8 @@ export BLOODSHOT_TRACE
 export BLOODSHOT_CACHE_DIR
 MAX_GB ?= 4
 PREVIEW_SIZE ?= 1280x720
+PREVIEW_VIDEO_SIZE ?= 640x360
+PREVIEW_VIDEO_FPS ?= 15
 PREVIEW_SCALE ?= 1
 PREVIEW_STILLS ?= f0,f30,f60
 PREVIEW_FROM ?= f0
@@ -121,28 +123,75 @@ build-release:
 	    $(BLOOD) $(DB_FLAGS) build --release --opt=$(BLOOD_BUILD_OPT) "$$entry" -o "$$out"; \
 	  fi
 
-preflight-bins:
+BLOOD_CORE_SRCS := $(shell find components standards tools -name '*.blood' 2>/dev/null) workspace.blood $(wildcard package.lock)
+PREFLIGHT_BIN_FILES := \
+	$(QC_BIN_DIR)/bs_preflight \
+	$(QC_BIN_DIR)/bs_standards_qc \
+	$(QC_BIN_DIR)/bs_lookdev \
+	$(QC_BIN_DIR)/bs_shot_qc \
+	$(QC_BIN_DIR)/bs_export \
+	$(QC_BIN_DIR)/bs_audio_master
+QC_BIN_FILES := \
+	$(QC_BIN_DIR)/bs_media \
+	$(QC_BIN_DIR)/bs_seo_qc \
+	$(QC_BIN_DIR)/bs_brand_qc \
+	$(QC_BIN_DIR)/bs_retention_qa
+
+$(QC_BIN_DIR)/bs_preflight: $(BLOOD_CORE_SRCS)
 	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
-	@$(BLOOD) $(DB_FLAGS) build --release bs.preflight.main -o "$(QC_BIN_DIR)/bs_preflight"
-	@$(BLOOD) $(DB_FLAGS) build --release bs.standards_qc.main -o "$(QC_BIN_DIR)/bs_standards_qc"
-	@$(BLOOD) $(DB_FLAGS) build --release bs.lookdev.main -o "$(QC_BIN_DIR)/bs_lookdev"
-	@$(BLOOD) $(DB_FLAGS) build --release bs.shot_qc.main -o "$(QC_BIN_DIR)/bs_shot_qc"
-	@$(BLOOD) $(DB_FLAGS) build --release bs.export.main -o "$(QC_BIN_DIR)/bs_export"
-	@$(BLOOD) $(DB_FLAGS) build --release bs.audio_master.main -o "$(QC_BIN_DIR)/bs_audio_master"
+	@$(BLOOD) $(DB_FLAGS) build --release bs.preflight.main -o "$@"
+
+$(QC_BIN_DIR)/bs_standards_qc: $(BLOOD_CORE_SRCS)
+	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
+	@$(BLOOD) $(DB_FLAGS) build --release bs.standards_qc.main -o "$@"
+
+$(QC_BIN_DIR)/bs_lookdev: $(BLOOD_CORE_SRCS)
+	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
+	@$(BLOOD) $(DB_FLAGS) build --release bs.lookdev.main -o "$@"
+
+$(QC_BIN_DIR)/bs_shot_qc: $(BLOOD_CORE_SRCS)
+	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
+	@$(BLOOD) $(DB_FLAGS) build --release bs.shot_qc.main -o "$@"
+
+$(QC_BIN_DIR)/bs_export: $(BLOOD_CORE_SRCS)
+	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
+	@$(BLOOD) $(DB_FLAGS) build --release bs.export.main -o "$@"
+
+$(QC_BIN_DIR)/bs_audio_master: $(BLOOD_CORE_SRCS)
+	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
+	@$(BLOOD) $(DB_FLAGS) build --release bs.audio_master.main -o "$@"
+
+$(QC_BIN_DIR)/bs_media: $(BLOOD_CORE_SRCS)
+	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
+	@$(BLOOD) $(DB_FLAGS) build --release bs.media.main -o "$@"
+
+$(QC_BIN_DIR)/bs_seo_qc: $(BLOOD_CORE_SRCS)
+	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
+	@$(BLOOD) $(DB_FLAGS) build --release bs.seo_qc.main -o "$@"
+
+$(QC_BIN_DIR)/bs_brand_qc: $(BLOOD_CORE_SRCS)
+	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
+	@$(BLOOD) $(DB_FLAGS) build --release bs.brand_qc.main -o "$@"
+
+$(QC_BIN_DIR)/bs_retention_qa: $(BLOOD_CORE_SRCS)
+	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
+	@$(BLOOD) $(DB_FLAGS) build --release bs.retention_qa.main -o "$@"
+
+preflight-bins: $(PREFLIGHT_BIN_FILES)
+	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
 	@for pkg in videos/*/package.blood; do \
 	  [ -f "$$pkg" ] || continue; \
+	  ep_dir=$$(dirname "$$pkg"); \
 	  ep_entry=$$(sed -n 's/^[[:space:]]*entry:[[:space:]]*"\([^"]*\)".*/\1/p' "$$pkg" | head -n1); \
 	  if [ -n "$$ep_entry" ]; then \
-	    ep_bin="ep_$$(printf '%s' "$$ep_entry" | tr '.-' '__')"; \
-	    $(BLOOD) $(DB_FLAGS) build --release "$$ep_entry" -o "$(QC_BIN_DIR)/$$ep_bin"; \
+	    ep_bin="$(QC_BIN_DIR)/ep_$$(printf '%s' "$$ep_entry" | tr '.-' '__')"; \
+	    if [ ! -f "$$ep_bin" ] || [ -n "$$(find "$$ep_dir" -name '*.blood' -newer "$$ep_bin" 2>/dev/null)" ]; then \
+	      $(BLOOD) $(DB_FLAGS) build --release "$$ep_entry" -o "$$ep_bin"; \
+	    fi; \
 	  fi; \
 	done
 
-qc-bins: preflight-bins
-	@$(BLOOD) $(DB_FLAGS) build --release bs.media.main -o "$(QC_BIN_DIR)/bs_media"
-	@$(BLOOD) $(DB_FLAGS) build --release bs.seo_qc.main -o "$(QC_BIN_DIR)/bs_seo_qc"
-	@$(BLOOD) $(DB_FLAGS) build --release bs.brand_qc.main -o "$(QC_BIN_DIR)/bs_brand_qc"
-	@$(BLOOD) $(DB_FLAGS) build --release bs.retention_qa.main -o "$(QC_BIN_DIR)/bs_retention_qa"
+qc-bins: preflight-bins $(QC_BIN_FILES)
 
 standards: preflight-bins
 	@mkdir -p "$(BLOOD_DB)"
@@ -163,6 +212,7 @@ standards: preflight-bins
 	@"$(QC_BIN_DIR)/bs_export" validate-profile youtube_8k60
 	@"$(QC_BIN_DIR)/bs_export" validate-profile facebook_1080p60
 	@"$(QC_BIN_DIR)/bs_export" validate-profile mobile_preview_720p
+	@"$(QC_BIN_DIR)/bs_export" validate-profile preview_360p15
 	@"$(QC_BIN_DIR)/bs_audio_master" validate-spec
 	@if [ "$${STRICT_ENV:-0}" = "1" ]; then \
 	  "$(QC_BIN_DIR)/bs_preflight" check-env --strict; \
@@ -235,7 +285,11 @@ preflight: standards test
 	  "$(QC_BIN_DIR)/bs_standards_qc" check-episode-pngs "$$ep_dir"; \
 	  "$(QC_BIN_DIR)/bs_shot_qc" episode-live "$$ep_dir" --strict-cicp; \
 	done
-	@"$(QC_BIN_DIR)/bs_shot_qc" audit-workspace .
+	@ocr_flags=(); \
+	  if [ "$${STRICT_MEDIA:-0}" = "1" ] || command -v tesseract >/dev/null 2>&1; then \
+	    ocr_flags+=(--require-ocr); \
+	  fi; \
+	  "$(QC_BIN_DIR)/bs_shot_qc" audit-workspace . "$${ocr_flags[@]}"
 	@if [ -n "$${FILM:-}" ]; then \
 	  "$(QC_BIN_DIR)/bs_preflight" preflight "$$FILM" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)"; \
 	fi
@@ -249,13 +303,13 @@ smoke: standards test
 	    --size "$(PREVIEW_SIZE)" --scale "$(PREVIEW_SCALE)" --at "$(PREVIEW_STILLS)" $(TARGETED_EXTRA_FLAGS); \
 	fi
 
-# Targeted shot/range preview clip: crisp 1280x720 HD over --from/--to (default f0..f60), optional --crop/--pick.
+# Targeted shot/range preview clip: 640x360@15fps over --from/--to (default f0..f60), optional --crop/--pick.
 preview: standards test
 	@mkdir -p "$(BLOODSHOT_CACHE_DIR)"
 	@if [ -n "$${FILM_BIN:-}" ]; then \
 	  BLOODSHOT_TRACE="$(BLOODSHOT_TRACE)" BLOODSHOT_SPP="$(BLOODSHOT_SPP)" \
 	  "$(QC_BIN_DIR)/bs_preflight" preview "$$FILM_BIN" "$${OUT_MP4:-target/preview.mp4}" \
-	    --size "$(PREVIEW_SIZE)" --scale "$(PREVIEW_SCALE)" --from "$(PREVIEW_FROM)" --to "$(PREVIEW_TO)" $(TARGETED_EXTRA_FLAGS); \
+	    --size "$(PREVIEW_VIDEO_SIZE)" --fps "$(PREVIEW_VIDEO_FPS)" --scale "$(PREVIEW_SCALE)" --from "$(PREVIEW_FROM)" --to "$(PREVIEW_TO)" $(TARGETED_EXTRA_FLAGS); \
 	fi
 
 # Native bloodshot project preview (1280x720 HD stills with --at/--crop/--set, no headless Chrome).
