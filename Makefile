@@ -161,7 +161,7 @@ standards: preflight-bins
 	      echo "ERROR: check-env --strict failed with warnings (STRICT_ENV=1)" >&2; \
 	      exit 1; \
 	    fi; \
-	    unexpected_warns=$$(printf '%s\n' "$$env_out" | grep '^GUARDRAIL WARN:' | grep -Ev '^GUARDRAIL WARN: (\./components/(audio_master|editorial|export|rtl_qc|seo)/|\./tools/(retention_qa|seo_qc)/|\./videos/iraq-digital-govt/|legacy waiver \(frozen ch01_render\.blood only\):)' || true); \
+	    unexpected_warns=$$(printf '%s\n' "$$env_out" | grep '^GUARDRAIL WARN:' | grep -Ev '^GUARDRAIL WARN: (\./videos/iraq-digital-govt/|legacy waiver \(frozen ch01_render\.blood only\):)' || true); \
 	    if [ -n "$$unexpected_warns" ]; then \
 	      echo "ERROR: check-env --strict failed on guardrail warnings:" >&2; \
 	      printf '%s\n' "$$unexpected_warns" >&2; \
@@ -184,7 +184,7 @@ check:
 	      exit 1; \
 	    fi; \
 	  else \
-	    unexpected_lint=$$(printf '%s\n' "$$lint_out" | grep 'advice lint\[' | grep -Ev '^(components/audio_master/|components/media/|standards/|videos/iraq-digital-govt/|tools/shot_qc/perceptual_adapters\.blood:19:)' || true); \
+	    unexpected_lint=$$(printf '%s\n' "$$lint_out" | grep 'advice lint\[' | grep -Ev '^videos/iraq-digital-govt/' || true); \
 	    if [ -n "$$unexpected_lint" ]; then \
 	      echo "ERROR: blood lint reported advisories:" >&2; \
 	      printf '%s\n' "$$unexpected_lint" >&2; \
