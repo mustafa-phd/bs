@@ -1,0 +1,147 @@
+/// Unit tests verifying `std.sys.Fs.stat()` pre-read byte-size caps before `std.sys.Fs.read()`
+/// in `check-png`, `check-jpeg`, and `audit_episode_pngs`.
+namespace bs.standards_qc
+
+test "pre-read byte-size cap constants match security and standards contract values" {
+    assert(MAX_PNG_BYTES == bs.security.DEFAULT_MAX_IMAGE_BYTES)
+    assert(MAX_PNG_BYTES == 52428800u64)
+    assert(MAX_JPEG_BYTES == 2000000u64)
+}
+
+test "check-png fails closed via Fs.stat() before reading oversized or non-regular files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_qc_png_cap_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let valid_png = make_synthetic_png(1280u32, 720u32, true, true, false)
+        let png_path = tmp.join("valid_clip.png")?
+        std.sys.Fs.write(png_path, valid_png)?
+
+        // Within default 50 MiB cap -> passes
+        assert(run_check_png(["check-png", png_path.clone(), "clip_720p"]) == 0u8)
+
+        // Exact byte-size cap -> passes
+        assert(run_check_png_with_cap(["check-png", png_path.clone(), "clip_720p"], valid_png.len()) == 0u8)
+
+        // Exceeds cap by 1 byte -> fails closed before Fs.read()
+        assert(run_check_png_with_cap(["check-png", png_path.clone(), "clip_720p"], valid_png.len() - 1u64) == 1u8)
+
+        // Non-regular file (directory) and missing file -> fail closed via Fs.stat()
+        let dir_path = tmp.join("not_a_file.png")?
+        std.sys.Fs.make_dir_all(dir_path)?
+        assert(run_check_png(["check-png", dir_path, "clip_720p"]) == 1u8)
+        assert(run_check_png(["check-png", tmp.join("missing.png")?, "clip_720p"]) == 1u8)
+    }
+}
+
+test "check-jpeg fails closed via Fs.stat() before reading oversized or non-regular files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_qc_jpg_cap_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let valid_jpg = make_synthetic_jpeg(1920u16, 1080u16, false)
+        let jpg_path = tmp.join("valid_thumb.jpg")?
+        std.sys.Fs.write(jpg_path, valid_jpg)?
+
+        // Within default 2,000,000-byte cap -> passes
+        assert(run_check_jpeg(["check-jpeg", jpg_path.clone()]) == 0u8)
+
+        // Exact cap -> passes; cap - 1 -> fails closed before Fs.read()
+        assert(run_check_jpeg_with_cap(["check-jpeg", jpg_path.clone()], valid_jpg.len()) == 0u8)
+        assert(run_check_jpeg_with_cap(["check-jpeg", jpg_path.clone()], valid_jpg.len() - 1u64) == 1u8)
+
+        // Real > 2,000,000-byte file fails closed under default MAX_JPEG_BYTES via Fs.stat()
+        let oversized_path = tmp.join("oversized.jpg")?
+        let oversized = Vec.filled(MAX_JPEG_BYTES + 1u64, 0u8)
+        std.sys.Fs.write(oversized_path, oversized)?
+        assert(run_check_jpeg(["check-jpeg", oversized_path]) == 1u8)
+
+        // Non-regular file (directory) and missing file -> fail closed via Fs.stat()
+        let dir_path = tmp.join("not_a_file.jpg")?
+        std.sys.Fs.make_dir_all(dir_path)?
+        assert(run_check_jpeg(["check-jpeg", dir_path]) == 1u8)
+        assert(run_check_jpeg(["check-jpeg", tmp.join("missing.jpg")?]) == 1u8)
+    }
+}
+
+test "audit_episode_pngs rejects oversized PNGs via Fs.stat() before reading" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_qc_ep_png_cap_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let ep = tmp.join("ep01")?
+        std.sys.Fs.make_dir_all(std.path.join(ep, "clips"))?
+        std.sys.Fs.make_dir_all(std.path.join(ep, "thumbnails"))?
+
+        let clip_png = make_synthetic_png(1280u32, 720u32, true, true, false)
+        let thumb_png = make_synthetic_png(3840u32, 2160u32, true, true, false)
+        std.sys.Fs.write(std.path.join(ep, "clips/shot01.png"), clip_png)?
+        std.sys.Fs.write(std.path.join(ep, "thumbnails/youtube_4k.png"), thumb_png)?
+
+        // Within default 50 MiB cap -> passes
+        let rep_ok = audit_episode_pngs(ep)
+        assert(rep_ok.passed && rep_ok.files_checked == 2u64 && rep_ok.failed_count == 0u64)
+
+        // Cap below file size -> both entries fail closed via Fs.stat() with exceeds cap diagnostic
+        let tiny_cap = 16u64
+        let rep_over = audit_episode_pngs_with_cap(ep, tiny_cap)
+        assert(!rep_over.passed && rep_over.files_checked == 2u64 && rep_over.failed_count == 2u64)
+        for e in rep_over.entries {
+            assert(!e.passed && e.measured.contains("exceeds cap=16"))
+        }
+
+        // Directory masquerading as a .png entry fails closed as not_regular_file without Fs.read()
+        std.sys.Fs.make_dir_all(std.path.join(ep, "clips/dir_fake.png"))?
+        let rep_dir = audit_episode_pngs(ep)
+        assert(!rep_dir.passed && rep_dir.failed_count == 1u64)
+        let saw_non_reg = false
+        for e in rep_dir.entries {
+            if e.measured == "not_regular_file" {
+                saw_non_reg = true
+            }
+        }
+        assert(saw_non_reg)
+    }
+}
+
+test "audit_svg_path fails closed via Fs.stat() before reading oversized or non-regular SVGs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_qc_svg_cap_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let valid_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><rect width=\"100\" height=\"100\" fill=\"#0000FF\"/></svg>"
+        let svg_dir = tmp.join("icons")?
+        std.sys.Fs.make_dir_all(svg_dir)?
+        let svg_path = std.path.join(svg_dir, "ok.svg")
+        std.sys.write_text(svg_path, valid_svg)?
+
+        // Within default XML_MAX_BYTES (2 MiB) and exact cap -> passes on both file and directory paths
+        assert(audit_svg_path(svg_path).passed)
+        assert(audit_svg_path(svg_dir).passed)
+        assert(audit_svg_path_with_cap(svg_path, valid_svg.len()).passed)
+
+        // Cap - 1 -> fails closed via Fs.stat() on both single-file and directory walk
+        let single_over = audit_svg_path_with_cap(svg_path, valid_svg.len() - 1u64)
+        assert(!single_over.passed && single_over.failures == 1u64)
+        assert(single_over.failed_results[0].errors[0].contains("exceeds size limit"))
+
+        let dir_over = audit_svg_path_with_cap(svg_dir, valid_svg.len() - 1u64)
+        assert(!dir_over.passed && dir_over.failures == 1u64)
+        assert(dir_over.failed_results[0].errors[0].contains("exceeds size limit"))
+
+        // Real > 2 MiB SVG fails closed under default audit_svg_path (bs.security.XML_MAX_BYTES)
+        let huge_path = tmp.join("huge.svg")?
+        let huge_bytes = Vec.filled(bs.security.XML_MAX_BYTES + 1u64, 32u8)
+        std.sys.Fs.write(huge_path, huge_bytes)?
+        let huge_rep = audit_svg_path(huge_path)
+        assert(!huge_rep.passed && huge_rep.failures == 1u64)
+        assert(huge_rep.failed_results[0].errors[0].contains("exceeds size limit"))
+
+        // Directory masquerading as .svg fails closed as non-regular file
+        let fake_svg_dir = std.path.join(svg_dir, "dir_fake.svg")
+        std.sys.Fs.make_dir_all(fake_svg_dir)?
+        let non_reg_rep = audit_svg_path(svg_dir)
+        assert(!non_reg_rep.passed && non_reg_rep.failures == 1u64)
+        assert(non_reg_rep.failed_results[0].errors[0].contains("not a regular file"))
+    }
+}

@@ -7,31 +7,6 @@ namespace bs.media
 
 pub const DEFAULT_ALLOWLIST_PATH: str = "assets/image-source-domains.json"
 
-/// Loads the media domain allowlist from `path_override` (or `assets/image-source-domains.json` when empty).
-pub fn load_media_allowlist(path_override: str) -> bs.security.HostAllowlist needs { std.sys.Fs, std.sys.Random } fails { bs.security.SecurityError } {
-    let p = if path_override.trim().is_empty() { DEFAULT_ALLOWLIST_PATH } else { path_override.trim() }
-    bs.security.HostAllowlist.load_file(p)?
-}
-
-/// Builds an `ImageAdmissionPolicy` from `HostAllowlist` limits (`max_megapixels` and `max_bytes`).
-pub fn admission_policy_from_allowlist(list: bs.security.HostAllowlist) -> bs.security.ImageAdmissionPolicy {
-    let max_px = if list.max_megapixels > 0u64 {
-        list.max_megapixels * 1000000u64
-    } else {
-        bs.security.MAX_UNTRUSTED_PIXELS
-    }
-    let max_b = if list.max_bytes > 0u64 {
-        list.max_bytes
-    } else {
-        bs.security.DEFAULT_MAX_IMAGE_BYTES
-    }
-    bs.security.ImageAdmissionPolicy {
-        max_pixels: max_px,
-        max_bytes: max_b,
-        max_dimension: 16384u64,
-    }
-}
-
 /// Filters a `MediaCandidate` using `HostAllowlist.validate_url`, `validate_redirect_chain`,
 /// `check_image_admission`, and standard media pipeline rules.
 /// Rejects `byte_size == 0u64` instead of coercing to `1u64`.
@@ -76,10 +51,27 @@ pub fn verify_asset_file_sha256(
     .None
 }
 
-/// Checks whether an on-disk media file carries a C2PA JUMBF provenance superbox marker.
-pub fn asset_has_c2pa_jumbf(repo_root: str, rel_path: str) -> bool needs { std.sys.Fs } fails { bs.security.SecurityError } {
+/// Checks whether an on-disk media file carries a C2PA JUMBF provenance superbox marker,
+/// enforcing a pre-read `Fs.stat()` byte cap before allocating memory.
+pub fn asset_has_c2pa_jumbf_capped(
+    repo_root: str,
+    rel_path: str,
+    max_bytes: u64,
+) -> bool needs { std.sys.Fs } fails { bs.security.SecurityError } {
     let resolved = bs.security.check_contained_path(repo_root, rel_path)?
     bs.security.check_symlink_target(repo_root, resolved)?
+    let st = std.sys.Fs.stat(resolved) catch {
+        std.sys.IoError { .. } => fail bs.security.SecurityError {
+            code: "IO_READ_FAIL",
+            message: "unable to stat asset for C2PA inspection: $rel_path",
+        }
+    }
+    if max_bytes > 0u64 && st.len > max_bytes {
+        fail bs.security.SecurityError {
+            code: "IMG_TOO_LARGE_BYTES",
+            message: "asset '$rel_path' size (${st.len} bytes) exceeds pre-read cap ($max_bytes)",
+        }
+    }
     let raw = std.sys.Fs.read(resolved) catch {
         std.sys.IoError { .. } => fail bs.security.SecurityError {
             code: "IO_READ_FAIL",
@@ -87,6 +79,11 @@ pub fn asset_has_c2pa_jumbf(repo_root: str, rel_path: str) -> bool needs { std.s
         }
     }
     bs.security.has_c2pa_jumbf_marker(raw.view_of())
+}
+
+/// Checks whether an on-disk media file carries a C2PA JUMBF provenance superbox marker.
+pub fn asset_has_c2pa_jumbf(repo_root: str, rel_path: str) -> bool needs { std.sys.Fs } fails { bs.security.SecurityError } {
+    asset_has_c2pa_jumbf_capped(repo_root, rel_path, bs.security.DEFAULT_MAX_IMAGE_BYTES)?
 }
 
 /// Validates an `AssetEntry` with full `bs.security` guards (path containment, symlink check,
@@ -116,53 +113,29 @@ pub fn validate_asset_entry_secure(
         }
     }
 
-    // 2. Host allowlist & CIDR check
+    // 2. Host allowlist & CIDR check (always enforces tiered editorial/brand allowlists)
+    let _ = enforce_strict_allowlist
     if !a.provenance.source_url.is_empty() {
         let is_editorial = a.provenance.license == "Editorial-Fair-Use"
         let is_brand = a.provenance.license == "Official-Brand-Asset"
-        let is_editorial_or_brand = is_editorial || is_brand
-        if enforce_strict_allowlist || !is_editorial_or_brand {
-            let tier_res = if is_editorial {
-                try list.validate_tiered_url(a.provenance.source_url, "editorial")
-            } else if is_brand {
-                try list.validate_tiered_url(a.provenance.source_url, "brand")
-            } else {
-                try list.validate_url(a.provenance.source_url)
-            }
-            if tier_res is .Err(e) {
-                diags.push(PreflightDiagnostic {
-                    code: "URL_ALLOWLIST_FAIL",
-                    asset_id: a.id.clone(),
-                    message: "[${e.code}] ${e.message}",
-                    remediation: "Use an HTTPS URL from assets/image-source-domains.json",
-                })
-            }
+        let tier_res = if is_editorial {
+            try list.validate_tiered_url(a.provenance.source_url, "editorial")
+        } else if is_brand {
+            try list.validate_tiered_url(a.provenance.source_url, "brand")
         } else {
-            let host_res = try bs.security.extract_https_host(a.provenance.source_url)
-            if host_res is .Err(e) {
-                diags.push(PreflightDiagnostic {
-                    code: "URL_SECURITY_FAIL",
-                    asset_id: a.id.clone(),
-                    message: "[${e.code}] ${e.message}",
-                    remediation: "Use a valid public HTTPS URL",
-                })
-            } else if host_res is .Ok(host) {
-                if bs.security.is_private_or_loopback_host(host)
-                    || list.denied.contains_str(host)
-                    || list.matches_denied_cidr(host)
-                {
-                    diags.push(PreflightDiagnostic {
-                        code: "SSRF_BLOCKED",
-                        asset_id: a.id.clone(),
-                        message: "blocked private/loopback/denied host: $host",
-                        remediation: "Replace with a verified public HTTPS source URL",
-                    })
-                }
-            }
+            try list.validate_url(a.provenance.source_url)
+        }
+        if tier_res is .Err(e) {
+            diags.push(PreflightDiagnostic {
+                code: "URL_ALLOWLIST_FAIL",
+                asset_id: a.id.clone(),
+                message: "[${e.code}] ${e.message}",
+                remediation: "Use an HTTPS URL from assets/image-source-domains.json",
+            })
         }
     }
 
-    // 3. On-disk existence (fail-closed), SHA-256 verification, SVG sanitization, C2PA hook, and image admission cap
+    // 3. On-disk existence (fail-closed), SHA-256 verification, pre-read stat cap, SVG sanitization, C2PA hook, and image admission cap
     if resolved_opt is .Some(resolved) {
         if !(std.sys.Fs.exists(resolved) ?? false) {
             diags.push(PreflightDiagnostic {
@@ -181,45 +154,82 @@ pub fn validate_asset_entry_secure(
                     remediation: "Recompute SHA-256 for '${a.path}' or restore the verified asset file",
                 })
             }
-            let raw_res = try std.sys.Fs.read(resolved)
-            if raw_res is .Ok(raw) {
-                let lower_path = std.text.ascii_lower_str(a.path)
-                if lower_path.ends_with(".svg") {
-                    let svg_res = try std.text.from_utf8_slice(raw.view_of())
-                    if svg_res is .Err(_) {
+            let lower_path = std.text.ascii_lower_str(a.path)
+            let is_svg = lower_path.ends_with(".svg")
+            let policy = admission_policy_from_allowlist(list)
+            let max_read_bytes = if is_svg {
+                if policy.max_bytes > 0u64 && policy.max_bytes < bs.security.XML_MAX_BYTES {
+                    policy.max_bytes
+                } else {
+                    bs.security.XML_MAX_BYTES
+                }
+            } else {
+                policy.max_bytes
+            }
+            let within_cap = match (try std.sys.Fs.stat(resolved)) {
+                .Err(_) => {
+                    diags.push(PreflightDiagnostic {
+                        code: "PATH_SECURITY_FAIL",
+                        asset_id: a.id.clone(),
+                        message: "unable to stat asset '${a.path}' before reading",
+                        remediation: "Ensure asset '${a.path}' is readable on disk",
+                    })
+                    false
+                }
+                .Ok(st) => {
+                    if max_read_bytes > 0u64 && st.len > max_read_bytes {
+                        let cap_code = if is_svg { "SVG_SECURITY_FAIL" } else { "IMAGE_ADMISSION_FAIL" }
                         diags.push(PreflightDiagnostic {
-                            code: "SVG_SECURITY_FAIL",
+                            code: cap_code,
                             asset_id: a.id.clone(),
-                            message: "SVG asset is not valid UTF-8",
-                            remediation: "Re-encode SVG asset as clean UTF-8 without binary payloads",
+                            message: "[IMG_TOO_LARGE_BYTES] asset '${a.path}' size (${st.len} bytes) exceeds pre-read cap ($max_read_bytes)",
+                            remediation: "Keep assets within max_bytes and XML_MAX_BYTES limits",
                         })
-                    } else if svg_res is .Ok(svg_text) {
-                        if (try bs.security.validate_svg(svg_text)) is .Err(e) {
+                        false
+                    } else {
+                        true
+                    }
+                }
+            }
+            if within_cap {
+                let raw_res = try std.sys.Fs.read(resolved)
+                if raw_res is .Ok(raw) {
+                    if is_svg {
+                        let svg_res = try std.text.from_utf8_slice(raw.view_of())
+                        if svg_res is .Err(_) {
                             diags.push(PreflightDiagnostic {
                                 code: "SVG_SECURITY_FAIL",
                                 asset_id: a.id.clone(),
-                                message: "[${e.code}] ${e.message}",
-                                remediation: "Sanitize SVG asset to remove scripts, DTD, SMIL, event handlers, or external refs",
+                                message: "SVG asset is not valid UTF-8",
+                                remediation: "Re-encode SVG asset as clean UTF-8 without binary payloads",
+                            })
+                        } else if svg_res is .Ok(svg_text) {
+                            if (try bs.security.validate_svg(svg_text)) is .Err(e) {
+                                diags.push(PreflightDiagnostic {
+                                    code: "SVG_SECURITY_FAIL",
+                                    asset_id: a.id.clone(),
+                                    message: "[${e.code}] ${e.message}",
+                                    remediation: "Sanitize SVG asset to remove scripts, DTD, SMIL, event handlers, or external refs",
+                                })
+                            }
+                        }
+                    } else if a.width > 0u64 && a.height > 0u64 {
+                        if bs.security.has_c2pa_jumbf_marker(raw.view_of()) {
+                            diags.push(PreflightDiagnostic {
+                                code: "C2PA_JUMBF_DETECTED",
+                                asset_id: a.id.clone(),
+                                message: "raster asset '${a.path}' contains an embedded C2PA JUMBF provenance superbox",
+                                remediation: "Strip embedded C2PA/JUMBF provenance boxes or replace '${a.path}' with a clean studio-normalized asset before rendering",
                             })
                         }
-                    }
-                } else if a.width > 0u64 && a.height > 0u64 {
-                    if bs.security.has_c2pa_jumbf_marker(raw.view_of()) {
-                        diags.push(PreflightDiagnostic {
-                            code: "C2PA_JUMBF_DETECTED",
-                            asset_id: a.id.clone(),
-                            message: "raster asset '${a.path}' contains an embedded C2PA JUMBF provenance superbox",
-                            remediation: "Strip embedded C2PA/JUMBF provenance boxes or replace '${a.path}' with a clean studio-normalized asset before rendering",
-                        })
-                    }
-                    let policy = admission_policy_from_allowlist(list)
-                    if (try bs.security.check_image_admission(a.width, a.height, raw.len(), policy)) is .Err(e) {
-                        diags.push(PreflightDiagnostic {
-                            code: "IMAGE_ADMISSION_FAIL",
-                            asset_id: a.id.clone(),
-                            message: "[${e.code}] ${e.message}",
-                            remediation: "Keep raster assets within max_megapixels and max_bytes limits",
-                        })
+                        if (try bs.security.check_image_admission(a.width, a.height, raw.len(), policy)) is .Err(e) {
+                            diags.push(PreflightDiagnostic {
+                                code: "IMAGE_ADMISSION_FAIL",
+                                asset_id: a.id.clone(),
+                                message: "[${e.code}] ${e.message}",
+                                remediation: "Keep raster assets within max_megapixels and max_bytes limits",
+                            })
+                        }
                     }
                 }
             }
@@ -275,56 +285,39 @@ pub fn validate_asset_manifest_secure(
     }
 }
 
-priv fn capture_spawn_opts() -> std.sys.SpawnOptions {
-    std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+priv fn capture_spawn_opts(pipe_stdin: bool) -> std.sys.SpawnOptions {
+    let stdin_mode = if pipe_stdin { std.sys.StdinMode.Pipe } else { std.sys.StdinMode.Null }
+    std.sys.SpawnOptions { stdin: stdin_mode, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
 }
 
-/// Resolves a hostname to IPv4/IPv6 addresses via `getent ahosts` (with Python `socket.getaddrinfo` fallback).
-pub fn resolve_host_dns_ips(host: str) -> Vec<str> needs { std.sys.Process } fails { bs.security.SecurityError } {
-    let ips: Vec<str> = []
-    let seen = Set.new<str>()
-    let cmd = std.sys.command("getent")
-    cmd.args.push("ahosts")
-    cmd.args.push(host.clone())
-    let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
-    if out_opt is .Some(out) {
-        for raw_line in out.stdout.lines() {
-            let line = raw_line.trim()
-            if line.is_empty() { continue }
-            let ip = line.split(" ")[0].trim()
-            if !ip.is_empty() && !seen.contains(ip) { seen.insert(ip.clone()); ips.push(ip) }
-        }
-    }
-    if ips.is_empty() {
-        let py = std.sys.command("python3")
-        py.args.push("-c")
-        py.args.push("import socket, sys; print('\\n'.join(dict.fromkeys(r[4][0] for r in socket.getaddrinfo(sys.argv[1], 443, type=socket.SOCK_STREAM))))")
-        py.args.push(host.clone())
-        let py_out = std.sys.Process.run(py) catch {
-            _ => fail bs.security.SecurityError { code: "DNS_RESOLVE_FAIL", message: "unable to resolve DNS for host: $host" }
-        }
-        for raw_line in py_out.stdout.lines() {
-            let ip = raw_line.trim()
-            if !ip.is_empty() && !seen.contains(ip) { seen.insert(ip.clone()); ips.push(ip) }
-        }
-    }
-    if ips.is_empty() {
-        fail bs.security.SecurityError { code: "DNS_NO_PUBLIC_IP", message: "DNS resolution returned no addresses for host: $host" }
-    }
-    ips
+/// Best-effort file removal on error cleanup paths; returns true if removed.
+pub fn best_effort_remove_file(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.remove(path)).is_ok()
 }
 
-/// Resolves `host` via system DNS and validates every returned IPv4/IPv6 address against
-/// `list`, failing closed if any private/denied IP is present and returning a validated IP.
-pub fn resolve_and_pin_hop_ip(host: str, list: bs.security.HostAllowlist) -> str needs { std.sys.Process } fails { bs.security.SecurityError } {
-    list.resolve_and_validate_host(host) { h => try resolve_host_dns_ips(h) }?
+priv fn best_effort_close_fd(move fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.close(move fd)).is_ok()
 }
 
-/// Streams a child process's stdout into memory with a strict hard byte cap (`max_bytes`).
-/// Aborts the child immediately if stdout exceeds `max_bytes` (mitigating chunked/unsized streams).
-pub fn stream_command_stdout_capped(cmd: std.sys.Command, max_bytes: u64) -> std.bytes.Bytes needs { std.sys.Process } fails { bs.security.SecurityError } {
-    let child = std.sys.spawn_io(cmd, capture_spawn_opts()) catch {
+/// Streams a child process's stdout into memory with optional stdin payload and a strict hard byte cap.
+/// Never logs or echoes `stdin_bytes` in error messages.
+pub fn stream_command_stdout_capped(
+    cmd: std.sys.Command,
+    stdin_bytes: [u8],
+    max_bytes: u64,
+) -> std.bytes.Bytes needs { std.sys.Process } fails { bs.security.SecurityError } {
+    let has_stdin = !stdin_bytes.is_empty()
+    let child = std.sys.spawn_io(cmd, capture_spawn_opts(has_stdin)) catch {
         _ => fail bs.security.SecurityError { code: "HTTP_FETCH_FAIL", message: "failed to spawn curl process" }
+    }
+    if has_stdin {
+        child.write_all(stdin_bytes) catch {
+            _ => {
+                std.sys.IoChild.abort(move child)
+                fail bs.security.SecurityError { code: "HTTP_FETCH_FAIL", message: "failed writing curl stdin config" }
+            }
+        }
+        child.close_stdin()
     }
     let out = std.bytes.Bytes.new()
     let chunk = std.bytes.Bytes.with_capacity(8192u64)
@@ -352,11 +345,26 @@ pub fn stream_command_stdout_capped(cmd: std.sys.Command, max_bytes: u64) -> std
     out
 }
 
-/// Streams a child process's stdout directly to `dest_path` with a strict hard byte cap (`max_bytes`).
-/// Aborts the child and deletes any partial output file immediately if bytes exceed `max_bytes`.
-pub fn stream_command_to_file_capped(cmd: std.sys.Command, dest_path: str, max_bytes: u64) -> u64 needs { std.sys.Fs, std.sys.Process } fails { bs.security.SecurityError } {
-    let child = std.sys.spawn_io(cmd, capture_spawn_opts()) catch {
+/// Streams a child process's stdout directly to `dest_path` with optional stdin payload and strict byte cap.
+/// Propagates `Fs.close` errors on the success path (removing `dest_path` before failing).
+pub fn stream_command_to_file_capped(
+    cmd: std.sys.Command,
+    stdin_bytes: [u8],
+    dest_path: str,
+    max_bytes: u64,
+) -> u64 needs { std.sys.Fs, std.sys.Process } fails { bs.security.SecurityError } {
+    let has_stdin = !stdin_bytes.is_empty()
+    let child = std.sys.spawn_io(cmd, capture_spawn_opts(has_stdin)) catch {
         _ => fail bs.security.SecurityError { code: "HTTP_DOWNLOAD_FAIL", message: "failed to spawn download process" }
+    }
+    if has_stdin {
+        child.write_all(stdin_bytes) catch {
+            _ => {
+                std.sys.IoChild.abort(move child)
+                fail bs.security.SecurityError { code: "HTTP_DOWNLOAD_FAIL", message: "failed writing download stdin config" }
+            }
+        }
+        child.close_stdin()
     }
     let fd = std.sys.Fs.open(dest_path, .Truncate) catch {
         _ => {
@@ -370,54 +378,47 @@ pub fn stream_command_to_file_capped(cmd: std.sys.Command, dest_path: str, max_b
         chunk.clear()
         let n = child.read_stdout_some(mut chunk) catch {
             _ => {
-                let _ = try std.sys.Fs.close(move fd)
+                let _ = best_effort_close_fd(move fd)
                 std.sys.IoChild.abort(move child)
-                let _ = try std.sys.Fs.remove(dest_path)
+                let _ = best_effort_remove_file(dest_path)
                 fail bs.security.SecurityError { code: "HTTP_DOWNLOAD_FAIL", message: "failed reading download stream" }
             }
         }
         if n == 0u64 { break }
         if max_bytes > 0u64 && total + n > max_bytes {
-            let _ = try std.sys.Fs.close(move fd)
+            let _ = best_effort_close_fd(move fd)
             std.sys.IoChild.abort(move child)
-            let _ = try std.sys.Fs.remove(dest_path)
+            let _ = best_effort_remove_file(dest_path)
             fail bs.security.SecurityError { code: "HTTP_SIZE_CAP", message: "streamed download exceeded max_bytes cap ($max_bytes)" }
         }
         std.sys.Fs.write_all(fd, chunk.view_of()) catch {
             _ => {
-                let _ = try std.sys.Fs.close(move fd)
+                let _ = best_effort_close_fd(move fd)
                 std.sys.IoChild.abort(move child)
-                let _ = try std.sys.Fs.remove(dest_path)
+                let _ = best_effort_remove_file(dest_path)
                 fail bs.security.SecurityError { code: "HTTP_DOWNLOAD_FAIL", message: "failed writing download target $dest_path" }
             }
         }
         total += n
     }
-    let _ = try std.sys.Fs.close(move fd)
+    std.sys.Fs.close(move fd) catch {
+        std.sys.IoError { .. } => {
+            std.sys.IoChild.abort(move child)
+            let _ = best_effort_remove_file(dest_path)
+            fail bs.security.SecurityError { code: "HTTP_DOWNLOAD_FAIL", message: "failed closing download target $dest_path" }
+        }
+    }
     let exit = std.sys.IoChild.wait(move child) catch {
         _ => {
-            let _ = try std.sys.Fs.remove(dest_path)
+            let _ = best_effort_remove_file(dest_path)
             fail bs.security.SecurityError { code: "HTTP_DOWNLOAD_FAIL", message: "failed waiting for download process" }
         }
     }
     if !(exit is .Code(0u8)) {
-        let _ = try std.sys.Fs.remove(dest_path)
+        let _ = best_effort_remove_file(dest_path)
         fail bs.security.SecurityError { code: "HTTP_DOWNLOAD_FAIL", message: "download command exited with non-zero status" }
     }
     total
-}
-
-/// Creates a unique private temporary directory via `mktemp -d`.
-pub fn create_fetch_temp_dir() -> str needs { std.sys.Process } fails { bs.security.SecurityError } {
-    let cmd = std.sys.command("mktemp")
-    cmd.args.push("-d")
-    cmd.args.push("/tmp/bs_media_fetch_XXXXXX")
-    let out = std.sys.Process.run(cmd) catch {
-        _ => fail bs.security.SecurityError { code: "TMPDIR_FAIL", message: "mktemp -d failed" }
-    }
-    let dir = out.stdout.trim()
-    if dir.is_empty() { fail bs.security.SecurityError { code: "TMPDIR_FAIL", message: "mktemp -d returned empty path" } }
-    dir
 }
 
 /// Validates a manifest `--out` path against `repo_root` via `check_contained_path` and

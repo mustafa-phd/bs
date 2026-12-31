@@ -30,29 +30,16 @@ pub struct CaptionFileInput {
 
 /// Verifies that UAX #9 BiDi isolate open controls (`LRI`/`RLI`/`FSI`) and `PDI` are balanced.
 pub fn has_balanced_bidi_isolates(text: str) -> bool {
-    let depth: i64 = 0i64
-    for ch in text.chars() {
-        let cp: u32 = ch
-        if cp == bs.rtl_qc.CHAR_LRI || cp == bs.rtl_qc.CHAR_RLI || cp == bs.rtl_qc.CHAR_FSI { depth += 1i64 }
-        else if cp == bs.rtl_qc.CHAR_PDI {
-            depth -= 1i64
-            if depth < 0i64 { return false }
-        }
-    }
-    depth == 0i64
+    bs.rtl_qc.has_balanced_bidi_isolates(text, false)
 }
 
 priv fn has_forbidden_arabic_spelling(text: str) -> bool {
     bs.editorial_core.has_any_violation(text, bs.editorial_core.EditorialProfile.caption())
 }
 
-/// Returns true if `text` contains at least one UAX #9 BiDi isolate open control (`LRI`/`RLI`/`FSI`).
+/// Returns true if `text` contains any UAX #9 BiDi isolate control (`LRI`/`RLI`/`FSI`/`PDI`).
 pub fn has_any_bidi_isolate(text: str) -> bool {
-    for ch in text.chars() {
-        let cp: u32 = ch
-        if cp == bs.rtl_qc.CHAR_LRI || cp == bs.rtl_qc.CHAR_RLI || cp == bs.rtl_qc.CHAR_FSI { return true }
-    }
-    false
+    bs.rtl_qc.has_any_bidi_isolate(text)
 }
 
 /// Returns true if cue text lines (ignoring timestamp/markup lines) mix Arabic and Latin/ASCII digits.
@@ -120,48 +107,6 @@ priv fn extract_vtt_language_header(content: str) -> str {
     ""
 }
 
-priv fn is_valid_vtt_entity_at(line: str, amp_pos: u64) -> bool {
-    let rest = line[amp_pos..line.len()]
-    rest.starts_with("&amp;") || rest.starts_with("&lt;") || rest.starts_with("&gt;")
-        || rest.starts_with("&lrm;") || rest.starts_with("&rlm;") || rest.starts_with("&nbsp;")
-}
-
-priv fn validate_vtt_cue_escaping(content: str, mut errors: Vec<str>) {
-    let lines: Vec<str> = []
-    for l in content.lines() { lines.push(l.clone()) }
-    let in_header = true
-    let idx: u64 = 0u64
-    let escape_errs: u64 = 0u64
-    while idx < lines.len() {
-        let line_no = idx + 1u64
-        let trimmed = lines[idx].trim()
-        let is_cue_id = idx + 1u64 < lines.len() && lines[idx + 1u64].contains(" --> ")
-        idx += 1u64
-        if in_header {
-            if trimmed.is_empty() { in_header = false }
-            continue
-        }
-        if trimmed.is_empty() || is_cue_id || trimmed.contains(" --> ") { continue }
-        for i in 0u64..trimmed.len() {
-            let b = trimmed.byte(i)
-            let msg = if b == 38u8 && !is_valid_vtt_entity_at(trimmed, i) {
-                "WebVTT cue line $line_no contains unescaped '&' (use &amp;)"
-            } else if b == 60u8 {
-                "WebVTT cue line $line_no contains unescaped '<' (use &lt;)"
-            } else if b == 62u8 {
-                "WebVTT cue line $line_no contains unescaped '>' (use &gt;)"
-            } else { "" }
-            if !msg.is_empty() {
-                if escape_errs < 20u64 {
-                    errors.push(msg)
-                    escape_errs += 1u64
-                }
-                break
-            }
-        }
-    }
-}
-
 priv fn infer_caption_lang(path: str, content: str) -> str {
     let vtt_lang = extract_vtt_language_header(content)
     if vtt_lang == "ar" || vtt_lang == "ara" { return "ara" }
@@ -180,9 +125,19 @@ priv fn validate_parsed_cues(format: str, cues: Vec<bs.seo.ParsedSrtCue>, mut er
         return
     }
     let prev_end: u64 = 0u64
+    let prev_seq: u64 = 0u64
     let timing_errs: u64 = 0u64
     for i in 0..cues.len() {
         let c = cues[i]
+        if format == "srt" {
+            if c.seq_num == 0u64 || c.seq_num <= prev_seq {
+                if timing_errs < 20u64 {
+                    errors.push("srt cue #${c.index} has missing or non-monotonic sequence number (${c.seq_num} after $prev_seq)")
+                    timing_errs += 1u64
+                }
+            }
+            prev_seq = c.seq_num
+        }
         if c.end_ns <= c.start_ns {
             if timing_errs < 20u64 {
                 errors.push("$format cue #${c.index} has non-positive duration")
@@ -193,6 +148,26 @@ priv fn validate_parsed_cues(format: str, cues: Vec<bs.seo.ParsedSrtCue>, mut er
             if (dur < bs.seo.MIN_CUE_DURATION_NS || dur > bs.seo.MAX_CUE_DURATION_NS) && timing_errs < 20u64 {
                 errors.push("$format cue #${c.index} duration ${dur / 1000000u64}ms outside 1000..7000ms bounds")
                 timing_errs += 1u64
+            }
+            let total_vis: u64 = 0u64
+            let line_count: u64 = 0u64
+            for ln in c.text.lines() {
+                let t = ln.trim()
+                if t.is_empty() { continue }
+                line_count += 1u64
+                total_vis += count_visible_line_chars(t)
+            }
+            if (total_vis > bs.seo.MAX_CUE_CHARS || line_count > 2u64) && timing_errs < 20u64 {
+                errors.push("$format cue #${c.index} exceeds limits ($total_vis chars, $line_count lines; max ${bs.seo.MAX_CUE_CHARS} chars / 2 lines)")
+                timing_errs += 1u64
+            }
+            let dur_s = dur.to_f64() / 1000000000.0
+            if dur_s > 0.0 {
+                let cps = total_vis.to_f64() / dur_s
+                if cps > 22.0 && timing_errs < 20u64 {
+                    errors.push("$format cue #${c.index} reading speed ${cps} cps exceeds 22.0 cps ceiling")
+                    timing_errs += 1u64
+                }
             }
         }
         if i > 0u64 && c.start_ns < prev_end && timing_errs < 20u64 {
@@ -207,12 +182,11 @@ priv fn validate_parsed_cues(format: str, cues: Vec<bs.seo.ParsedSrtCue>, mut er
     }
 }
 
-/// Validates an SRT caption string (comma-decimal timestamps, cue timing/duration bounds <= 7.0s, BiDi isolates, Arabic spelling).
+/// Validates an SRT caption string (strict comma-decimal timestamps, monotonic sequence numbers,
+/// cue timing/duration bounds 1.0..7.0s, <= 42 chars/line, <= 22 CPS, BiDi isolates, Arabic spelling).
 pub fn validate_srt_content(path: str, content: str) -> CaptionCheckResult {
     let errors: Vec<str> = []
-    if !content.contains(" --> ") || !content.contains(",") {
-        errors.push("missing SRT comma-decimal cue timestamps")
-    }
+    validate_cue_timestamp_lines("srt", content, 44u8, false, mut errors)
     if !has_balanced_bidi_isolates(content) {
         errors.push("unbalanced UAX #9 BiDi isolate controls (LRI/RLI/FSI/PDI)")
     }
@@ -228,8 +202,8 @@ pub fn validate_srt_content(path: str, content: str) -> CaptionCheckResult {
     CaptionCheckResult { path: path.clone(), format: "srt", passed: errors.is_empty(), errors }
 }
 
-/// Validates a WebVTT caption string (`WEBVTT` header, BCP 47 `ar`/`en` tag, cue entity escaping,
-/// cue timing/duration bounds <= 7.0s, BiDi isolates).
+/// Validates a WebVTT caption string (`WEBVTT` header, BCP 47 `ar`/`en` tag, strict dot-decimal timestamps,
+/// cue entity escaping with valid WebVTT inline spans, timing/duration/line/CPS bounds, BiDi isolates).
 pub fn validate_vtt_content(path: str, content: str) -> CaptionCheckResult {
     let errors: Vec<str> = []
     if !content.starts_with("WEBVTT") { errors.push("missing WEBVTT header") }
@@ -237,9 +211,7 @@ pub fn validate_vtt_content(path: str, content: str) -> CaptionCheckResult {
     if vtt_lang != "ar" && vtt_lang != "en" {
         errors.push("missing or non-BCP-47 WebVTT Language header (expected 'Language: ar' or 'Language: en', got '$vtt_lang')")
     }
-    if !content.contains(" --> ") || !content.contains(".") {
-        errors.push("missing WebVTT dot-decimal cue timestamps")
-    }
+    validate_cue_timestamp_lines("vtt", content, 46u8, true, mut errors)
     validate_vtt_cue_escaping(content, mut errors)
     if !has_balanced_bidi_isolates(content) {
         errors.push("unbalanced UAX #9 BiDi isolate controls (LRI/RLI/FSI/PDI)")
@@ -256,8 +228,8 @@ pub fn validate_vtt_content(path: str, content: str) -> CaptionCheckResult {
     CaptionCheckResult { path: path.clone(), format: "vtt", passed: errors.is_empty(), errors }
 }
 
-/// Validates a TTML 1.0 caption string (`bs.security.validate_ttml`, `TTML 1.0` namespace, BCP 47
-/// `xml:lang="ar"|"en"`, cue timing/duration bounds <= 7.0s, BiDi isolates).
+/// Validates a TTML 1.0 caption string (`bs.security.validate_ttml`, root `<tt>` `xmlns` & BCP 47
+/// `xml:lang="ar"|"en"`, cue timing/duration/line/CPS bounds, BiDi isolates).
 pub fn validate_ttml_content(path: str, content: str) -> CaptionCheckResult {
     let errors: Vec<str> = []
     let sec_ok = try { bs.security.validate_ttml(content)?; true } catch {
@@ -267,11 +239,12 @@ pub fn validate_ttml_content(path: str, content: str) -> CaptionCheckResult {
         }
     }
     if sec_ok {
-        if !content.contains("http://www.w3.org/ns/ttml") {
-            errors.push("missing TTML 1.0 namespace http://www.w3.org/ns/ttml")
+        let root_tag = extract_ttml_root_open_tag(content)
+        if !root_tag.contains("xmlns=\"http://www.w3.org/ns/ttml\"") {
+            errors.push("root <tt> element missing TTML 1.0 namespace xmlns=\"http://www.w3.org/ns/ttml\"")
         }
-        if !(content.contains("xml:lang=\"ar\"") || content.contains("xml:lang=\"en\"")) {
-            errors.push("missing BCP 47 xml:lang attribute (expected xml:lang=\"ar\" or xml:lang=\"en\")")
+        if !(root_tag.contains("xml:lang=\"ar\"") || root_tag.contains("xml:lang=\"en\"")) {
+            errors.push("root <tt> element missing BCP 47 xml:lang attribute (expected xml:lang=\"ar\" or xml:lang=\"en\")")
         }
         if !content.contains("begin=\"") || !content.contains("end=\"") {
             errors.push("missing TTML <p begin=... end=...> timed cues")
@@ -280,7 +253,7 @@ pub fn validate_ttml_content(path: str, content: str) -> CaptionCheckResult {
             errors.push("unbalanced UAX #9 BiDi isolate controls (LRI/RLI/FSI/PDI)")
         }
         let cues = bs.seo.parse_ttml_cues(content)
-        if content.contains("xml:lang=\"ar\"") {
+        if root_tag.contains("xml:lang=\"ar\"") {
             if parsed_cues_have_mixed_ltr(cues) && !has_any_bidi_isolate(content) {
                 errors.push("Arabic TTML mixes LTR tokens without UAX #9 BiDi isolates (LRI/RLI/PDI)")
             }

@@ -38,6 +38,12 @@ pub fn validate_svg_content(path: str, content: str) -> SvgCheckResult {
             errors.push("SVG missing viewBox or explicit width/height attributes")
         }
     }
+    let raw_bytes = std.bytes.of_str(content)
+    if bs.png.range_has_c2pa_ascii(raw_bytes.view_of(), 0u64, raw_bytes.len())
+        || bs.security.has_c2pa_jumbf_marker(raw_bytes.view_of())
+    {
+        errors.push("SVG contains forbidden C2PA/JUMBF metadata")
+    }
     SvgCheckResult {
         path: path.clone(),
         passed: errors.is_empty(),
@@ -45,9 +51,47 @@ pub fn validate_svg_content(path: str, content: str) -> SvgCheckResult {
     }
 }
 
+priv fn read_and_validate_svg_file(path: str, max_bytes: u64) -> SvgCheckResult needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { .. } => {
+            return SvgCheckResult {
+                path: path.clone(),
+                passed: false,
+                errors: ["failed to stat SVG file"],
+            }
+        }
+    }
+    if st.kind != std.sys.FileKind.File {
+        return SvgCheckResult {
+            path: path.clone(),
+            passed: false,
+            errors: ["SVG path is not a regular file"],
+        }
+    }
+    if st.len > max_bytes {
+        return SvgCheckResult {
+            path: path.clone(),
+            passed: false,
+            errors: ["SVG file size ${st.len} bytes exceeds size limit of $max_bytes bytes"],
+        }
+    }
+    let txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None
+    }
+    match txt_opt {
+        .Some(txt) => validate_svg_content(path, txt),
+        .None => SvgCheckResult {
+            path: path.clone(),
+            passed: false,
+            errors: ["failed to read SVG file as UTF-8"],
+        },
+    }
+}
+
 priv fn walk_svg_dir_readonly(
     dir: str,
     depth: u64,
+    max_bytes: u64,
     mut checked: u64,
     mut failed: Vec<SvgCheckResult>,
 ) needs { std.sys.Fs } {
@@ -69,49 +113,29 @@ priv fn walk_svg_dir_readonly(
         let lower = std.text.ascii_lower_str(e.name)
         if lower.ends_with(".svg") {
             checked += 1u64
-            let txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text(full)?) } catch {
-                std.sys.IoError { .. } | std.Malformed { .. } => .None
-            }
-            let res = match txt_opt {
-                .Some(txt) => validate_svg_content(full, txt),
-                .None => SvgCheckResult {
-                    path: full.clone(),
-                    passed: false,
-                    errors: ["failed to read SVG file as UTF-8"],
-                },
-            }
+            let res = read_and_validate_svg_file(full, max_bytes)
             if !res.passed {
                 failed.push(res)
             }
-        } else if !e.name.contains(".") {
-            walk_svg_dir_readonly(full, depth + 1u64, mut checked, mut failed)
+        } else if e.kind == std.sys.FileKind.Dir && !e.name.starts_with(".") {
+            walk_svg_dir_readonly(full, depth + 1u64, max_bytes, mut checked, mut failed)
         }
     }
 }
 
-/// Strictly read-only audit of an SVG file or directory tree (e.g. `assets/brand`, `assets/icons`).
-pub fn audit_svg_path(root: str) -> SvgAuditReport needs { std.sys.Fs } {
+/// Strictly read-only audit of an SVG file or directory tree enforcing a pre-read byte-size cap.
+pub fn audit_svg_path_with_cap(root: str, max_bytes: u64) -> SvgAuditReport needs { std.sys.Fs } {
     let checked: u64 = 0u64
     let failed: Vec<SvgCheckResult> = []
     let lower = std.text.ascii_lower_str(root)
     if lower.ends_with(".svg") {
         checked = 1u64
-        let txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text(root)?) } catch {
-            std.sys.IoError { .. } | std.Malformed { .. } => .None
-        }
-        let res = match txt_opt {
-            .Some(txt) => validate_svg_content(root, txt),
-            .None => SvgCheckResult {
-                path: root.clone(),
-                passed: false,
-                errors: ["failed to read SVG file as UTF-8"],
-            },
-        }
+        let res = read_and_validate_svg_file(root, max_bytes)
         if !res.passed {
             failed.push(res)
         }
     } else {
-        walk_svg_dir_readonly(root, 0u64, mut checked, mut failed)
+        walk_svg_dir_readonly(root, 0u64, max_bytes, mut checked, mut failed)
     }
     let fail_count = failed.len()
     SvgAuditReport {
@@ -121,6 +145,12 @@ pub fn audit_svg_path(root: str) -> SvgAuditReport needs { std.sys.Fs } {
         passed: checked > 0u64 && fail_count == 0u64,
         failed_results: failed,
     }
+}
+
+/// Strictly read-only audit of an SVG file or directory tree (e.g. `assets/brand`, `assets/icons`),
+/// enforcing `bs.security.XML_MAX_BYTES` (2 MiB) via `std.sys.Fs.stat()` before reading.
+pub fn audit_svg_path(root: str) -> SvgAuditReport needs { std.sys.Fs } {
+    audit_svg_path_with_cap(root, bs.security.XML_MAX_BYTES)
 }
 
 /// Evaluates read-only SVG 1.1 / SVG 2 audit as a deterministic QC gate (`SVG`).

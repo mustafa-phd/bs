@@ -244,7 +244,7 @@ test "3-stem mix graph wires dialogue, music, and sfx stems into sidechain ducki
     let has_3stem_graph = for a in cmd.args {
         if a.contains("[0:a]asplit=3[dlg_m][dlg_s][dlg_mix]")
             && a.contains("[bed][dlg_m]sidechaincompress=threshold=")
-            && a.contains("[2:a][dlg_s]sidechaincompress=threshold=")
+            && a.contains("[2:a]volume=${duck.sfx_idle_db}dB[sfx_bed];[sfx_bed][dlg_s]sidechaincompress=threshold=")
             && a.contains(":makeup=1[ducked_music]")
             && a.contains(":makeup=1[ducked_sfx]")
             && a.contains("[dlg_mix][ducked_music][ducked_sfx]amix=inputs=3")
@@ -303,4 +303,121 @@ test "loudnorm pass-1 stderr parser extracts real FFmpeg JSON block and execute_
         }
         assert(real_res.executed && real_res.exit_ok && real_res.stdout.contains("bs_audio_exec_ok"))
     }
+}
+
+priv fn make_extensible_24bit_wav(subformat_byte0: u8, data_len: u32, truncate: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le(4u32 + 48u32 + 8u32 + data_len)
+    b.push_str("WAVE")
+    // 40-byte WAVEFORMATEXTENSIBLE fmt chunk (0xFFFE)
+    b.push_str("fmt ")
+    b.push_u32_le(40u32)
+    b.push_u16_le(65534u16) // WAVE_FORMAT_EXTENSIBLE
+    b.push_u16_le(2u16)     // stereo
+    b.push_u32_le(48000u32) // 48 kHz
+    b.push_u32_le(288000u32) // byte rate
+    b.push_u16_le(6u16)     // block align
+    b.push_u16_le(24u16)    // 24-bit
+    b.push_u16_le(22u16)    // cbSize
+    b.push_u16_le(24u16)    // wValidBitsPerSample
+    b.push_u32_le(3u32)     // dwChannelMask (L/R)
+    // SubFormat GUID (KSDATAFORMAT_SUBTYPE_PCM when subformat_byte0 == 0x01)
+    let guid: Vec<u8> = [
+        subformat_byte0, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x10u8, 0x00u8,
+        0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8,
+    ]
+    b.push_bytes(guid.view_of())
+    b.push_str("data")
+    b.push_u32_le(data_len)
+    let actual_data = if truncate && data_len > 2u32 { data_len - 2u32 } else { data_len }
+    for _ in 0u32..actual_data {
+        b.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "Wave 5: WAVE_FORMAT_EXTENSIBLE 0xFFFE 24-bit PCM passes, non-PCM/truncated/empty fail closed" {
+    let valid_ext = make_extensible_24bit_wav(0x01u8, 12u32, false)
+    let info = inspect_wav_bytes(valid_ext.view_of())?
+    assert(info.audio_format == 65534u64 && info.is_extensible_pcm && info.bits_per_sample == 24u64)
+    validate_stem_wav(info)?
+
+    // IEEE float extensible SubFormat (0x03) rejected
+    let float_ext = make_extensible_24bit_wav(0x03u8, 12u32, false)
+    let float_info = inspect_wav_bytes(float_ext.view_of())?
+    assert(!float_info.is_extensible_pcm)
+    let non_pcm_err = try { validate_stem_wav(float_info)?; false } catch { e => e.code == "A5_PCM" }
+    assert(non_pcm_err)
+
+    // Truncated WAV chunk fails closed with WAV_TRUNCATED
+    let trunc_wav = make_extensible_24bit_wav(0x01u8, 12u32, true)
+    let trunc_err = try { let _ = inspect_wav_bytes(trunc_wav.view_of())?; false } catch { e => e.code == "WAV_TRUNCATED" }
+    assert(trunc_err)
+
+    // Empty data chunk fails closed with WAV_EMPTY_DATA
+    let empty_wav = make_extensible_24bit_wav(0x01u8, 0u32, false)
+    let empty_err = try { let _ = inspect_wav_bytes(empty_wav.view_of())?; false } catch { e => e.code == "WAV_EMPTY_DATA" }
+    assert(empty_err)
+}
+
+test "Wave 5: audio platform validation, NaN guards, headroom unification, and MLA language tags" {
+    let spec = AudioMasterSpec.canonical()
+    let base = AudioTelemetry {
+        standard: "ITU-R BS.1770-6",
+        ebu_r128_compliant: true,
+        resampler: "soxr",
+        resampler_precision: 28u64,
+        integrated_lufs: -14.0,
+        true_peak_dbtp: -1.1,
+        speech_separation_db: 22.0,
+        sample_rate_hz: 48000u64,
+        channels: 2u64,
+        codec: "aac",
+        profile: "LC",
+        bitrate_kbps: 384u64,
+        has_adm_metadata: false,
+        language: "eng",
+    }
+    // Valid post-encode AAC at -1.1 dBTP with eng language passes youtube
+    validate_audio_telemetry(spec, base, "youtube")?
+
+    // Unrecognized platform fails closed
+    let bad_plat = try { validate_audio_telemetry(spec, base, "tiktok")?; false } catch { e => e.code == "Q7_PLATFORM" }
+    assert(bad_plat)
+
+    // Pre-AAC headroom violation (> -1.5 dBTP) caught when measured
+    let hot_pre = AudioTelemetry {
+        standard: "ITU-R BS.1770-6", ebu_r128_compliant: true, resampler: "soxr", resampler_precision: 28u64,
+        integrated_lufs: -14.0, true_peak_dbtp: -1.1, speech_separation_db: 22.0,
+        sample_rate_hz: 48000u64, channels: 2u64, codec: "aac", profile: "LC", bitrate_kbps: 384u64,
+        has_adm_metadata: false, pre_aac_true_peak_dbtp: .Some(-1.2),
+    }
+    let headroom_err = try { validate_audio_telemetry(spec, hot_pre, "youtube")?; false } catch { e => e.code == "Q7_AAC_HEADROOM" }
+    assert(headroom_err)
+
+    // NaN loudness rejected fail-closed
+    let nan_val = 0.0 / 0.0
+    let nan_t = AudioTelemetry {
+        standard: "ITU-R BS.1770-6", ebu_r128_compliant: true, resampler: "soxr", resampler_precision: 28u64,
+        integrated_lufs: nan_val, true_peak_dbtp: -1.6, speech_separation_db: 22.0,
+        sample_rate_hz: 48000u64, channels: 2u64, codec: "aac", profile: "LC", bitrate_kbps: 384u64,
+        has_adm_metadata: false,
+    }
+    let nan_err = try { validate_audio_telemetry(spec, nan_t, "youtube")?; false } catch { e => e.code == "Q7_LOUDNESS" }
+    assert(nan_err)
+
+    // tags.language parsed & validated in parse_ffprobe_audio_json
+    let ok_eng_json = "{\"streams\":[{\"codec_type\":\"audio\",\"codec_name\":\"aac\",\"profile\":\"LC\",\"sample_rate\":\"48000\",\"channels\":2,\"bit_rate\":\"256000\",\"tags\":{\"language\":\"eng\"}}]}"
+    let st_eng = parse_ffprobe_audio_json(ok_eng_json)?
+    assert(st_eng.language == "eng")
+    let bad_und_json = "{\"streams\":[{\"codec_type\":\"audio\",\"codec_name\":\"aac\",\"profile\":\"LC\",\"sample_rate\":\"48000\",\"channels\":2,\"bit_rate\":\"256000\",\"tags\":{\"language\":\"und\"}}]}"
+    let lang_err = try { let _ = parse_ffprobe_audio_json(bad_und_json)?; false } catch { e => e.code == "FFPROBE_LANGUAGE" }
+    assert(lang_err)
+
+    // Parameterized language in AAC encode & mux commands
+    let aac_eng = build_aac_encode_cmd("ffmpeg", AacEncodePaths { master_wav: "m.wav", out_m4a: "en.m4a", bitrate: "256k", language: "eng" })
+    assert(aac_eng.args.contains("language=eng"))
+    let mux_eng = build_audio_copy_mux_cmd("ffmpeg", MuxCopyPaths { video_mp4: "v.mp4", aac_m4a: "en.m4a", out_mp4: "o.mp4", video_language: "ara", audio_language: "eng" })
+    assert(mux_eng.args.contains("language=ara") && mux_eng.args.contains("language=eng"))
 }

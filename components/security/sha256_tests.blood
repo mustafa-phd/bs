@@ -155,3 +155,83 @@ test "has_c2pa_jumbf_marker supports LBox == 0 unbounded JUMBF boxes and rejects
     }
     assert !has_c2pa_jumbf_marker(short_lbox0.view_of())
 }
+
+priv fn push_png_chunk_test(mut out: std.bytes.Bytes, tag: str, body: [u8]) {
+    out.push_u32_be(body.len().to_u32())
+    out.push_str(tag)
+    out.push_bytes(body)
+    out.push_u32_be(0u32)
+}
+
+test "streaming sha256_bytes matches FIPS 180-4 multi-block vectors and has_c2pa_jumbf_marker skips PNG IDAT while scanning ancillary chunks" {
+    // 55, 56, 63, 64, 65 byte boundary cases + 112-byte NIST two-block vector
+    assert sha256_str("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu")
+        == "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
+    let b64 = std.bytes.Bytes.with_capacity(64u64)
+    for _ in 0u64..64u64 { b64.push_byte(97u8) }
+    assert sha256_bytes(b64.view_of()) == "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
+
+    let manifest_uuid: Vec<u8> = [
+        0x63u8, 0x32u8, 0x70u8, 0x61u8, 0x00u8, 0x11u8, 0x00u8, 0x10u8,
+        0x80u8, 0x00u8, 0x00u8, 0xaau8, 0x00u8, 0x38u8, 0x9bu8, 0x71u8,
+    ]
+    let jumd = make_jumd_box(manifest_uuid.view_of(), 0x03u8, "c2pa", false)
+    let jumb = wrap_jumb_superbox(jumd.view_of(), false)
+
+    // PNG with JUMBF placed inside IDAT is skipped (pixel data), whereas JUMBF in caBX or unknown ancillary chunk is detected
+    let png_sig: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    let ihdr = Vec.filled(13u64, 0u8)
+    let empty: Vec<u8> = []
+
+    let png_idat = std.bytes.Bytes.new()
+    png_idat.push_bytes(png_sig.view_of())
+    push_png_chunk_test(mut png_idat, "IHDR", ihdr.view_of())
+    push_png_chunk_test(mut png_idat, "IDAT", jumb.view_of())
+    push_png_chunk_test(mut png_idat, "IEND", empty.view_of())
+    assert !has_c2pa_jumbf_marker(png_idat.view_of())
+
+    let png_cabx = std.bytes.Bytes.new()
+    png_cabx.push_bytes(png_sig.view_of())
+    push_png_chunk_test(mut png_cabx, "IHDR", ihdr.view_of())
+    push_png_chunk_test(mut png_cabx, "caBX", jumb.view_of())
+    push_png_chunk_test(mut png_cabx, "IDAT", empty.view_of())
+    push_png_chunk_test(mut png_cabx, "IEND", empty.view_of())
+    assert has_c2pa_jumbf_marker(png_cabx.view_of())
+
+    let png_anc = std.bytes.Bytes.new()
+    png_anc.push_bytes(png_sig.view_of())
+    push_png_chunk_test(mut png_anc, "IHDR", ihdr.view_of())
+    push_png_chunk_test(mut png_anc, "zZZz", jumb.view_of())
+    push_png_chunk_test(mut png_anc, "IEND", empty.view_of())
+    assert has_c2pa_jumbf_marker(png_anc.view_of())
+}
+
+test "sha256_file_capped enforces Fs.stat() byte-size limit before reading" {
+    assert MAX_SHA256_FILE_BYTES == 134217728u64
+    provide { std.sys.MemFs } {
+        let p = "payload.bin"
+        let content = "abc1234567890"
+        std.sys.write_text(p, content)?
+        let expected = sha256_str(content)
+
+        // Default sha256_file and exact-size cap pass
+        assert sha256_file(p)? == expected
+        assert sha256_file_capped(p, content.len())? == expected
+
+        // Cap below file size fails closed with SHA256_SIZE_EXCEEDED
+        let over_code = match (try sha256_file_capped(p, content.len() - 1u64)) {
+            .Ok(_) => ""
+            .Err(e) => e.code
+        }
+        assert over_code == "SHA256_SIZE_EXCEEDED"
+
+        // Non-regular directory fails closed with SHA256_READ_FAIL
+        let dir_p = "sub"
+        std.sys.Fs.make_dir_all(dir_p)?
+        let dir_code = match (try sha256_file_capped(dir_p, 1024u64)) {
+            .Ok(_) => ""
+            .Err(e) => e.code
+        }
+        assert dir_code == "SHA256_READ_FAIL"
+    }
+}

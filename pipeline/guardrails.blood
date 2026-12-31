@@ -42,10 +42,9 @@ pub fn audit_blood_file(path: str, content: str, mut report: GuardrailReport) {
         report.warnings.push("$path exceeds 450-line warning threshold (${line_count} lines)")
     }
 
-    // Ban unaudited crypto/TLS imports in production code using structural token parsing
-    let is_test = path.ends_with("_tests.blood") || path.ends_with("_spec.blood")
+    // Ban unaudited crypto/TLS imports across all files (including *_tests.blood and *_spec.blood)
     let is_self = path.ends_with("pipeline/guardrails.blood") || path.ends_with("pipeline/structural_audit.blood")
-    if !is_test && !is_self {
+    if !is_self {
         if has_banned_crypto_or_tls_ref(content) {
             report.errors.push("$path references unaudited crypto/TLS in production boundary")
         }
@@ -192,7 +191,7 @@ priv fn audit_videos_process_boundary(
     let ep_files: Vec<str> = []
     collect_blood_files(dir_path, mut ep_files)
     for f in ep_files {
-        if f.ends_with("package.blood") || f.ends_with("_tests.blood") || f.ends_with("_spec.blood") {
+        if f.ends_with("package.blood") {
             continue
         }
         let text = std.sys.Fs.read_text(f) catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
@@ -200,11 +199,52 @@ priv fn audit_videos_process_boundary(
             let msg = "$f references forbidden std.sys.Process/command inside videos/"
             let norm_f = std.path.normalize(f)
             if member_dir == "videos/iraq-digital-govt" && norm_f.ends_with(ch01_frozen_rel) {
-                report.warnings.push("legacy waiver (frozen ch01_render.blood only): $msg")
+                if has_new_unsafe_process_pattern(text) {
+                    report.errors.push("waived file $f introduced forbidden unsafe process pattern (RawCommand/Command/IoChild/spawn_io/wildcard/alias)")
+                } else {
+                    report.warnings.push("legacy waiver (frozen ch01_render.blood only): $msg")
+                }
             } else {
                 report.errors.push(msg)
             }
         }
+    }
+}
+
+priv fn audit_all_videos_on_disk(
+    repo_root: str,
+    audited_members: Vec<str>,
+    mut report: GuardrailReport,
+) needs { std.sys.Fs } {
+    let videos_root = std.path.join(repo_root, "videos")
+    if !(std.sys.Fs.exists(videos_root) ?? false) {
+        return
+    }
+    let entries = std.sys.Fs.list(videos_root) catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if e.name.starts_with(".") || should_skip_scan_dir(e.name) {
+            continue
+        }
+        let rel_dir = "videos/${e.name}"
+        if audited_members.contains(rel_dir) {
+            continue
+        }
+        let full_dir = std.path.join(videos_root, e.name)
+        // Skip regular files under videos/
+        let _ = std.sys.Fs.list(full_dir) catch { std.sys.IoError { .. } => continue }
+        let pkg_path = std.path.join(full_dir, "package.blood")
+        let manifest = if (std.sys.Fs.exists(pkg_path) ?? false) {
+            let pkg_src = std.sys.Fs.read_text(pkg_path) catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => {
+                    report.errors.push("unable to read unlisted video manifest: $pkg_path")
+                    ""
+                }
+            }
+            parse_package_manifest(pkg_src)
+        } else {
+            PackageManifest { name: rel_dir.clone(), deps: [], dep_entries: [], caps: [], test_caps: [] }
+        }
+        audit_videos_process_boundary(repo_root, rel_dir, manifest, mut report)
     }
 }
 
@@ -287,6 +327,9 @@ priv fn audit_workspace_dag(repo_root: str, mut report: GuardrailReport) needs {
             dfs_detect_cycle(pkg_name, adj, mut color, mut report)
         }
     }
+
+    // Also audit all unlisted subdirectories under videos/ on disk
+    audit_all_videos_on_disk(repo_root, members, mut report)
 }
 
 /// Audits the repository root for:

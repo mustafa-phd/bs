@@ -1,6 +1,9 @@
 /// CLI subcommand handlers for `check-video-probe` and `check-audio-probe` in `bs.standards_qc`.
 namespace bs.standards_qc
 
+/// Maximum stem WAV byte size (1 GiB) allowed before `Fs.read()` to prevent multi-GB OOMs.
+pub const MAX_STEM_WAV_BYTES: u64 = 1073741824u64
+
 priv fn write_cli_line(msg: str) needs { std.sys.Stdio } {
     let line = "$msg\n"
     std.sys.Stdio.write_out(std.bytes.of_str(line)) catch {
@@ -38,34 +41,59 @@ pub fn run_check_video_probe(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.S
             }
         }
     }
-    let spec = parse_ffprobe_video_spec(probe_txt, platform) catch {
-        e => {
-            std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
-            return 1u8
-        }
-    }
-    let q1 = eval_gate_q1(spec)
-    if !mp4_path.is_empty() {
+    let mp4_boxes_opt: Option<Mp4BoxReport> = if !mp4_path.is_empty() {
         let (boxes, _) = inspect_mp4_file(mp4_path) catch {
             std.sys.IoError { .. } => {
                 std.sys.Stdio.eprintln("FAIL: cannot read $mp4_path")
                 return 1u8
             }
         }
+        .Some(boxes)
+    } else {
+        .None
+    }
+    let spec = match mp4_boxes_opt {
+        .Some(_) => parse_ffprobe_video_spec_with_mp4(probe_txt, platform, mp4_boxes_opt) catch {
+            e => {
+                std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
+                return 1u8
+            }
+        }
+        .None => parse_ffprobe_video_spec(probe_txt, platform) catch {
+            e => {
+                std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
+                return 1u8
+            }
+        }
+    }
+    let q1 = eval_gate_q1(spec)
+    if mp4_boxes_opt is .Some(boxes) {
         let q2 = eval_gate_q2(spec, boxes)
         let q3 = eval_gate_q3(boxes)
         let results: Vec<GateResult> = [q1.clone(), q2.clone(), q3.clone()]
         write_cli_line(std.json.encode(results))
-        if q1.passed && q2.passed && q3.passed && !boxes.has_c2pa_jumbf { 0u8 } else { 1u8 }
+        if q1.passed && q2.passed && q3.passed && !boxes.has_c2pa_jumbf && !boxes.scan_error { 0u8 } else { 1u8 }
     } else {
+        // Never vacuously skip Q2 (SDR BT.709 / HDR / IMF), Q3 (metadata hygiene & mdhd), or C2PA when --mp4 is omitted:
+        // evaluate VUI color/HDR/IMF on `spec` and fail closed on unmeasured MP4 container boxes.
         let (moov_ok, elst_count) = parse_explicit_container_metrics(probe_txt) catch {
             e => {
                 std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
                 return 1u8
             }
         }
-        write_cli_line(std.json.encode(q1))
-        if q1.passed && moov_ok && elst_count == 0u64 { 0u8 } else { 1u8 }
+        let synthetic_boxes = Mp4BoxReport {
+            has_moov: moov_ok,
+            has_mdat: moov_ok,
+            moov_before_mdat: moov_ok,
+            elst_count,
+        }
+        let q2 = eval_gate_q2(spec, synthetic_boxes)
+        let q3 = eval_gate_q3(synthetic_boxes)
+        let results: Vec<GateResult> = [q1.clone(), q2.clone(), q3.clone()]
+        write_cli_line(std.json.encode(results))
+        std.sys.Stdio.eprintln("FAIL [PROBE_UNMEASURED]: --mp4 <file.mp4> is required to verify colr nclx (Q2), mdhd/udta/meta/ilst (Q3), and C2PA JUMBF (Q4)")
+        1u8
     }
 }
 
@@ -202,6 +230,20 @@ pub fn run_check_audio_probe(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.S
         }
     }
     let stem_opt: Option<WavStemInfo> = if !stem_wav_path.is_empty() {
+        let wav_st = std.sys.Fs.stat(stem_wav_path) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("FAIL: cannot stat stem WAV $stem_wav_path")
+                return 1u8
+            }
+        }
+        if wav_st.kind != std.sys.FileKind.File {
+            std.sys.Stdio.eprintln("FAIL: stem WAV $stem_wav_path is not a regular file")
+            return 1u8
+        }
+        if wav_st.len > MAX_STEM_WAV_BYTES {
+            std.sys.Stdio.eprintln("FAIL: stem WAV $stem_wav_path size ${wav_st.len} bytes exceeds cap $MAX_STEM_WAV_BYTES bytes")
+            return 1u8
+        }
         let raw_wav = std.sys.Fs.read(stem_wav_path) catch {
             std.sys.IoError { .. } => {
                 std.sys.Stdio.eprintln("FAIL: cannot read stem WAV $stem_wav_path")

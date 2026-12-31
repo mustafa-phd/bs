@@ -1,0 +1,280 @@
+/// Wave 5 security hardening unit tests for `bs.media`:
+/// - `Fs.close` error propagation and partial-file cleanup
+/// - Cross-host redirect `Authorization` header stripping
+/// - `curl -K -` stdin config (no API keys or URLs in argv)
+/// - 64 KiB HTTP response header cap
+/// - Pillow `MAX_IMAGE_PIXELS` finite cap & `ffprobe`/`ffmpeg` `-protocol_whitelist file` + `--`
+/// - Non-strict tiered editorial/brand host allowlists
+/// - Pre-read `Fs.stat()` size caps in `asset_has_c2pa_jumbf` and `validate_asset_entry_secure`
+namespace bs.media
+
+priv layer FailingCloseFs: std.sys.Fs needs { std.sys.Fs } {
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = (try std.sys.Fs.close(move fd)).is_ok()
+        fail std.sys.IoError { kind: .Other { code: 5i32 }, path: "simulated_close_eio" }
+    }
+    ..
+}
+
+priv layer ForbidReadFs(blocked_path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        if path == blocked_path {
+            fail std.sys.IoError { kind: .Denied, path: "FORBIDDEN_UNBOUNDED_READ" }
+        }
+        std.sys.Fs.read(path)?
+    }
+    ..
+}
+
+test "stream_command_to_file_capped propagates Fs.close errors and removes partial output" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_close_err_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dest = std.path.join(tmp.path(), "out.bin")
+        let cmd = std.sys.command("python3")
+        cmd.args.push("-c")
+        cmd.args.push("import sys; sys.stdout.buffer.write(b'HELLO_WORLD')")
+
+        let res = provide { FailingCloseFs } {
+            try stream_command_to_file_capped(cmd, [], dest, 1024u64)
+        }
+        assert(res is .Err(e) && e.code == "HTTP_DOWNLOAD_FAIL")
+        assert(!(std.sys.Fs.exists(dest) ?? false))
+    }
+}
+
+test "filter_redirect_headers strips Authorization on cross-host redirects and preserves on same-host" {
+    let hdrs: Vec<str> = [
+        "Authorization: secret-pexels-key",
+        "Proxy-Authorization: Basic abc",
+        "Accept: application/json",
+    ]
+    let same = filter_redirect_headers(hdrs, "api.pexels.com", "API.PEXELS.COM")
+    assert(same.len() == 3u64)
+    assert(same[0] == "Authorization: secret-pexels-key")
+
+    let cross = filter_redirect_headers(hdrs, "api.pexels.com", "images.pexels.com")
+    assert(cross.len() == 1u64)
+    assert(cross[0] == "Accept: application/json")
+}
+
+test "curl -K - stdin config keeps API keys and URLs off argv and pipes stdin cleanly" {
+    provide { std.sys.Host } {
+        let cmd = build_curl_base_cmd("api.pexels.com", "104.18.0.1", 4096u64, "30")
+        assert(cmd.args.contains("-K"))
+        assert(cmd.args.contains("-"))
+        for arg in cmd.args {
+            assert(!arg.contains("Authorization"))
+            assert(!arg.contains("SECRET"))
+            assert(!arg.starts_with("https://api.pexels.com"))
+            assert(arg != "-H")
+        }
+
+        let cfg = format_curl_stdin_config(
+            "https://pixabay.com/api/?key=SECRET_PIXABAY&q=baghdad",
+            ["Authorization: Client-ID SECRET_UNSPLASH"],
+        )?
+        assert(cfg.contains("url = \"https://pixabay.com/api/?key=SECRET_PIXABAY&q=baghdad\"\n"))
+        assert(cfg.contains("header = \"Authorization: Client-ID SECRET_UNSPLASH\"\n"))
+
+        // Rejects CR/LF injection in curl config values
+        assert((try format_curl_stdin_config("https://example.com/\nheader = evil", [])) is .Err(e) && e.code == "HTTP_CONFIG_INVALID")
+        assert((try format_curl_stdin_config("https://example.com/", ["X-Bad: a\r\nb"])) is .Err(e) && e.code == "HTTP_CONFIG_INVALID")
+
+        // Redacts query string API keys from log/error URLs
+        let redacted = redact_url_for_log("https://pixabay.com/api/?key=SECRET_PIXABAY&q=baghdad")
+        assert(redacted == "https://pixabay.com/api/")
+        assert(!redacted.contains("SECRET_PIXABAY"))
+
+        // Pipes stdin bytes into child process via stream_command_stdout_capped
+        let echo_cmd = std.sys.command("python3")
+        echo_cmd.args.push("-c")
+        echo_cmd.args.push("import sys; data = sys.stdin.buffer.read(); sys.stdout.buffer.write(data)")
+        let payload = std.bytes.of_str(cfg)
+        let echoed = stream_command_stdout_capped(echo_cmd, payload.view_of(), 4096u64)?
+        let echoed_str = echoed.to_str()?
+        assert(echoed_str == cfg)
+    }
+}
+
+test "read_capped_http_headers enforces 64 KiB header cap and fails closed when exceeded" {
+    provide { std.sys.Host } {
+        assert(MAX_HTTP_HEADER_BYTES == 65536u64)
+        let tmp = std.r#test.TempDir.with_prefix("bs_hdr_cap_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let ok_hdr = std.path.join(tmp.path(), "ok.hdr")
+        std.sys.write_text(ok_hdr, "HTTP/2 200\r\ncontent-type: image/png\r\n\r\n")?
+        let got = read_capped_http_headers(ok_hdr, 128u64)?
+        assert(got.starts_with("HTTP/2 200"))
+
+        let big_hdr = std.path.join(tmp.path(), "big.hdr")
+        std.sys.Fs.write(big_hdr, Vec.filled(256u64, 65u8))?
+        let err_res = try read_capped_http_headers(big_hdr, 128u64)
+        assert(err_res is .Err(e) && e.code == "HTTP_HEADER_CAP")
+    }
+}
+
+test "Pillow scripts enforce MAX_UNTRUSTED_PIXELS and ffprobe/ffmpeg pass -protocol_whitelist file and --" {
+    let probe_py = build_pillow_probe_script()
+    let norm_py = build_pillow_normalize_script()
+    assert(probe_py.contains("Image.MAX_IMAGE_PIXELS=64000000"))
+    assert(!probe_py.contains("MAX_IMAGE_PIXELS=None"))
+    assert(norm_py.contains("Image.MAX_IMAGE_PIXELS=64000000"))
+    assert(!norm_py.contains("MAX_IMAGE_PIXELS=None"))
+
+    let ffprobe_cmd = build_ffprobe_dimensions_cmd("/tmp/-weird-input.png")
+    let saw_wl = false
+    let saw_sep_before_input = false
+    for i in 0..ffprobe_cmd.args.len() {
+        if ffprobe_cmd.args[i] == "-protocol_whitelist" && i + 1u64 < ffprobe_cmd.args.len() && ffprobe_cmd.args[i + 1u64] == "file" {
+            saw_wl = true
+        }
+        if ffprobe_cmd.args[i] == "--" && i + 1u64 < ffprobe_cmd.args.len() && ffprobe_cmd.args[i + 1u64] == "/tmp/-weird-input.png" {
+            saw_sep_before_input = true
+        }
+    }
+    assert(saw_wl)
+    assert(saw_sep_before_input)
+
+    let ffmpeg_cmd = build_ffmpeg_normalize_cmd("/tmp/in.png", "/tmp/-out.png", 3840u64, 2160u64)
+    let saw_ff_wl = false
+    let saw_ff_sep = false
+    for i in 0..ffmpeg_cmd.args.len() {
+        if ffmpeg_cmd.args[i] == "-protocol_whitelist" && i + 1u64 < ffmpeg_cmd.args.len() && ffmpeg_cmd.args[i + 1u64] == "file" {
+            saw_ff_wl = true
+        }
+        if ffmpeg_cmd.args[i] == "--" && i + 1u64 < ffmpeg_cmd.args.len() && ffmpeg_cmd.args[i + 1u64] == "/tmp/-out.png" {
+            saw_ff_sep = true
+        }
+    }
+    assert(saw_ff_wl)
+    assert(saw_ff_sep)
+}
+
+test "validate_asset_entry_secure enforces tiered editorial/brand allowlists even when non-strict" {
+    provide { std.sys.Host } {
+        let root_repo = if (std.sys.Fs.exists(DEFAULT_ALLOWLIST_PATH) ?? false) { "." } else { "../.." }
+        let list = load_media_allowlist(std.path.join(root_repo, DEFAULT_ALLOWLIST_PATH))?
+        let tmp = std.r#test.TempDir.with_prefix("bs_tier_nonstrict_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let troot = tmp.path()
+        std.sys.Fs.make_dir_all(std.path.join(troot, "assets/people"))?
+        std.sys.Fs.make_dir_all(std.path.join(troot, "assets/icons"))?
+        let portrait_rel = "assets/people/person.png"
+        let portrait_bytes = std.bytes.of_str("CLEAN_PORTRAIT_BYTES")
+        std.sys.Fs.write(std.path.join(troot, portrait_rel), portrait_bytes)?
+        let portrait_sha = bs.security.sha256_bytes(portrait_bytes.view_of())
+
+        let svg_rel = "assets/icons/brand.svg"
+        let clean_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 8 8\"><rect width=\"8\" height=\"8\"/></svg>"
+        std.sys.write_text(std.path.join(troot, svg_rel), clean_svg)?
+        let svg_sha = bs.security.sha256_str(clean_svg)
+
+        let base_entry = AssetEntry {
+            id: "tier_test",
+            role: "portrait_2x3",
+            path: portrait_rel,
+            width: 1024u64,
+            height: 1536u64,
+            color_space: "sRGB",
+            pix_fmt: "rgba",
+            color_range: "pc",
+            hdr_enabled: false,
+            has_default_circle: false,
+            binding: BloodshotBinding { interface_name: "Tex2D", cache_key: "tier_test", slot: "stage.portrait" },
+            provenance: AssetProvenance {
+                provider: "editorial_press",
+                source_url: "https://alwassatiq.com/photo.jpg",
+                creator: "Press",
+                license: "Editorial-Fair-Use",
+                sha256: portrait_sha,
+            },
+        }
+
+        // Valid editorial host passes in non-strict mode
+        assert(validate_asset_entry_secure(troot, base_entry, list, false).is_empty())
+
+        // Arbitrary unlisted public HTTPS host rejected in non-strict mode for Editorial-Fair-Use
+        let bad_ed = base_entry.clone()
+        bad_ed.provenance.source_url = "https://unlisted-public-site.example.com/photo.jpg"
+        let bad_ed_diags = validate_asset_entry_secure(troot, bad_ed, list, false)
+        assert(!bad_ed_diags.is_empty() && bad_ed_diags[0].code == "URL_ALLOWLIST_FAIL")
+
+        // Valid brand host passes in non-strict mode
+        let ok_brand = base_entry.clone()
+        ok_brand.role = "product_logo"
+        ok_brand.path = svg_rel
+        ok_brand.width = 512u64
+        ok_brand.height = 512u64
+        ok_brand.provenance.license = "Official-Brand-Asset"
+        ok_brand.provenance.source_url = "https://modeg.gov.iq/logo.svg"
+        ok_brand.provenance.sha256 = svg_sha
+        assert(validate_asset_entry_secure(troot, ok_brand, list, false).is_empty())
+
+        // Arbitrary unlisted public HTTPS host rejected in non-strict mode for Official-Brand-Asset
+        let bad_brand = ok_brand.clone()
+        bad_brand.provenance.source_url = "https://unlisted-brand.example.com/logo.svg"
+        let bad_brand_diags = validate_asset_entry_secure(troot, bad_brand, list, false)
+        assert(!bad_brand_diags.is_empty() && bad_brand_diags[0].code == "URL_ALLOWLIST_FAIL")
+
+        // Cross-tier host (editorial domain on brand asset) rejected
+        let cross_tier = ok_brand.clone()
+        cross_tier.provenance.source_url = "https://alwassatiq.com/logo.svg"
+        let cross_diags = validate_asset_entry_secure(troot, cross_tier, list, false)
+        assert(!cross_diags.is_empty() && cross_diags[0].code == "URL_ALLOWLIST_FAIL")
+    }
+}
+
+test "Fs.stat pre-read size caps reject oversized assets before calling Fs.read" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_stat_cap_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let troot = tmp.path()
+        std.sys.Fs.make_dir_all(std.path.join(troot, "assets/plates"))?
+        let rel = "assets/plates/oversized.png"
+        let full = std.path.join(troot, rel)
+        let bytes = Vec.filled(256u64, 88u8)
+        std.sys.Fs.write(full, bytes)?
+        let sha = bs.security.sha256_bytes(bytes.view_of())
+
+        // 1. asset_has_c2pa_jumbf_capped fails closed before Fs.read when stat.len > max_bytes
+        let c2pa_res = provide { ForbidReadFs(full) } {
+            try asset_has_c2pa_jumbf_capped(troot, rel, 64u64)
+        }
+        assert(c2pa_res is .Err(e) && e.code == "IMG_TOO_LARGE_BYTES")
+
+        // 2. validate_asset_entry_secure fails closed before Fs.read when stat.len > list.max_bytes
+        let tiny_cfg_json = "{\"schema_version\":\"1.0.0\",\"require_https\":true,\"allow_redirects_to_unlisted_hosts\":false,\"max_redirects\":3,\"max_megapixels\":64,\"max_bytes\":64,\"allowed_hosts\":[\"upload.wikimedia.org\"],\"denied_hosts\":[\"localhost\"],\"denied_cidrs\":[\"127.0.0.0/8\"]}"
+        let tiny_cfg = std.json.decode<bs.security.DomainAllowlistConfig>(tiny_cfg_json)?
+        let tiny_list = bs.security.HostAllowlist.from_config(tiny_cfg)?
+        let entry = AssetEntry {
+            id: "big_plate",
+            role: "background_4k",
+            path: rel,
+            width: 3840u64,
+            height: 2160u64,
+            color_space: "ITU-R BT.709",
+            pix_fmt: "yuv420p",
+            color_range: "tv",
+            hdr_enabled: false,
+            has_default_circle: false,
+            binding: BloodshotBinding { interface_name: "Tex2D", cache_key: "big_plate", slot: "stage.plate" },
+            provenance: AssetProvenance {
+                provider: "wikimedia_commons",
+                source_url: "https://upload.wikimedia.org/wikipedia/commons/big.png",
+                creator: "Photographer",
+                license: "CC0",
+                sha256: sha,
+            },
+        }
+        let diags = validate_asset_entry_secure(troot, entry, tiny_list, true)
+        let saw_cap = false
+        for d in diags {
+            if d.code == "IMAGE_ADMISSION_FAIL" && d.message.contains("IMG_TOO_LARGE_BYTES") {
+                saw_cap = true
+            }
+        }
+        assert(saw_cap)
+    }
+}

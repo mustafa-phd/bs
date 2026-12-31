@@ -40,8 +40,28 @@ pub fn resolve_challenger_subtitle_ar(spec: EpisodeSpec) -> str {
     "مقارنة المعايير الدولية والواقع العملي"
 }
 
-/// Selects up to `max_cards` non-zero chapters evenly spaced across the full episode runtime,
-/// excluding any chapter that starts inside the final 20s end-screen window.
+priv fn abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn max_adjacent_gap_ns(indices: Vec<u64>, eligible: Vec<ChapterSpec>) -> u64 {
+    let max_gap: u64 = 0u64
+    if indices.len() < 2u64 {
+        return 0u64
+    }
+    for i in 0u64..(indices.len() - 1u64) {
+        let a = eligible[indices[i]].start_ns
+        let b = eligible[indices[i + 1u64]].start_ns
+        let gap = if b >= a { b - a } else { a - b }
+        if gap > max_gap {
+            max_gap = gap
+        }
+    }
+    max_gap
+}
+
+/// Selects up to `max_cards` non-zero chapters evenly spaced by elapsed time (`start_ns`) across
+/// `0` to `es_start_ns`, excluding any chapter that starts inside the final 20s end-screen window.
 pub fn select_even_info_card_chapters(spec: EpisodeSpec, max_cards: u64) -> Vec<ChapterSpec> {
     let dur_ns = total_duration_ns(spec)
     let end_win_ns = 20u64 * bs.timing.NS_PER_SEC
@@ -68,16 +88,100 @@ pub fn select_even_info_card_chapters(spec: EpisodeSpec, max_cards: u64) -> Vec<
         }
         return out
     }
-    let selected: Vec<ChapterSpec> = []
-    let last_idx: u64 = n
+
+    let used = Vec.filled(n, false)
+    let picked_idx: Vec<u64> = []
+    let span_ns = if es_start_ns > 0u64 { es_start_ns } else { eligible[n - 1u64].start_ns }
     for k in 0u64..max_cards {
-        let idx = (k * (n - 1u64)) / (max_cards - 1u64)
-        if idx != last_idx {
-            selected.push(eligible[idx].clone())
-            last_idx = idx
+        let target_ns = ((k + 1u64) * span_ns) / (max_cards + 1u64)
+        let best_i: u64 = n
+        let best_dist: u64 = std.u64.MAX
+        for i in 0u64..n {
+            if used[i] { continue }
+            let d = abs_diff_u64(eligible[i].start_ns, target_ns)
+            if d < best_dist {
+                best_dist = d
+                best_i = i
+            }
+        }
+        if best_i < n {
+            used[best_i] = true
+            picked_idx.push(best_i)
         }
     }
+    picked_idx.sort()
+
+    // Deterministic steepest-descent gap-smoothing pass: while any adjacent gap exceeds 420s,
+    // apply the single index move that strictly minimizes the maximum adjacent timestamp gap.
+    let target_max_gap_ns = 420u64 * bs.timing.NS_PER_SEC
+    let improved = true
+    while improved && max_adjacent_gap_ns(picked_idx, eligible) > target_max_gap_ns {
+        improved = false
+        let best_gap = max_adjacent_gap_ns(picked_idx, eligible)
+        let best_pos: u64 = picked_idx.len()
+        let best_cand: u64 = n
+        for pos in 0u64..picked_idx.len() {
+            let lo = if pos == 0u64 { 0u64 } else { picked_idx[pos - 1u64] + 1u64 }
+            let hi = if pos + 1u64 == picked_idx.len() { n } else { picked_idx[pos + 1u64] }
+            let orig = picked_idx[pos]
+            for cand in lo..hi {
+                if cand == orig { continue }
+                picked_idx[pos] = cand
+                let cand_gap = max_adjacent_gap_ns(picked_idx, eligible)
+                if cand_gap < best_gap {
+                    best_gap = cand_gap
+                    best_pos = pos
+                    best_cand = cand
+                }
+                picked_idx[pos] = orig
+            }
+        }
+        if best_pos < picked_idx.len() && best_cand < n {
+            picked_idx[best_pos] = best_cand
+            improved = true
+        }
+    }
+
+    let selected: Vec<ChapterSpec> = []
+    for idx in picked_idx {
+        selected.push(eligible[idx].clone())
+    }
     selected
+}
+
+priv fn info_card_type_for_index(idx: u64) -> str {
+    let m = idx % 3u64
+    if m == 0u64 {
+        "Playlist"
+    } else if m == 1u64 {
+        "Video"
+    } else {
+        "Link"
+    }
+}
+
+priv fn info_card_cta_ar_for_index(idx: u64, ch: ChapterSpec) -> str {
+    let m = idx % 3u64
+    if m == 0u64 {
+        "تصفح قائمة المصادر والوثائق المرتبطة بمحور ${ch.title_ar}"
+    } else if m == 1u64 {
+        "شاهد الحلقة المرتبطة بتحليل ${ch.title_ar}"
+    } else {
+        "راجع ملخص البيانات الرسمية لمحور ${ch.title_ar}"
+    }
+}
+
+priv fn chapter_teaser_hook_ar(idx: u64, ch: ChapterSpec) -> str {
+    let title = ch.title_ar.trim()
+    if idx == 0u64 {
+        "هل تغير «$title» واقع المعاملات فعلاً؟ خلاصة البداية بالأرقام والوثائق الرسمية"
+    } else if idx == 1u64 {
+        "ما الذي تكشفه الأرقام في فصل «$title»؟ قراءة مركزة للبيانات الرسمية بعيداً عن التهويل"
+    } else if idx == 2u64 {
+        "الخلاصة العملية من «$title»: معايير القياس التي تحسم النتيجة للمواطن"
+    } else {
+        "نقطة محورية في «$title»: تدقيق موثق للمعطيات والنتائج"
+    }
 }
 
 /// Selects up to 3 evenly spaced chapters for 9:16 Shorts & Reels teaser hooks.
@@ -144,20 +248,36 @@ pub fn generate_engagement_kit(spec: EpisodeSpec) -> str {
 
     out.push("## Info-Card Timestamps\n")
     let card_chapters = select_even_info_card_chapters(spec, 5u64)
-    for ch in card_chapters {
+    for i in 0u64..card_chapters.len() {
+        let ch = card_chapters[i]
         let ts = format_chapter_timestamp(ch.start_ns)
-        out.push("- $ts [${ch.id}] ${ch.title_ar}\n")
+        let card_type = info_card_type_for_index(i)
+        let cta_ar = info_card_cta_ar_for_index(i, ch)
+        out.push("- $ts [${ch.id}] ${ch.title_ar} | Type: $card_type | CTA: $cta_ar\n")
     }
 
     out.push("\n## Shorts & Reels Teaser Hooks (9:16)\n")
     let teaser_chapters = select_teaser_chapters(spec)
     let teaser_len_ns = 45u64 * bs.timing.NS_PER_SEC
-    for ch in teaser_chapters {
+    out.push("### YouTube Shorts (9:16)\n")
+    for i in 0u64..teaser_chapters.len() {
+        let ch = teaser_chapters[i]
         let ch_end = ch.start_ns + ch.duration_ns
         let t_end = if ch.start_ns + teaser_len_ns < ch_end { ch.start_ns + teaser_len_ns } else { ch_end }
         let ts0 = format_chapter_timestamp(ch.start_ns)
         let ts1 = format_chapter_timestamp(t_end)
-        out.push("- $ts0 - $ts1 [${ch.id}] (9:16) ${ch.title_ar}: معاينة سريعة بالأرقام والوثائق الرسمية — شاهد الحلقة الكاملة: ${spec.youtube_url}\n")
+        let hook_ar = chapter_teaser_hook_ar(i, ch)
+        out.push("- $ts0 - $ts1 [${ch.id}] (9:16) ${ch.title_ar}: $hook_ar — شاهد الحلقة الكاملة: ${spec.youtube_url}\n")
+    }
+    out.push("\n### Facebook Reels (9:16)\n")
+    for i in 0u64..teaser_chapters.len() {
+        let ch = teaser_chapters[i]
+        let ch_end = ch.start_ns + ch.duration_ns
+        let t_end = if ch.start_ns + teaser_len_ns < ch_end { ch.start_ns + teaser_len_ns } else { ch_end }
+        let ts0 = format_chapter_timestamp(ch.start_ns)
+        let ts1 = format_chapter_timestamp(t_end)
+        let hook_ar = chapter_teaser_hook_ar(i, ch)
+        out.push("- $ts0 - $ts1 [${ch.id}] (9:16) ${ch.title_ar}: $hook_ar — رابط الحلقة الكاملة في أول تعليق (## Facebook First Comment)\n")
     }
 
     out.push("\n## Facebook First Comment\n")
@@ -169,4 +289,78 @@ pub fn generate_engagement_kit(spec: EpisodeSpec) -> str {
     out.push("- [ ] Anchor canonical title: ${spec.facebook_title_ar}\n")
     out.push("- [ ] Keep the post body free of external URLs; paste the YouTube link from `## Facebook First Comment` in the first comment immediately after publishing.\n")
     out
+}
+
+priv fn unicode_char_count(s: str) -> u64 {
+    let n: u64 = 0u64
+    for _ in s.chars() {
+        n += 1u64
+    }
+    n
+}
+
+pub fn build_youtube_studio_paste_block(spec: EpisodeSpec, hashtags: str) -> str {
+    let max_chars: u64 = 5000u64
+    let overflow_note = "المصادر الكاملة بصيغة MLA متوفرة في sources_manifest.json."
+
+    let chapters_block = "الفصول:\n"
+    for ch in spec.chapters {
+        let ts = format_chapter_timestamp(ch.start_ns)
+        chapters_block.push("$ts ${ch.title_ar}\n")
+    }
+
+    let base_prefix = "${spec.description_ar.trim()}\n\n$chapters_block"
+    let suffix = if !hashtags.trim().is_empty() {
+        "\n${hashtags.trim()}"
+    } else {
+        ""
+    }
+
+    let seen_urls: Vec<str> = []
+    let compact_lines: Vec<str> = []
+    for s in spec.sources {
+        let url = s.source_url.trim()
+        if !url.is_empty() && seen_urls.contains(url) {
+            continue
+        }
+        if !url.is_empty() {
+            seen_urls.push(url.clone())
+        }
+        compact_lines.push("- [${s.claim_id}] ${s.source_title}: $url")
+    }
+
+    if compact_lines.is_empty() {
+        let block = "$base_prefix$suffix"
+        return block.trim()
+    }
+
+    let sources_header = "\nالمصادر الموثقة:\n"
+    let suffix_chars = unicode_char_count(suffix)
+    let note_extra_chars = unicode_char_count("$overflow_note\n")
+    let out = "$base_prefix$sources_header"
+    let cur_chars = unicode_char_count(out)
+    let total_sources = compact_lines.len()
+    let included: u64 = 0u64
+
+    for i in 0u64..total_sources {
+        let line = "${compact_lines[i]}\n"
+        let line_chars = unicode_char_count(line)
+        let is_last = i + 1u64 == total_sources
+        let reserve = if is_last { suffix_chars } else { note_extra_chars + suffix_chars }
+        if cur_chars + line_chars + reserve <= max_chars {
+            out.push(line)
+            cur_chars += line_chars
+            included += 1u64
+        } else {
+            break
+        }
+    }
+
+    if included < total_sources {
+        if cur_chars + note_extra_chars + suffix_chars <= max_chars {
+            out.push("$overflow_note\n")
+        }
+    }
+    out.push(suffix)
+    out.trim()
 }
