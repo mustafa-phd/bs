@@ -16,7 +16,7 @@ BLOOD_DB="${BLOOD_DB:-${PWD}/.blood-db}"
 HOST_ARCH="$(uname -m 2>/dev/null || true)"
 DEFAULT_BLOOD_CPU=""
 if [ "${HOST_ARCH}" = "x86_64" ]; then
-  DEFAULT_BLOOD_CPU="x86-64-v3"
+  DEFAULT_BLOOD_CPU="native"
 fi
 BLOOD_CPU="${BLOOD_CPU:-${DEFAULT_BLOOD_CPU}}"
 BLOOD_JOBS="${BLOOD_JOBS:-$(nproc 2>/dev/null || echo 4)}"

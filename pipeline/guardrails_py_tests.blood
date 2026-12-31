@@ -1,0 +1,109 @@
+/// Unit tests for Python file-size/line-count guardrails and skipped cache/venv directories.
+namespace bs.pipeline
+
+priv fn repeat_py_lines(count: u64) -> str fails { std.Malformed } {
+    let buf = std.bytes.Bytes.with_capacity(count * 8u64)
+    for _ in 0..count {
+        buf.push_str("# ok\n")
+    }
+    buf.to_str()?
+}
+
+test "audit_python_file enforces 450/500 line and 25 KB/40 KB byte thresholds" {
+    // Clean file under 450 lines and 25 KB
+    let ok_src = repeat_py_lines(450u64)?
+    let rep_ok = GuardrailReport { files_checked: 0u64, warnings: [], errors: [] }
+    audit_python_file("scripts/ok.py", ok_src, mut rep_ok)
+    assert rep_ok.files_checked == 1u64
+    assert rep_ok.warnings.is_empty()
+    assert rep_ok.errors.is_empty()
+
+    // 451 lines triggers warning, zero errors
+    let warn_src = repeat_py_lines(451u64)?
+    let rep_warn = GuardrailReport { files_checked: 0u64, warnings: [], errors: [] }
+    audit_python_file("scripts/warn.py", warn_src, mut rep_warn)
+    assert rep_warn.warnings.len() == 1u64
+    assert rep_warn.errors.is_empty()
+
+    // 501 lines triggers hard error
+    let err_src = repeat_py_lines(501u64)?
+    let rep_err = GuardrailReport { files_checked: 0u64, warnings: [], errors: [] }
+    audit_python_file("scripts/too_long.py", err_src, mut rep_err)
+    assert rep_err.errors.len() == 1u64
+    assert rep_err.errors[0].contains("500-line hard ceiling")
+
+    // > 25,600 bytes triggers byte warning
+    let big_warn = std.bytes.Bytes.with_capacity(26000u64)
+    for _ in 0..26000u64 { big_warn.push_byte(97u8) }
+    let rep_bwarn = GuardrailReport { files_checked: 0u64, warnings: [], errors: [] }
+    audit_python_file("scripts/big_warn.py", big_warn.to_str()?, mut rep_bwarn)
+    assert rep_bwarn.warnings.len() == 1u64
+    assert rep_bwarn.errors.is_empty()
+
+    // > 40,960 bytes triggers hard error
+    let big_err = std.bytes.Bytes.with_capacity(42000u64)
+    for _ in 0..42000u64 { big_err.push_byte(97u8) }
+    let rep_berr = GuardrailReport { files_checked: 0u64, warnings: [], errors: [] }
+    audit_python_file("scripts/big_err.py", big_err.to_str()?, mut rep_berr)
+    assert rep_berr.errors.len() == 1u64
+    assert rep_berr.errors[0].contains("40 KB hard ceiling")
+}
+
+test "audit_workspace audits .py files while skipping .venv, venv, __pycache__, and .pytest_cache" {
+    provide { std.sys.MemFs } {
+        let too_long = repeat_py_lines(505u64)?
+        let warn_long = repeat_py_lines(460u64)?
+
+        // Oversized .py inside skipped directories must be ignored
+        std.sys.Fs.make_dir_all("ws_py_skip/.venv/lib")?
+        std.sys.Fs.make_dir_all("ws_py_skip/venv/lib")?
+        std.sys.Fs.make_dir_all("ws_py_skip/__pycache__")?
+        std.sys.Fs.make_dir_all("ws_py_skip/.pytest_cache")?
+        std.sys.Fs.make_dir_all("ws_py_skip/scripts")?
+        std.sys.write_text("ws_py_skip/.venv/lib/huge.py", too_long)?
+        std.sys.write_text("ws_py_skip/venv/lib/huge.py", too_long)?
+        std.sys.write_text("ws_py_skip/__pycache__/huge.py", too_long)?
+        std.sys.write_text("ws_py_skip/.pytest_cache/huge.py", too_long)?
+        std.sys.write_text("ws_py_skip/scripts/clean.py", "x = 1\n")?
+
+        let rep_skip = audit_workspace("ws_py_skip")
+        assert rep_skip.errors.is_empty()
+        assert rep_skip.warnings.is_empty()
+        assert rep_skip.files_checked == 1u64
+
+        // Oversized .py in scripts/ fails audit_workspace; 460-line .py in tests/ warns
+        std.sys.Fs.make_dir_all("ws_py_fail/scripts")?
+        std.sys.Fs.make_dir_all("ws_py_fail/tests")?
+        std.sys.write_text("ws_py_fail/scripts/bad.py", too_long)?
+        std.sys.write_text("ws_py_fail/tests/warn.py", warn_long)?
+
+        let rep_fail = audit_workspace("ws_py_fail")
+        assert rep_fail.errors.len() == 1u64
+        assert rep_fail.errors[0].contains("scripts/bad.py")
+        assert rep_fail.warnings.len() == 1u64
+        assert rep_fail.warnings[0].contains("tests/warn.py")
+    }
+}
+
+test "verify_render_accel_makefile accepts conditional x86_64 native and rejects comment/recipe spoofing" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("mk_cond")?
+        std.sys.write_text(
+            "mk_cond/Makefile",
+            "HOST_ARCH := $(shell uname -m)\nBLOOD_CPU ?= $(if $(filter x86_64,$(HOST_ARCH)),native,)\nBLOOD_JOBS ?= 4\nBLOOD_BUILD_FLAGS ?= --release --opt=3 --lto=thin\nBLOODSHOT_TRACE ?= auto\n",
+        )?
+        let ok = GuardrailReport { files_checked: 0u64, warnings: [], errors: [] }
+        verify_render_accel_makefile("mk_cond", mut ok)
+        assert ok.errors.is_empty()
+
+        std.sys.Fs.make_dir_all("mk_comment")?
+        std.sys.write_text(
+            "mk_comment/Makefile",
+            "# BLOOD_CPU ?= native\nBLOOD_CPU ?= x86-64-v3\nBLOOD_JOBS ?= 4\nBLOODSHOT_TRACE ?= auto\nFLAGS := --release --opt=3 --lto=thin\nhelp:\n\t@echo \"BLOOD_CPU=native\"\n",
+        )?
+        let bad = GuardrailReport { files_checked: 0u64, warnings: [], errors: [] }
+        verify_render_accel_makefile("mk_comment", mut bad)
+        assert bad.errors.len() == 1u64
+        assert bad.errors[0].contains("BLOOD_CPU=native")
+    }
+}
