@@ -1,0 +1,325 @@
+/// Shared caption validation helpers for `bs.seo` and `bs.standards_qc`:
+/// visible character counting, per-cue/per-line quality & BiDi isolation checks,
+/// fail-closed explicit language resolution, and decoded/BiDi-stripped SDH matching.
+namespace bs.seo
+
+@derive(Copy)
+pub struct CueValidationConfig {
+    pub max_cps: f64
+    pub min_gap_ns: u64
+    pub is_arabic: bool
+    pub require_pure_arabic_isolates: bool
+    pub check_srt_seq: bool
+    pub check_dangling_punct: bool
+}
+
+/// Counts visible Unicode scalar values on a caption line, skipping inline WebVTT `<...>` span tags,
+/// `\r`/`\n`, UAX #9 BiDi isolate controls (`U+2066..U+2069`), `LRM`/`RLM` (`U+200E`/`U+200F`), and BOM (`U+FEFF`).
+pub fn count_visible_caption_chars(line: str) -> u64 {
+    let count: u64 = 0u64
+    let in_tag = false
+    for ch in line.chars() {
+        let cp: u32 = ch
+        if cp == 60u32 { in_tag = true; continue }
+        if cp == 62u32 { in_tag = false; continue }
+        if in_tag { continue }
+        if cp == 0x000Au32 || cp == 0x000Du32 { continue }
+        if cp >= 0x2066u32 && cp <= 0x2069u32 { continue }
+        if cp == 0x200Eu32 || cp == 0x200Fu32 || cp == 0xFEFFu32 { continue }
+        count += 1u64
+    }
+    count
+}
+
+/// Returns `true` if `text` contains any Arabic Unicode scalar value (`U+0600..U+06FF` or `U+FE70..U+FEFF`).
+pub fn text_has_arabic(text: str) -> bool {
+    let in_tag = false
+    for ch in text.chars() {
+        let cp: u32 = ch
+        if cp == 60u32 { in_tag = true; continue }
+        if cp == 62u32 { in_tag = false; continue }
+        if in_tag { continue }
+        if (cp >= 0x0600u32 && cp <= 0x06FFu32) || (cp >= 0xFE70u32 && cp <= 0xFEFFu32) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` if `text` contains any ASCII Latin letter or ASCII digit outside inline `<...>` span tags.
+pub fn text_has_ltr_tokens(text: str) -> bool {
+    let in_tag = false
+    for ch in text.chars() {
+        let cp: u32 = ch
+        if cp == 60u32 { in_tag = true; continue }
+        if cp == 62u32 { in_tag = false; continue }
+        if in_tag { continue }
+        if (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32) || (cp >= 48u32 && cp <= 57u32) {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates UAX #9 BiDi isolation on a single Arabic cue (per-line and per-cue).
+/// When `require_pure_arabic_isolates` is `false`, pure-Arabic cues without Latin/digits remain valid
+/// while any line or cue mixing Arabic with LTR tokens must have balanced isolate wrapping.
+pub fn validate_arabic_cue_bidi(text: str, require_pure_arabic_isolates: bool) -> bool {
+    let cue_has_ar = false
+    let cue_has_ltr = false
+    for raw_ln in text.split("\n") {
+        let ln = raw_ln.trim()
+        if ln.is_empty() { continue }
+        if !has_balanced_bidi_isolates(ln, require_pure_arabic_isolates) {
+            return false
+        }
+        if !require_pure_arabic_isolates {
+            let ln_ar = text_has_arabic(ln)
+            let ln_ltr = text_has_ltr_tokens(ln)
+            if ln_ar { cue_has_ar = true }
+            if ln_ltr { cue_has_ltr = true }
+            if ln_ar && ln_ltr && !has_balanced_bidi_isolates(ln, true) {
+                return false
+            }
+        }
+    }
+    if !require_pure_arabic_isolates && cue_has_ar && cue_has_ltr {
+        if !has_balanced_bidi_isolates(text, true) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn basename_lower(path: str) -> str {
+    let lower = std.text.ascii_lower_str(path)
+    let pos: u64 = 0u64
+    let last_slash: Option<u64> = .None
+    while pos < lower.len() {
+        let found = lower.find_from("/", pos) catch { NotFound => break }
+        last_slash = .Some(found)
+        pos = found + 1u64
+    }
+    match last_slash { .Some(idx) => lower[(idx + 1u64)..lower.len()].clone(), .None => lower }
+}
+
+/// Extracts the `Language:` header value from a WebVTT document header block (or `""` if absent).
+pub fn extract_vtt_language_header(content: str) -> str {
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim()
+        if trimmed.is_empty() { break }
+        if trimmed.starts_with("Language:") {
+            return trimmed[9..trimmed.len()].trim().clone()
+        }
+    }
+    ""
+}
+
+/// Extracts the root opening tag of a TTML XML document, skipping XML declarations and comments.
+pub fn extract_ttml_root_tag(content: str) -> str {
+    let pos: u64 = 0u64
+    while pos < content.len() {
+        let lt = content.find_from("<", pos) catch { NotFound => return "" }
+        if lt + 1u64 >= content.len() { return "" }
+        let next = content.byte(lt + 1u64)
+        if next == 63u8 {
+            let end_pi = content.find_from("?>", lt + 2u64) catch { NotFound => return "" }
+            pos = end_pi + 2u64
+            continue
+        }
+        if next == 33u8 {
+            let end_c = content.find_from("-->", lt + 2u64) catch { NotFound => return "" }
+            pos = end_c + 3u64
+            continue
+        }
+        let gt = content.find_from(">", lt + 1u64) catch { NotFound => return "" }
+        return content[lt..(gt + 1u64)].clone()
+    }
+    ""
+}
+
+/// Extracts `xml:lang` from the root `<tt ...>` opening tag of a TTML document (or `""` if absent).
+pub fn extract_ttml_xml_lang(content: str) -> str {
+    let root = extract_ttml_root_tag(content)
+    let needle = "xml:lang=\""
+    let start = root.find(needle) catch { NotFound => return "" }
+    let val_start = start + needle.len()
+    let val_end = root.find_from("\"", val_start) catch { NotFound => return "" }
+    root[val_start..val_end].trim().clone()
+}
+
+/// Normalizes `ar`/`ara` -> `.Some("ara")` and `en`/`eng` -> `.Some("eng")`.
+pub fn normalize_caption_lang(raw: str) -> Option<str> {
+    let t = std.text.ascii_lower_str(raw.trim().clone())
+    if t == "ar" || t == "ara" { return .Some("ara") }
+    if t == "en" || t == "eng" { return .Some("eng") }
+    .None
+}
+
+/// Resolves canonical caption language (`"ara"` or `"eng"`) from explicit `lang`, WebVTT `Language:` header,
+/// TTML root `xml:lang`, or recognized filename prefix (`ar.`, `ar_`, `ara.`, `ara_`, `en.`, `en_`, `eng.`, `eng_`).
+/// Fails closed with an explicit error message when language cannot be determined.
+pub fn resolve_caption_lang(explicit_lang: str, path: str, content: str) -> Result<str, str> {
+    let trimmed_explicit = explicit_lang.trim()
+    if !trimmed_explicit.is_empty() {
+        return match normalize_caption_lang(trimmed_explicit) {
+            .Some(code) => .Ok(code),
+            .None => .Err("unrecognized explicit caption language '$trimmed_explicit' for '$path' (expected ar/ara or en/eng)"),
+        }
+    }
+    let vtt_lang = extract_vtt_language_header(content)
+    if normalize_caption_lang(vtt_lang) is .Some(code) {
+        return .Ok(code)
+    }
+    let ttml_lang = extract_ttml_xml_lang(content)
+    if normalize_caption_lang(ttml_lang) is .Some(code) {
+        return .Ok(code)
+    }
+    let base = basename_lower(path)
+    if base.starts_with("ar.") || base.starts_with("ar_") || base.starts_with("ara.") || base.starts_with("ara_") {
+        return .Ok("ara")
+    }
+    if base.starts_with("en.") || base.starts_with("en_") || base.starts_with("eng.") || base.starts_with("eng_") {
+        return .Ok("eng")
+    }
+    .Err("unable to resolve caption language for '$path' (provide explicit lang, WebVTT Language: header, TTML xml:lang, or ar_/en_ filename prefix)")
+}
+
+/// Shared per-cue and per-line quality validator used by both `bs.seo` and `bs.standards_qc`.
+pub fn validate_cue_list_quality(
+    file: str,
+    format: str,
+    cues: Vec<ParsedSrtCue>,
+    cfg: CueValidationConfig,
+    mut issues: Vec<SyncDriftIssue>,
+) {
+    let prev_end: u64 = 0u64
+    let prev_seq: u64 = 0u64
+    for i in 0u64..cues.len() {
+        let c = cues[i]
+        if cfg.check_srt_seq && format == "srt" {
+            if c.seq_num == 0u64 || c.seq_num <= prev_seq {
+                issues.push(SyncDriftIssue {
+                    rule_id: "SYNC_CAPTION_SEQ",
+                    file: file.clone(),
+                    message: "srt cue #${c.index} has missing or non-monotonic sequence number (${c.seq_num} after $prev_seq)",
+                    hint: "emit strictly increasing 1-based SRT cue sequence numbers",
+                })
+            }
+            prev_seq = c.seq_num
+        }
+        if i > 0u64 {
+            if c.start_ns < prev_end {
+                issues.push(SyncDriftIssue {
+                    rule_id: "SYNC_CAPTION_OVERLAP",
+                    file: file.clone(),
+                    message: "$file cue #${c.index} overlaps previous cue (${c.start_ns} < $prev_end)",
+                    hint: "ensure caption cues are strictly non-overlapping",
+                })
+            } else if c.start_ns - prev_end < cfg.min_gap_ns {
+                let gap_ms = (c.start_ns - prev_end) / 1000000u64
+                issues.push(SyncDriftIssue {
+                    rule_id: "SYNC_CAPTION_GAP",
+                    file: file.clone(),
+                    message: "$file cue #${c.index} inter-cue gap ${gap_ms}ms below ${cfg.min_gap_ns / 1000000u64}ms minimum",
+                    hint: "reserve >= 100ms gap between consecutive cues including chapter boundaries",
+                })
+            }
+        }
+        prev_end = c.end_ns
+        if c.end_ns <= c.start_ns {
+            issues.push(SyncDriftIssue {
+                rule_id: "SYNC_CAPTION_DURATION",
+                file: file.clone(),
+                message: "$file cue #${c.index} has non-positive duration",
+                hint: "ensure every cue has end > start within 1.0..7.0s bounds",
+            })
+        } else {
+            let dur = c.end_ns - c.start_ns
+            if dur < MIN_CUE_DURATION_NS || dur > MAX_CUE_DURATION_NS {
+                issues.push(SyncDriftIssue {
+                    rule_id: "SYNC_CAPTION_DURATION",
+                    file: file.clone(),
+                    message: "$file cue #${c.index} duration ${dur / 1000000u64}ms outside 1000..7000ms bounds",
+                    hint: "segment narration cues so every cue is between 1.0s and 7.0s",
+                })
+            }
+            let total_vis: u64 = 0u64
+            let line_count: u64 = 0u64
+            for raw_ln in c.text.split("\n") {
+                let t = raw_ln.trim()
+                if t.is_empty() { continue }
+                line_count += 1u64
+                let line_chars = count_visible_caption_chars(t)
+                total_vis += line_chars
+                if line_chars > MAX_LINE_CHARS {
+                    issues.push(SyncDriftIssue {
+                        rule_id: "SYNC_CAPTION_LINE_LENGTH",
+                        file: file.clone(),
+                        message: "$file cue #${c.index} line exceeds 42-char cap ($line_chars visible chars)",
+                        hint: "wrap every caption line to <= 42 visible characters",
+                    })
+                }
+            }
+            if total_vis > MAX_CUE_CHARS || line_count > 2u64 {
+                issues.push(SyncDriftIssue {
+                    rule_id: "SYNC_CAPTION_LENGTH",
+                    file: file.clone(),
+                    message: "$file cue #${c.index} exceeds limits ($total_vis chars, $line_count lines; max ${MAX_CUE_CHARS} chars / 2 lines)",
+                    hint: "wrap and segment cues to <= 84 characters across <= 2 lines",
+                })
+            }
+            let dur_s = dur.to_f64() / 1000000000.0
+            if dur_s > 0.0 {
+                let cps = total_vis.to_f64() / dur_s
+                if cps > cfg.max_cps {
+                    issues.push(SyncDriftIssue {
+                        rule_id: "SYNC_CAPTION_CPS",
+                        file: file.clone(),
+                        message: "$file cue #${c.index} reading speed $cps CPS exceeds ${cfg.max_cps} CPS cap",
+                        hint: "rebalance or split dense cues so reading speed stays within CPS limit",
+                    })
+                }
+            }
+        }
+        if c.text.trim().is_empty() {
+            issues.push(SyncDriftIssue {
+                rule_id: "SYNC_CAPTION_EMPTY",
+                file: file.clone(),
+                message: "$file cue #${c.index} has empty caption text",
+                hint: "remove empty caption cues or populate cue text",
+            })
+        } else if cfg.is_arabic && !validate_arabic_cue_bidi(c.text, cfg.require_pure_arabic_isolates) {
+            issues.push(SyncDriftIssue {
+                rule_id: "SYNC_CAPTION_BIDI",
+                file: file.clone(),
+                message: "$file cue #${c.index} has missing or unbalanced UAX #9 BiDi isolates",
+                hint: "wrap mixed Arabic+LTR caption lines in balanced U+2067/U+2066..U+2069 BiDi isolates",
+            })
+        }
+        if cfg.check_dangling_punct && ends_with_dangling_punct(c.text) {
+            issues.push(SyncDriftIssue {
+                rule_id: "SYNC_CAPTION_DANGLING_PUNCT",
+                file: file.clone(),
+                message: "$file cue #${c.index} ends mid-sentence on a dangling comma or semicolon",
+                hint: "split at natural sentence/clause boundaries without trailing commas or semicolons",
+            })
+        }
+    }
+}
+
+/// Returns `true` if `expected_sdh` (trimmed, BiDi-stripped) appears in the single-pass decoded,
+/// BiDi-stripped text of at least one parsed cue in `cues`.
+pub fn cues_contain_sdh(cues: Vec<ParsedSrtCue>, expected_sdh: str) -> bool {
+    let needle = strip_bidi_controls(expected_sdh).trim()
+    if needle.is_empty() {
+        return true
+    }
+    for c in cues {
+        let cue_clean = strip_bidi_controls(c.text)
+        if cue_clean.contains(needle) || cue_clean.replace("\n", " ").contains(needle) {
+            return true
+        }
+    }
+    false
+}
