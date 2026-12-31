@@ -1,0 +1,169 @@
+/// Shared binary MP4 stream-audit box parsers (`mvhd`, `mdhd`, `stss`, `stsz`, `avcC`/`hvcC`
+/// profile/level, and average bitrate) used by both in-memory and streaming fd MP4 scanners.
+namespace bs.standards
+
+/// Reads a big-endian 64-bit unsigned integer from `data` at `off`.
+pub fn mp4_be_u64(data: [u8], off: u64) -> u64 {
+    (mp4_be_u32(data, off) << 32u64) | mp4_be_u32(data, off + 4u64)
+}
+
+/// Converts `(timescale, duration)` to duration in milliseconds without overflow.
+pub fn mp4_duration_ms(timescale: u64, duration: u64) -> u64 {
+    if timescale == 0u64 || duration == 0u64 {
+        return 0u64
+    }
+    if duration > 18000000000000000u64 {
+        (duration / timescale) * 1000u64
+    } else {
+        (duration * 1000u64) / timescale
+    }
+}
+
+/// Computes average clip bitrate in bits/sec from `file_bytes` and `duration_ms`.
+pub fn mp4_avg_bitrate_bps(file_bytes: u64, duration_ms: u64) -> u64 {
+    if file_bytes == 0u64 || duration_ms == 0u64 {
+        return 0u64
+    }
+    if file_bytes > 2000000000000000u64 {
+        (file_bytes / duration_ms) * 8000u64
+    } else {
+        (file_bytes * 8000u64) / duration_ms
+    }
+}
+
+/// Parses `mvhd` payload into `(timescale, duration, duration_ms)`.
+/// Returns `.None` on unsupported version, truncated payload, or zero timescale.
+pub fn parse_mvhd_body(body: [u8]) -> Option<(u64, u64, u64)> {
+    if body.len() < 20u64 { return .None }
+    let ver = body[0]
+    if ver == 0u8 {
+        let ts = mp4_be_u32(body, 12u64)
+        let dur = mp4_be_u32(body, 16u64)
+        if ts == 0u64 { return .None }
+        return .Some((ts, dur, mp4_duration_ms(ts, dur)))
+    }
+    if ver == 1u8 {
+        if body.len() < 32u64 { return .None }
+        let ts = mp4_be_u32(body, 20u64)
+        let dur = mp4_be_u64(body, 24u64)
+        if ts == 0u64 { return .None }
+        return .Some((ts, dur, mp4_duration_ms(ts, dur)))
+    }
+    .None
+}
+
+/// Parses `mdhd` payload into `(language, duration_ms)`.
+/// Returns `.None` on unsupported version or truncated payload.
+pub fn parse_mdhd_body(body: [u8]) -> Option<(str, u64)> {
+    if body.len() < 22u64 { return .None }
+    let ver = body[0]
+    if ver == 0u8 {
+        let ts = mp4_be_u32(body, 12u64)
+        let dur = mp4_be_u32(body, 16u64)
+        let lang = decode_mp4_iso639_lang(mp4_be_u16(body, 20u64))
+        return .Some((lang, mp4_duration_ms(ts, dur)))
+    }
+    if ver == 1u8 {
+        if body.len() < 34u64 { return .None }
+        let ts = mp4_be_u32(body, 20u64)
+        let dur = mp4_be_u64(body, 24u64)
+        let lang = decode_mp4_iso639_lang(mp4_be_u16(body, 32u64))
+        return .Some((lang, mp4_duration_ms(ts, dur)))
+    }
+    .None
+}
+
+/// Parses `stss` (Sync Sample Box) payload into `(max_gap_between_keyframes, last_sync_sample)`.
+/// Fails closed (returns `.None`) on truncated payload, zero entries, or non-monotonic sample numbers.
+pub fn parse_stss_body(body: [u8]) -> Option<(u64, u64)> {
+    if body.len() < 8u64 { return .None }
+    let count = mp4_be_u32(body, 4u64)
+    if count == 0u64 { return .None }
+    if count > 1000000u64 { return .None }
+    let needed = 8u64 + count * 4u64
+    if body.len() < needed { return .None }
+    let first = mp4_be_u32(body, 8u64)
+    if first == 0u64 { return .None }
+    let max_gap = if first > 1u64 { first - 1u64 } else { 0u64 }
+    let prev = first
+    for i in 1u64..count {
+        let cur = mp4_be_u32(body, 8u64 + i * 4u64)
+        if cur <= prev { return .None }
+        let gap = cur - prev
+        if gap > max_gap { max_gap = gap }
+        prev = cur
+    }
+    .Some((max_gap, prev))
+}
+
+/// Parses `avcC` (ISO/IEC 14496-15 AVCDecoderConfigurationRecord) profile_idc and level_idc.
+pub fn parse_avcc_profile_level(data: [u8], start: u64, end: u64) -> Option<(u64, u64)> {
+    if end < start + 7u64 { return .None }
+    if data[start] != 1u8 { return .None }
+    let profile_idc = data[start + 1u64].to_u64()
+    let level_idc = data[start + 3u64].to_u64()
+    if profile_idc == 0u64 || level_idc == 0u64 { return .None }
+    .Some((profile_idc, level_idc))
+}
+
+/// Parses `hvcC` (ISO/IEC 14496-15 HEVCDecoderConfigurationRecord) general_profile_idc and general_level_idc.
+pub fn parse_hvcc_profile_level(data: [u8], start: u64, end: u64) -> Option<(u64, u64)> {
+    if end < start + 23u64 { return .None }
+    if data[start] != 1u8 { return .None }
+    let profile_idc = (data[start + 1u64] & 0x1Fu8).to_u64()
+    let level_idc = data[start + 12u64].to_u64()
+    if profile_idc == 0u64 || level_idc == 0u64 { return .None }
+    .Some((profile_idc, level_idc))
+}
+
+/// Accumulates video codec profile/level into `SharedMp4Boxes` and sets `scan_error` on conflict.
+priv fn record_codec_config(
+    mut rep: SharedMp4Boxes,
+    codec: str,
+    profile_idc: u64,
+    level_idc: u64,
+) {
+    if !rep.has_codec_config {
+        rep.has_codec_config = true
+        rep.video_codec = codec.clone()
+        rep.codec_profile_idc = profile_idc
+        rep.codec_level_idc = level_idc
+    } else if rep.video_codec != codec
+        || rep.codec_profile_idc != profile_idc
+        || rep.codec_level_idc != level_idc
+    {
+        set_shared_mp4_error(
+            mut rep,
+            "conflicting duplicate MP4 codec config (${rep.video_codec} ${rep.codec_profile_idc}@${rep.codec_level_idc} vs $codec ${profile_idc}@${level_idc})",
+        )
+    }
+}
+
+/// Records `stss` sync-sample GOP telemetry into `SharedMp4Boxes` and sets `scan_error` on duplicate conflicting `stss`.
+priv fn record_stss_gop(mut rep: SharedMp4Boxes, max_gap: u64, last_sync: u64) {
+    if !rep.has_stss {
+        rep.has_stss = true
+        rep.max_gop_frames = max_gap
+        rep.last_sync_sample = last_sync
+    } else {
+        if max_gap > rep.max_gop_frames {
+            rep.max_gop_frames = max_gap
+        }
+        if last_sync > rep.last_sync_sample {
+            rep.last_sync_sample = last_sync
+        }
+    }
+}
+
+/// Finalizes trailing GOP span and average bitrate after scanning all boxes.
+priv fn finalize_shared_mp4_metrics(mut rep: SharedMp4Boxes, file_bytes: u64) {
+    if rep.has_stss && rep.video_sample_count >= rep.last_sync_sample && rep.last_sync_sample > 0u64 {
+        let trailing = rep.video_sample_count - rep.last_sync_sample + 1u64
+        if trailing > rep.max_gop_frames {
+            rep.max_gop_frames = trailing
+        }
+    }
+    if rep.duration_ms > 0u64 && file_bytes > 0u64 {
+        rep.avg_bitrate_bps = mp4_avg_bitrate_bps(file_bytes, rep.duration_ms)
+    }
+}

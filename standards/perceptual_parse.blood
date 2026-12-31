@@ -107,31 +107,47 @@ priv fn parse_first_float_after(text: str, start: u64) -> f64 fails { Perceptual
     val
 }
 
-/// Parses `pooled_metrics.vmaf.mean` from a `libvmaf` JSON log file.
-/// Fails closed if the JSON does not contain `"pooled_metrics"`, `"vmaf"`, and `"mean"`.
+/// Parses `pooled_metrics.vmaf.mean` strictly from a `libvmaf` JSON log file via `std.json.Value.parse`.
+/// Fails closed if the input is malformed JSON or missing `pooled_metrics.vmaf.mean` in `[0.0, 100.0]`.
 pub fn parse_vmaf_json(json_text: str) -> f64 fails { PerceptualParseError } {
-    let pm_pos = json_text.find("\"pooled_metrics\"") catch {
-        NotFound { .. } => fail PerceptualParseError {
+    let root = std.json.Value.parse(json_text) catch {
+        std.json.Bad { .. } => fail PerceptualParseError {
+            code: "VMAF_JSON_MALFORMED",
+            message: "malformed libvmaf JSON input",
+        }
+    }
+    let .Some(pm) = root.get_view("pooled_metrics") else {
+        fail PerceptualParseError {
             code: "VMAF_JSON_MISSING",
             message: "libvmaf JSON missing \"pooled_metrics\" block",
         }
     }
-    let tail1 = json_text[pm_pos..json_text.len()]
-    let vmaf_rel = tail1.find("\"vmaf\"") catch {
-        NotFound { .. } => fail PerceptualParseError {
+    let .Some(vmaf) = pm.get_view("vmaf") else {
+        fail PerceptualParseError {
             code: "VMAF_JSON_MISSING",
             message: "libvmaf JSON missing \"vmaf\" inside pooled_metrics",
         }
     }
-    let tail2 = tail1[vmaf_rel..tail1.len()]
-    let mean_rel = tail2.find("\"mean\"") catch {
-        NotFound { .. } => fail PerceptualParseError {
+    let .Some(mean_val) = vmaf.get_view("mean") else {
+        fail PerceptualParseError {
             code: "VMAF_JSON_MISSING",
             message: "libvmaf JSON missing \"mean\" inside pooled_metrics.vmaf",
         }
     }
-    let val = parse_first_float_after(tail2, mean_rel + 6u64)?
-    if val < 0.0 || val > 100.0 {
+    let val_opt: Option<f64> = if mean_val.as_f64() is .Some(f) {
+        .Some(f)
+    } else if mean_val.as_i64() is .Some(i) {
+        .Some(i.to_f64())
+    } else {
+        .None
+    }
+    let .Some(val) = val_opt else {
+        fail PerceptualParseError {
+            code: "PERCEPTUAL_PARSE",
+            message: "pooled_metrics.vmaf.mean must be a JSON number",
+        }
+    }
+    if !std.f64.is_finite(val) || val < 0.0 || val > 100.0 {
         fail PerceptualParseError { code: "VMAF_RANGE", message: "parsed VMAF mean $val outside [0, 100]" }
     }
     val
@@ -289,7 +305,12 @@ pub fn parse_xpsnr_stderr(stderr_text: str) -> f64 fails { PerceptualParseError 
     }
 
     let min_db = 999.0
-    let found_planes: u64 = 0u64
+    let has_y = false
+    let has_u = false
+    let has_v = false
+    let has_r = false
+    let has_g = false
+    let has_b = false
     let labels: Vec<str> = ["y:", "u:", "v:", "r:", "g:", "b:"]
     for lbl in labels {
         let .Some(p) = find_plane_label(summary_body, lbl) else { continue }
@@ -301,27 +322,52 @@ pub fn parse_xpsnr_stderr(stderr_text: str) -> f64 fails { PerceptualParseError 
         } else {
             parse_first_float_after(summary_body, p + lbl.len())?
         }
+        if !std.f64.is_finite(v) || v < 0.0 || v > 100.0 {
+            fail PerceptualParseError {
+                code: "XPSNR_RANGE",
+                message: "parsed XPSNR plane '$lbl' score $v outside [0, 100]",
+            }
+        }
         if v < min_db {
             min_db = v
         }
-        found_planes += 1u64
+        if lbl == "y:" { has_y = true }
+        else if lbl == "u:" { has_u = true }
+        else if lbl == "v:" { has_v = true }
+        else if lbl == "r:" { has_r = true }
+        else if lbl == "g:" { has_g = true }
+        else if lbl == "b:" { has_b = true }
     }
-    if found_planes == 0u64 {
+    let has_yuv = has_y && has_u && has_v
+    let has_rgb = has_r && has_g && has_b
+    if !has_yuv && !has_rgb {
         fail PerceptualParseError {
             code: "XPSNR_MALFORMED",
-            message: "XPSNR line '$summary_body' contained no plane dB measurements",
+            message: "XPSNR line '$summary_body' missing complete y/u/v or r/g/b plane set",
         }
     }
     min_db
 }
 
-/// Parses `ssimulacra2` CLI stdout (a single floating-point score, optionally with whitespace/newlines).
+/// Parses `ssimulacra2` CLI stdout (strictly a single finite floating-point score,
+/// rejecting leading punctuation or trailing tokens/error lines).
 pub fn parse_ssimulacra2_stdout(stdout_text: str) -> f64 fails { PerceptualParseError } {
     let trimmed = stdout_text.trim()
     if trimmed.is_empty() {
         fail PerceptualParseError { code: "SSIMULACRA2_EMPTY", message: "ssimulacra2 produced empty stdout" }
     }
-    let val = parse_first_float_after(trimmed, 0u64)?
+    let val = std.num.parse_f64(trimmed) catch {
+        std.Malformed { .. } => fail PerceptualParseError {
+            code: "PERCEPTUAL_PARSE",
+            message: "malformed ssimulacra2 stdout '$trimmed' (expected a single finite float)",
+        }
+    }
+    if !std.f64.is_finite(val) {
+        fail PerceptualParseError {
+            code: "PERCEPTUAL_PARSE",
+            message: "non-finite ssimulacra2 score '$trimmed'",
+        }
+    }
     if val < -100.0 || val > 100.0 {
         fail PerceptualParseError { code: "SSIMULACRA2_RANGE", message: "parsed SSIMULACRA2 score $val outside [-100, 100]" }
     }

@@ -4,7 +4,7 @@
 /// and skips `mdat` payloads via `read_exact_at` so multi-GB 8K60 files use bounded RAM.
 namespace bs.standards
 
-/// Shared MP4 container layout, color, metadata hygiene, C2PA, and `avcC` CABAC report.
+/// Shared MP4 container layout, color, metadata hygiene, C2PA, `avcC` CABAC, and stream audit report.
 @derive(Eq, std.Json)
 pub struct SharedMp4Boxes {
     pub has_ftyp: bool = false
@@ -26,6 +26,19 @@ pub struct SharedMp4Boxes {
     pub has_c2pa_jumbf: bool = false
     pub avcc_cabac_enabled: Option<bool> = .None
     pub avcc_cabac_conflict: bool = false
+    pub has_mvhd: bool = false
+    pub mvhd_timescale: u64 = 0u64
+    pub mvhd_duration: u64 = 0u64
+    pub duration_ms: u64 = 0u64
+    pub has_stss: bool = false
+    pub max_gop_frames: u64 = 0u64
+    pub last_sync_sample: u64 = 0u64
+    pub video_sample_count: u64 = 0u64
+    pub has_codec_config: bool = false
+    pub video_codec: str = ""
+    pub codec_profile_idc: u64 = 0u64
+    pub codec_level_idc: u64 = 0u64
+    pub avg_bitrate_bps: u64 = 0u64
     pub scan_error: bool = false
     pub error: str = ""
 }
@@ -122,13 +135,23 @@ priv fn scan_shared_mp4_range(
         let body_len = body_end - body_start
 
         if kind == "ftyp" {
-            rep.has_ftyp = true
+            if depth == 0u64 {
+                rep.has_ftyp = true
+            }
         } else if kind == "moov" {
-            rep.has_moov = true
-            if !rep.has_mdat { rep.moov_before_mdat = true }
+            if depth == 0u64 {
+                if rep.has_moov {
+                    set_shared_mp4_error(mut rep, "duplicate top-level MP4 moov box at offset $off")
+                } else {
+                    rep.has_moov = true
+                    if !rep.has_mdat { rep.moov_before_mdat = true }
+                }
+            }
             scan_shared_mp4_range(data, body_start, body_end, depth + 1u64, mut rep)
         } else if kind == "mdat" {
-            rep.has_mdat = true
+            if depth == 0u64 {
+                rep.has_mdat = true
+            }
         } else if kind == "elst" {
             rep.elst_count += 1u64
         } else if kind == "udta" {
@@ -156,31 +179,76 @@ priv fn scan_shared_mp4_range(
                 if body_len >= 4u64 && mp4_blob_has_c2pa_bytes(data[body_start..body_end], false) {
                     rep.has_c2pa_jumbf = true
                 }
-                if body_len >= 8u64 && mp4_looks_like_box_header(data[body_start..(body_start + 8u64)], body_len) {
+                let probe_len = if body_len >= 16u64 { 16u64 } else { 8u64 }
+                if body_len >= 8u64 && mp4_looks_like_box_header(data[body_start..(body_start + probe_len)], body_len) {
                     scan_shared_mp4_range(data, body_start, body_end, depth + 1u64, mut rep)
                 }
             }
+        } else if kind == "mvhd" {
+            if parse_mvhd_body(data[body_start..body_end]) is .Some(parsed) {
+                rep.has_mvhd = true
+                rep.mvhd_timescale = parsed.0
+                rep.mvhd_duration = parsed.1
+                if parsed.2 > 0u64 { rep.duration_ms = parsed.2 }
+            } else {
+                set_shared_mp4_error(mut rep, "truncated or invalid MP4 mvhd box ($body_len B) at offset $off")
+            }
         } else if kind == "mdhd" {
-            if body_len >= 22u64 {
-                let ver = data[body_start]
-                let lang_off = if ver == 1u8 { body_start + 32u64 } else { body_start + 20u64 }
-                if lang_off + 2u64 <= body_end {
-                    let lang = decode_mp4_iso639_lang(mp4_be_u16(data, lang_off))
-                    rep.mdhd_language = lang.clone()
-                    rep.mdhd_languages.push(lang)
+            if parse_mdhd_body(data[body_start..body_end]) is .Some(parsed) {
+                rep.mdhd_language = parsed.0.clone()
+                rep.mdhd_languages.push(parsed.0)
+                if rep.duration_ms == 0u64 && parsed.1 > 0u64 {
+                    rep.duration_ms = parsed.1
                 }
+            } else {
+                set_shared_mp4_error(mut rep, "truncated or invalid MP4 mdhd box ($body_len B) at offset $off")
+            }
+        } else if kind == "stss" {
+            if parse_stss_body(data[body_start..body_end]) is .Some(parsed) {
+                record_stss_gop(mut rep, parsed.0, parsed.1)
+            } else {
+                set_shared_mp4_error(mut rep, "malformed or truncated MP4 stss box ($body_len B) at offset $off")
+            }
+        } else if kind == "stsz" {
+            if body_len >= 12u64 && rep.has_codec_config && rep.video_sample_count == 0u64 {
+                rep.video_sample_count = mp4_be_u32(data, body_start + 8u64)
             }
         } else if kind == "colr" {
-            if body_len >= 11u64 && mp4_fourcc(data, body_start) == "nclx" {
-                let prim = mp4_be_u16(data, body_start + 4u64)
-                let trc = mp4_be_u16(data, body_start + 6u64)
-                let mat = mp4_be_u16(data, body_start + 8u64)
-                let full = if data[body_start + 10u64] >= 128u8 { 1u64 } else { 0u64 }
-                record_colr_nclx(mut rep, prim, trc, mat, full)
+            if body_len < 4u64 {
+                set_shared_mp4_error(mut rep, "truncated MP4 colr box ($body_len B) at offset $off")
+            } else if mp4_fourcc(data, body_start) == "nclx" {
+                if body_len < 11u64 {
+                    set_shared_mp4_error(mut rep, "truncated MP4 colr nclx box ($body_len B) at offset $off")
+                } else {
+                    let prim = mp4_be_u16(data, body_start + 4u64)
+                    let trc = mp4_be_u16(data, body_start + 6u64)
+                    let mat = mp4_be_u16(data, body_start + 8u64)
+                    let full = if data[body_start + 10u64] >= 128u8 { 1u64 } else { 0u64 }
+                    record_colr_nclx(mut rep, prim, trc, mat, full)
+                }
             }
         } else if kind == "avcC" {
-            if parse_avcc_cabac_flag(data, body_start, body_end) is .Some(cabac) {
-                record_avcc_cabac(mut rep, cabac)
+            if body_len < 7u64 {
+                set_shared_mp4_error(mut rep, "truncated MP4 avcC box ($body_len B) at offset $off")
+            } else {
+                if parse_avcc_profile_level(data, body_start, body_end) is .Some(pl) {
+                    record_codec_config(mut rep, "h264", pl.0, pl.1)
+                } else {
+                    set_shared_mp4_error(mut rep, "malformed MP4 avcC profile/level at offset $off")
+                }
+                if parse_avcc_cabac_flag(data, body_start, body_end) is .Some(cabac) {
+                    record_avcc_cabac(mut rep, cabac)
+                } else {
+                    set_shared_mp4_error(mut rep, "malformed or unparseable MP4 avcC PPS at offset $off")
+                }
+            }
+        } else if kind == "hvcC" {
+            if body_len < 23u64 {
+                set_shared_mp4_error(mut rep, "truncated MP4 hvcC box ($body_len B) at offset $off")
+            } else if parse_hvcc_profile_level(data, body_start, body_end) is .Some(pl) {
+                record_codec_config(mut rep, "hevc", pl.0, pl.1)
+            } else {
+                set_shared_mp4_error(mut rep, "malformed MP4 hvcC profile/level at offset $off")
             }
         } else if kind == "trak" || kind == "mdia" || kind == "minf" || kind == "stbl" || kind == "edts"
             || kind == "moof" || kind == "traf" || kind == "meco" || kind == "iprp" || kind == "ipco"
@@ -206,5 +274,6 @@ priv fn scan_shared_mp4_range(
 pub fn inspect_mp4_bytes(data: [u8]) -> SharedMp4Boxes {
     let rep = SharedMp4Boxes {}
     scan_shared_mp4_range(data, 0u64, data.len(), 0u64, mut rep)
+    finalize_shared_mp4_metrics(mut rep, data.len())
     rep
 }

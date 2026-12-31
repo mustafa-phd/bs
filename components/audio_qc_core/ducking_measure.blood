@@ -1,0 +1,98 @@
+/// Pure-Blood FFmpeg `ebur128` active-speech-window separation parser for WCAG 2.2 SC 1.4.7
+/// (`>= 20.0 dB` dialogue-to-background separation). Zero capabilities, zero external deps.
+namespace bs.audio_qc_core
+
+/// Measured active-speech separation telemetry derived from FFmpeg `ebur128` frame logs
+/// of the dialogue bus and the ducked background bus.
+@derive(Copy, std.Json)
+pub struct SpeechSeparationReport {
+    pub active_frames: u64
+    pub mean_dialogue_lufs: f64
+    pub mean_background_lufs: f64
+    pub speech_separation_db: f64
+}
+
+/// Parses frame-level momentary loudness (`M: <float>`) values from FFmpeg `ebur128=framelog=verbose`
+/// stderr lines (e.g. `[Parsed_ebur128_0 @ 0x...] t: 0.400 TARGET:-23 LUFS M: -15.2 S: -16.0 ...`).
+pub fn parse_ebur128_momentary_frames(stderr_text: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for raw_line in stderr_text.lines() {
+        let line = raw_line.trim()
+        if !line.contains("t:") || !line.contains("M:") {
+            continue
+        }
+        let m_pos = line.find("M:") catch { NotFound { .. } => continue }
+        let tail = line[(m_pos + 2u64)..line.len()].trim()
+        if tail.starts_with("-inf") || tail.starts_with("-INF") {
+            out.push(-70.0)
+            continue
+        }
+        if parse_first_f64_after(line, m_pos + 2u64) is .Some(v) {
+            if std.f64.is_finite(v) {
+                let clamped = if v < -70.0 { -70.0 } else { v }
+                out.push(clamped)
+            }
+        }
+    }
+    out
+}
+
+/// Measures active-speech dialogue-to-background separation (dB) from aligned FFmpeg `ebur128`
+/// momentary loudness logs of the dialogue bus and the ducked background bus.
+/// Selects all frames where dialogue momentary loudness `>= speech_threshold_lufs` (e.g. `-36.0`)
+/// and computes `mean_active_dialogue_lufs - mean_active_background_lufs`.
+/// Fails closed if either log has no valid frames, if no active speech frames exist, or on non-finite values.
+pub fn measure_speech_separation_ebur128(
+    dialogue_ebur128_stderr: str,
+    background_ebur128_stderr: str,
+    speech_threshold_lufs: f64,
+) -> SpeechSeparationReport fails { AudioQcError } {
+    if !std.f64.is_finite(speech_threshold_lufs) {
+        fail AudioQcError {
+            code: "DUCK_NONFINITE",
+            message: "speech_threshold_lufs must be finite",
+        }
+    }
+    let dlg_frames = parse_ebur128_momentary_frames(dialogue_ebur128_stderr)
+    let bg_frames = parse_ebur128_momentary_frames(background_ebur128_stderr)
+    if dlg_frames.is_empty() || bg_frames.is_empty() {
+        fail AudioQcError {
+            code: "DUCK_PARSE",
+            message: "unable to parse FFmpeg ebur128 momentary loudness frames (dialogue=${dlg_frames.len()}, background=${bg_frames.len()})",
+        }
+    }
+    let n = if dlg_frames.len() < bg_frames.len() { dlg_frames.len() } else { bg_frames.len() }
+    let active: u64 = 0u64
+    let dlg_sum = 0.0
+    let bg_sum = 0.0
+    for i in 0u64..n {
+        let d = dlg_frames[i]
+        let b = bg_frames[i]
+        if d >= speech_threshold_lufs {
+            active += 1u64
+            dlg_sum += d
+            bg_sum += b
+        }
+    }
+    if active == 0u64 {
+        fail AudioQcError {
+            code: "SPEECH_WINDOW_EMPTY",
+            message: "no active speech frames found at or above ${speech_threshold_lufs} LUFS in dialogue ebur128 log",
+        }
+    }
+    let mean_dlg = dlg_sum / active.to_f64()
+    let mean_bg = bg_sum / active.to_f64()
+    let sep = mean_dlg - mean_bg
+    if !std.f64.is_finite(mean_dlg) || !std.f64.is_finite(mean_bg) || !std.f64.is_finite(sep) {
+        fail AudioQcError {
+            code: "DUCK_NONFINITE",
+            message: "computed speech separation is non-finite",
+        }
+    }
+    SpeechSeparationReport {
+        active_frames: active,
+        mean_dialogue_lufs: mean_dlg,
+        mean_background_lufs: mean_bg,
+        speech_separation_db: sep,
+    }
+}

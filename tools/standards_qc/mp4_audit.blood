@@ -1,9 +1,6 @@
-/// Batch MP4 container hygiene and C2PA auditor across `videos/*/clips/*.mp4` and `videos/*/exports/*.mp4`.
+/// Batch MP4 container hygiene, binary stream-profile, and C2PA auditor across
+/// `videos/*/clips/*.mp4` and `videos/*/exports/*.mp4`.
 namespace bs.standards_qc
-
-/// Pinned SHA-256 of the frozen untouched Chapter 1 legacy clip `ch01_s02_no_law.mp4` (`2597171` bytes).
-pub const FROZEN_CH01_NO_LAW_SIZE: u64 = 2597171u64
-pub const FROZEN_CH01_NO_LAW_SHA256: str = "71f38a94861f438fc6163443cf5857e41ed257065a811f0ad0721ee71e83ff31"
 
 /// Audit result for one episode MP4 file.
 @derive(Eq, std.Json)
@@ -19,6 +16,15 @@ pub struct EpisodeMp4AuditEntry {
     pub ilst_count: u64
     pub mdhd_language: str
     pub has_c2pa_jumbf: bool
+    pub video_codec: str = ""
+    pub codec_profile_idc: u64 = 0u64
+    pub codec_level_idc: u64 = 0u64
+    pub max_gop_frames: u64 = 0u64
+    pub duration_ms: u64 = 0u64
+    pub avg_bitrate_bps: u64 = 0u64
+    pub stream_profile_checked: str = ""
+    pub stream_profile_ok: bool = true
+    pub stream_profile_note: str = ""
     pub measured: str
 }
 
@@ -33,24 +39,73 @@ pub struct EpisodeMp4AuditReport {
     pub entries: Vec<EpisodeMp4AuditEntry>
 }
 
-/// Checks whether `(path, byte_len)` is a candidate for the frozen Chapter 1 legacy MP4 waiver
-/// (filename suffix + exact byte size) without hashing multi-GB 8K60 exports.
-pub fn is_frozen_legacy_episode_mp4_candidate(path: str, byte_len: u64) -> bool {
-    path.ends_with("ch01_s02_no_law.mp4") && byte_len == FROZEN_CH01_NO_LAW_SIZE
+/// Returns true for frozen Chapter 1 preview clips that must not be re-encoded without explicit user approval.
+priv fn is_frozen_ch01_preview_clip(path: str) -> bool {
+    path.contains("iraq-digital-govt/clips/")
+        && (path.ends_with("/ch01_s01_hook.mp4") || path.ends_with("/ch01_s02_no_law.mp4"))
 }
 
-/// Verifies the pinned SHA-256 waiver for the frozen untouched Chapter 1 clip `ch01_s02_no_law.mp4`.
-/// Computes SHA-256 ONLY when filename suffix and exact byte size match.
-pub fn is_frozen_legacy_episode_mp4(path: str, byte_len: u64) -> bool needs { std.sys.Fs } {
-    if !is_frozen_legacy_episode_mp4_candidate(path, byte_len) {
-        return false
+/// Validates binary MP4 stream profile limits (codec, profile_idc, level_idc, stss max GOP,
+/// and average bitrate) against `mobile_preview_720p` (clips) or `youtube_8k60`/`facebook_1080p60` (exports).
+pub fn validate_mp4_stream_profile(boxes: Mp4BoxReport, is_export_dir: bool) -> (str, bool, str) {
+    if !boxes.has_codec_config || !boxes.has_stss || boxes.duration_ms == 0u64 {
+        let prof = if is_export_dir { "export" } else { "mobile_preview_720p" }
+        return (
+            prof,
+            false,
+            "missing required binary stream telemetry (codec_config=${boxes.has_codec_config} stss=${boxes.has_stss} duration_ms=${boxes.duration_ms})",
+        )
     }
-    let digest = bs.security.sha256_file(path) catch { bs.security.SecurityError { .. } => return false }
-    digest == FROZEN_CH01_NO_LAW_SHA256
+    if is_export_dir {
+        if boxes.video_codec == "hevc" {
+            let ok = boxes.codec_profile_idc == 1u64
+                && boxes.codec_level_idc == 186u64
+                && boxes.max_gop_frames > 0u64
+                && boxes.max_gop_frames <= 120u64
+                && boxes.avg_bitrate_bps >= 55000000u64
+                && boxes.avg_bitrate_bps <= 125000000u64
+            let note = if ok {
+                ""
+            } else {
+                "youtube_8k60 violation: got hevc profile=${boxes.codec_profile_idc} level=${boxes.codec_level_idc} max_gop=${boxes.max_gop_frames} bitrate=${boxes.avg_bitrate_bps}bps (required Main@186, <=120 GOP, 55-125Mbps)"
+            }
+            return ("youtube_8k60", ok, note)
+        }
+        if boxes.video_codec == "h264" {
+            let ok = boxes.codec_profile_idc == 100u64
+                && boxes.codec_level_idc == 42u64
+                && boxes.max_gop_frames > 0u64
+                && boxes.max_gop_frames <= 120u64
+                && boxes.avg_bitrate_bps >= 8000000u64
+                && boxes.avg_bitrate_bps <= 12000000u64
+            let note = if ok {
+                ""
+            } else {
+                "facebook_1080p60 violation: got h264 profile=${boxes.codec_profile_idc} level=${boxes.codec_level_idc} max_gop=${boxes.max_gop_frames} bitrate=${boxes.avg_bitrate_bps}bps (required High@42, <=120 GOP, 8-12Mbps)"
+            }
+            return ("facebook_1080p60", ok, note)
+        }
+        return ("export", false, "unsupported export video codec '${boxes.video_codec}' (expected hevc or h264)")
+    }
+    let ok = boxes.video_codec == "h264"
+        && boxes.codec_profile_idc == 100u64
+        && boxes.codec_level_idc == 32u64
+        && boxes.max_gop_frames > 0u64
+        && boxes.max_gop_frames <= 120u64
+        && boxes.avg_bitrate_bps >= 3000000u64
+        && boxes.avg_bitrate_bps <= 6000000u64
+    let note = if ok {
+        ""
+    } else {
+        "mobile_preview_720p violation: got ${boxes.video_codec} profile=${boxes.codec_profile_idc} level=${boxes.codec_level_idc} max_gop=${boxes.max_gop_frames} bitrate=${boxes.avg_bitrate_bps}bps (required h264 High@32, <=120 GOP, 3-6Mbps)"
+    }
+    ("mobile_preview_720p", ok, note)
 }
 
 priv fn audit_mp4_dir(
     dir: str,
+    is_export_dir: bool,
+    strict_frozen_clips: bool,
     mut entries: Vec<EpisodeMp4AuditEntry>,
     mut io_error: bool,
 ) needs { std.sys.Fs } {
@@ -69,27 +124,26 @@ priv fn audit_mp4_dir(
             continue
         }
         let full = std.path.join(dir, it.name)
-        let (boxes, byte_len) = inspect_mp4_file(full) catch {
+        let (boxes, _) = inspect_mp4_file(full) catch {
             std.sys.IoError { .. } => {
                 io_error = true
                 (Mp4BoxReport {}, 0u64)
             }
         }
-        // Preserve raw measured counts in JSON telemetry (never mutate `measured`)
         let raw_q3 = eval_gate_q3(boxes)
+        let container_ok = raw_q3.passed && !boxes.has_c2pa_jumbf && !boxes.scan_error
+        let (prof_name, stream_ok, stream_note) = validate_mp4_stream_profile(boxes, is_export_dir)
         let waived = false
         let waiver_reason = ""
-        let eval_boxes = boxes.clone()
-        if is_frozen_legacy_episode_mp4(full, byte_len) {
+        let ok = if container_ok && stream_ok {
+            true
+        } else if container_ok && !stream_ok && !is_export_dir && !strict_frozen_clips && is_frozen_ch01_preview_clip(full) {
             waived = true
-            waiver_reason = "pinned SHA-256 frozen Chapter 1 legacy clip (elst/udta/meta/ilst waived; faststart/ara/C2PA enforced)"
-            eval_boxes.elst_count = 0u64
-            eval_boxes.udta_count = 0u64
-            eval_boxes.meta_count = 0u64
-            eval_boxes.ilst_count = 0u64
+            waiver_reason = "frozen Chapter 1 preview clip awaiting user-approved bs.export mobile_preview_720p re-encode (Q3 container hygiene + C2PA enforced)"
+            true
+        } else {
+            false
         }
-        let eval_q3 = eval_gate_q3(eval_boxes)
-        let ok = eval_q3.passed && !boxes.has_c2pa_jumbf && !boxes.scan_error
         entries.push(EpisodeMp4AuditEntry {
             path: full,
             passed: ok,
@@ -102,15 +156,25 @@ priv fn audit_mp4_dir(
             ilst_count: boxes.ilst_count,
             mdhd_language: boxes.mdhd_language,
             has_c2pa_jumbf: boxes.has_c2pa_jumbf,
-            measured: raw_q3.measured,
+            video_codec: boxes.video_codec,
+            codec_profile_idc: boxes.codec_profile_idc,
+            codec_level_idc: boxes.codec_level_idc,
+            max_gop_frames: boxes.max_gop_frames,
+            duration_ms: boxes.duration_ms,
+            avg_bitrate_bps: boxes.avg_bitrate_bps,
+            stream_profile_checked: prof_name,
+            stream_profile_ok: stream_ok,
+            stream_profile_note: stream_note,
+            measured: "${raw_q3.measured} codec=${boxes.video_codec} p=${boxes.codec_profile_idc} l=${boxes.codec_level_idc} gop=${boxes.max_gop_frames} br=${boxes.avg_bitrate_bps}bps",
         })
     }
 }
 
-/// Audits all `clips/*.mp4` and `exports/*.mp4` under `videos_root` (or a single episode dir).
-/// Fails closed (`passed = false`) on any directory read error, or when 0 MP4 files are found
-/// unless `allow_empty` is explicitly true.
-pub fn audit_episode_mp4s_opts(videos_root: str, allow_empty: bool) -> EpisodeMp4AuditReport needs { std.sys.Fs } {
+priv fn audit_episode_mp4s_impl(
+    videos_root: str,
+    allow_empty: bool,
+    strict_frozen_clips: bool,
+) -> EpisodeMp4AuditReport needs { std.sys.Fs } {
     let entries: Vec<EpisodeMp4AuditEntry> = []
     let io_error = false
     if !(std.sys.Fs.exists(videos_root) ?? false) {
@@ -118,8 +182,8 @@ pub fn audit_episode_mp4s_opts(videos_root: str, allow_empty: bool) -> EpisodeMp
     } else if (std.sys.Fs.exists(std.path.join(videos_root, "clips")) ?? false)
         || (std.sys.Fs.exists(std.path.join(videos_root, "exports")) ?? false)
     {
-        audit_mp4_dir(std.path.join(videos_root, "clips"), mut entries, mut io_error)
-        audit_mp4_dir(std.path.join(videos_root, "exports"), mut entries, mut io_error)
+        audit_mp4_dir(std.path.join(videos_root, "clips"), false, strict_frozen_clips, mut entries, mut io_error)
+        audit_mp4_dir(std.path.join(videos_root, "exports"), true, strict_frozen_clips, mut entries, mut io_error)
     } else {
         let eps = std.sys.Fs.list(videos_root) catch {
             std.sys.IoError { .. } => {
@@ -132,8 +196,8 @@ pub fn audit_episode_mp4s_opts(videos_root: str, allow_empty: bool) -> EpisodeMp
                 continue
             }
             let ep_dir = std.path.join(videos_root, ep.name)
-            audit_mp4_dir(std.path.join(ep_dir, "clips"), mut entries, mut io_error)
-            audit_mp4_dir(std.path.join(ep_dir, "exports"), mut entries, mut io_error)
+            audit_mp4_dir(std.path.join(ep_dir, "clips"), false, strict_frozen_clips, mut entries, mut io_error)
+            audit_mp4_dir(std.path.join(ep_dir, "exports"), true, strict_frozen_clips, mut entries, mut io_error)
         }
     }
     let passed_count: u64 = 0u64
@@ -154,6 +218,13 @@ pub fn audit_episode_mp4s_opts(videos_root: str, allow_empty: bool) -> EpisodeMp
         passed: !io_error && count_ok && failed_count == 0u64,
         entries,
     }
+}
+
+/// Audits all `clips/*.mp4` and `exports/*.mp4` under `videos_root` (or a single episode dir).
+/// Fails closed (`passed = false`) on any directory read error, or when 0 MP4 files are found
+/// unless `allow_empty` is explicitly true.
+pub fn audit_episode_mp4s_opts(videos_root: str, allow_empty: bool) -> EpisodeMp4AuditReport needs { std.sys.Fs } {
+    audit_episode_mp4s_impl(videos_root, allow_empty, false)
 }
 
 /// Audits all `clips/*.mp4` and `exports/*.mp4` under `videos_root` (or a single episode dir).
