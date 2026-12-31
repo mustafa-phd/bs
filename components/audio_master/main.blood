@@ -11,6 +11,152 @@ priv fn write_line(msg: str) needs { std.sys.Stdio } {
     }
 }
 
+/// CLI handler for `bs.audio_master verify-telemetry`.
+/// Fails closed with exit code `2` on partial (`--dialogue-ebur128` without `--bg-ebur128` or
+/// vice versa) or conflicting (`--speech-sep` combined with `--dialogue-ebur128` or `--bg-ebur128`) flags.
+pub fn run_verify_telemetry_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 3 {
+        std.sys.Stdio.eprintln("Usage: bs.audio_master verify-telemetry <youtube|facebook|mla> (<json>|--ffprobe <file_or_json> --loudness <file_or_text> (--speech-sep <db>|--dialogue-ebur128 <log> --bg-ebur128 <log>) --pre-aac-tp <dbtp> --standard <std> --ebu-r128 <true|false> --resampler <name> --resampler-precision <n> [--loudness-mode input|pass2] [--adm-present])")
+        return 2u8
+    }
+    let t = if args[2].starts_with("--") {
+        let ffprobe_arg = ""
+        let loudness_arg = ""
+        let sep_arg = ""
+        let dlg_ebur_arg = ""
+        let bg_ebur_arg = ""
+        let saw_sep = false
+        let saw_dlg_ebur = false
+        let saw_bg_ebur = false
+        let pre_aac_arg = ""
+        let mode_arg = "input"
+        let std_arg = ""
+        let ebu_arg = ""
+        let resampler_arg = ""
+        let prec_arg = ""
+        let has_adm = false
+        let i: u64 = 2u64
+        while i < args.len() {
+            if args[i] == "--ffprobe" && i + 1u64 < args.len() {
+                ffprobe_arg = args[i + 1u64].clone(); i += 1u64
+            } else if args[i] == "--loudness" && i + 1u64 < args.len() {
+                loudness_arg = args[i + 1u64].clone(); i += 1u64
+            } else if args[i] == "--speech-sep" && i + 1u64 < args.len() {
+                sep_arg = args[i + 1u64].clone(); saw_sep = true; i += 1u64
+            } else if args[i] == "--dialogue-ebur128" && i + 1u64 < args.len() {
+                dlg_ebur_arg = args[i + 1u64].clone(); saw_dlg_ebur = true; i += 1u64
+            } else if args[i] == "--bg-ebur128" && i + 1u64 < args.len() {
+                bg_ebur_arg = args[i + 1u64].clone(); saw_bg_ebur = true; i += 1u64
+            } else if args[i] == "--pre-aac-tp" && i + 1u64 < args.len() {
+                pre_aac_arg = args[i + 1u64].clone(); i += 1u64
+            } else if args[i] == "--loudness-mode" && i + 1u64 < args.len() {
+                mode_arg = args[i + 1u64].clone(); i += 1u64
+            } else if args[i] == "--standard" && i + 1u64 < args.len() {
+                std_arg = args[i + 1u64].clone(); i += 1u64
+            } else if args[i] == "--ebu-r128" && i + 1u64 < args.len() {
+                ebu_arg = args[i + 1u64].clone(); i += 1u64
+            } else if args[i] == "--resampler" && i + 1u64 < args.len() {
+                resampler_arg = args[i + 1u64].clone(); i += 1u64
+            } else if args[i] == "--resampler-precision" && i + 1u64 < args.len() {
+                prec_arg = args[i + 1u64].clone(); i += 1u64
+            } else if args[i] == "--adm-present" {
+                has_adm = true
+            } else {
+                std.sys.Stdio.eprintln("unknown or incomplete flag: ${args[i]}")
+                return 2u8
+            }
+            i += 1u64
+        }
+        if saw_sep && (saw_dlg_ebur || saw_bg_ebur) {
+            std.sys.Stdio.eprintln("FAIL [ARGS_CONFLICT_SEP]: --speech-sep cannot be combined with --dialogue-ebur128 or --bg-ebur128")
+            return 2u8
+        }
+        if saw_dlg_ebur != saw_bg_ebur || (saw_dlg_ebur && (dlg_ebur_arg.is_empty() || bg_ebur_arg.is_empty())) {
+            std.sys.Stdio.eprintln("FAIL [ARGS_PARTIAL_EBUR128]: --dialogue-ebur128 and --bg-ebur128 must both be provided with non-empty paths")
+            return 2u8
+        }
+        let has_ebur_sep = saw_dlg_ebur && saw_bg_ebur && !dlg_ebur_arg.is_empty() && !bg_ebur_arg.is_empty()
+        if ffprobe_arg.is_empty() || loudness_arg.is_empty() || (sep_arg.is_empty() && !has_ebur_sep) || pre_aac_arg.is_empty() {
+            std.sys.Stdio.eprintln("FAIL [ARGS]: --ffprobe, --loudness, (--speech-sep or --dialogue-ebur128 + --bg-ebur128), and --pre-aac-tp are all required")
+            return 2u8
+        }
+        if std_arg.is_empty() || ebu_arg.is_empty() || resampler_arg.is_empty() || prec_arg.is_empty() {
+            std.sys.Stdio.eprintln("FAIL [PROVENANCE]: --standard, --ebu-r128, --resampler, and --resampler-precision are all required")
+            return 2u8
+        }
+        let mode = match mode_arg {
+            "input" => LoudnessMode.InputAudit
+            "pass2" => LoudnessMode.Pass2Output
+            _ => { std.sys.Stdio.eprintln("FAIL [ARGS]: invalid --loudness-mode '$mode_arg' (expected input|pass2)"); return 2u8 }
+        }
+        let ebu_ok = match ebu_arg {
+            "true" => true
+            "false" => false
+            _ => { std.sys.Stdio.eprintln("FAIL [ARGS]: invalid --ebu-r128 '$ebu_arg' (expected true|false)"); return 2u8 }
+        }
+        let prec = std.num.parse_u64(prec_arg) catch {
+            _ => { std.sys.Stdio.eprintln("FAIL [ARGS]: invalid --resampler-precision '$prec_arg'"); return 2u8 }
+        }
+        let sep_db = if has_ebur_sep {
+            let d_txt = std.sys.Fs.read_text(dlg_ebur_arg) catch {
+                _ => { std.sys.Stdio.eprintln("FAIL [READ]: unable to read $dlg_ebur_arg"); return 1u8 }
+            }
+            let b_txt = std.sys.Fs.read_text(bg_ebur_arg) catch {
+                _ => { std.sys.Stdio.eprintln("FAIL [READ]: unable to read $bg_ebur_arg"); return 1u8 }
+            }
+            let srep = verify_ducking_separation_ebur128(d_txt, b_txt, DuckingConfig.wcag_default(), AudioMasterSpec.canonical()) catch {
+                e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
+            }
+            srep.speech_separation_db
+        } else {
+            std.num.parse_f64(sep_arg) catch {
+                std.Malformed { .. } => { std.sys.Stdio.eprintln("FAIL [ARGS]: invalid --speech-sep '$sep_arg'"); return 2u8 }
+            }
+        }
+        let pre_aac_tp = std.num.parse_f64(pre_aac_arg) catch {
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("FAIL [ARGS]: invalid --pre-aac-tp '$pre_aac_arg'"); return 2u8 }
+        }
+        let probe_txt = if ffprobe_arg.trim().starts_with("{") {
+            ffprobe_arg
+        } else {
+            std.sys.Fs.read_text(ffprobe_arg) catch {
+                _ => { std.sys.Stdio.eprintln("FAIL [READ]: unable to read $ffprobe_arg"); return 1u8 }
+            }
+        }
+        let loud_txt = if is_inline_loudness_text(loudness_arg) {
+            loudness_arg
+        } else {
+            std.sys.Fs.read_text(loudness_arg) catch {
+                _ => { std.sys.Stdio.eprintln("FAIL [READ]: unable to read $loudness_arg"); return 1u8 }
+            }
+        }
+        let prov = MasteringProvenance {
+            standard: std_arg,
+            ebu_r128_compliant: ebu_ok,
+            resampler: resampler_arg,
+            resampler_precision: prec,
+        }
+        parse_native_audio_telemetry(probe_txt, loud_txt, mode, prov, sep_db, .Some(pre_aac_tp), has_adm) catch {
+            e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
+        }
+    } else {
+        std.json.decode<AudioTelemetry>(args[2]) catch {
+            _ => {
+                std.sys.Stdio.eprintln("FAIL [JSON]: invalid AudioTelemetry JSON")
+                return 2u8
+            }
+        }
+    }
+    validate_audio_telemetry(AudioMasterSpec.canonical(), t, args[1]) catch {
+        e => {
+            std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
+            return 1u8
+        }
+    }
+    write_line("CLEAN: ${args[1]} audio telemetry compliant (${t.integrated_lufs} LUFS, ${t.true_peak_dbtp} dBTP)")
+    0u8
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -122,9 +268,12 @@ pub fn main() -> u8 {
                         e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
                     }
                     results.push(r_mix)
-                    let bg_tap_wav = "videos/$ep/stems/ducked_bg_tap_48khz.wav"
-                    let sep_rep = execute_ducking_separation_audit(bins.ffmpeg_bin, mix_paths, duck, spec, bg_tap_wav, mut results) catch {
-                        e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
+                    let bg_tap_wav = temp_ducked_bg_tap_path(ep)
+                    let sep_res = try execute_ducking_separation_audit(bins.ffmpeg_bin, mix_paths, duck, spec, bg_tap_wav, mut results)
+                    let _ = cleanup_temp_file(bg_tap_wav)
+                    let sep_rep = match sep_res {
+                        .Ok(rep) => rep
+                        .Err(e) => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
                     }
                     let r_p1 = execute_audio_command(pass1_cmd, true) catch {
                         e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
@@ -140,12 +289,12 @@ pub fn main() -> u8 {
                         e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
                     }
                     results.push(r_p2)
-                    let post_lufs = m_p2.integrated_lufs
-                    let post_tp = m_p2.true_peak_dbtp
-                    let m4a_jobs: Vec<(str, str)> = []
-                    if want_yt { m4a_jobs.push((yt_m4a.clone(), spec.youtube_bitrate.clone())) }
-                    if want_fb { m4a_jobs.push((fb_m4a.clone(), spec.facebook_bitrate.clone())) }
-                    for (out_m4a, bitrate) in m4a_jobs {
+                    let yt_post: Option<PlatformPostAacMetrics> = .None
+                    let fb_post: Option<PlatformPostAacMetrics> = .None
+                    let m4a_jobs: Vec<(str, str, str)> = []
+                    if want_yt { m4a_jobs.push(("youtube", yt_m4a.clone(), spec.youtube_bitrate.clone())) }
+                    if want_fb { m4a_jobs.push(("facebook", fb_m4a.clone(), spec.facebook_bitrate.clone())) }
+                    for (plat_name, out_m4a, bitrate) in m4a_jobs {
                         let r_enc = execute_audio_command(build_aac_encode_cmd(bins.ffmpeg_bin, AacEncodePaths { master_wav: master_wav.clone(), out_m4a: out_m4a.clone(), bitrate: bitrate.clone() }), true) catch {
                             e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
                         }
@@ -156,8 +305,15 @@ pub fn main() -> u8 {
                         let m_post = verify_post_aac_stderr(r_aud.stderr, spec) catch {
                             e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
                         }
-                        post_lufs = m_post.integrated_lufs
-                        post_tp = m_post.true_peak_dbtp
+                        let pm = PlatformPostAacMetrics {
+                            integrated_lufs: m_post.integrated_lufs,
+                            true_peak_dbtp: m_post.true_peak_dbtp,
+                        }
+                        if plat_name == "youtube" {
+                            yt_post = .Some(pm)
+                        } else {
+                            fb_post = .Some(pm)
+                        }
                         results.push(r_aud)
                     }
                     if !mux_video_arg.is_empty() {
@@ -176,7 +332,7 @@ pub fn main() -> u8 {
                         episode: ep.clone(), standard: spec.standard, ebu_r128_compliant: spec.ebu_r128_compliant,
                         resampler: spec.resampler, resampler_precision: spec.resampler_precision, master_wav: master_wav.clone(),
                         pass2_integrated_lufs: m_p2.integrated_lufs, pre_aac_true_peak_dbtp: m_p2.true_peak_dbtp,
-                        post_aac_integrated_lufs: post_lufs, post_aac_true_peak_dbtp: post_tp,
+                        youtube_post_aac: yt_post, facebook_post_aac: fb_post,
                         speech_separation_db: sep_rep.speech_separation_db, active_speech_frames: sep_rep.active_frames,
                         mean_dialogue_lufs: sep_rep.mean_dialogue_lufs, mean_background_lufs: sep_rep.mean_background_lufs,
                     }
@@ -203,22 +359,9 @@ pub fn main() -> u8 {
                         target_offset: "<PASS1_TARGET_OFFSET>",
                     }
                 }
-                let cmds: Vec<AudioCommand> = [
-                    duck_cmd,
-                    pass1_cmd,
-                    build_loudnorm_pass2_cmd(bins.ffmpeg_bin, mix_wav, master_wav, spec, pass1_m),
-                ]
-                if want_yt {
-                    cmds.push(build_aac_encode_cmd(bins.ffmpeg_bin, AacEncodePaths { master_wav: master_wav.clone(), out_m4a: yt_m4a.clone(), bitrate: spec.youtube_bitrate }))
-                }
-                if want_fb {
-                    cmds.push(build_aac_encode_cmd(bins.ffmpeg_bin, AacEncodePaths { master_wav: master_wav.clone(), out_m4a: fb_m4a.clone(), bitrate: spec.facebook_bitrate }))
-                }
-                if !mux_video_arg.is_empty() {
-                    let mux_m4a = if platform == "youtube" { yt_m4a } else { fb_m4a }
-                    cmds.push(build_audio_copy_mux_cmd(bins.ffmpeg_bin, MuxCopyPaths { video_mp4: mux_video_arg, aac_m4a: mux_m4a, out_mp4: mux_out_arg }))
-                }
-                cmds.push(build_bloodshot_audio_qa_cmd(bins.bloodshot_bin, master_wav, AudioQaMode {}))
+                let cmds = build_audio_master_plan_cmds(
+                    bins, ep, mix_paths, duck, spec, pass1_m, platform, mux_video_arg, mux_out_arg,
+                )
                 write_line(std.json.encode(cmds))
                 0u8
             }
@@ -274,137 +417,7 @@ pub fn main() -> u8 {
                 write_line(std.json.encode(g))
                 0u8
             }
-            "verify-telemetry" => {
-                if args.len() < 3 {
-                    std.sys.Stdio.eprintln("Usage: bs.audio_master verify-telemetry <youtube|facebook|mla> (<json>|--ffprobe <file_or_json> --loudness <file_or_text> --speech-sep <db> --pre-aac-tp <dbtp> --standard <std> --ebu-r128 <true|false> --resampler <name> --resampler-precision <n> [--loudness-mode input|pass2] [--adm-present])")
-                    return 2u8
-                }
-                let t = if args[2].starts_with("--") {
-                    let ffprobe_arg = ""
-                    let loudness_arg = ""
-                    let sep_arg = ""
-                    let dlg_ebur_arg = ""
-                    let bg_ebur_arg = ""
-                    let pre_aac_arg = ""
-                    let mode_arg = "input"
-                    let std_arg = ""
-                    let ebu_arg = ""
-                    let resampler_arg = ""
-                    let prec_arg = ""
-                    let has_adm = false
-                    let i: u64 = 2u64
-                    while i < args.len() {
-                        if args[i] == "--ffprobe" && i + 1u64 < args.len() {
-                            ffprobe_arg = args[i + 1u64].clone(); i += 1u64
-                        } else if args[i] == "--loudness" && i + 1u64 < args.len() {
-                            loudness_arg = args[i + 1u64].clone(); i += 1u64
-                        } else if args[i] == "--speech-sep" && i + 1u64 < args.len() {
-                            sep_arg = args[i + 1u64].clone(); i += 1u64
-                        } else if args[i] == "--dialogue-ebur128" && i + 1u64 < args.len() {
-                            dlg_ebur_arg = args[i + 1u64].clone(); i += 1u64
-                        } else if args[i] == "--bg-ebur128" && i + 1u64 < args.len() {
-                            bg_ebur_arg = args[i + 1u64].clone(); i += 1u64
-                        } else if args[i] == "--pre-aac-tp" && i + 1u64 < args.len() {
-                            pre_aac_arg = args[i + 1u64].clone(); i += 1u64
-                        } else if args[i] == "--loudness-mode" && i + 1u64 < args.len() {
-                            mode_arg = args[i + 1u64].clone(); i += 1u64
-                        } else if args[i] == "--standard" && i + 1u64 < args.len() {
-                            std_arg = args[i + 1u64].clone(); i += 1u64
-                        } else if args[i] == "--ebu-r128" && i + 1u64 < args.len() {
-                            ebu_arg = args[i + 1u64].clone(); i += 1u64
-                        } else if args[i] == "--resampler" && i + 1u64 < args.len() {
-                            resampler_arg = args[i + 1u64].clone(); i += 1u64
-                        } else if args[i] == "--resampler-precision" && i + 1u64 < args.len() {
-                            prec_arg = args[i + 1u64].clone(); i += 1u64
-                        } else if args[i] == "--adm-present" {
-                            has_adm = true
-                        } else {
-                            std.sys.Stdio.eprintln("unknown or incomplete flag: ${args[i]}")
-                            return 2u8
-                        }
-                        i += 1u64
-                    }
-                    let has_ebur_sep = !dlg_ebur_arg.is_empty() && !bg_ebur_arg.is_empty()
-                    if ffprobe_arg.is_empty() || loudness_arg.is_empty() || (sep_arg.is_empty() && !has_ebur_sep) || pre_aac_arg.is_empty() {
-                        std.sys.Stdio.eprintln("FAIL [ARGS]: --ffprobe, --loudness, (--speech-sep or --dialogue-ebur128 + --bg-ebur128), and --pre-aac-tp are all required")
-                        return 2u8
-                    }
-                    if std_arg.is_empty() || ebu_arg.is_empty() || resampler_arg.is_empty() || prec_arg.is_empty() {
-                        std.sys.Stdio.eprintln("FAIL [PROVENANCE]: --standard, --ebu-r128, --resampler, and --resampler-precision are all required")
-                        return 2u8
-                    }
-                    let mode = match mode_arg {
-                        "input" => LoudnessMode.InputAudit
-                        "pass2" => LoudnessMode.Pass2Output
-                        _ => { std.sys.Stdio.eprintln("FAIL [ARGS]: invalid --loudness-mode '$mode_arg' (expected input|pass2)"); return 2u8 }
-                    }
-                    let ebu_ok = match ebu_arg {
-                        "true" => true
-                        "false" => false
-                        _ => { std.sys.Stdio.eprintln("FAIL [ARGS]: invalid --ebu-r128 '$ebu_arg' (expected true|false)"); return 2u8 }
-                    }
-                    let prec = std.num.parse_u64(prec_arg) catch {
-                        _ => { std.sys.Stdio.eprintln("FAIL [ARGS]: invalid --resampler-precision '$prec_arg'"); return 2u8 }
-                    }
-                    let sep_db = if has_ebur_sep {
-                        let d_txt = std.sys.Fs.read_text(dlg_ebur_arg) catch {
-                            _ => { std.sys.Stdio.eprintln("FAIL [READ]: unable to read $dlg_ebur_arg"); return 1u8 }
-                        }
-                        let b_txt = std.sys.Fs.read_text(bg_ebur_arg) catch {
-                            _ => { std.sys.Stdio.eprintln("FAIL [READ]: unable to read $bg_ebur_arg"); return 1u8 }
-                        }
-                        let srep = verify_ducking_separation_ebur128(d_txt, b_txt, DuckingConfig.wcag_default(), AudioMasterSpec.canonical()) catch {
-                            e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
-                        }
-                        srep.speech_separation_db
-                    } else {
-                        std.num.parse_f64(sep_arg) catch {
-                            std.Malformed { .. } => { std.sys.Stdio.eprintln("FAIL [ARGS]: invalid --speech-sep '$sep_arg'"); return 2u8 }
-                        }
-                    }
-                    let pre_aac_tp = std.num.parse_f64(pre_aac_arg) catch {
-                        std.Malformed { .. } => { std.sys.Stdio.eprintln("FAIL [ARGS]: invalid --pre-aac-tp '$pre_aac_arg'"); return 2u8 }
-                    }
-                    let probe_txt = if ffprobe_arg.trim().starts_with("{") {
-                        ffprobe_arg
-                    } else {
-                        std.sys.Fs.read_text(ffprobe_arg) catch {
-                            _ => { std.sys.Stdio.eprintln("FAIL [READ]: unable to read $ffprobe_arg"); return 1u8 }
-                        }
-                    }
-                    let loud_txt = if is_inline_loudness_text(loudness_arg) {
-                        loudness_arg
-                    } else {
-                        std.sys.Fs.read_text(loudness_arg) catch {
-                            _ => { std.sys.Stdio.eprintln("FAIL [READ]: unable to read $loudness_arg"); return 1u8 }
-                        }
-                    }
-                    let prov = MasteringProvenance {
-                        standard: std_arg,
-                        ebu_r128_compliant: ebu_ok,
-                        resampler: resampler_arg,
-                        resampler_precision: prec,
-                    }
-                    parse_native_audio_telemetry(probe_txt, loud_txt, mode, prov, sep_db, .Some(pre_aac_tp), has_adm) catch {
-                        e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
-                    }
-                } else {
-                    std.json.decode<AudioTelemetry>(args[2]) catch {
-                        _ => {
-                            std.sys.Stdio.eprintln("FAIL [JSON]: invalid AudioTelemetry JSON")
-                            return 2u8
-                        }
-                    }
-                }
-                validate_audio_telemetry(AudioMasterSpec.canonical(), t, args[1]) catch {
-                    e => {
-                        std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
-                        return 1u8
-                    }
-                }
-                write_line("CLEAN: ${args[1]} audio telemetry compliant (${t.integrated_lufs} LUFS, ${t.true_peak_dbtp} dBTP)")
-                0u8
-            }
+            "verify-telemetry" => run_verify_telemetry_cli(args)
             "check-wav" => {
                 if args.len() < 2 {
                     std.sys.Stdio.eprintln("Usage: bs.audio_master check-wav <path.wav>")

@@ -2,6 +2,13 @@
 /// for `bs.audio_master` (`WCAG 2.2 SC 1.4.7` >= 20.0 dB active-speech separation).
 namespace bs.audio_master
 
+/// Per-platform post-AAC loudness and true-peak measurement.
+@derive(Copy, std.Json)
+pub struct PlatformPostAacMetrics {
+    pub integrated_lufs: f64
+    pub true_peak_dbtp: f64
+}
+
 /// Measured telemetry report emitted by `bs.audio_master execute --execute`.
 @derive(std.Json)
 pub struct AudioMasterRunTelemetry {
@@ -13,12 +20,45 @@ pub struct AudioMasterRunTelemetry {
     pub master_wav: str
     pub pass2_integrated_lufs: f64
     pub pre_aac_true_peak_dbtp: f64
-    pub post_aac_integrated_lufs: f64
-    pub post_aac_true_peak_dbtp: f64
+    pub youtube_post_aac: Option<PlatformPostAacMetrics> = .None
+    pub facebook_post_aac: Option<PlatformPostAacMetrics> = .None
     pub speech_separation_db: f64
     pub active_speech_frames: u64
     pub mean_dialogue_lufs: f64
     pub mean_background_lufs: f64
+}
+
+/// Returns the temporary `/tmp` path for the ducked-background audit tap WAV so `videos/<ep>/stems/`
+/// contains only intentional deliverables.
+pub fn temp_ducked_bg_tap_path(episode: str) -> str {
+    "/tmp/bs_audio_master_${episode}_ducked_bg_tap_48khz.wav"
+}
+
+/// Removes a temporary audit file if present, returning `true` if removed and `false` otherwise.
+pub fn cleanup_temp_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Builds FFmpeg `ebur128=framelog=verbose` measurement command for the processed 48 kHz stereo
+/// dialogue bus (`soxr` precision 28 + `fltp` stereo + `volume=${speech_db}dB`), matching
+/// `build_ducking_mix_cmd` and `build_ducked_bg_bus_cmd`.
+pub fn build_processed_dialogue_ebur128_cmd(
+    ffmpeg_bin: str,
+    dialogue_wav: str,
+    duck: DuckingConfig,
+) -> AudioCommand {
+    let speech_db = if std.f64.is_finite(duck.speech_bus_db) { duck.speech_bus_db } else { 0.0 }
+    let filt = "aresample=48000:resampler=soxr:precision=28,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=${speech_db}dB,ebur128=framelog=verbose"
+    AudioCommand {
+        stage: "ffmpeg_ebur128_dialogue",
+        program: ffmpeg_bin.clone(),
+        args: ["-hide_banner", "-i", dialogue_wav.clone(), "-af", filt, "-f", "null", "-"],
+    }
 }
 
 /// Parses dialogue and ducked-background FFmpeg `ebur128` stderr logs via `bs.audio_qc_core`
@@ -45,8 +85,9 @@ pub fn verify_ducking_separation_ebur128(
     rep
 }
 
-/// Runs the FFmpeg ducked-background tap and `ebur128=framelog=verbose` measurements on dialogue
-/// and ducked background stems, failing closed if measured separation is below `20.0 dB`.
+/// Runs the FFmpeg ducked-background tap and `ebur128=framelog=verbose` measurements on the
+/// processed 48 kHz stereo dialogue bus and ducked background stem, failing closed if measured
+/// separation is below `20.0 dB`.
 pub fn execute_ducking_separation_audit(
     ffmpeg_bin: str,
     mix_paths: DuckMixPaths,
@@ -58,7 +99,7 @@ pub fn execute_ducking_separation_audit(
     let r_bg = execute_audio_command(build_ducked_bg_bus_cmd(ffmpeg_bin, mix_paths, duck, bg_tap_wav), true)?
     results.push(r_bg)
     let r_dlg = execute_audio_command(
-        build_ebur128_measure_cmd(ffmpeg_bin, mix_paths.dialogue_wav, "ffmpeg_ebur128_dialogue"),
+        build_processed_dialogue_ebur128_cmd(ffmpeg_bin, mix_paths.dialogue_wav, duck),
         true,
     )?
     let dlg_stderr = r_dlg.stderr.clone()
@@ -70,6 +111,52 @@ pub fn execute_ducking_separation_audit(
     let bg_stderr = r_bg_m.stderr.clone()
     results.push(r_bg_m)
     verify_ducking_separation_ebur128(dlg_stderr, bg_stderr, duck, spec)?
+}
+
+/// Builds the full dry-run mastering command plan in exact execution parity with `execute --execute`:
+/// ducking mix -> ducked bg tap (`/tmp`) -> processed dialogue `ebur128` -> ducked bg `ebur128` ->
+/// loudnorm pass1 -> loudnorm pass2 -> per-platform AAC encode + post-AAC audit -> optional mux -> QA.
+pub fn build_audio_master_plan_cmds(
+    bins: AudioToolchainBins,
+    ep: str,
+    mix_paths: DuckMixPaths,
+    duck: DuckingConfig,
+    spec: AudioMasterSpec,
+    pass1_m: LoudnormMeasurement,
+    platform: str,
+    mux_video_arg: str,
+    mux_out_arg: str,
+) -> Vec<AudioCommand> {
+    let mix_wav = mix_paths.out_mix_wav.clone()
+    let master_wav = "videos/$ep/stems/master_bs1770_6.wav"
+    let yt_m4a = "videos/$ep/stems/audio_youtube_384k.m4a"
+    let fb_m4a = "videos/$ep/stems/audio_facebook_256k.m4a"
+    let bg_tap_wav = temp_ducked_bg_tap_path(ep)
+    let want_yt = platform == "all" || platform == "youtube"
+    let want_fb = platform == "all" || platform == "facebook"
+
+    let cmds: Vec<AudioCommand> = [
+        build_ducking_mix_cmd(bins.ffmpeg_bin, mix_paths, duck),
+        build_ducked_bg_bus_cmd(bins.ffmpeg_bin, mix_paths, duck, bg_tap_wav),
+        build_processed_dialogue_ebur128_cmd(bins.ffmpeg_bin, mix_paths.dialogue_wav, duck),
+        build_ebur128_measure_cmd(bins.ffmpeg_bin, bg_tap_wav, "ffmpeg_ebur128_ducked_bg"),
+        build_loudnorm_pass1_cmd(bins.ffmpeg_bin, mix_wav, spec),
+        build_loudnorm_pass2_cmd(bins.ffmpeg_bin, mix_wav, master_wav, spec, pass1_m),
+    ]
+    if want_yt {
+        cmds.push(build_aac_encode_cmd(bins.ffmpeg_bin, AacEncodePaths { master_wav: master_wav.clone(), out_m4a: yt_m4a.clone(), bitrate: spec.youtube_bitrate.clone() }))
+        cmds.push(build_post_aac_audit_cmd(bins.ffmpeg_bin, yt_m4a, spec))
+    }
+    if want_fb {
+        cmds.push(build_aac_encode_cmd(bins.ffmpeg_bin, AacEncodePaths { master_wav: master_wav.clone(), out_m4a: fb_m4a.clone(), bitrate: spec.facebook_bitrate.clone() }))
+        cmds.push(build_post_aac_audit_cmd(bins.ffmpeg_bin, fb_m4a, spec))
+    }
+    if !mux_video_arg.is_empty() {
+        let mux_m4a = if platform == "youtube" { yt_m4a } else { fb_m4a }
+        cmds.push(build_audio_copy_mux_cmd(bins.ffmpeg_bin, MuxCopyPaths { video_mp4: mux_video_arg.clone(), aac_m4a: mux_m4a, out_mp4: mux_out_arg.clone() }))
+    }
+    cmds.push(build_bloodshot_audio_qa_cmd(bins.bloodshot_bin, master_wav, AudioQaMode {}))
+    cmds
 }
 
 /// CLI handler for `bs.audio_master check-wav <path.wav>`.

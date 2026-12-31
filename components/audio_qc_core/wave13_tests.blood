@@ -1,0 +1,146 @@
+/// Wave 13 Bundle 2 regression tests for `bs.audio_qc_core`:
+/// - Linear-power active-speech separation catching brief loud background spikes (`-inf` = `0.0` power)
+/// - Strict `t:` timestamp pairing, frame-count matching, and fail-closed `ebur128` frame parsing
+/// - `scan_json_objects` recovery past unclosed `{` and per-block `summary_norm_type` reset
+/// - Strict WAV header validation (`nBlockAlign == 0`, non-byte-multiple bits, `nAvgBytesPerSec`)
+namespace bs.audio_qc_core
+
+priv fn make_pcm_wav_custom(
+    channels: u16,
+    sample_rate: u32,
+    avg_bytes_per_sec: u32,
+    block_align: u16,
+    bits_per_sample: u16,
+    data_bytes: u32,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let riff_size: u32 = 36u32 + data_bytes
+    b.push_str("RIFF")
+    b.push_u32_le(riff_size)
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    b.push_u32_le(16u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(channels)
+    b.push_u32_le(sample_rate)
+    b.push_u32_le(avg_bytes_per_sec)
+    b.push_u16_le(block_align)
+    b.push_u16_le(bits_per_sample)
+    b.push_str("data")
+    b.push_u32_le(data_bytes)
+    for _ in 0u32..data_bytes { b.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "Wave 13 audio_qc_core: linear-power ducking catches brief loud background spike and treats -inf as 0.0 power" {
+    // 9 frames quiet bg (-50 LUFS) + 1 frame loud bg spike (-25 LUFS), dialogue steady at -16 LUFS:
+    // Arithmetic dB average would give mean_bg = -47.5 => sep = 31.5 dB (false pass).
+    // Linear power gives mean_bg = 10*log10((9*1e-5 + 10^-2.5)/10) = -34.88 dB => sep = 18.88 dB (< 20 dB fail).
+    let dlg = ""
+    let bg_spike = ""
+    let bg_inf_spike = ""
+    let bg_all_inf = ""
+    for i in 1u64..=10u64 {
+        let t_s = "0.${i}"
+        dlg.push("[Parsed_ebur128_0 @ 0x1] t: $t_s TARGET:-23 LUFS M: -16.0 S: -16.0\n")
+        if i == 5u64 {
+            bg_spike.push("[Parsed_ebur128_0 @ 0x1] t: $t_s TARGET:-23 LUFS M: -25.0 S: -25.0\n")
+            bg_inf_spike.push("[Parsed_ebur128_0 @ 0x1] t: $t_s TARGET:-23 LUFS M: -25.0 S: -25.0\n")
+        } else {
+            bg_spike.push("[Parsed_ebur128_0 @ 0x1] t: $t_s TARGET:-23 LUFS M: -50.0 S: -50.0\n")
+            bg_inf_spike.push("[Parsed_ebur128_0 @ 0x1] t: $t_s TARGET:-23 LUFS M: -inf S: -inf\n")
+        }
+        bg_all_inf.push("[Parsed_ebur128_0 @ 0x1] t: $t_s TARGET:-23 LUFS M: -inf S: -inf\n")
+    }
+
+    let rep_spike = measure_speech_separation_ebur128(dlg, bg_spike, -36.0)?
+    assert(rep_spike.active_frames == 10u64)
+    assert(rep_spike.speech_separation_db < 20.0)
+    assert(rep_spike.speech_separation_db > 18.5 && rep_spike.speech_separation_db < 19.2)
+
+    // With 9 frames at -inf (0.0 power) and 1 frame at -25.0 LUFS:
+    // mean_bg = 10*log10(10^-2.5 / 10) = -35.0 dB => sep = -16.0 - (-35.0) = 19.0 dB (< 20 dB fail).
+    let rep_inf = measure_speech_separation_ebur128(dlg, bg_inf_spike, -36.0)?
+    assert(rep_inf.active_frames == 10u64)
+    assert(rep_inf.speech_separation_db > 18.95 && rep_inf.speech_separation_db < 19.05)
+
+    // All -inf background stays finite and passes >= 20 dB
+    let rep_all_inf = measure_speech_separation_ebur128(dlg, bg_all_inf, -36.0)?
+    assert(std.f64.is_finite(rep_all_inf.mean_background_lufs))
+    assert(rep_all_inf.speech_separation_db >= 20.0)
+}
+
+test "Wave 13 audio_qc_core: ebur128 fails closed on frame count mismatch, timestamp drift, and parse errors" {
+    let dlg2 = "[Parsed_ebur128_0 @ 0x1] t: 0.1 M: -16.0 S: -16.0\n[Parsed_ebur128_0 @ 0x1] t: 0.2 M: -16.0 S: -16.0\n"
+    let bg1 = "[Parsed_ebur128_0 @ 0x1] t: 0.1 M: -40.0 S: -40.0\n"
+    let count_err = try {
+        let _ = measure_speech_separation_ebur128(dlg2, bg1, -36.0)?
+        false
+    } catch { e => e.code == "DUCK_FRAME_MISMATCH" }
+    assert(count_err)
+
+    let bg_drift = "[Parsed_ebur128_0 @ 0x1] t: 0.1 M: -40.0 S: -40.0\n[Parsed_ebur128_0 @ 0x1] t: 0.5 M: -40.0 S: -40.0\n"
+    let ts_err = try {
+        let _ = measure_speech_separation_ebur128(dlg2, bg_drift, -36.0)?
+        false
+    } catch { e => e.code == "DUCK_TIMESTAMP_MISMATCH" }
+    assert(ts_err)
+
+    // Unparseable M: value fails closed
+    let bad_m = "[Parsed_ebur128_0 @ 0x1] t: 0.1 M: -16.0\n[Parsed_ebur128_0 @ 0x1] t: 0.2 M: bogus\n"
+    let bad_m_err = try { let _ = parse_ebur128_momentary_frames(bad_m)?; false } catch { e => e.code == "DUCK_PARSE" }
+    assert(bad_m_err)
+
+    // Unparseable t: value fails closed
+    let bad_t = "[Parsed_ebur128_0 @ 0x1] t: NaN M: -16.0\n"
+    let bad_t_err = try { let _ = parse_ebur128_momentary_frames(bad_t)?; false } catch { e => e.code == "DUCK_PARSE" }
+    assert(bad_t_err)
+
+    // Frame candidate missing M: fails closed
+    let missing_m = "[Parsed_ebur128_0 @ 0x1] t: 0.1 TARGET:-23 LUFS\n"
+    let miss_m_err = try { let _ = parse_ebur128_momentary_frames(missing_m)?; false } catch { e => e.code == "DUCK_PARSE" }
+    assert(miss_m_err)
+}
+
+test "Wave 13 audio_qc_core: scan_json_objects recovers past unclosed brace and summary resets Normalization Type" {
+    let stderr_with_unclosed = "[info] filter graph { unclosed brace\n[Parsed_loudnorm_0 @ 0x1]\n{\"input_i\":\"-18.0\",\"input_tp\":\"-3.0\",\"output_i\":\"-14.0\",\"output_tp\":\"-1.6\",\"normalization_type\":\"linear\"}\n"
+    let blocks = scan_json_objects(stderr_with_unclosed)
+    assert(blocks.len() == 1u64)
+    let m = parse_loudness_metrics_with_mode(stderr_with_unclosed, LoudnessMode.Pass2Output)?
+    assert(m.integrated_lufs == -14.0 && m.true_peak_dbtp == -1.6)
+
+    // Two Pass2Output summary blocks where block 1 is Linear and block 2 omits Normalization Type must FAIL
+    let two_blocks = "Input Integrated: -19.0 LUFS\nOutput Integrated: -14.2 LUFS\nOutput True Peak: -1.5 dBTP\nNormalization Type: Linear\nInput Integrated: -18.5 LUFS\nOutput Integrated: -14.0 LUFS\nOutput True Peak: -1.6 dBTP\n"
+    let stale_err = try {
+        let _ = parse_loudness_metrics_with_mode(two_blocks, LoudnessMode.Pass2Output)?
+        false
+    } catch { e => e.code == "LOUDNORM_NOT_LINEAR" }
+    assert(stale_err)
+
+    // Block 2 with its own Normalization Type: Linear passes
+    let two_blocks_ok = "${two_blocks}Normalization Type: Linear\n"
+    let m2 = parse_loudness_metrics_with_mode(two_blocks_ok, LoudnessMode.Pass2Output)?
+    assert(m2.integrated_lufs == -14.0 && m2.true_peak_dbtp == -1.6)
+}
+
+test "Wave 13 audio_qc_core: inspect_wav_bytes rejects nBlockAlign==0, non-byte-multiple bits, and bad nAvgBytesPerSec" {
+    // Valid 48 kHz 24-bit stereo PCM: block_align=6, nAvgBytesPerSec=288000
+    let ok = make_pcm_wav_custom(2u16, 48000u32, 288000u32, 6u16, 24u16, 12u32)
+    let info = inspect_wav_bytes(ok.view_of())?
+    assert(info.block_align == 6u64 && info.container_bits_per_sample == 24u64)
+
+    // nBlockAlign == 0 rejected
+    let zero_align = make_pcm_wav_custom(2u16, 48000u32, 288000u32, 0u16, 24u16, 12u32)
+    let err_zero = try { let _ = inspect_wav_bytes(zero_align.view_of())?; false } catch { e => e.code == "WAV_BAD_FMT" }
+    assert(err_zero)
+
+    // Non-byte-multiple container_bits_per_sample (20-bit) rejected
+    let bad_bits = make_pcm_wav_custom(2u16, 48000u32, 192000u32, 4u16, 20u16, 12u32)
+    let err_bits = try { let _ = inspect_wav_bytes(bad_bits.view_of())?; false } catch { e => e.code == "WAV_BAD_FMT" }
+    assert(err_bits)
+
+    // Mismatched nAvgBytesPerSec (100000 != 48000 * 6) rejected
+    let bad_rate = make_pcm_wav_custom(2u16, 48000u32, 100000u32, 6u16, 24u16, 12u32)
+    let err_rate = try { let _ = inspect_wav_bytes(bad_rate.view_of())?; false } catch { e => e.code == "WAV_BAD_FMT" }
+    assert(err_rate)
+}
