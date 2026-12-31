@@ -1,0 +1,232 @@
+/// Ray-mesh (Möller-Trumbore + O(1) AABB) and trilinear `SdfGrid` sphere tracer (`bs.engine_bridge`).
+namespace bs.engine_bridge
+
+@derive(Copy)
+priv struct MeshBounds {
+    min_x: f64
+    min_y: f64
+    min_z: f64
+    max_x: f64
+    max_y: f64
+    max_z: f64
+    active: bool
+}
+
+priv struct SceneHit {
+    hit: bool
+    t: f64
+    p: bs.visuals.V3
+    n: bs.visuals.V3
+    mat_idx: u64
+    is_floor: bool
+}
+
+priv fn safe_inv_dir(v: f64) -> f64 {
+    if std.f64.abs(v) < 1e-12 { if v < 0.0 { -1e12 } else { 1e12 } } else { 1.0 / v }
+}
+
+priv fn ray_aabb_span(
+    ro: bs.visuals.V3,
+    inv_d: bs.visuals.V3,
+    min_x: f64,
+    min_y: f64,
+    min_z: f64,
+    max_x: f64,
+    max_y: f64,
+    max_z: f64,
+    t_limit: f64,
+) -> (bool, f64, f64) {
+    let tx1 = (min_x - ro.x) * inv_d.x
+    let tx2 = (max_x - ro.x) * inv_d.x
+    let tmin = std.num.min(tx1, tx2)
+    let tmax = std.num.max(tx1, tx2)
+
+    let ty1 = (min_y - ro.y) * inv_d.y
+    let ty2 = (max_y - ro.y) * inv_d.y
+    tmin = std.num.max(tmin, std.num.min(ty1, ty2))
+    tmax = std.num.min(tmax, std.num.max(ty1, ty2))
+
+    let tz1 = (min_z - ro.z) * inv_d.z
+    let tz2 = (max_z - ro.z) * inv_d.z
+    tmin = std.num.max(tmin, std.num.min(tz1, tz2))
+    tmax = std.num.min(tmax, std.num.max(tz1, tz2))
+
+    let enter = std.num.max(0.001, tmin)
+    let ok = tmax >= enter && enter < t_limit
+    (ok, enter, std.num.min(tmax, t_limit))
+}
+
+priv fn compute_mesh_bounds(m: bs.scene.Mesh3D) -> MeshBounds {
+    if !m.has_active_buffers() {
+        return MeshBounds { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 0.0, max_y: 0.0, max_z: 0.0, active: false }
+    }
+    let v0 = m.vertices[0]
+    let min_x = v0.x + m.position.x
+    let min_y = v0.y + m.position.y
+    let min_z = v0.z + m.position.z
+    let max_x = min_x
+    let max_y = min_y
+    let max_z = min_z
+    for v in m.vertices {
+        let wx = v.x + m.position.x
+        let wy = v.y + m.position.y
+        let wz = v.z + m.position.z
+        if wx < min_x { min_x = wx }
+        if wy < min_y { min_y = wy }
+        if wz < min_z { min_z = wz }
+        if wx > max_x { max_x = wx }
+        if wy > max_y { max_y = wy }
+        if wz > max_z { max_z = wz }
+    }
+    MeshBounds { min_x, min_y, min_z, max_x, max_y, max_z, active: true }
+}
+
+priv fn intersect_mesh(
+    m: bs.scene.Mesh3D,
+    ro: bs.visuals.V3,
+    rd: bs.visuals.V3,
+    best_t: f64,
+) -> (bool, f64, bs.visuals.V3) {
+    let hit = false
+    let cur_t = best_t
+    let cur_n = bs.visuals.v3(0.0, 1.0, 0.0)
+    let tri_count = m.indices.len() / 3u64
+    let ox = m.position.x
+    let oy = m.position.y
+    let oz = m.position.z
+    for ti in 0u64..tri_count {
+        let i0 = m.indices[ti * 3u64]
+        let i1 = m.indices[ti * 3u64 + 1u64]
+        let i2 = m.indices[ti * 3u64 + 2u64]
+        let v0 = m.vertices[i0]
+        let v1 = m.vertices[i1]
+        let v2 = m.vertices[i2]
+        let e1x = v1.x - v0.x
+        let e1y = v1.y - v0.y
+        let e1z = v1.z - v0.z
+        let e2x = v2.x - v0.x
+        let e2y = v2.y - v0.y
+        let e2z = v2.z - v0.z
+        let hx = rd.y * e2z - rd.z * e2y
+        let hy = rd.z * e2x - rd.x * e2z
+        let hz = rd.x * e2y - rd.y * e2x
+        let a = e1x * hx + e1y * hy + e1z * hz
+        if std.f64.abs(a) < 1e-9 { continue }
+        let f = 1.0 / a
+        let sx = ro.x - (v0.x + ox)
+        let sy = ro.y - (v0.y + oy)
+        let sz = ro.z - (v0.z + oz)
+        let u = f * (sx * hx + sy * hy + sz * hz)
+        if u < 0.0 || u > 1.0 { continue }
+        let qx = sy * e1z - sz * e1y
+        let qy = sz * e1x - sx * e1z
+        let qz = sx * e1y - sy * e1x
+        let v = f * (rd.x * qx + rd.y * qy + rd.z * qz)
+        if v < 0.0 || u + v > 1.0 { continue }
+        let t = f * (e2x * qx + e2y * qy + e2z * qz)
+        if t > 0.002 && t < cur_t {
+            cur_t = t
+            hit = true
+            let w = 1.0 - u - v
+            let n0 = m.normals[i0]
+            let n1 = m.normals[i1]
+            let n2 = m.normals[i2]
+            let nx = n0.x * w + n1.x * u + n2.x * v
+            let ny = n0.y * w + n1.y * u + n2.y * v
+            let nz = n0.z * w + n1.z * u + n2.z * v
+            let nn = bs.visuals.v3_norm(bs.visuals.v3(nx, ny, nz))
+            cur_n = if bs.visuals.v3_dot(nn, rd) > 0.0 { bs.visuals.v3_scale(nn, -1.0) } else { nn }
+        }
+    }
+    (hit, cur_t, cur_n)
+}
+
+priv fn trace_sdf_grid(
+    g: bs.scene.SdfGrid,
+    ro: bs.visuals.V3,
+    rd: bs.visuals.V3,
+    inv_d: bs.visuals.V3,
+    best_t: f64,
+) -> (bool, f64, bs.visuals.V3) {
+    if !g.has_active_voxels() { return (false, best_t, bs.visuals.v3(0.0, 1.0, 0.0)) }
+    let ext = g.half_extents()
+    let (ok, t_enter, t_exit) = ray_aabb_span(
+        ro, inv_d,
+        g.origin.x - ext.x, g.origin.y - ext.y, g.origin.z - ext.z,
+        g.origin.x + ext.x, g.origin.y + ext.y, g.origin.z + ext.z,
+        best_t,
+    )
+    if !ok { return (false, best_t, bs.visuals.v3(0.0, 1.0, 0.0)) }
+    let t = t_enter
+    for _ in 0u64..24u64 {
+        if t >= t_exit { break }
+        let px = ro.x + rd.x * t
+        let py = ro.y + rd.y * t
+        let pz = ro.z + rd.z * t
+        let d = g.sample(bs.scene.Vec3.new(px, py, pz))
+        if d < 0.008 {
+            let e = 0.015
+            let gx = g.sample(bs.scene.Vec3.new(px + e, py, pz)) - g.sample(bs.scene.Vec3.new(px - e, py, pz))
+            let gy = g.sample(bs.scene.Vec3.new(px, py + e, pz)) - g.sample(bs.scene.Vec3.new(px, py - e, pz))
+            let gz = g.sample(bs.scene.Vec3.new(px, py, pz + e)) - g.sample(bs.scene.Vec3.new(px, py, pz - e))
+            return (true, t, bs.visuals.v3_norm(bs.visuals.v3(gx, gy, gz)))
+        }
+        t += std.num.max(d, 0.015)
+    }
+    (false, best_t, bs.visuals.v3(0.0, 1.0, 0.0))
+}
+
+priv fn trace_descriptor_scene(
+    scene: bs.scene.Scene3D,
+    bounds: Vec<MeshBounds>,
+    ro: bs.visuals.V3,
+    rd: bs.visuals.V3,
+    floor_mat_idx: u64,
+) -> SceneHit {
+    let inv_d = bs.visuals.v3(safe_inv_dir(rd.x), safe_inv_dir(rd.y), safe_inv_dir(rd.z))
+    let best_t = 65.0
+    let best_n = bs.visuals.v3(0.0, 1.0, 0.0)
+    let best_mat = 0u64
+    let is_floor = false
+    let hit = false
+
+    if rd.y < -1e-5 && ro.y > 0.0 {
+        let tf = -ro.y / rd.y
+        if tf > 0.01 && tf < best_t {
+            best_t = tf
+            best_n = bs.visuals.v3(0.0, 1.0, 0.0)
+            best_mat = floor_mat_idx
+            is_floor = true
+            hit = true
+        }
+    }
+
+    for mi in 0u64..scene.meshes.len() {
+        let b = bounds[mi]
+        if !b.active { continue }
+        let (ok, _, _) = ray_aabb_span(ro, inv_d, b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z, best_t)
+        if !ok { continue }
+        let (mh, mt, mn) = intersect_mesh(scene.meshes[mi], ro, rd, best_t)
+        if mh && mt < best_t {
+            best_t = mt
+            best_n = mn
+            best_mat = scene.meshes[mi].material_index
+            is_floor = false
+            hit = true
+        }
+    }
+
+    for g in scene.sdf_grids {
+        let (sh, st, sn) = trace_sdf_grid(g, ro, rd, inv_d, best_t)
+        if sh && st < best_t {
+            best_t = st
+            best_n = sn
+            best_mat = g.material_index
+            is_floor = false
+            hit = true
+        }
+    }
+
+    let hp = bs.visuals.v3_add(ro, bs.visuals.v3_scale(rd, best_t))
+    SceneHit { hit, t: best_t, p: hp, n: best_n, mat_idx: best_mat, is_floor }
+}
