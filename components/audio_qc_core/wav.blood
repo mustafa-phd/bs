@@ -12,6 +12,8 @@ pub struct WavHeaderInfo {
     pub data_bytes: u64
     pub has_adm_chunk: bool
     pub is_extensible_pcm: bool = false
+    pub container_bits_per_sample: u64 = 0u64
+    pub block_align: u64 = 0u64
 }
 
 priv fn read_u16_le(data: [u8], off: u64) -> u64 {
@@ -87,6 +89,8 @@ pub fn inspect_wav_bytes(data: [u8]) -> WavHeaderInfo fails { AudioQcError } {
     let channels: u64 = 0u64
     let sample_rate_hz: u64 = 0u64
     let bits_per_sample: u64 = 0u64
+    let container_bits_per_sample: u64 = 0u64
+    let n_block_align: u64 = 0u64
     let data_bytes: u64 = 0u64
     let has_adm = false
     let is_extensible_pcm = false
@@ -114,7 +118,9 @@ pub fn inspect_wav_bytes(data: [u8]) -> WavHeaderInfo fails { AudioQcError } {
             audio_format = read_u16_le(data, payload)
             channels = read_u16_le(data, payload + 2u64)
             sample_rate_hz = read_u32_le(data, payload + 4u64)
-            bits_per_sample = read_u16_le(data, payload + 14u64)
+            n_block_align = read_u16_le(data, payload + 12u64)
+            container_bits_per_sample = read_u16_le(data, payload + 14u64)
+            bits_per_sample = container_bits_per_sample
             if audio_format == 65534u64 {
                 if chunk_size < 40u64 {
                     fail AudioQcError {
@@ -130,10 +136,10 @@ pub fn inspect_wav_bytes(data: [u8]) -> WavHeaderInfo fails { AudioQcError } {
                     }
                 }
                 let valid_bits = read_u16_le(data, payload + 18u64)
-                if valid_bits == 0u64 || valid_bits > bits_per_sample {
+                if valid_bits == 0u64 || valid_bits > container_bits_per_sample {
                     fail AudioQcError {
                         code: "WAV_BAD_FMT",
-                        message: "WAVE_FORMAT_EXTENSIBLE wValidBitsPerSample=$valid_bits invalid for container bits=$bits_per_sample",
+                        message: "WAVE_FORMAT_EXTENSIBLE wValidBitsPerSample=$valid_bits invalid for container bits=$container_bits_per_sample",
                     }
                 }
                 if is_ksdataformat_subtype_pcm(data, payload + 24u64) {
@@ -174,10 +180,18 @@ pub fn inspect_wav_bytes(data: [u8]) -> WavHeaderInfo fails { AudioQcError } {
         fail AudioQcError { code: "WAV_EMPTY_DATA", message: "WAV missing or empty data chunk" }
     }
     let is_pcm = audio_format == 1u64 || (audio_format == 65534u64 && is_extensible_pcm)
-    if is_pcm && channels == 2u64 && bits_per_sample == 24u64 && (data_bytes % 6u64 != 0u64) {
+    let expected_align = channels * (container_bits_per_sample / 8u64)
+    if is_pcm && expected_align > 0u64 && n_block_align != 0u64 && n_block_align != expected_align {
+        fail AudioQcError {
+            code: "WAV_BAD_FMT",
+            message: "WAV nBlockAlign=$n_block_align does not match expected frame alignment $expected_align (${channels}ch x ${container_bits_per_sample}-bit container)",
+        }
+    }
+    let block_align = if n_block_align > 0u64 { n_block_align } else { expected_align }
+    if is_pcm && block_align > 0u64 && (data_bytes % block_align != 0u64) {
         fail AudioQcError {
             code: "WAV_ALIGNMENT",
-            message: "24-bit stereo PCM data_bytes ($data_bytes) is not 6-byte frame aligned",
+            message: "PCM data_bytes ($data_bytes) is not ${block_align}-byte frame aligned",
         }
     }
 
@@ -189,10 +203,14 @@ pub fn inspect_wav_bytes(data: [u8]) -> WavHeaderInfo fails { AudioQcError } {
         data_bytes,
         has_adm_chunk: has_adm,
         is_extensible_pcm,
+        container_bits_per_sample,
+        block_align,
     }
 }
 
 /// Validates a parsed `WavHeaderInfo` against archival stem clause `A5` and ADM exclusion `A6`.
+/// Enforces strict 24-bit container (`container_bits_per_sample == 24 && bits_per_sample == 24`)
+/// so 24-in-32-bit `WAVE_FORMAT_EXTENSIBLE` stems are rejected as archival `pcm_s24le`.
 pub fn validate_stem_wav(info: WavHeaderInfo) fails { AudioQcError } {
     if info.has_adm_chunk {
         fail AudioQcError { code: "A6_ADM_WAV", message: "WAV contains forbidden ITU-R BS.2076-3 ADM chunk (axml/chna)" }
@@ -204,16 +222,26 @@ pub fn validate_stem_wav(info: WavHeaderInfo) fails { AudioQcError } {
     if info.data_bytes == 0u64 {
         fail AudioQcError { code: "WAV_EMPTY_DATA", message: "stem WAV has zero audio data bytes" }
     }
-    if info.sample_rate_hz != 48000u64 || info.channels != 2u64 || info.bits_per_sample != 24u64 {
+    let eff_container = if info.container_bits_per_sample > 0u64 {
+        info.container_bits_per_sample
+    } else {
+        info.bits_per_sample
+    }
+    if info.sample_rate_hz != 48000u64
+        || info.channels != 2u64
+        || info.bits_per_sample != 24u64
+        || eff_container != 24u64
+    {
         fail AudioQcError {
             code: "A5_STEM_SPEC",
-            message: "stem must be 48000 Hz 24-bit stereo, got ${info.sample_rate_hz} Hz ${info.bits_per_sample}-bit ${info.channels}ch",
+            message: "stem must be 48000 Hz 24-bit (24-bit container) stereo pcm_s24le, got ${info.sample_rate_hz} Hz ${info.bits_per_sample}-bit (container ${eff_container}-bit) ${info.channels}ch",
         }
     }
-    if info.data_bytes % 6u64 != 0u64 {
+    let eff_align = if info.block_align > 0u64 { info.block_align } else { 6u64 }
+    if info.data_bytes % eff_align != 0u64 {
         fail AudioQcError {
             code: "WAV_ALIGNMENT",
-            message: "24-bit stereo PCM data_bytes (${info.data_bytes}) is not 6-byte frame aligned",
+            message: "24-bit stereo PCM data_bytes (${info.data_bytes}) is not ${eff_align}-byte frame aligned",
         }
     }
 }

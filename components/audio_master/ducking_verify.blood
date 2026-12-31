@@ -1,0 +1,116 @@
+/// Real FFmpeg stem-separation measurement (`ebur128`) and JSON telemetry report emitter
+/// for `bs.audio_master` (`WCAG 2.2 SC 1.4.7` >= 20.0 dB active-speech separation).
+namespace bs.audio_master
+
+/// Measured telemetry report emitted by `bs.audio_master execute --execute`.
+@derive(std.Json)
+pub struct AudioMasterRunTelemetry {
+    pub episode: str
+    pub standard: str
+    pub ebu_r128_compliant: bool
+    pub resampler: str
+    pub resampler_precision: u64
+    pub master_wav: str
+    pub pass2_integrated_lufs: f64
+    pub pre_aac_true_peak_dbtp: f64
+    pub post_aac_integrated_lufs: f64
+    pub post_aac_true_peak_dbtp: f64
+    pub speech_separation_db: f64
+    pub active_speech_frames: u64
+    pub mean_dialogue_lufs: f64
+    pub mean_background_lufs: f64
+}
+
+/// Parses dialogue and ducked-background FFmpeg `ebur128` stderr logs via `bs.audio_qc_core`
+/// and enforces WCAG 2.2 SC 1.4.7 (`speech_separation_db >= spec.min_speech_separation_db`).
+pub fn verify_ducking_separation_ebur128(
+    dialogue_stderr: str,
+    background_stderr: str,
+    duck: DuckingConfig,
+    spec: AudioMasterSpec,
+) -> bs.audio_qc_core.SpeechSeparationReport fails { AudioError } {
+    let rep = bs.audio_qc_core.measure_speech_separation_ebur128(
+        dialogue_stderr,
+        background_stderr,
+        duck.dialogue_threshold_db,
+    ) catch {
+        e => fail AudioError { code: e.code, message: e.message }
+    }
+    if rep.speech_separation_db < spec.min_speech_separation_db {
+        fail AudioError {
+            code: "Q8_SPEECH_SEPARATION",
+            message: "measured active-speech separation ${rep.speech_separation_db} dB (dlg=${rep.mean_dialogue_lufs} LUFS, bg=${rep.mean_background_lufs} LUFS over ${rep.active_frames} frames) is below ${spec.min_speech_separation_db} dB (WCAG 2.2 SC 1.4.7)",
+        }
+    }
+    rep
+}
+
+/// Runs the FFmpeg ducked-background tap and `ebur128=framelog=verbose` measurements on dialogue
+/// and ducked background stems, failing closed if measured separation is below `20.0 dB`.
+pub fn execute_ducking_separation_audit(
+    ffmpeg_bin: str,
+    mix_paths: DuckMixPaths,
+    duck: DuckingConfig,
+    spec: AudioMasterSpec,
+    bg_tap_wav: str,
+    mut results: Vec<AudioExecResult>,
+) -> bs.audio_qc_core.SpeechSeparationReport needs { std.sys.Process } fails { AudioError } {
+    let r_bg = execute_audio_command(build_ducked_bg_bus_cmd(ffmpeg_bin, mix_paths, duck, bg_tap_wav), true)?
+    results.push(r_bg)
+    let r_dlg = execute_audio_command(
+        build_ebur128_measure_cmd(ffmpeg_bin, mix_paths.dialogue_wav, "ffmpeg_ebur128_dialogue"),
+        true,
+    )?
+    let dlg_stderr = r_dlg.stderr.clone()
+    results.push(r_dlg)
+    let r_bg_m = execute_audio_command(
+        build_ebur128_measure_cmd(ffmpeg_bin, bg_tap_wav, "ffmpeg_ebur128_ducked_bg"),
+        true,
+    )?
+    let bg_stderr = r_bg_m.stderr.clone()
+    results.push(r_bg_m)
+    verify_ducking_separation_ebur128(dlg_stderr, bg_stderr, duck, spec)?
+}
+
+/// CLI handler for `bs.audio_master check-wav <path.wav>`.
+pub fn run_check_wav_cli(wav_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let st = std.sys.Fs.stat(wav_path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("FAIL [STAT]: unable to stat $wav_path")
+            return 1u8
+        }
+    }
+    if st.kind != std.sys.FileKind.File {
+        std.sys.Stdio.eprintln("FAIL [STAT]: $wav_path is not a regular file")
+        return 1u8
+    }
+    if st.len > MAX_WAV_FILE_BYTES {
+        std.sys.Stdio.eprintln("FAIL [SIZE]: $wav_path size ${st.len} bytes exceeds WAV cap $MAX_WAV_FILE_BYTES bytes")
+        return 1u8
+    }
+    let raw = std.sys.Fs.read(wav_path) catch {
+        _ => {
+            std.sys.Stdio.eprintln("FAIL [READ]: unable to read $wav_path")
+            return 1u8
+        }
+    }
+    let info = inspect_wav_bytes(raw) catch {
+        e => {
+            std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
+            return 1u8
+        }
+    }
+    validate_stem_wav(info) catch {
+        e => {
+            std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
+            return 1u8
+        }
+    }
+    std.sys.Stdio.write_out("CLEAN: WAV stem 48000 Hz 24-bit stereo PCM, zero ADM (${info.data_bytes} data bytes)\n") catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("FAIL [WRITE]: unable to write stdout")
+            return 1u8
+        }
+    }
+    0u8
+}

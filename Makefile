@@ -105,12 +105,11 @@ pkg-fetch:
 	  $(BLOOD) pkg fetch; \
 	fi
 
-shot-gate-report:
-	@mkdir -p "$(BLOOD_DB)"
+shot-gate-report: preflight-bins
 	@for ep in videos/*/episode.json; do \
 	  [ -f "$$ep" ] || continue; \
 	  ep_dir=$$(dirname "$$ep"); \
-	  BS_VLM_SCORER_BIN="$(BS_VLM_SCORER_BIN)" $(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- generate-report "$$ep_dir" --write --require-vlm; \
+	  BS_VLM_SCORER_BIN="$(BS_VLM_SCORER_BIN)" "$(QC_BIN_DIR)/bs_shot_qc" generate-report "$$ep_dir" --write --require-vlm; \
 	done
 
 build-release:
@@ -278,27 +277,33 @@ tune: standards test
 	fi
 
 qc: qc-bins preflight
-	@"$(QC_BIN_DIR)/bs_media" check-plates assets/plates
 	@for ep in videos/*/episode.json; do \
 	  [ -f "$$ep" ] || continue; \
 	  ep_dir=$$(dirname "$$ep"); \
-	  "$(QC_BIN_DIR)/bs_lookdev" gate --at "$(PREVIEW_STILLS)" --episode "$$ep_dir"; \
-	  "$(QC_BIN_DIR)/bs_shot_qc" editorial "$$ep_dir/metadata_seo.md"; \
-	  for req_manifest in asset_manifest.json media_manifest.json media_themes.json; do \
-	    if [ ! -f "$$ep_dir/$$req_manifest" ]; then \
-	      echo "ERROR: missing required episode manifest: $$ep_dir/$$req_manifest" >&2; \
-	      exit 1; \
+	  ( \
+	    digests_file=$$(mktemp); \
+	    trap 'rm -f "$$digests_file"' EXIT; \
+	    lookdev_flags=(); \
+	    if [ "$${STRICT_MEDIA:-0}" = "1" ]; then \
+	      lookdev_flags+=(--require-bloodshot-cli); \
 	    fi; \
-	  done; \
-	  "$(QC_BIN_DIR)/bs_media" preflight-manifest "$$ep_dir/asset_manifest.json" --repo-root . --strict-allowlist --json; \
-	  "$(QC_BIN_DIR)/bs_media" verify-provenance . "$$ep_dir/asset_manifest.json"; \
-	  manifest_sha=$$(sha256sum "$$ep_dir/asset_manifest.json" | awk '{print $$1}'); \
-	  "$(QC_BIN_DIR)/bs_media" verify-render-guard "$$ep_dir/shot_gate_report.json" "$$manifest_sha"; \
-	  "$(QC_BIN_DIR)/bs_media" verify-media-manifest "$$ep_dir/media_manifest.json" --repo-root .; \
-	  BS_VLM_SCORER_BIN="$(BS_VLM_SCORER_BIN)" "$(QC_BIN_DIR)/bs_shot_qc" verify-manifest "$$ep_dir" --repo-root . --require-vlm; \
-	  "$(QC_BIN_DIR)/bs_media" validate-themes "$$ep_dir/media_themes.json"; \
-	  "$(QC_BIN_DIR)/bs_standards_qc" check-episode-mp4s "$$ep_dir"; \
-	  "$(QC_BIN_DIR)/bs_standards_qc" check-captions "$$ep_dir/captions"; \
+	    "$(QC_BIN_DIR)/bs_lookdev" gate --at "$(PREVIEW_STILLS)" --episode "$$ep_dir" "$${lookdev_flags[@]}"; \
+	    "$(QC_BIN_DIR)/bs_shot_qc" editorial "$$ep_dir/metadata_seo.md"; \
+	    for req_manifest in asset_manifest.json media_manifest.json media_themes.json; do \
+	      if [ ! -f "$$ep_dir/$$req_manifest" ]; then \
+	        echo "ERROR: missing required episode manifest: $$ep_dir/$$req_manifest" >&2; \
+	        exit 1; \
+	      fi; \
+	    done; \
+	    "$(QC_BIN_DIR)/bs_media" verify-episode-bundle "$$ep_dir" --repo-root . --plates-dir assets/plates --strict-allowlist --write-plate-digests "$$digests_file" --json; \
+	    "$(QC_BIN_DIR)/bs_media" verify-provenance . "$$ep_dir/asset_manifest.json"; \
+	    manifest_sha=$$(sha256sum "$$ep_dir/asset_manifest.json" | awk '{print $$1}'); \
+	    "$(QC_BIN_DIR)/bs_media" verify-render-guard "$$ep_dir/shot_gate_report.json" "$$manifest_sha"; \
+	    BS_VLM_SCORER_BIN="$(BS_VLM_SCORER_BIN)" "$(QC_BIN_DIR)/bs_shot_qc" verify-manifest "$$ep_dir" --repo-root . --require-vlm --plate-digests "$$digests_file"; \
+	    "$(QC_BIN_DIR)/bs_media" validate-themes "$$ep_dir/media_themes.json"; \
+	    "$(QC_BIN_DIR)/bs_standards_qc" check-episode-mp4s "$$ep_dir"; \
+	    "$(QC_BIN_DIR)/bs_standards_qc" check-captions "$$ep_dir/captions"; \
+	  ); \
 	done
 	@"$(QC_BIN_DIR)/bs_standards_qc" check-svg assets/brand
 	@"$(QC_BIN_DIR)/bs_standards_qc" check-svg assets/icons
@@ -315,8 +320,12 @@ qc: qc-bins preflight
 	@if [ -n "$${VIDEO_PROBE_JSON:-}" ]; then \
 	  "$(QC_BIN_DIR)/bs_standards_qc" check-video-probe "$${VIDEO_PROBE_PLATFORM:-youtube}" "$$VIDEO_PROBE_JSON" $${VIDEO_PROBE_MP4:+--mp4 "$$VIDEO_PROBE_MP4"}; \
 	fi
-	@if [ -n "$${AUDIO_PROBE_JSON:-}" ] && [ -n "$${AUDIO_LOUDNESS_JSON:-}" ]; then \
-	  "$(QC_BIN_DIR)/bs_standards_qc" check-audio-probe "$${AUDIO_PROBE_PLATFORM:-youtube}" --ffprobe "$$AUDIO_PROBE_JSON" --loudness "$$AUDIO_LOUDNESS_JSON" --speech-sep "$${AUDIO_SPEECH_SEP:-22.0}" --standard "ITU-R BS.1770-6" --ebu-r128 true --resampler soxr --resampler-precision 28 $${AUDIO_STEM_WAV:+--stem-wav "$$AUDIO_STEM_WAV"} $${AUDIO_PRE_AAC_TP:+--pre-aac-tp "$$AUDIO_PRE_AAC_TP"}; \
+	@if [ -n "$${AUDIO_PROBE_JSON:-}" ] || [ -n "$${AUDIO_LOUDNESS_JSON:-}" ]; then \
+	  if [ -z "$${AUDIO_PROBE_JSON:-}" ] || [ -z "$${AUDIO_LOUDNESS_JSON:-}" ] || [ -z "$${AUDIO_PRE_AAC_TP:-}" ] || [ -z "$${AUDIO_SPEECH_SEP:-}" ]; then \
+	    echo "ERROR: audio QC hook requires AUDIO_PROBE_JSON, AUDIO_LOUDNESS_JSON, AUDIO_PRE_AAC_TP, and AUDIO_SPEECH_SEP (no fabricated defaults)" >&2; \
+	    exit 1; \
+	  fi; \
+	  "$(QC_BIN_DIR)/bs_standards_qc" check-audio-probe "$${AUDIO_PROBE_PLATFORM:-youtube}" --ffprobe "$$AUDIO_PROBE_JSON" --loudness "$$AUDIO_LOUDNESS_JSON" --speech-sep "$$AUDIO_SPEECH_SEP" --pre-aac-tp "$$AUDIO_PRE_AAC_TP" --standard "ITU-R BS.1770-6" --ebu-r128 true --resampler soxr --resampler-precision 28 $${AUDIO_LOUDNESS_MODE:+--loudness-mode "$$AUDIO_LOUDNESS_MODE"} $${AUDIO_STEM_WAV:+--stem-wav "$$AUDIO_STEM_WAV"}; \
 	fi
 	@if [ -n "$${PERCEPTUAL_JSON:-}" ]; then \
 	  "$(QC_BIN_DIR)/bs_standards_qc" check-perceptual "$$PERCEPTUAL_JSON"; \

@@ -2,11 +2,18 @@
 /// 3-stem sidechain ducking mix and two-pass ITU-R BS.1770-6 / EBU R128 `loudnorm` + `soxr`.
 namespace bs.audio_master
 
-/// Converts a dBFS threshold (e.g. `-28.0`) to a linear amplitude in FFmpeg
+/// Converts a dBFS threshold (e.g. `-36.0`) to a linear amplitude in FFmpeg
 /// `sidechaincompress` valid range `[0.000976563, 1.0]`.
+/// Guards non-finite (`NaN`/`Inf`) inputs by returning the canonical `-36 dBFS` default (`~0.01585`).
 pub fn sidechain_threshold_linear(db: f64) -> f64 {
+    let default_lin = 0.015848931924611134
+    if !std.f64.is_finite(db) {
+        return default_lin
+    }
     let lin = std.f64.pow(10.0, db / 20.0)
-    if lin < 0.000976563 {
+    if !std.f64.is_finite(lin) {
+        default_lin
+    } else if lin < 0.000976563 {
         0.000976563
     } else if lin > 1.0 {
         1.0
@@ -15,10 +22,31 @@ pub fn sidechain_threshold_linear(db: f64) -> f64 {
     }
 }
 
+/// Computes effective FFmpeg `sidechaincompress` ratio (clamped to `[1.0, 20.0]`) so an idle bed
+/// at `idle_db` ducks down to at least `target_ducked_db` (`<= speech_db - 20.0`) under active speech.
+priv fn effective_duck_ratio(duck: DuckingConfig, speech_db: f64, idle_db: f64) -> f64 {
+    let base_ratio = if std.f64.is_finite(duck.ratio) && duck.ratio >= 1.0 { duck.ratio } else { 8.0 }
+    let max_bg_db = speech_db - 20.0
+    let target_db = if std.f64.is_finite(duck.music_ducked_db) && duck.music_ducked_db <= max_bg_db {
+        duck.music_ducked_db
+    } else {
+        max_bg_db
+    }
+    let needed_drop = idle_db - target_db
+    let ratio = if needed_drop > 12.0 && base_ratio < 12.0 {
+        12.0
+    } else if needed_drop > 8.0 && base_ratio < 8.0 {
+        8.0
+    } else {
+        base_ratio
+    }
+    if ratio > 20.0 { 20.0 } else { ratio }
+}
+
 /// Builds FFmpeg sidechain-ducking mix command enforcing `aresample=48000:resampler=soxr:precision=28`
-/// on all inputs, target gain attenuation from `DuckingConfig.music_ducked_db` and `speech_bus_db`
-/// (`>= 20 dB` WCAG 2.2 SC 1.4.7 separation), and floating-point mixing with headroom limiting
-/// (`alimiter`) before converting to 48 kHz 24-bit `pcm_s24le` stereo WAV.
+/// on all inputs, setting the un-ducked music bed to `DuckingConfig.music_idle_db` (`-12.0 dB`)
+/// and configuring `sidechaincompress` to reach `music_ducked_db` (`<= speech_bus_db - 20.0 dB`,
+/// WCAG 2.2 SC 1.4.7) only during active speech, avoiding permanent attenuation and double-ducking.
 /// When `paths.sfx_wav` is non-empty, wires all 3 stems (`dialogue`, `music`, `sfx`) into `amix=inputs=3`.
 pub fn build_ducking_mix_cmd(
     ffmpeg_bin: str,
@@ -33,20 +61,21 @@ pub fn build_ducking_mix_cmd(
         paths.music_wav.clone(),
     ]
     let speech_db = if std.f64.is_finite(duck.speech_bus_db) { duck.speech_bus_db } else { 0.0 }
-    let max_bg_db = speech_db - 20.0
-    let raw_music_db = if std.f64.is_finite(duck.music_ducked_db) { duck.music_ducked_db } else { max_bg_db }
-    let target_music_db = if raw_music_db <= max_bg_db { raw_music_db } else { max_bg_db }
-    let raw_sfx_db = if std.f64.is_finite(duck.sfx_idle_db) { duck.sfx_idle_db } else { max_bg_db }
-    let target_sfx_db = if raw_sfx_db <= max_bg_db { raw_sfx_db } else { max_bg_db }
+    let idle_music_db = if std.f64.is_finite(duck.music_idle_db) { duck.music_idle_db } else { -12.0 }
+    let idle_sfx_db = if std.f64.is_finite(duck.sfx_idle_db) { duck.sfx_idle_db } else { -12.0 }
     let thresh = sidechain_threshold_linear(duck.dialogue_threshold_db)
+    let ratio_m = effective_duck_ratio(duck, speech_db, idle_music_db)
+    let ratio_s = effective_duck_ratio(duck, speech_db, idle_sfx_db)
+    let atk = if std.f64.is_finite(duck.attack_ms) && duck.attack_ms > 0.0 { duck.attack_ms } else { 25.0 }
+    let rel = if std.f64.is_finite(duck.release_ms) && duck.release_ms > 0.0 { duck.release_ms } else { 250.0 }
     let prep = "aresample=48000:resampler=soxr:precision=28,aformat=sample_fmts=fltp:channel_layouts=stereo"
     let limit_tail = "aformat=sample_fmts=fltp:channel_layouts=stereo,alimiter=limit=0.841:level=disabled:asc=true[out]"
     let filter = if !paths.sfx_wav.is_empty() {
         args.push("-i")
         args.push(paths.sfx_wav.clone())
-        "[0:a]$prep,volume=${speech_db}dB,asplit=3[dlg_m][dlg_s][dlg_mix];[1:a]$prep,volume=${target_music_db}dB[bed];[bed][dlg_m]sidechaincompress=threshold=$thresh:ratio=${duck.ratio}:attack=${duck.attack_ms}:release=${duck.release_ms}:makeup=1[ducked_music];[2:a]$prep,volume=${target_sfx_db}dB[sfx_bed];[sfx_bed][dlg_s]sidechaincompress=threshold=$thresh:ratio=${duck.ratio}:attack=${duck.attack_ms}:release=${duck.release_ms}:makeup=1[ducked_sfx];[dlg_mix][ducked_music][ducked_sfx]amix=inputs=3:duration=longest:normalize=0,$limit_tail"
+        "[0:a]$prep,volume=${speech_db}dB,asplit=3[dlg_m][dlg_s][dlg_mix];[1:a]$prep,volume=${idle_music_db}dB[bed];[bed][dlg_m]sidechaincompress=threshold=$thresh:ratio=$ratio_m:attack=$atk:release=$rel:makeup=1[ducked_music];[2:a]$prep,volume=${idle_sfx_db}dB[sfx_bed];[sfx_bed][dlg_s]sidechaincompress=threshold=$thresh:ratio=$ratio_s:attack=$atk:release=$rel:makeup=1[ducked_sfx];[dlg_mix][ducked_music][ducked_sfx]amix=inputs=3:duration=longest:normalize=0,$limit_tail"
     } else {
-        "[0:a]$prep,volume=${speech_db}dB,asplit=2[dlg_m][dlg_mix];[1:a]$prep,volume=${target_music_db}dB[bed];[bed][dlg_m]sidechaincompress=threshold=$thresh:ratio=${duck.ratio}:attack=${duck.attack_ms}:release=${duck.release_ms}:makeup=1[ducked];[dlg_mix][ducked]amix=inputs=2:duration=longest:normalize=0,$limit_tail"
+        "[0:a]$prep,volume=${speech_db}dB,asplit=2[dlg_m][dlg_mix];[1:a]$prep,volume=${idle_music_db}dB[bed];[bed][dlg_m]sidechaincompress=threshold=$thresh:ratio=$ratio_m:attack=$atk:release=$rel:makeup=1[ducked];[dlg_mix][ducked]amix=inputs=2:duration=longest:normalize=0,$limit_tail"
     }
     args.push("-filter_complex")
     args.push(filter)
@@ -63,6 +92,68 @@ pub fn build_ducking_mix_cmd(
         stage: "ffmpeg_ducking_mix",
         program: ffmpeg_bin.clone(),
         args,
+    }
+}
+
+/// Builds FFmpeg command that taps the ducked background bus (music + optional SFX after
+/// `sidechaincompress`, without mixing in dialogue) to measure real WCAG 2.2 SC 1.4.7 separation.
+pub fn build_ducked_bg_bus_cmd(
+    ffmpeg_bin: str,
+    paths: DuckMixPaths,
+    duck: DuckingConfig,
+    out_bg_wav: str,
+) -> AudioCommand {
+    let args: Vec<str> = [
+        "-y",
+        "-i",
+        paths.dialogue_wav.clone(),
+        "-i",
+        paths.music_wav.clone(),
+    ]
+    let speech_db = if std.f64.is_finite(duck.speech_bus_db) { duck.speech_bus_db } else { 0.0 }
+    let idle_music_db = if std.f64.is_finite(duck.music_idle_db) { duck.music_idle_db } else { -12.0 }
+    let idle_sfx_db = if std.f64.is_finite(duck.sfx_idle_db) { duck.sfx_idle_db } else { -12.0 }
+    let thresh = sidechain_threshold_linear(duck.dialogue_threshold_db)
+    let ratio_m = effective_duck_ratio(duck, speech_db, idle_music_db)
+    let ratio_s = effective_duck_ratio(duck, speech_db, idle_sfx_db)
+    let atk = if std.f64.is_finite(duck.attack_ms) && duck.attack_ms > 0.0 { duck.attack_ms } else { 25.0 }
+    let rel = if std.f64.is_finite(duck.release_ms) && duck.release_ms > 0.0 { duck.release_ms } else { 250.0 }
+    let prep = "aresample=48000:resampler=soxr:precision=28,aformat=sample_fmts=fltp:channel_layouts=stereo"
+    let filter = if !paths.sfx_wav.is_empty() {
+        args.push("-i")
+        args.push(paths.sfx_wav.clone())
+        "[0:a]$prep,volume=${speech_db}dB,asplit=2[dlg_m][dlg_s];[1:a]$prep,volume=${idle_music_db}dB[bed];[bed][dlg_m]sidechaincompress=threshold=$thresh:ratio=$ratio_m:attack=$atk:release=$rel:makeup=1[ducked_music];[2:a]$prep,volume=${idle_sfx_db}dB[sfx_bed];[sfx_bed][dlg_s]sidechaincompress=threshold=$thresh:ratio=$ratio_s:attack=$atk:release=$rel:makeup=1[ducked_sfx];[ducked_music][ducked_sfx]amix=inputs=2:duration=longest:normalize=0[bg_out]"
+    } else {
+        "[0:a]$prep,volume=${speech_db}dB[dlg_m];[1:a]$prep,volume=${idle_music_db}dB[bed];[bed][dlg_m]sidechaincompress=threshold=$thresh:ratio=$ratio_m:attack=$atk:release=$rel:makeup=1[bg_out]"
+    }
+    args.push("-filter_complex")
+    args.push(filter)
+    args.push("-map")
+    args.push("[bg_out]")
+    args.push("-c:a")
+    args.push("pcm_s24le")
+    args.push("-ar")
+    args.push("48000")
+    args.push("-ac")
+    args.push("2")
+    args.push(out_bg_wav.clone())
+    AudioCommand {
+        stage: "ffmpeg_ducked_bg_tap",
+        program: ffmpeg_bin.clone(),
+        args,
+    }
+}
+
+/// Builds FFmpeg `ebur128=framelog=verbose` measurement command for a dialogue or background stem.
+pub fn build_ebur128_measure_cmd(
+    ffmpeg_bin: str,
+    wav_path: str,
+    stage: str,
+) -> AudioCommand {
+    AudioCommand {
+        stage: stage.clone(),
+        program: ffmpeg_bin.clone(),
+        args: ["-hide_banner", "-i", wav_path.clone(), "-af", "ebur128=framelog=verbose", "-f", "null", "-"],
     }
 }
 

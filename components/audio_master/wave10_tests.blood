@@ -1,0 +1,78 @@
+/// Wave 10 Bundle 5 regression tests for `bs.audio_master`:
+/// integrated loudness tolerance in Pass-2 and post-AAC verifiers, NaN/Inf threshold guards,
+/// dynamic music_idle_db ducking commands, and real ebur128 WCAG 2.2 SC 1.4.7 separation check.
+namespace bs.audio_master
+
+test "Wave 10 audio_master: Pass-2 and post-AAC verifiers enforce target LUFS +/- tolerance" {
+    let spec = AudioMasterSpec.canonical()
+
+    // Compliant Pass-2 (-14.0 LUFS, -1.6 dBTP, linear) passes
+    let p2_ok = "{\"output_i\":\"-14.0\",\"output_tp\":\"-1.6\",\"normalization_type\":\"linear\"}"
+    let m2 = verify_pass2_loudnorm_stderr(p2_ok, spec)?
+    assert(m2.integrated_lufs == -14.0 && m2.true_peak_dbtp == -1.6)
+
+    // Pass-2 outside -14.0 +/- 0.5 LU (-13.4 LUFS and -14.6 LUFS) fails Q7_LOUDNESS
+    let p2_high = "{\"output_i\":\"-13.4\",\"output_tp\":\"-1.6\",\"normalization_type\":\"linear\"}"
+    let err_p2_hi = try { verify_pass2_loudnorm_stderr(p2_high, spec)?; false } catch { e => e.code == "Q7_LOUDNESS" }
+    assert(err_p2_hi)
+
+    let p2_low = "{\"output_i\":\"-14.6\",\"output_tp\":\"-1.6\",\"normalization_type\":\"linear\"}"
+    let err_p2_lo = try { verify_pass2_loudnorm_stderr(p2_low, spec)?; false } catch { e => e.code == "Q7_LOUDNESS" }
+    assert(err_p2_lo)
+
+    // Post-AAC compliant (-14.1 LUFS, -1.1 dBTP) passes; -13.4 and -14.6 fail Q7_LOUDNESS
+    let aac_ok = "{\"input_i\":\"-14.1\",\"input_tp\":\"-1.1\"}"
+    let ma = verify_post_aac_stderr(aac_ok, spec)?
+    assert(ma.integrated_lufs == -14.1 && ma.true_peak_dbtp == -1.1)
+
+    let aac_high = "{\"input_i\":\"-13.4\",\"input_tp\":\"-1.1\"}"
+    let err_aac_hi = try { verify_post_aac_stderr(aac_high, spec)?; false } catch { e => e.code == "Q7_LOUDNESS" }
+    assert(err_aac_hi)
+
+    let aac_low = "{\"input_i\":\"-14.6\",\"input_tp\":\"-1.1\"}"
+    let err_aac_lo = try { verify_post_aac_stderr(aac_low, spec)?; false } catch { e => e.code == "Q7_LOUDNESS" }
+    assert(err_aac_lo)
+}
+
+test "Wave 10 audio_master: sidechain_threshold_linear guards NaN/Inf and ebur128 ducking audit enforces 20 dB" {
+    let nan = 0.0 / 0.0
+    let pos_inf = 1.0 / 0.0
+    let neg_inf = -1.0 / 0.0
+    let t_nan = sidechain_threshold_linear(nan)
+    let t_pinf = sidechain_threshold_linear(pos_inf)
+    let t_ninf = sidechain_threshold_linear(neg_inf)
+    assert(std.f64.is_finite(t_nan) && t_nan >= 0.000976563 && t_nan <= 1.0)
+    assert(std.f64.is_finite(t_pinf) && t_pinf >= 0.000976563 && t_pinf <= 1.0)
+    assert(std.f64.is_finite(t_ninf) && t_ninf >= 0.000976563 && t_ninf <= 1.0)
+
+    // Ducked background bus tap & ebur128 measurement command builders
+    let duck = DuckingConfig.wcag_default()
+    let paths = DuckMixPaths { dialogue_wav: "d.wav", music_wav: "m.wav", sfx_wav: "s.wav", out_mix_wav: "mix.wav" }
+    let bg_cmd = build_ducked_bg_bus_cmd("ffmpeg", paths, duck, "bg_tap.wav")
+    assert(bg_cmd.stage == "ffmpeg_ducked_bg_tap")
+    let has_bg_filter = for a in bg_cmd.args {
+        if a.contains("sidechaincompress=threshold=") && a.contains("[ducked_music][ducked_sfx]amix=inputs=2") {
+            break true
+        }
+    } else { false }
+    assert(has_bg_filter)
+
+    let eb_cmd = build_ebur128_measure_cmd("ffmpeg", "d.wav", "ffmpeg_ebur128_dialogue")
+    assert(eb_cmd.args.contains("ebur128=framelog=verbose"))
+
+    // verify_ducking_separation_ebur128 passes >= 20 dB and fails < 20 dB with Q8_SPEECH_SEPARATION
+    let spec = AudioMasterSpec.canonical()
+    let dlg = "[Parsed_ebur128_0 @ 0x1] t: 0.1 M: -15.0 S: -15.0\n[Parsed_ebur128_0 @ 0x1] t: 0.2 M: -15.0 S: -15.0\n"
+    let bg_pass = "[Parsed_ebur128_0 @ 0x1] t: 0.1 M: -36.5 S: -36.5\n[Parsed_ebur128_0 @ 0x1] t: 0.2 M: -37.5 S: -37.5\n"
+    let ok_rep = verify_ducking_separation_ebur128(dlg, bg_pass, duck, spec)?
+    assert(ok_rep.speech_separation_db >= 20.0)
+
+    let bg_fail = "[Parsed_ebur128_0 @ 0x1] t: 0.1 M: -30.0 S: -30.0\n[Parsed_ebur128_0 @ 0x1] t: 0.2 M: -30.0 S: -30.0\n"
+    let sep_err = try {
+        verify_ducking_separation_ebur128(dlg, bg_fail, duck, spec)?
+        false
+    } catch {
+        e => e.code == "Q8_SPEECH_SEPARATION"
+    }
+    assert(sep_err)
+}

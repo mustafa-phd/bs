@@ -73,6 +73,89 @@ pub fn frame_mean_srgb(f: RgbFrame) -> bs.tokens.Srgb {
     }
 }
 
+/// Computes mean sRGB color for each of the 4 quadrants (2x2 sub-regions, 25% area each)
+/// of an `RgbFrame` so localized 25%-area flashes are caught under WCAG 2.3.1.
+pub fn frame_quadrant_mean_srgb(f: RgbFrame) -> Vec<bs.tokens.Srgb> {
+    let zero = bs.tokens.Srgb.rgb(0u8, 0u8, 0u8)
+    if f.width < 2u64 || f.height < 2u64 {
+        return [frame_mean_srgb(f)]
+    }
+    let mid_x = f.width / 2u64
+    let mid_y = f.height / 2u64
+    let step_x = if f.width > 128u64 { f.width / 64u64 } else { 1u64 }
+    let step_y = if f.height > 72u64 { f.height / 36u64 } else { 1u64 }
+    let sum_r: Vec<u64> = [0u64, 0u64, 0u64, 0u64]
+    let sum_g: Vec<u64> = [0u64, 0u64, 0u64, 0u64]
+    let sum_b: Vec<u64> = [0u64, 0u64, 0u64, 0u64]
+    let cnt: Vec<u64> = [0u64, 0u64, 0u64, 0u64]
+    let y = 0u64
+    while y < f.height {
+        let row = y * f.width * 3u64
+        let qy = if y < mid_y { 0u64 } else { 2u64 }
+        let x = 0u64
+        while x < f.width {
+            let q = qy + (if x < mid_x { 0u64 } else { 1u64 })
+            let idx = row + x * 3u64
+            sum_r[q] = sum_r[q] + f.pixels[idx].to_u64()
+            sum_g[q] = sum_g[q] + f.pixels[idx + 1u64].to_u64()
+            sum_b[q] = sum_b[q] + f.pixels[idx + 2u64].to_u64()
+            cnt[q] = cnt[q] + 1u64
+            x += step_x
+        }
+        y += step_y
+    }
+    let out: Vec<bs.tokens.Srgb> = []
+    for q in 0u64..4u64 {
+        if cnt[q] == 0u64 {
+            out.push(zero)
+        } else {
+            out.push(bs.tokens.Srgb.rgb((sum_r[q] / cnt[q]).to_u8(), (sum_g[q] / cnt[q]).to_u8(), (sum_b[q] / cnt[q]).to_u8()))
+        }
+    }
+    out
+}
+
+/// Audits a sequence of `RgbFrame`s at `fps` using WCAG 2.3.1 general + saturated-red flash
+/// safety across BOTH the full-frame mean AND each 2x2 sub-region (25% viewport quadrant).
+/// Returns the worst-case `bs.motion.FlashAuditReport` across all 5 channels.
+pub fn audit_frames_2x2_wcag_flash_safety(
+    frames: Vec<RgbFrame>,
+    fps: u64,
+) -> bs.motion.FlashAuditReport {
+    let eff_fps = if fps == 0u64 { 24u64 } else { fps }
+    let full_samples: Vec<bs.tokens.Srgb> = []
+    let q0_samples: Vec<bs.tokens.Srgb> = []
+    let q1_samples: Vec<bs.tokens.Srgb> = []
+    let q2_samples: Vec<bs.tokens.Srgb> = []
+    let q3_samples: Vec<bs.tokens.Srgb> = []
+    for fr in frames {
+        full_samples.push(frame_mean_srgb(fr))
+        let qs = frame_quadrant_mean_srgb(fr)
+        if qs.len() == 4u64 {
+            q0_samples.push(qs[0])
+            q1_samples.push(qs[1])
+            q2_samples.push(qs[2])
+            q3_samples.push(qs[3])
+        }
+    }
+    let worst = bs.motion.audit_wcag_rgb_flash_safety(full_samples, eff_fps)
+    let q_lists: Vec<Vec<bs.tokens.Srgb>> = [q0_samples, q1_samples, q2_samples, q3_samples]
+    for ql in q_lists {
+        if ql.is_empty() { continue }
+        let rep = bs.motion.audit_wcag_rgb_flash_safety(ql, eff_fps)
+        if rep.max_flashes_in_any_second > worst.max_flashes_in_any_second {
+            worst.max_flashes_in_any_second = rep.max_flashes_in_any_second
+        }
+        if rep.max_red_flashes_in_any_second > worst.max_red_flashes_in_any_second {
+            worst.max_red_flashes_in_any_second = rep.max_red_flashes_in_any_second
+        }
+        worst.pass_recommended = worst.pass_recommended && rep.pass_recommended
+        worst.pass_wcag_231 = worst.pass_wcag_231 && rep.pass_wcag_231
+        worst.pass_saturated_red = worst.pass_saturated_red && rep.pass_saturated_red
+    }
+    worst
+}
+
 /// Extracts local foreground, background, and UI accent sRGB colors from declared
 /// text and accent bounding boxes on an `RgbFrame` (never whole-frame min/max extremes).
 pub fn sample_frame_contrast_colors(
@@ -197,8 +280,9 @@ pub fn evaluate_visual_gate(
     })
 
     // Pillar 3 (25 pts): Real rendered-pixel WCAG 2.3.1 general + saturated-red flash audit (<= 2 flashes/sec)
-    let sample_fps = 12u64
-    let rgb_samples: Vec<bs.tokens.Srgb> = []
+    // Sampled at 24fps across both full-frame and 2x2 sub-region (25% viewport quadrant) luminance.
+    let sample_fps = 24u64
+    let sample_frames: Vec<RgbFrame> = []
     for f_idx in 0u64..sample_fps {
         let ft_ns = std.f64.round((f_idx.to_f64() / sample_fps.to_f64()) * 1000000000.0).to_u64()
         let rf = render_calibration_preview(64u64, 36u64, ft_ns, params) catch {
@@ -207,9 +291,9 @@ pub fn evaluate_visual_gate(
                 RgbFrame.new(1u64, 1u64)
             }
         }
-        rgb_samples.push(frame_mean_srgb(rf))
+        sample_frames.push(rf)
     }
-    let flash = bs.motion.audit_wcag_rgb_flash_safety(rgb_samples, sample_fps)
+    let flash = audit_frames_2x2_wcag_flash_safety(sample_frames, sample_fps)
     let p3_ok = flash.pass_recommended && flash.pass_wcag_231 && flash.pass_saturated_red
     if !p3_ok {
         defects.push("flash safety FAIL: general=${flash.max_flashes_in_any_second}/s, red=${flash.max_red_flashes_in_any_second}/s (limit <= 2)")
@@ -219,7 +303,7 @@ pub fn evaluate_visual_gate(
         score: if p3_ok { 25u64 } else { 0u64 },
         max_score: 25u64,
         passed: p3_ok,
-        summary: "general=${flash.max_flashes_in_any_second}/s, red=${flash.max_red_flashes_in_any_second}/s (real_pixel_samples=$sample_fps, limit<=2)",
+        summary: "general=${flash.max_flashes_in_any_second}/s, red=${flash.max_red_flashes_in_any_second}/s (real_pixel_samples=$sample_fps, 2x2_quadrants, limit<=2)",
     })
 
     // Pillar 4 (25 pts): Local text-box rendered-pixel + declared overlay token WCAG 2.2 AA/AAA + SC 1.4.11 + APCA
@@ -291,145 +375,5 @@ pub fn evaluate_visual_gate(
         defects,
         measure: meas,
         flash,
-    }
-}
-
-/// Inspects real rendered PNG stills under `<episode_dir>/clips/` by decoding PNG `IDAT` pixels,
-/// verifying `1280x720`+ dimensions and `cICP`/`iCCP` tagging, checking local text-box contrast
-/// from `<episode_dir>/layout.json` (or local tile contrast fallback), comparing consecutive frames,
-/// and running real `bloodshot image flash-limit --mode contrast` (failing closed if unavailable).
-pub fn audit_episode_clips_for_lookdev(
-    episode_dir: str,
-) -> EpisodeClipAudit needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let clips_dir = std.path.join(episode_dir, "clips")
-    let defects: Vec<str> = []
-    let clips_checked = 0u64
-    let clips_decoded = 0u64
-    let cicp_tagged = 0u64
-    let srgb_tagged = 0u64
-    let min_wcag = 21.0
-    let min_apca = 108.0
-    let entries = std.sys.Fs.list(clips_dir) catch {
-        std.sys.IoError { .. } => {
-            defects.push("unable to read clips directory: $clips_dir")
-            return EpisodeClipAudit {
-                episode_dir: episode_dir.clone(),
-                clips_checked,
-                clips_decoded,
-                cicp_tagged,
-                srgb_tagged,
-                min_wcag_contrast: 0.0,
-                min_apca_abs_lc: 0.0,
-                max_flashes_per_sec: 0u64,
-                max_red_flashes_per_sec: 0u64,
-                pass_saturated_red: false,
-                pixel_flash_checked: false,
-                passed: false,
-                defects,
-            }
-        }
-    }
-    let png_names: Vec<str> = []
-    for entry in entries {
-        if entry.name.ends_with(".png") {
-            png_names.push(entry.name.clone())
-        }
-    }
-    png_names.sort()
-
-    let prev_frame_opt: Option<RgbFrame> = .None
-    let prev_name = ""
-
-    for name in png_names {
-        clips_checked += 1u64
-        let full_path = std.path.join(clips_dir, name)
-        let bytes = std.sys.Fs.read(full_path) catch {
-            std.sys.IoError { .. } => {
-                defects.push("unable to read PNG bytes: $full_path")
-                continue
-            }
-        }
-        let info = bs.png.inspect_png_color_chunks(bytes.view_of())
-        if !info.valid_signature {
-            defects.push("invalid PNG signature: $full_path")
-        }
-        if info.width < 1280u64 || info.height < 720u64 {
-            defects.push("undersized still ${info.width}x${info.height} (< 1280x720): $full_path")
-        }
-        if !info.has_idat || bytes.len() < 1000u64 {
-            defects.push("empty/corrupt PNG payload (${bytes.len()} B): $full_path")
-        }
-        if info.has_cicp { cicp_tagged += 1u64 }
-        if info.has_srgb || info.has_iccp { srgb_tagged += 1u64 }
-
-        let dec = bs.visuals.decode_png_rgb(bytes.view_of()) catch {
-            e => {
-                defects.push("PNG IDAT decode failed for $name: ${e.message}")
-                continue
-            }
-        }
-        clips_decoded += 1u64
-        let cur_frame = RgbFrame { width: dec.width, height: dec.height, pixels: dec.rgb }
-        if load_episode_text_boxes(episode_dir, cur_frame.width, cur_frame.height) is .Some(tboxes) {
-            let results = evaluate_all_text_boxes(cur_frame, tboxes)
-            for r in results {
-                if r.wcag_ratio < min_wcag { min_wcag = r.wcag_ratio }
-                if r.apca_abs_lc < min_apca { min_apca = r.apca_abs_lc }
-                if !r.passed {
-                    defects.push("low local text-box contrast in $name [${r.label}]: wcag=${r.wcag_ratio}, apca_lc=${r.apca_abs_lc}")
-                }
-            }
-        } else {
-            let stats = bs.visuals.compute_png_pixel_stats(bs.visuals.DecodedPng {
-                width: cur_frame.width,
-                height: cur_frame.height,
-                bit_depth: dec.bit_depth,
-                color_type: dec.color_type,
-                rgb: cur_frame.pixels.clone(),
-            })
-            let local_wcag = if stats.active_tiles > 0u64 { stats.min_local_wcag_ratio } else { stats.max_wcag_ratio }
-            let local_apca = if stats.active_tiles > 0u64 { stats.min_local_apca_abs_lc } else { stats.max_apca_abs_lc }
-            if local_wcag < min_wcag { min_wcag = local_wcag }
-            if local_apca < min_apca { min_apca = local_apca }
-            if local_wcag < 4.5 || local_apca < 60.0 {
-                defects.push("low local decoded pixel contrast in $name: wcag=$local_wcag, apca_lc=$local_apca")
-            }
-        }
-        if prev_frame_opt is .Some(pf) {
-            if pf.width == cur_frame.width && pf.height == cur_frame.height {
-                let delta = measure_frames(pf, cur_frame)
-                if delta.mean_delta_e <= 0.0 && delta.ssim >= 0.99999 {
-                    defects.push("duplicate identical frame pixels between $prev_name and $name")
-                }
-            }
-        }
-        prev_frame_opt = .Some(cur_frame)
-        prev_name = name.clone()
-    }
-    if clips_checked == 0u64 {
-        defects.push("no rendered PNG stills found in $clips_dir")
-        min_wcag = 0.0
-        min_apca = 0.0
-    }
-    let bs_bin = std.sys.Env.var_non_empty("BLOODSHOT_BIN")
-        ?? (std.sys.Env.var_non_empty("BLOODSHOT") ?? "bloodshot")
-    let (flash_rep, flash_err) = run_lookdev_flash_limit(bs_bin, clips_dir)
-    if !flash_err.is_empty() {
-        defects.push(flash_err)
-    }
-    EpisodeClipAudit {
-        episode_dir: episode_dir.clone(),
-        clips_checked,
-        clips_decoded,
-        cicp_tagged,
-        srgb_tagged,
-        min_wcag_contrast: min_wcag,
-        min_apca_abs_lc: min_apca,
-        max_flashes_per_sec: flash_rep.flashes_per_sec,
-        max_red_flashes_per_sec: flash_rep.red_flashes_per_sec,
-        pass_saturated_red: flash_rep.pass_saturated_red,
-        pixel_flash_checked: flash_rep.pixel_flash_checked,
-        passed: defects.is_empty(),
-        defects,
     }
 }

@@ -1,0 +1,225 @@
+/// Wave 10 Bundle 5 regression tests for `bs.standards`:
+/// fail-closed ffprobe packet GOP derivation, strict ISO BMFF MP4 scanning (in-memory & streaming),
+/// binary stream-profile metadata extraction, and strict VMAF/XPSNR/SSIMULACRA2 parsers.
+namespace bs.standards
+
+priv fn make_box(tag: str, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be((8u64 + body.len()).to_u32())
+    b.push_str(tag)
+    b.push_bytes(body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_mvhd_v0(timescale: u32, duration: u32) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    // version(1) + flags(3) + creation(4) + mod(4) = 12 bytes
+    for _ in 0..12 { body.push_byte(0u8) }
+    body.push_u32_be(timescale)
+    body.push_u32_be(duration)
+    make_box("mvhd", body.view_of())
+}
+
+priv fn make_stss(syncs: [u32]) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_be(0u32) // version + flags
+    body.push_u32_be(syncs.len().to_u32())
+    for s in syncs {
+        body.push_u32_be(s)
+    }
+    make_box("stss", body.view_of())
+}
+
+priv fn make_stsz(sample_count: u32) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_be(0u32) // version + flags
+    body.push_u32_be(1000u32) // constant sample_size
+    body.push_u32_be(sample_count)
+    make_box("stsz", body.view_of())
+}
+
+priv fn make_avc1_with_profile_level(profile: u8, level: u8) -> Vec<u8> {
+    let avcc_body = std.bytes.Bytes.new()
+    avcc_body.push_bytes([1u8, profile, 0u8, level, 0xFFu8, 0xE0u8, 1u8, 0u8, 2u8, 0x68u8, 0xE0u8])
+    let avcc = make_box("avcC", avcc_body.view_of())
+    let avc1_body = std.bytes.Bytes.new()
+    for _ in 0..78 { avc1_body.push_byte(0u8) }
+    avc1_body.push_bytes(avcc.view_of())
+    make_box("avc1", avc1_body.view_of())
+}
+
+priv fn make_hvc1_with_profile_level(profile: u8, level: u8) -> Vec<u8> {
+    let hvcc_body = std.bytes.Bytes.new()
+    hvcc_body.push_byte(1u8) // configurationVersion
+    hvcc_body.push_byte(profile) // general_profile_idc in low 5 bits
+    for _ in 0..10 { hvcc_body.push_byte(0u8) }
+    hvcc_body.push_byte(level) // general_level_idc at offset 12
+    for _ in 0..10 { hvcc_body.push_byte(0u8) } // pad to 23 bytes
+    let hvcc = make_box("hvcC", hvcc_body.view_of())
+    let hvc1_body = std.bytes.Bytes.new()
+    for _ in 0..78 { hvc1_body.push_byte(0u8) }
+    hvc1_body.push_bytes(hvcc.view_of())
+    make_box("hvc1", hvc1_body.view_of())
+}
+
+test "Wave 10 ffprobe: packets override synthetic JSON GOP, enforce codec_type/pts/dts/stream_index" {
+    // 1. Packets override forged JSON gop_frames/closed_gop (open GOP detected via pts < key_pts)
+    let forged_open = "{\"streams\":[{\"index\":0,\"codec_type\":\"video\",\"codec_name\":\"hevc\",\"codec_tag_string\":\"hvc1\",\"profile\":\"Main\",\"level\":186,\"width\":7680,\"height\":4320,\"r_frame_rate\":\"60/1\",\"pix_fmt\":\"yuv420p\",\"color_range\":\"tv\",\"color_primaries\":\"bt709\",\"color_transfer\":\"bt709\",\"color_space\":\"bt709\",\"bit_rate\":\"60000000\",\"gop_frames\":120,\"closed_gop\":true,\"moov_before_mdat\":true,\"elst_count\":0}],\"packets\":[{\"stream_index\":0,\"codec_type\":\"video\",\"flags\":\"K_\",\"pts\":10,\"dts\":0},{\"stream_index\":0,\"codec_type\":\"video\",\"flags\":\"__\",\"pts\":5,\"dts\":1}]}"
+    let parsed_open = parse_ffprobe_video_core(forged_open, .None, true)?
+    assert(!parsed_open.closed_gop)
+
+    // 2. Invalid packets (missing codec_type, missing pts, non-monotonic dts) fail closed even with JSON gop_frames
+    let missing_ct = "{\"streams\":[{\"index\":0,\"codec_type\":\"video\",\"codec_name\":\"hevc\",\"codec_tag_string\":\"hvc1\",\"profile\":\"Main\",\"level\":186,\"width\":7680,\"height\":4320,\"r_frame_rate\":\"60/1\",\"pix_fmt\":\"yuv420p\",\"color_range\":\"tv\",\"color_primaries\":\"bt709\",\"color_transfer\":\"bt709\",\"color_space\":\"bt709\",\"bit_rate\":\"60000000\",\"gop_frames\":120,\"closed_gop\":true,\"moov_before_mdat\":true,\"elst_count\":0}],\"packets\":[{\"flags\":\"K_\",\"pts\":0,\"dts\":0}]}"
+    assert((try parse_ffprobe_video_core(missing_ct, .None, true)).is_err())
+
+    let missing_pts = "{\"streams\":[{\"index\":0,\"codec_type\":\"video\",\"codec_name\":\"hevc\",\"codec_tag_string\":\"hvc1\",\"profile\":\"Main\",\"level\":186,\"width\":7680,\"height\":4320,\"r_frame_rate\":\"60/1\",\"pix_fmt\":\"yuv420p\",\"color_range\":\"tv\",\"color_primaries\":\"bt709\",\"color_transfer\":\"bt709\",\"color_space\":\"bt709\",\"bit_rate\":\"60000000\",\"gop_frames\":120,\"closed_gop\":true,\"moov_before_mdat\":true,\"elst_count\":0}],\"packets\":[{\"codec_type\":\"video\",\"flags\":\"K_\",\"dts\":0}]}"
+    assert((try parse_ffprobe_video_core(missing_pts, .None, true)).is_err())
+
+    let non_mono_dts = "{\"streams\":[{\"index\":0,\"codec_type\":\"video\",\"codec_name\":\"hevc\",\"codec_tag_string\":\"hvc1\",\"profile\":\"Main\",\"level\":186,\"width\":7680,\"height\":4320,\"r_frame_rate\":\"60/1\",\"pix_fmt\":\"yuv420p\",\"color_range\":\"tv\",\"color_primaries\":\"bt709\",\"color_transfer\":\"bt709\",\"color_space\":\"bt709\",\"bit_rate\":\"60000000\",\"gop_frames\":120,\"closed_gop\":true,\"moov_before_mdat\":true,\"elst_count\":0}],\"packets\":[{\"stream_index\":0,\"codec_type\":\"video\",\"flags\":\"K_\",\"pts\":0,\"dts\":2},{\"stream_index\":0,\"codec_type\":\"video\",\"flags\":\"__\",\"pts\":1,\"dts\":1}]}"
+    assert((try parse_ffprobe_video_core(non_mono_dts, .None, true)).is_err())
+
+    // 3. Multi-video stream without stream_index fails closed; with stream_index filters cleanly
+    let multi_no_si = "{\"streams\":[{\"index\":0,\"codec_type\":\"video\",\"codec_name\":\"hevc\",\"codec_tag_string\":\"hvc1\",\"profile\":\"Main\",\"level\":186,\"width\":7680,\"height\":4320,\"r_frame_rate\":\"60/1\",\"pix_fmt\":\"yuv420p\",\"color_range\":\"tv\",\"color_primaries\":\"bt709\",\"color_transfer\":\"bt709\",\"color_space\":\"bt709\",\"bit_rate\":\"60000000\",\"moov_before_mdat\":true,\"elst_count\":0},{\"index\":1,\"codec_type\":\"video\",\"codec_name\":\"mjpeg\",\"width\":640,\"height\":360}],\"packets\":[{\"codec_type\":\"video\",\"flags\":\"K_\",\"pts\":0,\"dts\":0}]}"
+    assert((try parse_ffprobe_video_core(multi_no_si, .None, true)).is_err())
+
+    let multi_with_si = "{\"streams\":[{\"index\":0,\"codec_type\":\"video\",\"codec_name\":\"hevc\",\"codec_tag_string\":\"hvc1\",\"profile\":\"Main\",\"level\":186,\"width\":7680,\"height\":4320,\"r_frame_rate\":\"60/1\",\"pix_fmt\":\"yuv420p\",\"color_range\":\"tv\",\"color_primaries\":\"bt709\",\"color_transfer\":\"bt709\",\"color_space\":\"bt709\",\"bit_rate\":\"60000000\",\"moov_before_mdat\":true,\"elst_count\":0},{\"index\":1,\"codec_type\":\"video\",\"codec_name\":\"mjpeg\",\"width\":640,\"height\":360}],\"packets\":[{\"stream_index\":0,\"codec_type\":\"video\",\"flags\":\"K_\",\"pts\":0,\"dts\":0},{\"stream_index\":1,\"codec_type\":\"video\",\"flags\":\"K_\",\"pts\":0,\"dts\":0},{\"stream_index\":0,\"codec_type\":\"video\",\"flags\":\"__\",\"pts\":1,\"dts\":1}]}"
+    let parsed_multi = parse_ffprobe_video_core(multi_with_si, .None, true)?
+    assert(parsed_multi.gop_frames == 120u64 && parsed_multi.closed_gop)
+}
+
+test "Wave 10 MP4 scanner: top-level ftyp/moov/mdat, duplicate moov, truncated boxes, size32=0/1 C2PA, stream audit" {
+    // 1. Nested ftyp/moov/mdat inside udta does NOT count as top-level ftyp/moov/mdat
+    let inner_ftyp = make_box("ftyp", std.bytes.of_str("isom"))
+    let inner_moov = make_box("moov", [])
+    let inner_mdat = make_box("mdat", std.bytes.of_str("1234"))
+    let udta_body = std.bytes.Bytes.new()
+    udta_body.push_bytes(inner_ftyp.view_of())
+    udta_body.push_bytes(inner_moov.view_of())
+    udta_body.push_bytes(inner_mdat.view_of())
+    let nested_mp4 = make_box("udta", udta_body.view_of())
+    let nested_rep = inspect_mp4_bytes(nested_mp4.view_of())
+    assert(!nested_rep.has_ftyp && !nested_rep.has_moov && !nested_rep.has_mdat)
+
+    // 2. Duplicate top-level moov sets scan_error (both in-memory and streaming)
+    let dup_moov = std.bytes.Bytes.new()
+    dup_moov.push_bytes(make_box("ftyp", std.bytes.of_str("isom")).view_of())
+    dup_moov.push_bytes(make_box("moov", []).view_of())
+    dup_moov.push_bytes(make_box("moov", []).view_of())
+    dup_moov.push_bytes(make_box("mdat", std.bytes.of_str("1234")).view_of())
+    let dup_bytes = std.bytes.Bytes.into_vec(move dup_moov)
+    assert(inspect_mp4_bytes(dup_bytes.view_of()).scan_error)
+
+    // 3. Truncated mdhd and colr inside moov set scan_error
+    let trunc_mdhd = std.bytes.Bytes.new()
+    trunc_mdhd.push_bytes(make_box("ftyp", std.bytes.of_str("isom")).view_of())
+    trunc_mdhd.push_bytes(make_box("moov", make_box("mdhd", [0u8, 0u8, 0u8, 0u8]).view_of()).view_of())
+    assert(inspect_mp4_bytes(trunc_mdhd.view_of()).scan_error)
+
+    let trunc_colr = std.bytes.Bytes.new()
+    trunc_colr.push_bytes(make_box("ftyp", std.bytes.of_str("isom")).view_of())
+    trunc_colr.push_bytes(make_box("moov", make_box("colr", std.bytes.of_str("nclx")).view_of()).view_of())
+    assert(inspect_mp4_bytes(trunc_colr.view_of()).scan_error)
+
+    // 4. C2PA JUMBF hidden inside free behind size32 == 0 and size32 == 1 child boxes is detected
+    let c2pa_uuid: Vec<u8> = [
+        0xD8u8, 0xFEu8, 0xC3u8, 0xD6u8, 0x1Bu8, 0x0Eu8, 0x48u8, 0x3Cu8,
+        0x92u8, 0x97u8, 0x58u8, 0x28u8, 0x87u8, 0x7Eu8, 0xC4u8, 0x81u8,
+    ]
+    let free0_body = std.bytes.Bytes.new()
+    free0_body.push_u32_be(0u32) // size32 == 0 (to-EOF)
+    free0_body.push_str("uuid")
+    free0_body.push_bytes(c2pa_uuid.view_of())
+    free0_body.push_str("jumb")
+    let mp4_free0 = std.bytes.Bytes.new()
+    mp4_free0.push_bytes(make_box("ftyp", std.bytes.of_str("isom")).view_of())
+    mp4_free0.push_bytes(make_box("free", free0_body.view_of()).view_of())
+    assert(inspect_mp4_bytes(mp4_free0.view_of()).has_c2pa_jumbf)
+
+    let free1_body = std.bytes.Bytes.new()
+    free1_body.push_u32_be(1u32) // size32 == 1 (64-bit largesize)
+    free1_body.push_str("uuid")
+    free1_body.push_u32_be(0u32)
+    free1_body.push_u32_be(36u32) // 16 hdr + 16 uuid + 4 payload
+    free1_body.push_bytes(c2pa_uuid.view_of())
+    free1_body.push_str("jumb")
+    let mp4_free1 = std.bytes.Bytes.new()
+    mp4_free1.push_bytes(make_box("ftyp", std.bytes.of_str("isom")).view_of())
+    mp4_free1.push_bytes(make_box("free", free1_body.view_of()).view_of())
+    assert(inspect_mp4_bytes(mp4_free1.view_of()).has_c2pa_jumbf)
+
+    // 5. Binary stream audit extracts mvhd duration, stss+stsz max GOP, avcC/hvcC profile+level, avg_bitrate_bps
+    let moov_body = std.bytes.Bytes.new()
+    moov_body.push_bytes(make_mvhd_v0(1000u32, 2000u32).view_of()) // 2.0s
+    moov_body.push_bytes(make_avc1_with_profile_level(100u8, 32u8).view_of())
+    moov_body.push_bytes(make_stss([1u32, 61u32]).view_of())
+    moov_body.push_bytes(make_stsz(180u32).view_of()) // trailing GOP = 180 - 61 + 1 = 120
+    let mdat_payload = std.bytes.Bytes.new()
+    for _ in 0..10000 { mdat_payload.push_byte(0u8) }
+    let good_mp4 = std.bytes.Bytes.new()
+    good_mp4.push_bytes(make_box("ftyp", std.bytes.of_str("isom")).view_of())
+    good_mp4.push_bytes(make_box("moov", moov_body.view_of()).view_of())
+    good_mp4.push_bytes(make_box("mdat", mdat_payload.view_of()).view_of())
+    let good_vec = std.bytes.Bytes.into_vec(move good_mp4)
+
+    let rep_mem = inspect_mp4_bytes(good_vec.view_of())
+    assert(!rep_mem.scan_error)
+    assert(rep_mem.duration_ms == 2000u64)
+    assert(rep_mem.max_gop_frames == 120u64)
+    assert(rep_mem.video_codec == "h264" && rep_mem.codec_profile_idc == 100u64 && rep_mem.codec_level_idc == 32u64)
+    assert(rep_mem.avg_bitrate_bps > 35000u64 && rep_mem.avg_bitrate_bps < 50000u64)
+
+    // Streaming file inspection matches in-memory inspection on both dup_moov and good_mp4
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_mp4_w10_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let p_good = tmp.join("good.mp4")?
+        std.sys.Fs.write(p_good, good_vec)?
+        let (rep_file, _) = inspect_mp4_file(p_good)?
+        assert(rep_file.duration_ms == 2000u64 && rep_file.max_gop_frames == 120u64)
+        assert(rep_file.video_codec == "h264" && rep_file.codec_profile_idc == 100u64 && rep_file.codec_level_idc == 32u64)
+
+        let p_dup = tmp.join("dup.mp4")?
+        std.sys.Fs.write(p_dup, dup_bytes)?
+        let (rep_dup, _) = inspect_mp4_file(p_dup)?
+        assert(rep_dup.scan_error)
+
+        // HEVC hvcC profile/level parsing
+        let hevc_moov = std.bytes.Bytes.new()
+        hevc_moov.push_bytes(make_mvhd_v0(1000u32, 1000u32).view_of())
+        hevc_moov.push_bytes(make_hvc1_with_profile_level(1u8, 186u8).view_of())
+        let hevc_mp4 = std.bytes.Bytes.new()
+        hevc_mp4.push_bytes(make_box("ftyp", std.bytes.of_str("isom")).view_of())
+        hevc_mp4.push_bytes(make_box("moov", hevc_moov.view_of()).view_of())
+        hevc_mp4.push_bytes(make_box("mdat", std.bytes.of_str("1234")).view_of())
+        let hevc_rep = inspect_mp4_bytes(hevc_mp4.view_of())
+        assert(hevc_rep.video_codec == "hevc" && hevc_rep.codec_profile_idc == 1u64 && hevc_rep.codec_level_idc == 186u64)
+    }
+}
+
+test "Wave 10 perceptual parsers: strict JSON VMAF, complete-plane XPSNR, strict SSIMULACRA2" {
+    // VMAF: valid nested JSON passes
+    let ok_vmaf = "{\"pooled_metrics\":{\"vmaf\":{\"mean\":96.42}}}"
+    let v = parse_vmaf_json(ok_vmaf)?
+    assert(v > 96.4 && v < 96.45)
+
+    // VMAF: empty vmaf block with sibling mean MUST fail closed
+    let spoof_vmaf = "{\"pooled_metrics\":{\"vmaf\":{},\"psnr\":{\"mean\":99.0}}}"
+    assert((try parse_vmaf_json(spoof_vmaf)).is_err())
+    assert((try parse_vmaf_json("{\"pooled_metrics\":{\"vmaf\":{\"mean\":105.0}}}")).is_err())
+    assert((try parse_vmaf_json("not json")).is_err())
+
+    // XPSNR: complete YUV or RGB passes; partial planes and out-of-range fail closed
+    let x_yuv = parse_xpsnr_stderr("[xpsnr] XPSNR y: 45.2 u: 48.1 v: 47.9")?
+    assert(x_yuv > 45.1 && x_yuv < 45.3)
+    let x_rgb = parse_xpsnr_stderr("XPSNR r: 46.0 g: 47.0 b: 48.0")?
+    assert(x_rgb > 45.9 && x_rgb < 46.1)
+    assert((try parse_xpsnr_stderr("XPSNR y: 45.2 u: 48.1")).is_err())
+    assert((try parse_xpsnr_stderr("XPSNR y: 120.0 u: 48.1 v: 47.9")).is_err())
+
+    // SSIMULACRA2: clean float passes; leading punctuation or trailing tokens fail closed
+    let s = parse_ssimulacra2_stdout("  85.25 \n")?
+    assert(s > 85.2 && s < 85.3)
+    assert((try parse_ssimulacra2_stdout(":85.0")).is_err())
+    assert((try parse_ssimulacra2_stdout("85.0 error")).is_err())
+    assert((try parse_ssimulacra2_stdout("105.0")).is_err())
+}

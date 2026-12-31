@@ -1,53 +1,259 @@
-/// URL `#fragment`-only allowlist and XML text-node entity reference validation helpers for `bs.security`.
+/// URL `#fragment`-only allowlist, CSS token validation, XML comment stripping, and
+/// XML text-node entity reference validation helpers for `bs.security`.
 namespace bs.security
+
+/// Strips all XML `<!-- ... -->` comments from `xml` so comment-split tokens (such as
+/// `c2<!-- -->pa` or `jum<!-- -->bf`) are rejoined before downstream C2PA/security scans.
+/// Fails closed with `XML_MALFORMED` on any unclosed `<!--` comment.
+pub fn strip_xml_comments(xml: str) -> str fails { SecurityError } {
+    let n = xml.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if i + 3u64 < n
+            && xml.byte(i) == 60u8
+            && xml.byte(i + 1u64) == 33u8
+            && xml.byte(i + 2u64) == 45u8
+            && xml.byte(i + 3u64) == 45u8
+        {
+            let end_c = xml.find_from("-->", i + 4u64) catch {
+                NotFound => fail SecurityError { code: "XML_MALFORMED", message: "unclosed XML comment '<!--'" }
+            }
+            i = end_c + 3u64
+            continue
+        }
+        out.push_byte(xml.byte(i))
+        i += 1u64
+    }
+    out.to_str() catch { std.Malformed { .. } => xml.clone() }
+}
+
+priv fn has_executable_uri_scheme(compact_lower: str) -> bool {
+    compact_lower.contains("javascript:")
+        || compact_lower.contains("vbscript:")
+        || compact_lower.contains("data:text/html")
+        || compact_lower.contains("data:image/svg+xml")
+        || compact_lower.contains("data:application/xhtml+xml")
+}
+
+priv fn is_valid_css_fragment_ref(raw_ref: str) -> bool {
+    let trimmed = raw_ref.trim()
+    if trimmed.len() < 2u64 || trimmed.byte(0u64) != 35u8 {
+        return false
+    }
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b <= 32u8 || b == 34u8 || b == 39u8 || b == 40u8 || b == 41u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_css_url_value(kind: str, attr_name: str, val: str) fails { SecurityError } {
+    let compact = compact_ascii_lower(val)
+    if has_executable_uri_scheme(compact) {
+        fail SecurityError { code: "XML_UNSAFE_URI", message: "$kind forbids executable URI schemes in $attr_name" }
+    }
+    if !is_valid_css_fragment_ref(val) {
+        fail SecurityError { code: "XML_EXTERNAL_REF", message: "$kind forbids non-fragment or unsafe URL reference in $attr_name" }
+    }
+}
+
+priv fn is_css_image_func(name: str) -> bool {
+    name == "image-set"
+        || name == "-webkit-image-set"
+        || name == "image"
+        || name == "cross-fade"
+}
+
+/// Validates a `url(...)` function call starting at the token immediately after `Function("url")`.
+/// Requires exactly one `StringTok` argument (with optional surrounding whitespace) followed
+/// immediately by `RParen`, rejecting trailing tokens or extra quotes.
+priv fn validate_url_func_tokens(
+    toks: [CssToken],
+    start: u64,
+    kind: str,
+    attr_name: str,
+) -> u64 fails { SecurityError } {
+    let n = toks.len()
+    let i = start
+    while i < n && toks[i].kind is .Whitespace { i += 1u64 }
+    if i >= n {
+        fail SecurityError { code: "XML_EXTERNAL_REF", message: "$kind has unclosed url() in $attr_name" }
+    }
+    let val = match toks[i].kind {
+        .StringTok => toks[i].text.clone()
+        _ => fail SecurityError { code: "XML_EXTERNAL_REF", message: "$kind has malformed url() argument in $attr_name" }
+    }
+    i += 1u64
+    while i < n && toks[i].kind is .Whitespace { i += 1u64 }
+    if i >= n || !(toks[i].kind is .RParen) {
+        fail SecurityError { code: "XML_EXTERNAL_REF", message: "$kind forbids trailing tokens in url() in $attr_name" }
+    }
+    validate_css_url_value(kind, attr_name, val)?
+    i + 1u64
+}
+
+/// Validates `image-set(...)`, `-webkit-image-set(...)`, `image(...)`, and `cross-fade(...)`
+/// arguments up to the matching `RParen`. Enforces `#fragment`-only on direct string candidates
+/// and validates nested `url(...)` / image functions recursively.
+priv fn validate_image_func_tokens(
+    toks: [CssToken],
+    start: u64,
+    kind: str,
+    attr_name: str,
+) -> u64 fails { SecurityError } {
+    let n = toks.len()
+    let i = start
+    let depth: u64 = 1u64
+    let raw_non_str = std.bytes.Bytes.new()
+    while i < n && depth > 0u64 {
+        let tk = toks[i]
+        match tk.kind {
+            .LParen => {
+                depth += 1u64
+                i += 1u64
+            }
+            .RParen => {
+                depth -= 1u64
+                i += 1u64
+            }
+            .Url => {
+                validate_css_url_value(kind, attr_name, tk.text)?
+                i += 1u64
+            }
+            .Function => {
+                if tk.text == "url" {
+                    i = validate_url_func_tokens(toks, i + 1u64, kind, attr_name)?
+                } else if is_css_image_func(tk.text) {
+                    i = validate_image_func_tokens(toks, i + 1u64, kind, attr_name)?
+                } else {
+                    depth += 1u64
+                    i += 1u64
+                }
+            }
+            .StringTok => {
+                let compact_s = compact_ascii_lower(tk.text)
+                if has_executable_uri_scheme(compact_s) {
+                    fail SecurityError { code: "XML_UNSAFE_URI", message: "$kind forbids executable URI schemes in $attr_name" }
+                }
+                if depth == 1u64 {
+                    validate_css_url_value(kind, attr_name, tk.text)?
+                }
+                i += 1u64
+            }
+            .Whitespace => {
+                i += 1u64
+            }
+            _ => {
+                raw_non_str.push_str(tk.text)
+                i += 1u64
+            }
+        }
+    }
+    if depth != 0u64 {
+        fail SecurityError { code: "XML_MALFORMED", message: "$kind has unclosed image function in $attr_name" }
+    }
+    let non_str = raw_non_str.to_str() catch {
+        std.Malformed { .. } => fail SecurityError { code: "XML_MALFORMED", message: "$kind has malformed UTF-8 in image function in $attr_name" }
+    }
+    let compact_ns = compact_ascii_lower(non_str)
+    if has_executable_uri_scheme(compact_ns) {
+        fail SecurityError { code: "XML_UNSAFE_URI", message: "$kind forbids executable URI schemes in $attr_name" }
+    }
+    if has_unsafe_scheme_token(compact_ns) {
+        fail SecurityError { code: "XML_EXTERNAL_REF", message: "$kind forbids unsafe URI scheme inside image function in $attr_name" }
+    }
+    i
+}
+
+/// Tokenizes and validates a CSS payload (`<style>` body, `style` attribute, presentation
+/// attribute, or CDATA) in a single pass per W3C CSS Syntax Module Level 3.
+priv fn validate_css_tokens(
+    kind: str,
+    attr_name: str,
+    ent_decoded: str,
+    strict_quotes: bool,
+) fails { SecurityError } {
+    let toks = tokenize_css(ent_decoded, strict_quotes)?
+    let tv = toks.view_of()
+    let n = tv.len()
+    let i: u64 = 0u64
+    let unquoted_acc = std.bytes.Bytes.new()
+    while i < n {
+        let tk = tv[i]
+        match tk.kind {
+            .AtKeyword => {
+                if tk.text == "import" {
+                    fail SecurityError { code: "XML_EXTERNAL_CSS", message: "$kind forbids @import in $attr_name" }
+                }
+                unquoted_acc.push_str("@")
+                unquoted_acc.push_str(tk.text)
+                i += 1u64
+            }
+            .Url => {
+                validate_css_url_value(kind, attr_name, tk.text)?
+                i += 1u64
+            }
+            .Function => {
+                if tk.text == "url" {
+                    i = validate_url_func_tokens(tv, i + 1u64, kind, attr_name)?
+                } else if is_css_image_func(tk.text) {
+                    i = validate_image_func_tokens(tv, i + 1u64, kind, attr_name)?
+                } else {
+                    unquoted_acc.push_str(tk.text)
+                    unquoted_acc.push_str("(")
+                    i += 1u64
+                }
+            }
+            .StringTok => {
+                // Benign CSS string literals (e.g. `content: "/* literal"`) are inert outside URL/image functions
+                i += 1u64
+            }
+            .Whitespace => {
+                i += 1u64
+            }
+            _ => {
+                unquoted_acc.push_str(tk.text)
+                i += 1u64
+            }
+        }
+    }
+    let unquoted_str = unquoted_acc.to_str() catch {
+        std.Malformed { .. } => fail SecurityError { code: "XML_MALFORMED", message: "$kind has malformed UTF-8 in $attr_name" }
+    }
+    let compact_unquoted = compact_ascii_lower(unquoted_str)
+    if has_executable_uri_scheme(compact_unquoted) {
+        fail SecurityError { code: "XML_UNSAFE_URI", message: "$kind forbids executable URI schemes in $attr_name" }
+    }
+}
 
 /// Returns true if any `url(...)` reference in `compact` (already entity-decoded,
 /// comment-stripped, CSS-escape-decoded, whitespace-stripped, and ASCII-lowercased)
 /// is malformed or does not target an internal `#fragment` (`#id` with len >= 2).
 fn has_unsafe_url_ref(compact: str) -> bool {
-    let n = compact.len()
-    let search_from: u64 = 0u64
-    while search_from < n {
-        let pos = compact.find_from("url(", search_from) catch { NotFound => return false }
-        let p = pos + 4u64
-        let body_start = p
-        let closed = false
-        while p < n {
-            let b = compact.byte(p)
-            if b == 41u8 {
-                closed = true
-                break
+    let toks = tokenize_css(compact, true) catch { SecurityError { .. } => return true }
+    let tv = toks.view_of()
+    let i: u64 = 0u64
+    while i < tv.len() {
+        match tv[i].kind {
+            .Url => {
+                if !is_valid_css_fragment_ref(tv[i].text) { return true }
+                i += 1u64
             }
-            if b == 34u8 || b == 39u8 {
-                let q = b
-                p += 1u64
-                while p < n && compact.byte(p) != q {
-                    p += 1u64
+            .Function => {
+                if tv[i].text == "url" {
+                    let next_i = validate_url_func_tokens(tv, i + 1u64, "CSS", "url") catch {
+                        SecurityError { .. } => return true
+                    }
+                    i = next_i
+                } else {
+                    i += 1u64
                 }
-                if p >= n {
-                    return true
-                }
-                p += 1u64
-                continue
             }
-            p += 1u64
+            _ => { i += 1u64 }
         }
-        if !closed {
-            return true
-        }
-        let inner = compact[body_start..p]
-        let target = if inner.len() >= 2u64
-            && ((inner.byte(0u64) == 34u8 && inner.byte(inner.len() - 1u64) == 34u8)
-                || (inner.byte(0u64) == 39u8 && inner.byte(inner.len() - 1u64) == 39u8))
-        {
-            inner[1u64..(inner.len() - 1u64)]
-        } else {
-            inner
-        }
-        if target.len() < 2u64 || target.byte(0u64) != 35u8 {
-            return true
-        }
-        search_from = p + 1u64
     }
     false
 }
