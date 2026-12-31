@@ -31,6 +31,12 @@ priv fn rgb_dist(a: bs.tokens.Srgb, b: bs.tokens.Srgb) -> f64 {
     (adr + adg + adb) / 3.0
 }
 
+@derive(Copy)
+priv struct LumSample {
+    pub lum: f64
+    pub px: bs.tokens.Srgb
+}
+
 priv fn clamp_u64(v: f64, lo: u64, hi: u64) -> u64 {
     if v <= lo.to_f64() { return lo }
     if v >= hi.to_f64() { return hi }
@@ -39,7 +45,8 @@ priv fn clamp_u64(v: f64, lo: u64, hi: u64) -> u64 {
 
 /// Samples actual decoded pixels for a `PlatformCoverManifest`:
 /// 1. SHA-256 digest verification (when `require_sha256` is true or `cover.sha256` is set)
-/// 2. Rendered contrast inside every `RenderedTextBox` (darkest bg vs brightest fg pixels)
+/// 2. Rendered contrast inside every `RenderedTextBox` (percentile foreground vs local median background,
+///    with pill bounds inset so pill outlines cannot inflate glyph height or spoof contrast)
 /// 3. 10% safe-margin cleanliness (outer border outside `safe_box` must not contain bright foreground)
 /// 4. Bottom-right timestamp exclusion zone (`x >= 78%`, `y >= 1760/2160` at 4K) must remain clear
 pub fn verify_cover_pixels(
@@ -84,46 +91,74 @@ pub fn verify_cover_pixels(
 
     // 1. Rendered pixel contrast and foreground glyph height inside each declared text box
     for tb in cover.rendered_boxes {
-        let x0 = clamp_u64(tb.bounds.x, 0u64, img.width - 1u64)
-        let y0 = clamp_u64(tb.bounds.y, 0u64, img.height - 1u64)
-        let x1 = clamp_u64(tb.bounds.right(), x0 + 1u64, img.width)
-        let y1 = clamp_u64(tb.bounds.bottom(), y0 + 1u64, img.height)
+        let bx0 = clamp_u64(tb.bounds.x, 0u64, img.width - 1u64)
+        let by0 = clamp_u64(tb.bounds.y, 0u64, img.height - 1u64)
+        let bx1 = clamp_u64(tb.bounds.right(), bx0 + 1u64, img.width)
+        let by1 = clamp_u64(tb.bounds.bottom(), by0 + 1u64, img.height)
+
+        // Inset pill bounds so pill border strokes cannot inflate measured glyph height or spoof contrast
+        let is_pill = tb.role.contains("pill")
+        let bw = bx1 - bx0
+        let bh = by1 - by0
+        let inset_x = if is_pill && bw > 8u64 { std.num.max(2u64, (bw * 4u64) / 100u64) } else { 0u64 }
+        let inset_y = if is_pill && bh > 8u64 { std.num.max(2u64, (bh * 18u64) / 100u64) } else { 0u64 }
+        let x0 = if bx0 + inset_x < bx1 { bx0 + inset_x } else { bx0 }
+        let y0 = if by0 + inset_y < by1 { by0 + inset_y } else { by0 }
+        let x1 = if bx1 > x0 + inset_x { bx1 - inset_x } else { bx1 }
+        let y1 = if by1 > y0 + inset_y { by1 - inset_y } else { by1 }
+
         let step_x = if (x1 - x0) > 64u64 { (x1 - x0) / 64u64 } else { 1u64 }
         let step_y = if (y1 - y0) > 32u64 { (y1 - y0) / 32u64 } else { 1u64 }
 
-        let min_lum = 2.0
-        let max_lum = -1.0
-        let darkest = bg_ref
-        let brightest = bg_ref
+        let samples: Vec<LumSample> = []
         let y = y0
         while y < y1 {
             let x = x0
             while x < x1 {
                 let px = pixel_rgb(img, x, y)
-                let lum = bs.tokens.relative_luminance(px)
-                if lum < min_lum {
-                    min_lum = lum
-                    darkest = px
-                }
-                if lum > max_lum {
-                    max_lum = lum
-                    brightest = px
-                }
+                samples.push(LumSample { lum: bs.tokens.relative_luminance(px), px })
                 x += step_x
             }
             y += step_y
         }
-        let ratio = bs.tokens.wcag_contrast_ratio(brightest, darkest)
-        let lc = bs.tokens.apca_abs_lc(brightest, darkest)
+        let bg_px = bg_ref
+        let fg_px = bg_ref
+        let bg_lum = bs.tokens.relative_luminance(bg_ref)
+        let fg_lum = bg_lum
+        if !samples.is_empty() {
+            samples.sort_by { a, b =>
+                if a.lum < b.lum { Ordering.Less }
+                else if a.lum > b.lum { Ordering.Greater }
+                else { Ordering.Equal }
+            }
+            let n = samples.len()
+            let med = samples[n / 2u64]
+            let p5 = samples[(n * 5u64) / 100u64]
+            let p95 = samples[((n - 1u64) * 95u64) / 100u64]
+            bg_px = med.px
+            bg_lum = med.lum
+            if (p95.lum - med.lum) >= (med.lum - p5.lum) {
+                fg_px = p95.px
+                fg_lum = p95.lum
+            } else {
+                fg_px = p5.px
+                fg_lum = p5.lum
+            }
+        }
+        let ratio = bs.tokens.wcag_contrast_ratio(fg_px, bg_px)
+        let lc = bs.tokens.apca_abs_lc(fg_px, bg_px)
         if ratio < bs.tokens.WCAG_AA_NORMAL {
             errors.push("THUMB_PIXEL_CONTRAST: rendered pixels in '${tb.role}' of '${cover.filename}' failed WCAG AA (ratio=$ratio < 4.5)")
         }
-        if lc < bs.tokens.APCA_LARGE_LC {
-            errors.push("THUMB_PIXEL_APCA: rendered pixels in '${tb.role}' of '${cover.filename}' failed APCA Lc (|Lc|=$lc < 60.0)")
+        let min_apca = if tb.role == "headline" { bs.tokens.APCA_LARGE_LC } else { bs.tokens.APCA_BODY_LC }
+        if lc < min_apca {
+            errors.push("THUMB_PIXEL_APCA: rendered pixels in '${tb.role}' of '${cover.filename}' failed APCA Lc (|Lc|=$lc < $min_apca)")
         }
 
-        // Measure vertical foreground glyph span at 1px vertical resolution
-        let fg_thresh = min_lum + (max_lum - min_lum) * 0.45
+        // Measure vertical foreground glyph span at 1px vertical resolution inside (inset) bounds
+        let light_on_dark = fg_lum >= bg_lum
+        let lum_span = if light_on_dark { fg_lum - bg_lum } else { bg_lum - fg_lum }
+        let fg_thresh = if light_on_dark { bg_lum + lum_span * 0.45 } else { bg_lum - lum_span * 0.45 }
         let fg_min_y = y1
         let fg_max_y = y0
         let found_fg = false
@@ -135,7 +170,8 @@ pub fn verify_cover_pixels(
             while gx < x1 {
                 let px = pixel_rgb(img, gx, gy)
                 let lum = bs.tokens.relative_luminance(px)
-                if (max_lum - min_lum) > 0.05 && lum >= fg_thresh {
+                let is_fg = lum_span > 0.05 && (if light_on_dark { lum >= fg_thresh } else { lum <= fg_thresh })
+                if is_fg {
                     row_has_fg = true
                     break
                 }

@@ -31,28 +31,85 @@ pub fn validate_upload_jpeg_output_path(out_path: str) fails { ExportError } {
 }
 
 /// Builds a deterministic FFmpeg command to transcode a canonical 4K sRGB PNG into a <= 2,000,000 B
-/// YouTube upload JPEG with stripped metadata and explicit quality level `qscale` (2..=31).
-pub fn build_upload_jpeg_cmd(
+/// YouTube upload JPEG at configurable 16:9 dimensions (`1280x720`..`3840x2160`) while preserving
+/// sRGB color metadata (omitting `-map_metadata -1`).
+pub fn build_upload_jpeg_cmd_sized(
     ffmpeg_bin: str,
     source_png: str,
     out_jpeg: str,
     qscale: u64,
+    width: u64,
+    height: u64,
 ) -> Vec<str> fails { ExportError } {
     validate_upload_jpeg_output_path(out_jpeg)?
     if qscale < 2u64 || qscale > 31u64 {
         fail ExportError { code: "UPLOAD_JPEG_QSCALE", message: "qscale must be in 2..=31, got $qscale" }
+    }
+    if width < 1280u64 || height < 720u64 || width > 3840u64 || width * 9u64 != height * 16u64 {
+        fail ExportError {
+            code: "UPLOAD_JPEG_DIM",
+            message: "upload JPEG dimensions must be 16:9 within 1280x720..3840x2160, got ${width}x${height}",
+        }
     }
     [
         ffmpeg_bin.clone(),
         "-y",
         "-i", source_png.clone(),
         "-frames:v", "1",
-        "-vf", "scale=1280:720:flags=lanczos",
+        "-vf", "scale=${width}:${height}:flags=lanczos",
+        "-color_primaries", "bt709",
+        "-color_trc", "iec61966-2-1",
+        "-colorspace", "bt709",
         "-q:v", "$qscale",
-        "-map_metadata", "-1",
         "-fflags", "+bitexact",
         out_jpeg.clone(),
     ]
+}
+
+/// Builds a deterministic FFmpeg command to transcode a canonical 4K sRGB PNG into a <= 2,000,000 B
+/// 3840x2160 YouTube upload JPEG with explicit quality level `qscale` (2..=31) preserving sRGB metadata.
+pub fn build_upload_jpeg_cmd(
+    ffmpeg_bin: str,
+    source_png: str,
+    out_jpeg: str,
+    qscale: u64,
+) -> Vec<str> fails { ExportError } {
+    build_upload_jpeg_cmd_sized(ffmpeg_bin, source_png, out_jpeg, qscale, 3840u64, 2160u64)?
+}
+
+priv fn is_app2_icc_profile(data: [u8], body: u64, body_end: u64) -> bool {
+    if body + 14u64 > body_end { return false }
+    data[body] == 73u8 && data[body + 1u64] == 67u8 && data[body + 2u64] == 67u8
+        && data[body + 3u64] == 95u8 && data[body + 4u64] == 80u8 && data[body + 5u64] == 82u8
+        && data[body + 6u64] == 79u8 && data[body + 7u64] == 70u8 && data[body + 8u64] == 73u8
+        && data[body + 9u64] == 76u8 && data[body + 10u64] == 69u8 && data[body + 11u64] == 0u8
+}
+
+priv fn is_valid_srgb_icc_header(icc: [u8]) -> bool {
+    if icc.len() < 128u64 { return false }
+    let acsp = icc[36u64] == 97u8 && icc[37u64] == 99u8 && icc[38u64] == 115u8 && icc[39u64] == 112u8
+    let rgb = icc[16u64] == 82u8 && icc[17u64] == 71u8 && icc[18u64] == 66u8 && icc[19u64] == 32u8
+    let ver = icc[8u64] == 2u8 || icc[8u64] == 4u8
+    acsp && rgb && ver
+}
+
+/// Deterministically embeds the canonical 548-byte sRGB IEC61966-2.1 ICC v2.1.0 profile
+/// from `bs.png.srgb_icc_profile_bytes()` into a JPEG buffer as an `APP2` (`0xFFE2`) `ICC_PROFILE` segment.
+priv fn embed_srgb_icc_in_jpeg(data: [u8]) -> Vec<u8> fails { ExportError } {
+    if data.len() < 4u64 || data[0] != 255u8 || data[1] != 216u8 {
+        fail ExportError { code: "UPLOAD_JPEG_INVALID", message: "cannot embed ICC: missing JPEG SOI header" }
+    }
+    let icc = bs.png.srgb_icc_profile_bytes()
+    let seg_len = 2u64 + 14u64 + icc.len()
+    let out = std.bytes.Bytes.with_capacity(data.len() + seg_len + 2u64)
+    out.push_bytes([0xFFu8, 0xD8u8])
+    out.push_bytes([0xFFu8, 0xE2u8])
+    out.push_u16_be(seg_len.to_u16())
+    out.push_str("ICC_PROFILE")
+    out.push_bytes([0u8, 1u8, 1u8])
+    out.push_bytes(icc.view_of())
+    out.push_bytes(data[2u64..data.len()])
+    std.bytes.Bytes.into_vec(move out)
 }
 
 priv fn jpeg_be_u16(data: [u8], off: u64) -> u64 {
@@ -94,6 +151,8 @@ pub fn verify_upload_jpeg_bytes(out_path: str, data: [u8]) -> u64 fails { Export
     let off: u64 = 2u64
     let saw_eoi_or_sos = false
     let saw_valid_sof = false
+    let has_icc = false
+    let icc_buf = std.bytes.Bytes.new()
     while off < data.len() {
         if data[off] != 255u8 {
             fail ExportError {
@@ -162,6 +221,14 @@ pub fn verify_upload_jpeg_bytes(out_path: str, data: [u8]) -> u64 fails { Export
             }
             saw_valid_sof = true
         }
+        if marker == 0xE2u8 && is_app2_icc_profile(data, body, body_end) {
+            let seq = data[body + 12u64]
+            let cnt = data[body + 13u64]
+            if seq >= 1u8 && cnt >= 1u8 && seq <= cnt {
+                has_icc = true
+                icc_buf.push_bytes(data[(body + 14u64)..body_end])
+            }
+        }
         if (marker == 0xE1u8 || marker == 0xEBu8 || marker == 0xFEu8)
             && bs.png.range_has_c2pa_ascii(data, body, body_end)
         {
@@ -179,6 +246,12 @@ pub fn verify_upload_jpeg_bytes(out_path: str, data: [u8]) -> u64 fails { Export
         fail ExportError {
             code: "UPLOAD_JPEG_INVALID",
             message: "'$out_path' is missing a valid JPEG SOF frame header with non-zero dimensions",
+        }
+    }
+    if !has_icc || !is_valid_srgb_icc_header(icc_buf.view_of()) {
+        fail ExportError {
+            code: "UPLOAD_JPEG_NO_ICC",
+            message: "'$out_path' is missing a valid embedded sRGB APP2 ICC_PROFILE segment",
         }
     }
     data.len()
