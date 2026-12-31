@@ -1,0 +1,190 @@
+/// Single-pass direct Bloodshot -> FFmpeg streaming pipeline (`yuv4mpegpipe` FIFO)
+/// and shared FFmpeg encoder argument builder (`bs.export`).
+/// Eliminates intermediate video file renders (`*_intermediate.mp4` / `*_deep_16bit.mkv`).
+namespace bs.export
+
+/// Inputs for `build_ffmpeg_encode_args`.
+@derive(Eq, std.Json)
+pub struct FfmpegEncodeInput {
+    pub video_input: str
+    pub input_format: str = ""
+    pub audio_path: str = ""
+    pub output_path: str
+}
+
+/// Request parameters for a single-pass direct Bloodshot -> FFmpeg FIFO export command.
+@derive(Eq, std.Json)
+pub struct DirectPipeRequest {
+    pub film: str
+    pub audio_path: str = ""
+    pub output_path: str
+}
+
+/// Appends video filter, tuned `libx265`/`libx264` encoder flags, audio hook, Q3 container
+/// hygiene flags, and `output_path` to `args` (shared by file-based and direct-pipe modes).
+pub fn append_ffmpeg_output_args(
+    mut args: Vec<str>,
+    profile: ExportProfile,
+    audio_path: str,
+    output_path: str,
+) {
+    if !audio_path.is_empty() {
+        args.push("-i")
+        args.push(audio_path.clone())
+        args.push("-map")
+        args.push("0:v:0")
+        args.push("-map")
+        args.push("1:a:0")
+    }
+
+    // Scale + SDR ITU-R BT.709 pixel format & limited (tv) range
+    args.push("-vf")
+    args.push("scale=${profile.width}:${profile.height}:flags=lanczos:in_color_matrix=bt709:out_color_matrix=bt709:out_range=tv")
+    args.push("-r")
+    args.push("${profile.fps}")
+    args.push("-c:v")
+    args.push(profile.codec.clone())
+    args.push("-preset")
+    args.push(profile.tuning.preset.clone())
+    args.push("-tag:v")
+    args.push(profile.codec_tag.clone())
+    args.push("-pix_fmt")
+    args.push(profile.color.pix_fmt.clone())
+
+    // Explicit SDR BT.709 VUI & MP4 colr nclx (1/1/1/0)
+    args.push("-color_primaries")
+    args.push(profile.color.color_primaries.clone())
+    args.push("-color_trc")
+    args.push(profile.color.color_trc.clone())
+    args.push("-colorspace")
+    args.push(profile.color.colorspace.clone())
+    args.push("-color_range")
+    args.push(profile.color.color_range.clone())
+
+    // Constrained VBR rate control & Closed 2s GOP
+    args.push("-b:v")
+    args.push(profile.rate.target_bitrate.clone())
+    args.push("-maxrate")
+    args.push(profile.rate.maxrate.clone())
+    args.push("-bufsize")
+    args.push(profile.rate.bufsize.clone())
+    args.push("-g")
+    args.push("${profile.gop.gop_frames}")
+    args.push("-keyint_min")
+    args.push("${profile.gop.gop_frames}")
+    args.push("-sc_threshold")
+    args.push("${profile.gop.sc_threshold}")
+    args.push("-bf")
+    args.push("${profile.gop.b_frames}")
+    args.push("-refs")
+    args.push("${profile.gop.refs}")
+
+    if profile.codec == "libx265" {
+        args.push("-profile:v")
+        args.push("main")
+        args.push("-x265-params")
+        args.push(build_x265_params(profile))
+    } else {
+        args.push("-profile:v")
+        args.push("high")
+        args.push("-level:v")
+        args.push(profile.level.clone())
+        args.push("-coder")
+        args.push("1")
+        args.push("-flags")
+        args.push("+cgop")
+        args.push("-x264-params")
+        args.push(build_x264_params(profile))
+    }
+
+    // Audio hook: stream-copy pre-mastered AAC-LC when supplied, or emit -an for video-only encodes
+    if !audio_path.is_empty() {
+        if profile.audio.copy_premastered {
+            args.push("-c:a")
+            args.push("copy")
+        } else {
+            args.push("-c:a")
+            args.push(profile.audio.codec.clone())
+            args.push("-profile:a")
+            args.push(profile.audio.profile.clone())
+            args.push("-ar")
+            args.push("${profile.audio.sample_rate_hz}")
+            args.push("-ac")
+            args.push("${profile.audio.channels}")
+            args.push("-b:a")
+            args.push(profile.audio.bitrate.clone())
+        }
+    } else {
+        args.push("-an")
+    }
+
+    // Container hygiene pass: +bitexact, +faststart+negative_cts_offsets, zero elst, mdhd ara, strip metadata/C2PA
+    args.push("-fflags")
+    args.push("+bitexact")
+    args.push("-movflags")
+    args.push(profile.gop.movflags.clone())
+    args.push("-avoid_negative_ts")
+    args.push("make_zero")
+    args.push("-map_metadata")
+    args.push("-1")
+    args.push("-map_chapters")
+    args.push("-1")
+    args.push("-metadata:s:v:0")
+    args.push("language=${profile.gop.language_tag}")
+    if !audio_path.is_empty() {
+        args.push("-metadata:s:a:0")
+        args.push("language=${profile.gop.language_tag}")
+    }
+    args.push(output_path.clone())
+}
+
+/// Builds the full FFmpeg argument vector for either a file input or an explicit stream format (`yuv4mpegpipe`).
+pub fn build_ffmpeg_encode_args(
+    profile: ExportProfile,
+    input: FfmpegEncodeInput,
+) -> Vec<str> fails { ExportError } {
+    validate_profile(profile)?
+    let args: Vec<str> = ["-y"]
+    if !input.input_format.is_empty() {
+        args.push("-f")
+        args.push(input.input_format.clone())
+    }
+    args.push("-i")
+    args.push(input.video_input.clone())
+    append_ffmpeg_output_args(mut args, profile, input.audio_path, input.output_path)
+    args
+}
+
+/// Builds a single-pass direct Bloodshot -> FFmpeg command using a private temporary `yuv4mpegpipe` FIFO.
+/// Zero intermediate encoded video files are written to disk; all arguments are passed via positional `"$@"`
+/// (zero shell interpolation), with `trap cleanup EXIT` removing the FIFO and killing any lingering producer.
+pub fn build_direct_bloodshot_ffmpeg_cmd(
+    bins: ToolchainBins,
+    profile: ExportProfile,
+    req: DirectPipeRequest,
+) -> ExportCommand fails { ExportError } {
+    validate_profile(profile)?
+    let spec = profile.deep_render
+    let script = "tmp_dir=$$(mktemp -d \"$${TMPDIR:-/tmp}/bs_pipe_XXXXXX\")\nfifo=\"$$tmp_dir/bloodshot_stream.y4m\"\nbs_pid=\"\"\ncleanup() {\n  if [ -n \"$$bs_pid\" ] && kill -0 \"$$bs_pid\" 2>/dev/null; then\n    kill \"$$bs_pid\" 2>/dev/null || true\n    wait \"$$bs_pid\" 2>/dev/null || true\n  fi\n  rm -rf \"$$tmp_dir\"\n}\ntrap cleanup EXIT\nmkfifo \"$$fifo\"\nbs_bin=\"$$1\"; film=\"$$2\"; size=\"$$3\"; fps=\"$$4\"; preset=\"$$5\"; ff_bin=\"$$6\"\nshift 6\n\"$$bs_bin\" render \"$$film\" \"$$fifo\" --size \"$$size\" --fps \"$$fps\" --preset \"$$preset\" &\nbs_pid=$$!\n\"$$ff_bin\" -y -f yuv4mpegpipe -i \"$$fifo\" \"$$@\"\nwait \"$$bs_pid\"\nbs_pid=\"\""
+
+    let args: Vec<str> = [
+        "-euo",
+        "pipefail",
+        "-c",
+        script,
+        "_",
+        bins.bloodshot_bin.clone(),
+        req.film.clone(),
+        "${spec.width_px}x${spec.height_px}",
+        "${spec.fps}",
+        spec.preset.clone(),
+        bins.ffmpeg_bin.clone(),
+    ]
+    append_ffmpeg_output_args(mut args, profile, req.audio_path, req.output_path)
+
+    ExportCommand {
+        stage: "bloodshot_direct_ffmpeg_${profile.name}",
+        program: "bash",
+        args,
+    }
+}

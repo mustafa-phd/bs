@@ -16,7 +16,8 @@ pub struct ExportCommand {
 pub struct ExportPlan {
     pub episode: str
     pub clean_rebuild: bool = true
-    pub mezzanine_path: str
+    pub direct_pipe: bool = true
+    pub mezzanine_path: str = ""
     pub commands: Vec<ExportCommand>
 }
 
@@ -121,7 +122,7 @@ pub fn build_mezzanine_bridge_cmd(
     }
 }
 
-/// Builds FFmpeg platform encode + container hygiene command from a lossless mezzanine
+/// Builds FFmpeg platform encode + container hygiene command from a video input
 /// and optional pre-mastered `AAC-LC 48 kHz` audio file (`-c:a copy` when provided).
 pub fn build_ffmpeg_encode_cmd(
     ffmpeg_bin: str,
@@ -130,114 +131,15 @@ pub fn build_ffmpeg_encode_cmd(
     premastered_audio_path: str,
     output_path: str,
 ) -> ExportCommand fails { ExportError } {
-    validate_profile(profile)?
-
-    let args: Vec<str> = ["-y", "-i", mezzanine_path.clone()]
-    if !premastered_audio_path.is_empty() {
-        args.push("-i")
-        args.push(premastered_audio_path.clone())
-        args.push("-map")
-        args.push("0:v:0")
-        args.push("-map")
-        args.push("1:a:0")
-    }
-
-    // Scale + SDR ITU-R BT.709 pixel format & range
-    args.push("-vf")
-    args.push("scale=${profile.width}:${profile.height}:flags=lanczos:in_color_matrix=bt709:out_color_matrix=bt709:out_range=tv")
-    args.push("-r")
-    args.push("${profile.fps}")
-    args.push("-c:v")
-    args.push(profile.codec.clone())
-    args.push("-tag:v")
-    args.push(profile.codec_tag.clone())
-    args.push("-pix_fmt")
-    args.push(profile.color.pix_fmt.clone())
-
-    // Explicit SDR BT.709 VUI & MP4 colr nclx (1/1/1/0)
-    args.push("-color_primaries")
-    args.push(profile.color.color_primaries.clone())
-    args.push("-color_trc")
-    args.push(profile.color.color_trc.clone())
-    args.push("-colorspace")
-    args.push(profile.color.colorspace.clone())
-    args.push("-color_range")
-    args.push(profile.color.color_range.clone())
-
-    // Rate control & GOP
-    args.push("-b:v")
-    args.push(profile.rate.target_bitrate.clone())
-    args.push("-maxrate")
-    args.push(profile.rate.maxrate.clone())
-    args.push("-bufsize")
-    args.push(profile.rate.bufsize.clone())
-    args.push("-g")
-    args.push("${profile.gop.gop_frames}")
-    args.push("-keyint_min")
-    args.push("${profile.gop.gop_frames}")
-    args.push("-sc_threshold")
-    args.push("${profile.gop.sc_threshold}")
-    args.push("-bf")
-    args.push("${profile.gop.b_frames}")
-    args.push("-refs")
-    args.push("${profile.gop.refs}")
-
-    if profile.codec == "libx265" {
-        args.push("-profile:v")
-        args.push("main")
-        args.push("-x265-params")
-        args.push("level-idc=62:open-gop=0:scenecut=0:bframes=${profile.gop.b_frames}:ref=${profile.gop.refs}:colorprim=bt709:transfer=bt709:colormatrix=bt709:range=limited")
-    } else {
-        args.push("-profile:v")
-        args.push("high")
-        args.push("-level:v")
-        args.push(profile.level.clone())
-        args.push("-coder")
-        args.push("1")
-        args.push("-flags")
-        args.push("+cgop")
-    }
-
-    // Audio hook: stream-copy pre-mastered AAC-LC when supplied, or emit -an for video-only encodes
-    if !premastered_audio_path.is_empty() {
-        if profile.audio.copy_premastered {
-            args.push("-c:a")
-            args.push("copy")
-        } else {
-            args.push("-c:a")
-            args.push(profile.audio.codec.clone())
-            args.push("-profile:a")
-            args.push(profile.audio.profile.clone())
-            args.push("-ar")
-            args.push("${profile.audio.sample_rate_hz}")
-            args.push("-ac")
-            args.push("${profile.audio.channels}")
-            args.push("-b:a")
-            args.push(profile.audio.bitrate.clone())
-        }
-    } else {
-        args.push("-an")
-    }
-
-    // Container hygiene pass: +bitexact, +faststart+negative_cts_offsets, zero elst, mdhd ara, strip metadata/C2PA
-    args.push("-fflags")
-    args.push("+bitexact")
-    args.push("-movflags")
-    args.push(profile.gop.movflags.clone())
-    args.push("-avoid_negative_ts")
-    args.push("make_zero")
-    args.push("-map_metadata")
-    args.push("-1")
-    args.push("-map_chapters")
-    args.push("-1")
-    args.push("-metadata:s:v:0")
-    args.push("language=${profile.gop.language_tag}")
-    if !premastered_audio_path.is_empty() {
-        args.push("-metadata:s:a:0")
-        args.push("language=${profile.gop.language_tag}")
-    }
-    args.push(output_path.clone())
-
+    let args = build_ffmpeg_encode_args(
+        profile,
+        FfmpegEncodeInput {
+            video_input: mezzanine_path.clone(),
+            input_format: "",
+            audio_path: premastered_audio_path.clone(),
+            output_path: output_path.clone(),
+        },
+    )?
     ExportCommand {
         stage: "ffmpeg_encode_${profile.name}",
         program: ffmpeg_bin.clone(),
@@ -292,9 +194,8 @@ priv fn resolve_profile_audio(profile_name: str, audio: PlatformAudioPaths) -> s
     audio.default_audio.clone()
 }
 
-/// Builds a full clean-rebuild `ExportPlan` using explicit `ToolchainBins`, `ComplexityTier`,
-/// and per-platform pre-mastered audio paths. Sizes the Bloodshot deep mezzanine to the
-/// highest-resolution requested profile (never rendering 8K when only 1080p/720p is requested).
+/// Builds a full clean-rebuild `ExportPlan` using direct single-pass Bloodshot -> FFmpeg
+/// streaming (`yuv4mpegpipe` FIFO) with zero intermediate encoded video files on disk.
 pub fn build_episode_export_plan_with_audio(
     episode: str,
     film: str,
@@ -305,40 +206,15 @@ pub fn build_episode_export_plan_with_audio(
     complexity: ComplexityTier,
 ) -> ExportPlan fails { ExportError } {
     let policy = OverwritePolicy { is_frozen: false, force_overwrite }
-    let intermediate_path = validate_output_path(
-        episode,
-        "videos/$episode/mezzanine/${episode}_intermediate.mp4",
-        policy,
-    )?
-    let mezz_path = validate_output_path(
-        episode,
-        "videos/$episode/mezzanine/${episode}_deep_16bit.mkv",
-        policy,
-    )?
     let resolved_profiles: Vec<ExportProfile> = []
-    let max_pixels: u64 = 0u64
-    let mezz_spec = youtube_8k60().deep_render
     for pname in target_profiles {
         let prof = profile_for_complexity(pname, complexity)?
         validate_profile(prof)?
-        let px = prof.width * prof.height
-        if px > max_pixels {
-            max_pixels = px
-            mezz_spec = prof.deep_render.clone()
-        }
         resolved_profiles.push(prof)
     }
 
     let cmds: Vec<ExportCommand> = []
     cmds.push(build_bloodshot_verify_cmd(bins.bloodshot_bin, film))
-    cmds.push(build_bloodshot_mezzanine_cmd(bins.bloodshot_bin, film, intermediate_path, mezz_spec))
-    cmds.push(build_mezzanine_bridge_cmd(
-        bins.ffmpeg_bin,
-        intermediate_path,
-        mezz_path,
-        MezzanineSpec.ffv1_16bit(),
-        mezz_spec.fps,
-    ))
 
     for prof in resolved_profiles {
         let prof_audio = resolve_profile_audio(prof.name, audio)
@@ -347,7 +223,15 @@ pub fn build_episode_export_plan_with_audio(
             "videos/$episode/exports/${episode}_${prof.name}.mp4",
             policy,
         )?
-        cmds.push(build_ffmpeg_encode_cmd(bins.ffmpeg_bin, prof, mezz_path, prof_audio, out_path)?)
+        cmds.push(build_direct_bloodshot_ffmpeg_cmd(
+            bins,
+            prof,
+            DirectPipeRequest {
+                film: film.clone(),
+                audio_path: prof_audio.clone(),
+                output_path: out_path.clone(),
+            },
+        )?)
         cmds.push(build_ffprobe_cmd(bins.ffprobe_bin, out_path))
         cmds.push(build_bloodshot_qa_cmd(bins.bloodshot_bin, out_path, !prof_audio.is_empty()))
     }
@@ -355,7 +239,8 @@ pub fn build_episode_export_plan_with_audio(
     ExportPlan {
         episode: episode.clone(),
         clean_rebuild: true,
-        mezzanine_path: mezz_path,
+        direct_pipe: true,
+        mezzanine_path: "",
         commands: cmds,
     }
 }
