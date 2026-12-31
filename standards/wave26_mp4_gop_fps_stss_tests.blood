@@ -1,0 +1,143 @@
+/// Wave 26 regression tests for `bs.standards`:
+/// - `verify_mp4_probe_crosscheck` & `parse_ffprobe_video_core` fail closed on zero GOP
+///   (single-keyframe MP4 without `stsz`), fractional NTSC `60000/1001` (`video_fps == 0`),
+///   and 30fps-vs-60fps mismatches
+/// - `inspect_mp4_bytes` and `inspect_mp4_file` ignore `stss` boxes in non-video tracks
+///   while preserving video-track `stss` GOP recording and malformed video `stss` rejection
+namespace bs.standards
+
+priv fn w26_box(tag: str, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be((8u64 + body.len()).to_u32())
+    b.push_str(tag)
+    b.push_bytes(body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn w26_mdhd(timescale: u32, duration: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for _ in 0..12 { b.push_byte(0u8) }
+    b.push_u32_be(timescale)
+    b.push_u32_be(duration)
+    b.push_u16_be(1601u16) // "ara"
+    b.push_u16_be(0u16)
+    w26_box("mdhd", b.view_of())
+}
+
+priv fn w26_stts(sample_count: u32, sample_delta: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(0u32)
+    b.push_u32_be(1u32)
+    b.push_u32_be(sample_count)
+    b.push_u32_be(sample_delta)
+    w26_box("stts", b.view_of())
+}
+
+priv fn w26_avc1_1080p() -> Vec<u8> {
+    let avcc = std.bytes.Bytes.new()
+    avcc.push_bytes([1u8, 100u8, 0u8, 42u8, 0xFFu8, 0xE0u8, 1u8, 0u8, 2u8, 0x68u8, 0xE0u8])
+    let entry = std.bytes.Bytes.new()
+    for _ in 0..24 { entry.push_byte(0u8) }
+    entry.push_u16_be(1920u16)
+    entry.push_u16_be(1080u16)
+    for _ in 28..78 { entry.push_byte(0u8) }
+    entry.push_bytes(w26_box("avcC", avcc.view_of()).view_of())
+    w26_box("avc1", entry.view_of())
+}
+
+priv fn w26_synth_h264_mp4(timescale: u32, sample_delta: u32, with_stsz: bool) -> Vec<u8> {
+    let vtrak = std.bytes.Bytes.new()
+    vtrak.push_bytes(w13_hdlr("vide").view_of())
+    vtrak.push_bytes(w26_mdhd(timescale, timescale).view_of())
+    vtrak.push_bytes(w13_stsd(w26_avc1_1080p().view_of()).view_of())
+    vtrak.push_bytes(w26_stts(60u32, sample_delta).view_of())
+    vtrak.push_bytes(w13_stss([1u32]).view_of())
+    if with_stsz {
+        vtrak.push_bytes(w13_stsz(60u32).view_of())
+    }
+    let moov = std.bytes.Bytes.new()
+    moov.push_bytes(w26_box("trak", vtrak.view_of()).view_of())
+    let mp4 = std.bytes.Bytes.new()
+    mp4.push_bytes(w26_box("ftyp", std.bytes.of_str("isom")).view_of())
+    mp4.push_bytes(w26_box("moov", moov.view_of()).view_of())
+    mp4.push_bytes(w26_box("mdat", [0u8, 0u8, 0u8, 0u8]).view_of())
+    std.bytes.Bytes.into_vec(move mp4)
+}
+
+test "Wave 26 standards: verify_mp4_probe_crosscheck and parse_ffprobe_video_core reject zero GOP, NTSC 60000/1001, and 30fps vs 60fps" {
+    let h264_60_json = "{\"streams\":[{\"index\":0,\"codec_type\":\"video\",\"codec_name\":\"h264\",\"codec_tag_string\":\"avc1\",\"profile\":\"High\",\"level\":42,\"width\":1920,\"height\":1080,\"r_frame_rate\":\"60/1\",\"pix_fmt\":\"yuv420p\",\"color_range\":\"tv\",\"color_primaries\":\"bt709\",\"color_transfer\":\"bt709\",\"color_space\":\"bt709\",\"bit_rate\":\"9200000\",\"gop_frames\":120,\"closed_gop\":true}]}"
+
+    // 1. Valid single-keyframe 60fps MP4 WITH stsz passes
+    let ok_boxes = inspect_mp4_bytes(w26_synth_h264_mp4(60000u32, 1000u32, true).view_of())
+    assert(ok_boxes.max_gop_frames == 60u64 && ok_boxes.video_fps == 60u64)
+    verify_mp4_probe_crosscheck(ok_boxes, "h264", "avc1", "High", 42u64, 120u64, 60u64)?
+    let parsed_ok = parse_ffprobe_video_core(h264_60_json, .Some(ok_boxes.clone()), true)?
+    assert(parsed_ok.fps == 60u64)
+
+    // 2. Single-keyframe MP4 WITHOUT stsz leaves max_gop_frames == 0 -> PROBE_MP4_MISMATCH
+    let no_stsz_boxes = inspect_mp4_bytes(w26_synth_h264_mp4(60000u32, 1000u32, false).view_of())
+    assert(no_stsz_boxes.has_stss && no_stsz_boxes.max_gop_frames == 0u64)
+    assert((try { verify_mp4_probe_crosscheck(no_stsz_boxes, "h264", "avc1", "High", 42u64, 120u64, 60u64)?; false } catch { e => e.code == "PROBE_MP4_MISMATCH" }))
+    assert((try { parse_ffprobe_video_core(h264_60_json, .Some(no_stsz_boxes), true)?; false } catch { e => e.code == "PROBE_MP4_MISMATCH" }))
+
+    // 3. Fractional NTSC 60000/1001 timing yields video_fps == 0 -> PROBE_MP4_MISMATCH
+    let ntsc_boxes = inspect_mp4_bytes(w26_synth_h264_mp4(60000u32, 1001u32, true).view_of())
+    assert(ntsc_boxes.video_fps == 0u64)
+    assert((try { verify_mp4_probe_crosscheck(ntsc_boxes, "h264", "avc1", "High", 42u64, 120u64, 60u64)?; false } catch { e => e.code == "PROBE_MP4_MISMATCH" }))
+    assert((try { parse_ffprobe_video_core(h264_60_json, .Some(ntsc_boxes), true)?; false } catch { e => e.code == "PROBE_MP4_MISMATCH" }))
+
+    // 4. 30fps MP4 vs 60fps ffprobe claim -> PROBE_MP4_MISMATCH
+    let fps30_boxes = inspect_mp4_bytes(w26_synth_h264_mp4(60000u32, 2000u32, true).view_of())
+    assert(fps30_boxes.video_fps == 30u64)
+    assert((try { verify_mp4_probe_crosscheck(fps30_boxes, "h264", "avc1", "High", 42u64, 120u64, 60u64)?; false } catch { e => e.code == "PROBE_MP4_MISMATCH" }))
+    assert((try { parse_ffprobe_video_core(h264_60_json, .Some(fps30_boxes), true)?; false } catch { e => e.code == "PROBE_MP4_MISMATCH" }))
+}
+
+test "Wave 26 standards: mp4_scan and mp4_scan_file ignore non-video stss boxes while recording video stss" {
+    // Audio track with an stss box (and even a malformed stss box) before the video track
+    let audio_trak = std.bytes.Bytes.new()
+    audio_trak.push_bytes(w13_hdlr("soun").view_of())
+    audio_trak.push_bytes(w26_mdhd(48000u32, 48000u32).view_of())
+    audio_trak.push_bytes(w13_stss([1u32, 10u32, 20u32]).view_of())
+
+    let video_trak = std.bytes.Bytes.new()
+    video_trak.push_bytes(w13_hdlr("vide").view_of())
+    video_trak.push_bytes(w26_mdhd(60000u32, 120000u32).view_of())
+    video_trak.push_bytes(w13_stsd(w26_avc1_1080p().view_of()).view_of())
+    video_trak.push_bytes(w26_stts(180u32, 1000u32).view_of())
+    video_trak.push_bytes(w13_stss([1u32, 61u32, 121u32]).view_of())
+    video_trak.push_bytes(w13_stsz(180u32).view_of())
+
+    let moov = std.bytes.Bytes.new()
+    moov.push_bytes(w26_box("trak", audio_trak.view_of()).view_of())
+    moov.push_bytes(w26_box("trak", video_trak.view_of()).view_of())
+
+    // Pad mdat > 64 KiB so inspect_mp4_file exercises scan_shared_mp4_fd streaming path
+    let pad = Vec.filled(70000u64, 0u8)
+    let mp4 = std.bytes.Bytes.new()
+    mp4.push_bytes(w26_box("ftyp", std.bytes.of_str("isom")).view_of())
+    mp4.push_bytes(w26_box("moov", moov.view_of()).view_of())
+    mp4.push_bytes(w26_box("mdat", pad.view_of()).view_of())
+    let mp4_vec = std.bytes.Bytes.into_vec(move mp4)
+
+    let r_mem = inspect_mp4_bytes(mp4_vec.view_of())
+    assert(!r_mem.scan_error)
+    assert(r_mem.has_stss && r_mem.max_gop_frames == 60u64 && r_mem.video_fps == 60u64)
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("w26_stss")?
+        std.sys.Fs.write("w26_stss/audio_stss.mp4", mp4_vec)?
+        let (r_fd, _) = inspect_mp4_file("w26_stss/audio_stss.mp4")?
+        assert(!r_fd.scan_error)
+        assert(r_fd.has_stss && r_fd.max_gop_frames == 60u64 && r_fd.video_fps == 60u64)
+    }
+
+    // Malformed stss inside a video track still fails with scan_error
+    let bad_vtrak = std.bytes.Bytes.new()
+    bad_vtrak.push_bytes(w13_hdlr("vide").view_of())
+    bad_vtrak.push_bytes(w26_box("stss", [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 5u8]).view_of())
+    let bad_mp4 = std.bytes.Bytes.new()
+    bad_mp4.push_bytes(w26_box("ftyp", std.bytes.of_str("isom")).view_of())
+    bad_mp4.push_bytes(w26_box("moov", w26_box("trak", bad_vtrak.view_of()).view_of()).view_of())
+    assert(inspect_mp4_bytes(std.bytes.Bytes.into_vec(move bad_mp4).view_of()).scan_error)
+}

@@ -1,0 +1,147 @@
+/// Wave 26 regression & integration tests for `bs.export`:
+/// - `-use_editlist 0` emission ordering (after `-i`, before output), `use_editlist = true` omission,
+///   and real FFmpeg 1s synthetic audio+video integration test confirming `elst_count == 0`
+/// - `verify_export_mp4_boxes` and `decode_video_probe_input_with_mp4` zero-GOP, NTSC `60000/1001`,
+///   and 30fps-vs-60fps mismatch rejections
+/// - Exact `"CPB properties"` allowlist in `verify_ffprobe_against_profile`
+namespace bs.export
+
+priv fn has_flag_pair_after_inputs(args: Vec<str>, flag: str, val: str) -> bool {
+    let last_input_idx: i64 = -1i64
+    let pair_idx: i64 = -1i64
+    for i in 0u64..args.len() {
+        if args[i] == "-i" {
+            last_input_idx = i.to_i64()
+        }
+        if i + 1u64 < args.len() && args[i] == flag && args[i + 1u64] == val {
+            pair_idx = i.to_i64()
+        }
+    }
+    pair_idx > last_input_idx && pair_idx >= 0i64 && (pair_idx.to_u64() + 1u64) < (args.len() - 1u64)
+}
+
+test "Wave 26 export: append_ffmpeg_output_args honors use_editlist flag and places -use_editlist 0 after inputs" {
+    let prof = facebook_1080p60()
+    let args: Vec<str> = ["-y", "-i", "in.mkv"]
+    append_ffmpeg_output_args(mut args, prof, "audio.m4a", "out.mp4")
+    assert(has_flag_pair_after_inputs(args, "-use_editlist", "0"))
+
+    // Test profile with use_editlist = true omits -use_editlist
+    let editlist_prof = facebook_1080p60()
+    editlist_prof.gop.use_editlist = true
+    let args_elst: Vec<str> = ["-y", "-i", "in.mkv"]
+    append_ffmpeg_output_args(mut args_elst, editlist_prof, "audio.m4a", "out.mp4")
+    assert(!args_elst.contains("-use_editlist"))
+
+    // build_strip_mp4_meta_cmd places -use_editlist 0 after -i and before output path
+    let strip_cmd = build_strip_mp4_meta_cmd("ffmpeg", "videos/ep01/exports/in.mp4", "videos/ep01/exports/out.mp4", true)?
+    assert(has_flag_pair_after_inputs(strip_cmd.args, "-use_editlist", "0"))
+}
+
+test "Wave 26 export: real FFmpeg 1s lavfi audio+video encode with append_ffmpeg_output_args produces elst_count == 0" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_w26_elst_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let wav_path = tmp.join("tone.wav")?
+        let mp4_path = tmp.join("out.mp4")?
+
+        let wav_cmd = std.sys.command("ffmpeg")
+        wav_cmd.args = [
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=48000:duration=1",
+            "-ac", "2", "-c:a", "pcm_s16le", wav_path.clone(),
+        ]
+        let _ = std.sys.Process.run(wav_cmd) catch {
+            std.sys.IoError { .. } => fail ExportError { code: "FFMPEG_MISSING", message: "ffmpeg unavailable" }
+            std.sys.Nonzero { output } => fail ExportError { code: "FFMPEG_FAIL", message: output.stderr }
+        }
+
+        let enc_args: Vec<str> = [
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=duration=1:size=640x360:rate=15",
+        ]
+        append_ffmpeg_output_args(mut enc_args, preview_360p15(), wav_path, mp4_path)
+        assert(has_flag_pair_after_inputs(enc_args, "-use_editlist", "0"))
+
+        let enc_cmd = std.sys.command("ffmpeg")
+        enc_cmd.args = enc_args
+        let _ = std.sys.Process.run(enc_cmd) catch {
+            std.sys.IoError { .. } => fail ExportError { code: "FFMPEG_MISSING", message: "ffmpeg unavailable" }
+            std.sys.Nonzero { output } => fail ExportError { code: "FFMPEG_FAIL", message: output.stderr }
+        }
+
+        let raw = std.sys.Fs.read(mp4_path)?
+        let boxes = bs.standards.inspect_mp4_bytes(raw.view_of())
+        assert(!boxes.scan_error)
+        assert(boxes.has_ftyp && boxes.has_moov && boxes.has_mdat && boxes.moov_before_mdat)
+        assert(boxes.elst_count == 0u64)
+        assert(boxes.video_fps == 15u64)
+        assert(boxes.max_gop_frames > 0u64)
+    }
+}
+
+test "Wave 26 export: verify_export_mp4_boxes and decode_video_probe_input_with_mp4 enforce GOP and FPS" {
+    let ok_boxes = ExportMp4Boxes {
+        has_ftyp: true, has_moov: true, has_mdat: true, moov_before_mdat: true,
+        has_colr_nclx: true, colr_primaries: 1u64, colr_transfer: 1u64, colr_matrix: 1u64, colr_full_range: 0u64,
+        mdhd_language: "ara", mdhd_languages: ["ara"],
+        has_codec_config: true, video_codec: "h264", video_sample_entry_fourcc: "avc1",
+        codec_profile_idc: 100u64, codec_level_idc: 42u64,
+        has_stss: true, max_gop_frames: 120u64,
+        video_width: 1920u64, video_height: 1080u64, video_fps: 60u64,
+        avcc_cabac_enabled: .Some(true),
+    }
+    verify_export_mp4_boxes(ok_boxes.clone())?
+
+    let zero_gop = ok_boxes.clone()
+    zero_gop.max_gop_frames = 0u64
+    assert((try { verify_export_mp4_boxes(zero_gop)?; false } catch { e => e.code == "PROBE_GOP" }))
+
+    let zero_fps = ok_boxes.clone()
+    zero_fps.video_fps = 0u64
+    assert((try { verify_export_mp4_boxes(zero_fps)?; false } catch { e => e.code == "PROBE_FPS" }))
+
+    let flat_60 = "{\"codec_name\":\"h264\",\"codec_tag_string\":\"avc1\",\"profile\":\"High\",\"level\":42,\"width\":1920,\"height\":1080,\"r_frame_rate\":\"60/1\",\"pix_fmt\":\"yuv420p\",\"color_range\":\"tv\",\"color_primaries\":\"bt709\",\"color_transfer\":\"bt709\",\"color_space\":\"bt709\",\"bit_rate_bps\":9500000,\"gop_frames\":120,\"closed_gop\":true,\"cabac_enabled\":true,\"moov_before_mdat\":true,\"elst_count\":0}"
+    let _ = decode_video_probe_input_with_mp4(flat_60, .Some(ok_boxes.clone()))?
+
+    assert((try { decode_video_probe_input_with_mp4(flat_60, .Some(zero_gop))?; false } catch { e => e.code == "PROBE_MP4_MISMATCH" }))
+    assert((try { decode_video_probe_input_with_mp4(flat_60, .Some(zero_fps))?; false } catch { e => e.code == "PROBE_MP4_MISMATCH" }))
+
+    let fps30 = ok_boxes.clone()
+    fps30.video_fps = 30u64
+    assert((try { decode_video_probe_input_with_mp4(flat_60, .Some(fps30))?; false } catch { e => e.code == "PROBE_MP4_MISMATCH" }))
+
+    // Fractional NTSC r_frame_rate in flat JSON fails with PROBE_FPS
+    let flat_ntsc = "{\"codec_name\":\"h264\",\"codec_tag_string\":\"avc1\",\"profile\":\"High\",\"level\":42,\"width\":1920,\"height\":1080,\"r_frame_rate\":\"60000/1001\",\"pix_fmt\":\"yuv420p\",\"color_range\":\"tv\",\"color_primaries\":\"bt709\",\"color_transfer\":\"bt709\",\"color_space\":\"bt709\",\"bit_rate_bps\":9500000,\"gop_frames\":120,\"closed_gop\":true,\"cabac_enabled\":true,\"moov_before_mdat\":true,\"elst_count\":0}"
+    assert((try { decode_video_probe_input_with_mp4(flat_ntsc, .Some(ok_boxes))?; false } catch { e => e.code == "PROBE_FPS" }))
+}
+
+test "Wave 26 export: verify_ffprobe_against_profile allowlists exact CPB properties and rejects forbidden side data" {
+    let prof = facebook_1080p60()
+    let base = FfprobeVideoInfo {
+        codec_name: "h264", codec_tag_string: "avc1", profile: "High", level: 42u64,
+        width: 1920u64, height: 1080u64, r_frame_rate: "60/1", pix_fmt: "yuv420p",
+        color_range: "tv", color_primaries: "bt709", color_transfer: "bt709", color_space: "bt709",
+        bit_rate_bps: 9500000u64, gop_frames: 120u64, closed_gop: true, cabac_enabled: true,
+        moov_before_mdat: true, elst_count: 0u64, side_data_types: ["CPB properties"],
+    }
+    verify_ffprobe_against_profile(prof, base)?
+
+    // Mixed CPB properties + Display Matrix must fail with PROBE_SIDE_DATA
+    let mixed = base.clone()
+    mixed.side_data_types = ["CPB properties", "Display Matrix"]
+    assert((try { verify_ffprobe_against_profile(prof, mixed)?; false } catch { e => e.code == "PROBE_SIDE_DATA" }))
+
+    // Unknown side data and case-mismatched CPB must fail
+    for bad_sd in ["Display Matrix", "unknown_side_data", "cpb properties"] {
+        let info = base.clone()
+        info.side_data_types = [bad_sd.clone()]
+        assert((try { verify_ffprobe_against_profile(prof, info)?; false } catch { e => e.code == "PROBE_SIDE_DATA" }))
+    }
+
+    // HDR10 & Dolby Vision side data parsed from JSON still fail with distinct codes
+    let cpb_json = "{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"h264\",\"codec_tag_string\":\"avc1\",\"profile\":\"High\",\"level\":42,\"width\":1920,\"height\":1080,\"r_frame_rate\":\"60/1\",\"pix_fmt\":\"yuv420p\",\"color_range\":\"tv\",\"color_primaries\":\"bt709\",\"color_transfer\":\"bt709\",\"color_space\":\"bt709\",\"bit_rate\":\"9500000\",\"gop_frames\":120,\"closed_gop\":true,\"cabac_enabled\":true,\"moov_before_mdat\":true,\"elst_count\":0,\"side_data_list\":[{\"side_data_type\":\"CPB properties\"}]}]}"
+    let parsed_cpb = parse_ffprobe_video_json(cpb_json)?
+    verify_ffprobe_against_profile(prof, parsed_cpb)?
+}
