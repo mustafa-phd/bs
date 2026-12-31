@@ -1,0 +1,283 @@
+/// Wave 6 unit tests for `bs.media`:
+/// - Unconditional C2PA JUMBF scanning on all non-SVG assets (including 0x0 HDRI / glTF)
+/// - Decoded PNG/JPEG header admission (rejecting spoofed small/zero dims & unreadable headers)
+/// - Pre-read `Fs.stat()` byte caps & symlink containment in `verify_plate_png_on_disk` and `check_plates_directory`
+namespace bs.media
+
+priv layer Wave6ForbidReadFs(blocked_path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        if path == blocked_path {
+            fail std.sys.IoError { kind: .Denied, path: "FORBIDDEN_UNBOUNDED_READ" }
+        }
+        std.sys.Fs.read(path)?
+    }
+    ..
+}
+
+priv layer Wave6SymlinkEscapeNoReadFs(link_path: str, outside_target: str): std.sys.Fs needs { std.sys.Fs } {
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        if path == link_path { return outside_target.clone() }
+        std.sys.Fs.resolve(path)?
+    }
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        if path == link_path {
+            fail std.sys.IoError { kind: .Denied, path: "FORBIDDEN_SYMLINK_READ" }
+        }
+        std.sys.Fs.read(path)?
+    }
+    ..
+}
+
+priv fn w6_make_c2pa_jumbf() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(33u64)
+    b.push_u32_be(33u32)
+    b.push_str("jumb")
+    b.push_u32_be(25u32)
+    b.push_str("jumd")
+    b.push_bytes([
+        0xD8u8, 0xFEu8, 0xC3u8, 0xD6u8, 0x1Bu8, 0x0Eu8, 0x48u8, 0x3Cu8,
+        0x92u8, 0x97u8, 0x58u8, 0x28u8, 0x87u8, 0x7Eu8, 0xC4u8, 0x81u8,
+        0x00u8,
+    ])
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn w6_make_jpeg(w: u16, h: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([0xFFu8, 0xD8u8, 0xFFu8, 0xC0u8, 0x00u8, 0x0Bu8, 0x08u8])
+    b.push_u16_be(h)
+    b.push_u16_be(w)
+    b.push_bytes([0x01u8, 0x01u8, 0x11u8, 0x00u8, 0xFFu8, 0xD9u8])
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn w6_has_diag(diags: Vec<PreflightDiagnostic>, code: str) -> bool {
+    for d in diags {
+        if d.code == code { return true }
+    }
+    false
+}
+
+test "Wave 6: validate_asset_entry_secure decodes PNG/JPEG headers, rejects spoofed/zero dims and unreadable headers, and scans non-raster 0x0 assets for C2PA" {
+    provide { std.sys.Host } {
+        let root_repo = if (std.sys.Fs.exists(DEFAULT_ALLOWLIST_PATH) ?? false) { "." } else { "../.." }
+        let list = load_media_allowlist(std.path.join(root_repo, DEFAULT_ALLOWLIST_PATH))?
+        let tmp = std.r#test.TempDir.with_prefix("bs_w6_media_adm_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let troot = tmp.path()
+        std.sys.Fs.make_dir_all(std.path.join(troot, "assets/plates"))?
+        std.sys.Fs.make_dir_all(std.path.join(troot, "assets/hdri"))?
+        std.sys.Fs.make_dir_all(std.path.join(troot, "assets/models"))?
+
+        // 1. JPEG with 10000x10000 SOF header (100 MP > 64 MP cap) spoofed as 16x16 or 0x0 in manifest fails closed
+        let bomb_jpg = w6_make_jpeg(10000u16, 10000u16)
+        let bomb_rel = "assets/plates/bomb.jpg"
+        std.sys.Fs.write(std.path.join(troot, bomb_rel), bomb_jpg)?
+        let bomb_sha = bs.security.sha256_bytes(bomb_jpg.view_of())
+
+        let spoof_small = AssetEntry {
+            id: "spoof_small_jpg",
+            role: "background_4k",
+            path: bomb_rel.clone(),
+            width: 16u64,
+            height: 16u64,
+            color_space: "ITU-R BT.709",
+            pix_fmt: "yuv420p",
+            color_range: "tv",
+            hdr_enabled: false,
+            has_default_circle: false,
+            binding: BloodshotBinding { interface_name: "Tex2D", cache_key: "spoof_small", slot: "stage.plate" },
+            provenance: AssetProvenance {
+                provider: "wikimedia_commons",
+                source_url: "https://upload.wikimedia.org/wikipedia/commons/bomb.jpg",
+                creator: "Test",
+                license: "CC0",
+                sha256: bomb_sha.clone(),
+            },
+        }
+        let d_small = validate_asset_entry_secure(troot, spoof_small, list, true)
+        assert(w6_has_diag(d_small, "IMAGE_DIMENSIONS_MISMATCH"))
+        assert(w6_has_diag(d_small, "IMAGE_ADMISSION_FAIL"))
+
+        let spoof_zero = spoof_small.clone()
+        spoof_zero.id = "spoof_zero_jpg"
+        spoof_zero.width = 0u64
+        spoof_zero.height = 0u64
+        let d_zero = validate_asset_entry_secure(troot, spoof_zero, list, true)
+        assert(w6_has_diag(d_zero, "IMAGE_DIMENSIONS_MISMATCH"))
+        assert(w6_has_diag(d_zero, "IMAGE_ADMISSION_FAIL"))
+
+        // 2. Real PNG with matching dimensions passes; unreadable truncated PNG header fails IMAGE_HEADER_INVALID
+        std.sys.Fs.make_dir_all(std.path.join(troot, "assets/icons"))?
+        let ok_png = bs.png.encode_rgb_png(256u64, 256u64, Vec.filled(256u64 * 256u64 * 3u64, 128u8))
+        let ok_png_rel = "assets/icons/ok_256.png"
+        std.sys.Fs.write(std.path.join(troot, ok_png_rel), ok_png)?
+        let ok_png_entry = spoof_small.clone()
+        ok_png_entry.id = "ok_256_png"
+        ok_png_entry.role = "product_logo"
+        ok_png_entry.path = ok_png_rel
+        ok_png_entry.width = 256u64
+        ok_png_entry.height = 256u64
+        ok_png_entry.color_space = "sRGB"
+        ok_png_entry.pix_fmt = "rgba"
+        ok_png_entry.color_range = "pc"
+        ok_png_entry.provenance.sha256 = bs.security.sha256_bytes(ok_png.view_of())
+        assert(validate_asset_entry_secure(troot, ok_png_entry, list, true).is_empty())
+
+        let bad_png: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, 0x00u8]
+        let bad_png_rel = "assets/plates/trunc.png"
+        std.sys.Fs.write(std.path.join(troot, bad_png_rel), bad_png)?
+        let bad_png_entry = ok_png_entry.clone()
+        bad_png_entry.id = "trunc_png"
+        bad_png_entry.path = bad_png_rel
+        bad_png_entry.provenance.sha256 = bs.security.sha256_bytes(bad_png.view_of())
+        assert(w6_has_diag(validate_asset_entry_secure(troot, bad_png_entry, list, true), "IMAGE_HEADER_INVALID"))
+
+        // 3. Non-raster asset (environment_hdri / gltf_model) with 0x0 dims: C2PA fails, clean passes
+        let clean_hdr = std.bytes.of_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 2\n")
+        let hdr_rel = "assets/hdri/clean.hdr"
+        std.sys.Fs.write(std.path.join(troot, hdr_rel), clean_hdr)?
+        let hdr_entry = AssetEntry {
+            id: "hdri_clean",
+            role: "environment_hdri",
+            path: hdr_rel,
+            width: 0u64,
+            height: 0u64,
+            color_space: "Linear-sRGB",
+            pix_fmt: "rgbe",
+            color_range: "pc",
+            hdr_enabled: true,
+            has_default_circle: false,
+            binding: BloodshotBinding { interface_name: "Color2D.upload_env_hdr", cache_key: "hdri_clean", slot: "stage.env_hdri" },
+            provenance: AssetProvenance {
+                provider: "poly_haven",
+                source_url: "https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/2k/studio.hdr",
+                creator: "Poly Haven",
+                license: "CC0",
+                sha256: bs.security.sha256_bytes(clean_hdr.view_of()),
+            },
+        }
+        assert(validate_asset_entry_secure(troot, hdr_entry, list, true).is_empty())
+
+        let dirty_gltf_buf = std.bytes.Bytes.new()
+        dirty_gltf_buf.push_str("glTF_PAYLOAD")
+        let jumbf = w6_make_c2pa_jumbf()
+        dirty_gltf_buf.push_bytes(jumbf.view_of())
+        let dirty_gltf = std.bytes.Bytes.into_vec(move dirty_gltf_buf)
+        let gltf_rel = "assets/models/dirty.glb"
+        std.sys.Fs.write(std.path.join(troot, gltf_rel), dirty_gltf)?
+        let gltf_entry = hdr_entry.clone()
+        gltf_entry.id = "gltf_dirty"
+        gltf_entry.role = "gltf_model"
+        gltf_entry.path = gltf_rel
+        gltf_entry.provenance.sha256 = bs.security.sha256_bytes(dirty_gltf.view_of())
+        assert(w6_has_diag(validate_asset_entry_secure(troot, gltf_entry, list, true), "C2PA_JUMBF_DETECTED"))
+    }
+}
+
+test "Wave 6: verify_plate_png_on_disk and check_plates_directory enforce Fs.stat() pre-read caps and symlink containment before Fs.read" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_w6_plate_cap_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let troot = tmp.path()
+        let plates_dir = std.path.join(troot, "assets/plates")
+        std.sys.Fs.make_dir_all(plates_dir)?
+
+        let rel = "assets/plates/big_plate.png"
+        let full = std.path.join(troot, rel)
+        std.sys.Fs.write(full, Vec.filled(256u64, 0u8))?
+
+        // 1. Oversized plate PNG fails verify_plate_png_on_disk_capped before Fs.read
+        let err_single = provide { Wave6ForbidReadFs(full) } {
+            verify_plate_png_on_disk_capped(troot, rel, 3840u64, 2160u64, 64u64)
+        }
+        assert(err_single is .Some(msg) && msg.contains("IMG_TOO_LARGE_BYTES"))
+
+        // 2. Oversized plate PNG fails check_plates_directory_with_cap before Fs.read
+        let diags_over = provide { Wave6ForbidReadFs(full) } {
+            check_plates_directory_with_cap(plates_dir, 64u64)
+        }
+        assert(w6_has_diag(diags_over, "IMAGE_ADMISSION_FAIL"))
+
+        // 3. Symlink escape in verify_plate_png_on_disk and check_plates_directory fails before Fs.read
+        let err_sym = provide { Wave6SymlinkEscapeNoReadFs(full, "/etc/passwd") } {
+            verify_plate_png_on_disk(troot, rel, 3840u64, 2160u64)
+        }
+        assert(err_sym is .Some(msg) && msg.contains("SYMLINK_ESCAPE"))
+
+        let diags_sym = provide { Wave6SymlinkEscapeNoReadFs(full, "/etc/passwd") } {
+            check_plates_directory(plates_dir)
+        }
+        assert(w6_has_diag(diags_sym, "PATH_SECURITY_FAIL"))
+        assert(diags_sym[0].message.contains("SYMLINK_ESCAPE"))
+    }
+}
+
+priv fn w8_logo_entry(id: str, rel: str, w: u64, h: u64, sha: str) -> AssetEntry {
+    AssetEntry {
+        id: id.clone(), role: "product_logo", path: rel.clone(), width: w, height: h,
+        color_space: "sRGB", pix_fmt: "rgba", color_range: "pc",
+        hdr_enabled: false, has_default_circle: false,
+        binding: BloodshotBinding { interface_name: "Tex2D", cache_key: "w8_key", slot: "stage.logo" },
+        provenance: AssetProvenance {
+            provider: "wikimedia_commons",
+            source_url: "https://upload.wikimedia.org/wikipedia/commons/w8.png",
+            creator: "Test", license: "CC0", sha256: sha.clone(),
+        },
+    }
+}
+
+test "Wave 8: fail-closed magic-byte validation and extension-independent SVG sniffing" {
+    provide { std.sys.Host } {
+        let root_repo = if (std.sys.Fs.exists(DEFAULT_ALLOWLIST_PATH) ?? false) { "." } else { "../.." }
+        let list = load_media_allowlist(std.path.join(root_repo, DEFAULT_ALLOWLIST_PATH))?
+        let tmp = std.r#test.TempDir.with_prefix("bs_w8_sniff_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let troot = tmp.path()
+        std.sys.Fs.make_dir_all(std.path.join(troot, "assets/icons"))?
+
+        // 1. Corrupt/ASCII bytes in .png/.jpg/.jpeg with non-zero manifest dims always emit IMAGE_HEADER_INVALID
+        let ascii_raw = std.bytes.of_str("NOT_A_REAL_IMAGE_PAYLOAD_1234567890")
+        let ascii_sha = bs.security.sha256_bytes(ascii_raw.view_of())
+        for ext in ["png", "jpg", "jpeg"] {
+            let rel = "assets/icons/corrupt.$ext"
+            std.sys.Fs.write(std.path.join(troot, rel), ascii_raw)?
+            let d = validate_asset_entry_secure(troot, w8_logo_entry("corrupt_$ext", rel, 512u64, 512u64, ascii_sha), list, true)
+            assert(w6_has_diag(d, "IMAGE_HEADER_INVALID"))
+        }
+
+        // 2. Valid JPEG bytes disguised as .png fail closed with IMAGE_HEADER_INVALID
+        let jpg_raw = w6_make_jpeg(256u16, 256u16)
+        let mismatch_rel = "assets/icons/jpg_as_png.png"
+        std.sys.Fs.write(std.path.join(troot, mismatch_rel), jpg_raw)?
+        let d_mis = validate_asset_entry_secure(troot, w8_logo_entry("mis_png", mismatch_rel, 256u64, 256u64, bs.security.sha256_bytes(jpg_raw.view_of())), list, true)
+        assert(w6_has_diag(d_mis, "IMAGE_HEADER_INVALID"))
+
+        // 3. Disguised SVG with <script> renamed to .png emits SVG_SECURITY_FAIL and IMAGE_HEADER_INVALID
+        let evil_svg = std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>")
+        let evil_rel = "assets/icons/evil_svg.png"
+        std.sys.Fs.write(std.path.join(troot, evil_rel), evil_svg)?
+        let d_evil = validate_asset_entry_secure(troot, w8_logo_entry("evil_svg", evil_rel, 512u64, 512u64, bs.security.sha256_bytes(evil_svg.view_of())), list, true)
+        assert(w6_has_diag(d_evil, "SVG_SECURITY_FAIL"))
+        assert(w6_has_diag(d_evil, "IMAGE_HEADER_INVALID"))
+
+        // 4. BOM + whitespace + <?xml / <!DOCTYPE disguised as .jpg fails closed
+        let bom_buf = std.bytes.Bytes.new()
+        bom_buf.push_bytes([0xEFu8, 0xBBu8, 0xBFu8])
+        bom_buf.push_str("  \r\n<?XML version=\"1.0\"?><!DOCTYPE svg><svg></svg>")
+        let bom_raw = std.bytes.Bytes.into_vec(move bom_buf)
+        let bom_rel = "assets/icons/bom_xml.jpg"
+        std.sys.Fs.write(std.path.join(troot, bom_rel), bom_raw)?
+        let d_bom = validate_asset_entry_secure(troot, w8_logo_entry("bom_xml", bom_rel, 512u64, 512u64, bs.security.sha256_bytes(bom_raw.view_of())), list, true)
+        assert(w6_has_diag(d_bom, "SVG_SECURITY_FAIL"))
+        assert(w6_has_diag(d_bom, "IMAGE_HEADER_INVALID"))
+
+        // 5. Clean SVG disguised as .png still fails closed with SVG_SECURITY_FAIL and IMAGE_HEADER_INVALID
+        let clean_svg = std.bytes.of_str("  <svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"1\" height=\"1\"/></svg>")
+        let clean_rel = "assets/icons/clean_svg.png"
+        std.sys.Fs.write(std.path.join(troot, clean_rel), clean_svg)?
+        let d_clean = validate_asset_entry_secure(troot, w8_logo_entry("clean_svg", clean_rel, 512u64, 512u64, bs.security.sha256_bytes(clean_svg.view_of())), list, true)
+        assert(w6_has_diag(d_clean, "SVG_SECURITY_FAIL"))
+        assert(w6_has_diag(d_clean, "IMAGE_HEADER_INVALID"))
+    }
+}

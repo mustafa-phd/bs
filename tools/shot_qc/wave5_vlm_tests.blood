@@ -1,22 +1,42 @@
-/// Wave 5 unit tests for local VLM scorer (`scripts/vlm_scorer.py`),
-/// `parse_verify_manifest_args --require-vlm`, SHA-256 embedding cache,
-/// negative exclusions, and fail-closed `vlm_unavailable` enforcement.
+/// Wave 5 & 6 pure unit tests for `parse_verify_manifest_args --require-vlm`,
+/// fail-closed `vlm_unavailable` enforcement, and `manifest_vlm_gate` security guards
+/// (path containment, symlink escape, pre-read `Fs.stat()` byte cap, and 120 MP admission).
+/// Live `scripts/vlm_scorer.py` subprocess execution is verified in `make qc`.
 namespace bs.shot_qc
 
-priv fn wave5_repo_root() -> str needs { std.sys.Fs } {
-    if (std.sys.Fs.exists("scripts/vlm_scorer.py") ?? false) { "." } else { "../.." }
+priv fn make_ihdr_png(w: u64, h: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8])
+    let ihdr = std.bytes.Bytes.with_capacity(13u64)
+    ihdr.push_u32_be(w.to_u32())
+    ihdr.push_u32_be(h.to_u32())
+    ihdr.push_bytes([8u8, 2u8, 0u8, 0u8, 0u8])
+    bs.png.push_png_chunk(mut out, "IHDR", ihdr.view_of())
+    bs.png.push_png_chunk(mut out, "IDAT", [120u8, 156u8, 3u8, 0u8, 0u8, 0u8, 0u8, 1u8])
+    bs.png.push_png_chunk(mut out, "IEND", [])
+    out.into_vec()
 }
 
-priv fn make_textured_test_png(path: str, w: u64, h: u64, mode: str) needs { std.sys.Process } {
-    let script = "from PIL import Image\nimport sys\np, w, h, mode = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]\nim = Image.new('RGB', (w, h))\npx = im.load()\nfor y in range(h):\n    for x in range(w):\n        if mode == 'neon_pink':\n            px[x, y] = (240, 20, 220)\n        elif mode == 'flat':\n            px[x, y] = (120, 120, 120)\n        else:\n            r = int((x * 230) / max(1, w)) + (25 if ((x // 32 + y // 32) % 2 == 0) else 0)\n            g = int((y * 190) / max(1, h)) + (30 if ((x // 16) % 2 == 0) else 0)\n            b = int(((x + y) * 140) / max(1, w + h))\n            px[x, y] = (min(255, r), min(255, g), min(255, b))\nim.save(p, format='PNG')\n"
-    let cmd = std.sys.command("python3")
-    cmd.args.push("-c")
-    cmd.args.push(script)
-    cmd.args.push(path.clone())
-    cmd.args.push("$w")
-    cmd.args.push("$h")
-    cmd.args.push(mode.clone())
-    let _ = std.sys.Process.run(cmd) catch { _ => { assert(false); return } }
+priv layer VlmSymlinkEscapeFs(link_path: str, outside_target: str): std.sys.Fs needs { std.sys.Fs } {
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        if path == link_path {
+            return outside_target.clone()
+        }
+        std.sys.Fs.resolve(path)?
+    }
+    ..
+}
+
+priv layer VlmOversizedStatFs(big_path: str, fake_size: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat(path)?
+        if path == big_path {
+            st.kind = .File
+            st.len = fake_size
+        }
+        st
+    }
+    ..
 }
 
 test "wave5 parse_verify_manifest_args parses --require-vlm in any position" {
@@ -34,68 +54,25 @@ test "wave5 parse_verify_manifest_args parses --require-vlm in any position" {
     assert(!a3.require_vlm)
 }
 
-test "wave5 scripts/vlm_scorer.py scores deterministically, caches embeddings by SHA-256, and enforces negative exclusions" {
-    provide { std.sys.Host } {
-        let root = wave5_repo_root()
-        let scorer = std.path.join(root, "scripts/vlm_scorer.py")
-        assert(std.sys.Fs.exists(scorer) ?? false)
-
-        let tmp = std.r#test.TempDir.with_prefix("bs_vlm_test_")?
-        defer { let _ = try std.r#test.TempDir.close(move tmp) }
-        let base = tmp.path()
-        let good_png = std.path.join(base, "baghdad_skyline.png")
-        let pink_png = std.path.join(base, "neon_pink_bad.png")
-        let budapest_png = std.path.join(base, "budapest_parliament.png")
-        make_textured_test_png(good_png, 1280u64, 720u64, "photo")
-        make_textured_test_png(pink_png, 1280u64, 720u64, "neon_pink")
-        make_textured_test_png(budapest_png, 1280u64, 720u64, "photo")
-
-        // Deterministic single-image scoring with --negatives
-        let s1 = run_external_vlm_scorer(scorer, good_png, "baghdad skyline sunset architecture", default_vlm_negative_terms(), LOCAL_SEMANTIC_SEED)?
-        let s2 = run_external_vlm_scorer(scorer, good_png, "baghdad skyline sunset architecture", default_vlm_negative_terms(), LOCAL_SEMANTIC_SEED)?
-        assert(s1.similarity == s2.similarity)
-        assert(s1.similarity >= LOCAL_SEMANTIC_THRESHOLD)
-        assert(s1.negative_hit.is_empty())
-        assert(!s1.model_version.is_empty())
-
-        // Visual negative exclusion (neon_pink) fails
-        let bad_pink = run_external_vlm_scorer(scorer, pink_png, "baghdad skyline", default_vlm_negative_terms(), LOCAL_SEMANTIC_SEED)?
-        assert(bad_pink.negative_hit == "neon_pink")
-        assert(bad_pink.similarity < LOCAL_SEMANTIC_THRESHOLD)
-
-        // Filename/metadata negative exclusion (budapest) fails
-        let bad_buda = run_external_vlm_scorer(scorer, budapest_png, "baghdad skyline", default_vlm_negative_terms(), LOCAL_SEMANTIC_SEED)?
-        assert(bad_buda.negative_hit == "budapest")
-        assert(bad_buda.similarity < LOCAL_SEMANTIC_THRESHOLD)
-    }
-}
-
-test "wave5 verify_episode_media_manifest_with_opts enforces --require-vlm fail-closed and caches unique plates" {
-    provide { std.sys.Host } {
-        let root = wave5_repo_root()
-        let scorer = std.path.join(root, "scripts/vlm_scorer.py")
-
-        let tmp = std.r#test.TempDir.with_prefix("bs_vlm_manifest_")?
-        defer { let _ = try std.r#test.TempDir.close(move tmp) }
-        let repo = tmp.path()
-        let ep_dir = std.path.join(repo, "videos/ep1")
-        let plates_dir = std.path.join(repo, "assets/plates")
+test "wave5 verify_episode_media_manifest_with_opts fails closed on unset or missing VLM scorer in pure MemFs" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Random.Fixed } {
+        let repo = "repo"
+        let ep_dir = "repo/videos/ep1"
         std.sys.Fs.make_dir_all(ep_dir)?
-        std.sys.Fs.make_dir_all(plates_dir)?
+        std.sys.Fs.make_dir_all("repo/assets/hdri")?
 
-        let plate_rel = "assets/plates/test_skyline.png"
-        let plate_abs = std.path.join(repo, plate_rel)
-        make_textured_test_png(plate_abs, 1280u64, 720u64, "photo")
-        let pbytes = std.sys.Fs.read(plate_abs)?
-        let psha = bs.security.sha256_bytes(pbytes.view_of())
+        let hdri_rel = "assets/hdri/studio_2k.hdr"
+        let hdri_payload = "HDRI_2K_TEST_PAYLOAD"
+        std.sys.write_text("repo/$hdri_rel", hdri_payload)?
+        let hsha = bs.security.sha256_str(hdri_payload)
 
         std.sys.write_text(
-            std.path.join(ep_dir, "media_themes.json"),
-            "{\"s01\":{\"query\":\"Baghdad skyline sunset\",\"context_ar\":\"بغداد\",\"motif\":\"skyline\",\"accent\":\"GOLD\"},\"s02\":{\"query\":\"Baghdad urban architecture\",\"context_ar\":\"بغداد\",\"motif\":\"skyline\",\"accent\":\"GOLD\"}}"
+            "$ep_dir/media_themes.json",
+            "{\"s01\":{\"query\":\"Baghdad skyline sunset\",\"context_ar\":\"بغداد\",\"motif\":\"skyline\",\"accent\":\"GOLD\"}}"
         )?
         std.sys.write_text(
-            std.path.join(ep_dir, "media_manifest.json"),
-            "{\"schema_version\":\"1.0.0\",\"video_slug\":\"ep1\",\"mappings\":[{\"shot_id\":\"s01\",\"asset_path\":\"$plate_rel\",\"provider\":\"wikimedia_commons\",\"license\":\"CC0\",\"sha256\":\"$psha\",\"width\":1280,\"height\":720},{\"shot_id\":\"s02\",\"asset_path\":\"$plate_rel\",\"provider\":\"wikimedia_commons\",\"license\":\"CC0\",\"sha256\":\"$psha\",\"width\":1280,\"height\":720}]}"
+            "$ep_dir/media_manifest.json",
+            "{\"schema_version\":\"1.0.0\",\"video_slug\":\"ep1\",\"mappings\":[{\"shot_id\":\"s01\",\"asset_path\":\"$hdri_rel\",\"binding_api\":\"Color2D.upload_env_hdr\",\"provider\":\"poly_haven\",\"license\":\"CC0\",\"sha256\":\"$hsha\",\"width\":2048,\"height\":1024}]}"
         )?
 
         // 1. Fail-closed when --require-vlm is set and BS_VLM_SCORER_BIN is unset
@@ -104,25 +81,74 @@ test "wave5 verify_episode_media_manifest_with_opts enforces --require-vlm fail-
         assert(!fail_unset.shot_failures.is_empty())
         assert(fail_unset.errors[0].contains("vlm_unavailable"))
 
-        // 2. Fail-closed when --require-vlm is set and scorer binary is missing
-        let fail_missing = verify_episode_media_manifest_with_opts(ep_dir, repo, .Some("/nonexistent/vlm_scorer"), true)
-        assert(!fail_missing.passed)
-        assert(fail_missing.errors[0].contains("vlm_unavailable"))
-
-        // 3. Passes with scripts/vlm_scorer.py and writes embedding cache under .blood-cache/vlm-embeddings/
-        let ok_rep = verify_episode_media_manifest_with_opts(ep_dir, repo, .Some(scorer.clone()), true)
+        // 2. Passes without --require-vlm on valid HDRI mapping
+        let ok_rep = verify_episode_media_manifest_with_opts(ep_dir, repo, .None, false)
         assert(ok_rep.passed)
-        assert(ok_rep.mappings_checked == 2u64)
-        assert(ok_rep.plates_verified == 2u64)
-        assert(ok_rep.plates_semantically_verified == 2u64)
-        assert(!ok_rep.model_version.is_empty())
-        assert(ok_rep.shot_failures.is_empty())
-        let cache_dir = std.path.join(repo, ".blood-cache/vlm-embeddings")
-        assert(std.sys.Fs.exists(cache_dir) ?? false)
+        assert(ok_rep.plates_verified == 1u64)
+        assert(ok_rep.plates_semantically_verified == 1u64)
+    }
+}
 
-        // 4. Warm-cache second run also passes deterministically
-        let warm_rep = verify_episode_media_manifest_with_opts(ep_dir, repo, .Some(scorer), true)
-        assert(warm_rep.passed)
-        assert(warm_rep.plates_semantically_verified == 2u64)
+test "wave6 manifest_vlm_gate rejects traversal, absolute path, symlink escape, oversized file, and pixel bomb" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Random.Fixed } {
+        let repo = "repo"
+        let ep_dir = "repo/videos/ep_sec"
+        std.sys.Fs.make_dir_all(ep_dir)?
+        std.sys.Fs.make_dir_all("repo/assets/plates")?
+        std.sys.write_text(
+            "$ep_dir/media_themes.json",
+            "{\"s1\":{\"query\":\"Baghdad skyline\",\"context_ar\":\"بغداد\",\"motif\":\"skyline\",\"accent\":\"GOLD\"}}"
+        )?
+
+        // 1. Parent traversal (..) rejected by check_contained_path
+        std.sys.write_text(
+            "$ep_dir/media_manifest.json",
+            "{\"schema_version\":\"1.0.0\",\"video_slug\":\"ep_sec\",\"mappings\":[{\"shot_id\":\"s1\",\"asset_path\":\"../outside/secret.png\",\"provider\":\"wikimedia_commons\",\"license\":\"CC0\",\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"width\":1280,\"height\":720}]}"
+        )?
+        let trav = verify_episode_media_manifest_with_opts(ep_dir, repo, .None, false)
+        assert(!trav.passed)
+        assert(trav.errors[0].contains("PATH_TRAVERSAL"))
+
+        // 2. Absolute path rejected by check_contained_path
+        std.sys.write_text(
+            "$ep_dir/media_manifest.json",
+            "{\"schema_version\":\"1.0.0\",\"video_slug\":\"ep_sec\",\"mappings\":[{\"shot_id\":\"s1\",\"asset_path\":\"/etc/passwd\",\"provider\":\"wikimedia_commons\",\"license\":\"CC0\",\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"width\":1280,\"height\":720}]}"
+        )?
+        let abs_rep = verify_episode_media_manifest_with_opts(ep_dir, repo, .None, false)
+        assert(!abs_rep.passed)
+        assert(abs_rep.errors[0].contains("PATH_ABSOLUTE"))
+
+        // 3. Pixel bomb (> 120 MP studio plate cap: 15000x10000 = 150 MP) rejected before decode
+        let bomb_bytes = make_ihdr_png(15000u64, 10000u64)
+        let bomb_sha = bs.security.sha256_bytes(bomb_bytes.view_of())
+        std.sys.Fs.write("repo/assets/plates/bomb.png", bomb_bytes)?
+        std.sys.write_text(
+            "$ep_dir/media_manifest.json",
+            "{\"schema_version\":\"1.0.0\",\"video_slug\":\"ep_sec\",\"mappings\":[{\"shot_id\":\"s1\",\"asset_path\":\"assets/plates/bomb.png\",\"provider\":\"wikimedia_commons\",\"license\":\"CC0\",\"sha256\":\"$bomb_sha\",\"width\":15000,\"height\":10000}]}"
+        )?
+        let bomb_rep = verify_episode_media_manifest_with_opts(ep_dir, repo, .None, false)
+        assert(!bomb_rep.passed)
+        assert(bomb_rep.errors[0].contains("IMG_DECOMPRESSION_BOMB"))
+
+        // 4. Symlink escape rejected by check_symlink_target
+        let ok_bytes = make_ihdr_png(1280u64, 720u64)
+        let ok_sha = bs.security.sha256_bytes(ok_bytes.view_of())
+        std.sys.Fs.write("repo/assets/plates/link.png", ok_bytes)?
+        std.sys.write_text(
+            "$ep_dir/media_manifest.json",
+            "{\"schema_version\":\"1.0.0\",\"video_slug\":\"ep_sec\",\"mappings\":[{\"shot_id\":\"s1\",\"asset_path\":\"assets/plates/link.png\",\"provider\":\"wikimedia_commons\",\"license\":\"CC0\",\"sha256\":\"$ok_sha\",\"width\":1280,\"height\":720}]}"
+        )?
+        provide { VlmSymlinkEscapeFs("repo/assets/plates/link.png", "/etc/passwd") } {
+            let sym_rep = verify_episode_media_manifest_with_opts(ep_dir, repo, .None, false)
+            assert(!sym_rep.passed)
+            assert(sym_rep.errors[0].contains("SYMLINK_ESCAPE"))
+        }
+
+        // 5. Oversized file (> DEFAULT_MAX_IMAGE_BYTES) rejected via Fs.stat() before Fs.read()
+        provide { VlmOversizedStatFs("repo/assets/plates/link.png", bs.security.DEFAULT_MAX_IMAGE_BYTES + 1u64) } {
+            let big_rep = verify_episode_media_manifest_with_opts(ep_dir, repo, .None, false)
+            assert(!big_rep.passed)
+            assert(big_rep.errors[0].contains("byte cap"))
+        }
     }
 }

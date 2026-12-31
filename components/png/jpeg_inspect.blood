@@ -6,7 +6,7 @@ namespace bs.png
 /// Maximum cumulative bytes buffered across all ISO/IEC 19566-5 JPEG XT `APP11` segments (4 MiB).
 pub const JPEG_APP11_REASSEMBLY_BUDGET: u64 = 4194304u64
 
-/// Parsed JPEG marker and C2PA inspection result.
+/// Parsed JPEG marker, ICC, and C2PA inspection result.
 @derive(Eq, std.Json)
 pub struct JpegInspectReport {
     pub valid_jpeg: bool = false
@@ -14,6 +14,8 @@ pub struct JpegInspectReport {
     pub height: u64 = 0u64
     pub byte_size: u64 = 0u64
     pub has_c2pa: bool = false
+    pub has_icc: bool = false
+    pub icc_valid: bool = false
     pub error: str = ""
 }
 
@@ -22,6 +24,63 @@ priv struct App11Part {
     pub z: u64
     pub start: u64
     pub end: u64
+}
+
+@derive(Copy)
+priv struct IccPart {
+    pub seq: u8
+    pub cnt: u8
+    pub start: u64
+    pub end: u64
+}
+
+priv fn has_app2_icc_prefix(data: [u8], body: u64, body_end: u64) -> bool {
+    if body + 12u64 > body_end { return false }
+    data[body] == 73u8 && data[body + 1u64] == 67u8 && data[body + 2u64] == 67u8
+        && data[body + 3u64] == 95u8 && data[body + 4u64] == 80u8 && data[body + 5u64] == 82u8
+        && data[body + 6u64] == 79u8 && data[body + 7u64] == 70u8 && data[body + 8u64] == 73u8
+        && data[body + 9u64] == 76u8 && data[body + 10u64] == 69u8 && data[body + 11u64] == 0u8
+}
+
+priv fn is_valid_srgb_icc_header(icc: [u8]) -> bool {
+    if icc.len() < 128u64 { return false }
+    let acsp = icc[36u64] == 97u8 && icc[37u64] == 99u8 && icc[38u64] == 115u8 && icc[39u64] == 112u8
+    let rgb = icc[16u64] == 82u8 && icc[17u64] == 71u8 && icc[18u64] == 66u8 && icc[19u64] == 32u8
+    let ver = icc[8u64] == 2u8 || icc[8u64] == 4u8
+    acsp && rgb && ver
+}
+
+priv fn reassemble_and_validate_icc(data: [u8], parts: [IccPart]) -> bool {
+    if parts.is_empty() { return false }
+    let expected_cnt = parts[0].cnt
+    if expected_cnt == 0u8 || parts.len() != expected_cnt.to_u64() { return false }
+    let ordered: Vec<IccPart> = []
+    for p in parts {
+        if p.cnt != expected_cnt { return false }
+        ordered.push(p)
+    }
+    let n = ordered.len()
+    for i in 1u64..n {
+        let key = ordered[i]
+        let j = i
+        while j > 0u64 && ordered[j - 1u64].seq > key.seq {
+            ordered[j] = ordered[j - 1u64]
+            j -= 1u64
+        }
+        ordered[j] = key
+    }
+    let total_cap: u64 = 0u64
+    for i in 0u64..n {
+        if ordered[i].seq.to_u64() != i + 1u64 { return false }
+        total_cap += ordered[i].end - ordered[i].start
+    }
+    let buf = std.bytes.Bytes.with_capacity(total_cap)
+    for p in ordered {
+        if p.start < p.end {
+            buf.push_bytes(data[p.start..p.end])
+        }
+    }
+    is_valid_srgb_icc_header(buf.view_of())
 }
 
 priv fn jpeg_be_u16(data: [u8], off: u64) -> u64 {
@@ -139,6 +198,8 @@ pub fn inspect_jpeg_bytes(data: [u8]) -> JpegInspectReport {
     let app11_groups = Map.new<u64, Vec<App11Part>>()
     let app11_keys: Vec<u64> = []
     let app11_total_bytes: u64 = 0u64
+    let icc_parts: Vec<IccPart> = []
+    let icc_framing_invalid = false
 
     while off < data.len() {
         if data[off] != 255u8 {
@@ -193,6 +254,20 @@ pub fn inspect_jpeg_bytes(data: [u8]) -> JpegInspectReport {
             }
             saw_valid_sof = true
         }
+        if marker == 0xE2u8 && has_app2_icc_prefix(data, body, body_end) {
+            rep.has_icc = true
+            if body + 14u64 > body_end {
+                icc_framing_invalid = true
+            } else {
+                let seq = data[body + 12u64]
+                let cnt = data[body + 13u64]
+                if seq >= 1u8 && cnt >= 1u8 && seq <= cnt {
+                    icc_parts.push(IccPart { seq, cnt, start: body + 14u64, end: body_end })
+                } else {
+                    icc_framing_invalid = true
+                }
+            }
+        }
         if marker == 0xEBu8 {
             // ISO/IEC 19566-5 JPEG XT APP11: CI="JP" (2B) + En (2B) + Z (4B) + box payload
             let body_len = body_end - body
@@ -241,6 +316,10 @@ pub fn inspect_jpeg_bytes(data: [u8]) -> JpegInspectReport {
                 return rep
             }
         }
+    }
+
+    if rep.has_icc && !icc_framing_invalid && reassemble_and_validate_icc(data, icc_parts.view_of()) {
+        rep.icc_valid = true
     }
 
     if saw_eoi_or_sos && saw_valid_sof {

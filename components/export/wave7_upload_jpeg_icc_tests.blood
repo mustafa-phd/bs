@@ -1,0 +1,103 @@
+/// Wave 7 unit tests for `bs.export`:
+/// - `embed_srgb_icc_in_jpeg` JFIF-before-APP2 marker order (ITU-T T.871 section 10.1)
+/// - SOI-only JPEG (no leading APP0) inserts APP2 immediately after SOI
+/// - Fail-closed on truncated or out-of-bounds leading APP0 segment lengths
+/// - End-to-end `execute_make_upload_jpeg` embeds sRGB ICC, writes tagged bytes, and verifies
+namespace bs.export
+
+priv fn w7_make_raw_jfif_jpeg() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    // SOI
+    b.push_bytes([0xFFu8, 0xD8u8])
+    // APP0 JFIF (len = 16)
+    b.push_bytes([
+        0xFFu8, 0xE0u8, 0x00u8, 0x10u8,
+        0x4Au8, 0x46u8, 0x49u8, 0x46u8, 0x00u8,
+        0x01u8, 0x01u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8,
+    ])
+    // SOF0 3840x2160
+    b.push_bytes([
+        0xFFu8, 0xC0u8, 0x00u8, 0x0Bu8, 0x08u8,
+        0x08u8, 0x70u8, // height = 2160
+        0x0Fu8, 0x00u8, // width = 3840
+        0x01u8, 0x01u8, 0x11u8, 0x00u8,
+    ])
+    // EOI
+    b.push_bytes([0xFFu8, 0xD9u8])
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "Wave 7: embed_srgb_icc_in_jpeg places APP2 after leading APP0 JFIF, supports SOI-only, and fails closed on bad APP0" {
+    // 1. JFIF JPEG: seg[0] remains APP0 (0xFFE0, len=16 at offset 2..20), seg[1] is APP2 ICC_PROFILE at offset 20
+    let jfif = w7_make_raw_jfif_jpeg()
+    let tagged = embed_srgb_icc_in_jpeg(jfif.view_of())?
+    assert(tagged[0u64] == 0xFFu8 && tagged[1u64] == 0xD8u8)
+    assert(tagged[2u64] == 0xFFu8 && tagged[3u64] == 0xE0u8)
+    assert(tagged[4u64] == 0x00u8 && tagged[5u64] == 0x10u8)
+    // APP0 occupies bytes 2..20 (2B marker + 16B length-inclusive payload), so APP2 starts at byte 20
+    assert(tagged[20u64] == 0xFFu8 && tagged[21u64] == 0xE2u8)
+    // APP2 length = 2 + 14 + 548 = 564 (0x0234)
+    assert(tagged[22u64] == 0x02u8 && tagged[23u64] == 0x34u8)
+    verify_upload_jpeg_bytes("videos/ep01/exports/youtube_upload.jpg", tagged.view_of())?
+    let info = bs.png.inspect_jpeg_bytes(tagged.view_of())
+    assert(info.valid_jpeg && info.has_icc && info.icc_valid && !info.has_c2pa)
+
+    // 2. SOI-only JPEG (no leading APP0): APP2 is inserted immediately after SOI at offset 2
+    let soi_only: Vec<u8> = [
+        0xFFu8, 0xD8u8,
+        0xFFu8, 0xC0u8, 0x00u8, 0x0Bu8, 0x08u8, 0x02u8, 0xD0u8, 0x05u8, 0x00u8, 0x01u8, 0x01u8, 0x11u8, 0x00u8,
+        0xFFu8, 0xD9u8,
+    ]
+    let tagged_soi = embed_srgb_icc_in_jpeg(soi_only.view_of())?
+    assert(tagged_soi[0u64] == 0xFFu8 && tagged_soi[1u64] == 0xD8u8)
+    assert(tagged_soi[2u64] == 0xFFu8 && tagged_soi[3u64] == 0xE2u8)
+    verify_upload_jpeg_bytes("videos/ep01/exports/soi_only.jpg", tagged_soi.view_of())?
+
+    // 3. Truncated / short (< 2) / out-of-bounds leading APP0 fails closed with UPLOAD_JPEG_INVALID
+    let trunc_app0_a: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8]
+    assert((try embed_srgb_icc_in_jpeg(trunc_app0_a.view_of())) is .Err(e) && e.code == "UPLOAD_JPEG_INVALID")
+
+    let trunc_app0_b: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8, 0x00u8]
+    assert((try embed_srgb_icc_in_jpeg(trunc_app0_b.view_of())) is .Err(e) && e.code == "UPLOAD_JPEG_INVALID")
+
+    let short_app0: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8, 0x00u8, 0x01u8, 0xFFu8, 0xD9u8]
+    assert((try embed_srgb_icc_in_jpeg(short_app0.view_of())) is .Err(e) && e.code == "UPLOAD_JPEG_INVALID")
+
+    let oob_app0: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8, 0x00u8, 0x50u8, 0x00u8, 0x00u8]
+    assert((try embed_srgb_icc_in_jpeg(oob_app0.view_of())) is .Err(e) && e.code == "UPLOAD_JPEG_INVALID")
+}
+
+test "Wave 7: execute_make_upload_jpeg embeds sRGB ICC after APP0 JFIF, writes output, and verifies" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_w7_upload_jpeg_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        // Write a raw untagged JFIF fixture (matching raw FFmpeg MJPEG output)
+        let raw_fixture = tmp.join("raw_ffmpeg.jpg")?
+        std.sys.Fs.write(raw_fixture, w7_make_raw_jfif_jpeg())?
+
+        // Create a mock ffmpeg script that copies raw_fixture to the final argument (out_jpeg)
+        let mock_ffmpeg = tmp.join("mock_ffmpeg.sh")?
+        let script = "#!/bin/sh\nset -e\nout=\"\"\nfor a in \"$$@\"; do out=\"$$a\"; done\ncp '${raw_fixture}' \"$$out\"\n"
+        std.sys.write_text(mock_ffmpeg, script)?
+        let _ = execute_export_command(
+            ExportCommand { stage: "chmod", program: "chmod", args: ["+x", mock_ffmpeg.clone()] },
+            true,
+        )?
+
+        let src_png = tmp.join("youtube_4k.png")?
+        let out_jpg = tmp.join("youtube_upload.jpg")?
+        let res = execute_make_upload_jpeg(mock_ffmpeg, src_png, out_jpg, 3u64)?
+        assert(res.executed && res.exit_ok)
+
+        // Read back the tagged JPEG written to disk and verify JFIF -> APP2 ICC_PROFILE order + full validation
+        let written = std.sys.Fs.read(out_jpg)?
+        assert(written[0u64] == 0xFFu8 && written[1u64] == 0xD8u8)
+        assert(written[2u64] == 0xFFu8 && written[3u64] == 0xE0u8)
+        assert(written[20u64] == 0xFFu8 && written[21u64] == 0xE2u8)
+        verify_upload_jpeg_bytes(out_jpg, written.view_of())?
+        let info = bs.png.inspect_jpeg_bytes(written.view_of())
+        assert(info.valid_jpeg && info.has_icc && info.icc_valid && !info.has_c2pa)
+        assert(info.width == 3840u64 && info.height == 2160u64)
+    }
+}

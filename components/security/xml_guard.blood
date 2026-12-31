@@ -79,8 +79,74 @@ priv fn has_url_ref_prefix(compact: str, prefix: str) -> bool {
         || compact.contains("url('$prefix")
 }
 
+priv fn has_unsafe_scheme_token(s: str) -> bool {
+    s.contains("http:")
+        || s.contains("https:")
+        || s.contains("//")
+        || s.contains("data:")
+        || s.contains("file:")
+        || s.contains("ftp:")
+        || s.contains("blob:")
+        || s.contains("filesystem:")
+}
+
+priv fn has_unsafe_image_set(compact: str) -> bool {
+    let n = compact.len()
+    let search_from: u64 = 0u64
+    while search_from < n {
+        let pos = compact.find_from("image-set(", search_from) catch { NotFound => return false }
+        let p = pos + 10u64
+        let body_start = p
+        let paren_depth: u64 = 1u64
+        while p < n && paren_depth > 0u64 {
+            let b = compact.byte(p)
+            if b == 40u8 {
+                paren_depth += 1u64
+                p += 1u64
+                continue
+            }
+            if b == 41u8 {
+                paren_depth -= 1u64
+                p += 1u64
+                continue
+            }
+            if b == 34u8 || b == 39u8 {
+                let q = b
+                p += 1u64
+                let str_start = p
+                while p < n && compact.byte(p) != q {
+                    p += 1u64
+                }
+                if p >= n {
+                    return true
+                }
+                let candidate = compact[str_start..p]
+                if paren_depth == 1u64 {
+                    // Direct string candidate in image-set() / -webkit-image-set() must be an internal #fragment
+                    if !candidate.starts_with("#") || candidate.len() < 2u64 {
+                        return true
+                    }
+                }
+                p += 1u64
+                continue
+            }
+            p += 1u64
+        }
+        if paren_depth != 0u64 {
+            return true
+        }
+        if has_unsafe_scheme_token(compact[body_start..p - 1u64]) {
+            return true
+        }
+        search_from = p
+    }
+    false
+}
+
 priv fn check_attr_value(kind: str, attr_name: str, raw_val: str) fails { SecurityError } {
-    let decoded = decode_css_escapes(decode_xml_entities(raw_val))
+    let ent_decoded = decode_xml_entities(raw_val)
+    let uncommented = strip_css_comments(ent_decoded)?
+    let decoded = decode_css_escapes(uncommented)
     let compact = compact_ascii_lower(decoded)
     if compact.contains("javascript:")
         || compact.contains("vbscript:")
@@ -101,6 +167,7 @@ priv fn check_attr_value(kind: str, attr_name: str, raw_val: str) fails { Securi
         || has_url_ref_prefix(compact, "ftp:")
         || has_url_ref_prefix(compact, "blob:")
         || has_url_ref_prefix(compact, "filesystem:")
+        || has_unsafe_image_set(compact)
     {
         fail SecurityError { code: "XML_EXTERNAL_REF", message: "$kind forbids external or unsafe URL reference in $attr_name" }
     }
@@ -157,6 +224,7 @@ priv fn validate_xml_payload_root(xml: str, kind: str) -> str fails { SecurityEr
     let first_root: str = ""
     let root_closed = false
     let in_style = false
+    let style_buf = std.bytes.Bytes.new()
     let text_start: u64 = 0u64
 
     while i < n {
@@ -168,10 +236,9 @@ priv fn validate_xml_payload_root(xml: str, kind: str) -> str fails { SecurityEr
             i += 1u64
             continue
         }
-        // Check <style> body text if we were inside a style tag
+        // Buffer <style> body text across XML comments and CDATA blocks
         if in_style && i > text_start {
-            let style_body = xml[text_start..i].clone()
-            check_attr_value(kind, "style", style_body)?
+            style_buf.push_str(xml[text_start..i])
         }
 
         // Handle XML comments <!-- ... -->
@@ -209,7 +276,11 @@ priv fn validate_xml_payload_root(xml: str, kind: str) -> str fails { SecurityEr
                 NotFound => fail SecurityError { code: "XML_MALFORMED", message: "$kind has unclosed CDATA" }
             }
             let cd_body = xml[i + 9u64..end_cd].clone()
-            check_attr_value(kind, "CDATA", cd_body)?
+            if in_style {
+                style_buf.push_str(cd_body)
+            } else {
+                check_attr_value(kind, "CDATA", cd_body)?
+            }
             i = end_cd + 3u64
             text_start = i
             continue
@@ -240,7 +311,19 @@ priv fn validate_xml_payload_root(xml: str, kind: str) -> str fails { SecurityEr
             fail SecurityError { code: "XML_SMIL_OR_EMBED", message: "$kind forbids <$tag_name> tag" }
         }
         if local_tag == "style" {
-            in_style = !is_close
+            if is_close {
+                if in_style {
+                    let combined_style = style_buf.to_str() catch {
+                        std.Malformed { .. } => fail SecurityError { code: "XML_MALFORMED", message: "$kind has malformed UTF-8 in <style>" }
+                    }
+                    check_attr_value(kind, "style", combined_style)?
+                    style_buf.clear()
+                }
+                in_style = false
+            } else {
+                style_buf.clear()
+                in_style = true
+            }
         }
 
         // Scan attributes until closing '>'

@@ -26,12 +26,13 @@ import json
 import math
 import os
 import sys
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 
-Image.MAX_IMAGE_PIXELS = None
+Image.MAX_IMAGE_PIXELS = 120_000_000
+DEFAULT_MAX_IMAGE_BYTES = 52_428_800
+MAX_IMAGE_FILE_BYTES = DEFAULT_MAX_IMAGE_BYTES
 
 DEFAULT_SEED = 20261230
 DEFAULT_CACHE_DIR = ".blood-cache/vlm-embeddings"
@@ -42,7 +43,7 @@ GRID_W = 64
 GRID_H = 36
 
 
-def _detect_onnx_model_path() -> Optional[str]:
+def _detect_onnx_model_path() -> str | None:
     env_path = os.environ.get("BS_VLM_ONNX_MODEL", "").strip()
     if env_path and os.path.isfile(env_path):
         return env_path
@@ -52,7 +53,7 @@ def _detect_onnx_model_path() -> Optional[str]:
     return None
 
 
-def _onnx_available() -> Tuple[bool, Optional[str]]:
+def _onnx_available() -> tuple[bool, str | None]:
     model_path = _detect_onnx_model_path()
     if not model_path:
         return False, None
@@ -60,11 +61,22 @@ def _onnx_available() -> Tuple[bool, Optional[str]]:
         import numpy  # noqa: F401
         import onnxruntime  # noqa: F401
         return True, model_path
-    except Exception:
+    except (ImportError, OSError):
         return False, None
 
 
+def _check_image_file_size(image_path: str) -> None:
+    if not os.path.isfile(image_path):
+        raise FileNotFoundError(f"image not found: {image_path}")
+    file_size = os.path.getsize(image_path)
+    if file_size > MAX_IMAGE_FILE_BYTES:
+        raise ValueError(
+            f"image file exceeds {MAX_IMAGE_FILE_BYTES} byte cap ({file_size} bytes): {image_path}"
+        )
+
+
 def compute_file_sha256(path: str) -> str:
+    _check_image_file_size(path)
     h = hashlib.sha256()
     with open(path, "rb") as f:
         while True:
@@ -84,26 +96,27 @@ def _cache_path(cache_dir: str, model_version: str, image_sha256: str) -> str:
     return os.path.join(cache_dir, fname)
 
 
-def _load_cached_record(cache_dir: str, model_version: str, image_sha256: str) -> Optional[Dict[str, Any]]:
+def _load_cached_record(cache_dir: str, model_version: str, image_sha256: str) -> dict[str, Any] | None:
     p = _cache_path(cache_dir, model_version, image_sha256)
     if not os.path.isfile(p):
         return None
     try:
-        with open(p, "r", encoding="utf-8") as f:
+        with open(p, encoding="utf-8") as f:
             rec = json.load(f)
         if (
-            rec.get("model_version") == model_version
+            isinstance(rec, dict)
+            and rec.get("model_version") == model_version
             and rec.get("image_sha256") == image_sha256
             and isinstance(rec.get("embedding"), list)
             and isinstance(rec.get("stats"), dict)
         ):
             return rec
-    except Exception:
+    except (OSError, json.JSONDecodeError, ValueError, TypeError):
         return None
     return None
 
 
-def _save_cached_record(cache_dir: str, model_version: str, image_sha256: str, rec: Dict[str, Any]) -> None:
+def _save_cached_record(cache_dir: str, model_version: str, image_sha256: str, rec: dict[str, Any]) -> None:
     try:
         os.makedirs(cache_dir, exist_ok=True)
         dst = _cache_path(cache_dir, model_version, image_sha256)
@@ -116,7 +129,7 @@ def _save_cached_record(cache_dir: str, model_version: str, image_sha256: str, r
         pass
 
 
-def _l2_normalize(vec: List[float]) -> List[float]:
+def _l2_normalize(vec: list[float]) -> list[float]:
     norm = math.sqrt(sum(v * v for v in vec))
     if norm <= 1e-12:
         return [0.0 for _ in vec]
@@ -124,7 +137,7 @@ def _l2_normalize(vec: List[float]) -> List[float]:
 
 
 def _extract_png_text_meta(im: Image.Image) -> str:
-    parts: List[str] = []
+    parts: list[str] = []
     info = getattr(im, "info", {}) or {}
     for k, v in info.items():
         if isinstance(v, str) and len(v) <= 512:
@@ -132,13 +145,16 @@ def _extract_png_text_meta(im: Image.Image) -> str:
     return " ".join(parts).lower()
 
 
-def encode_image_visual_features(image_path: str, image_sha256: str, model_version: str) -> Dict[str, Any]:
-    if not os.path.isfile(image_path):
-        raise FileNotFoundError(f"image not found: {image_path}")
+def encode_image_visual_features(image_path: str, image_sha256: str, model_version: str) -> dict[str, Any]:
+    _check_image_file_size(image_path)
     with Image.open(image_path) as raw_im:
         orig_w, orig_h = raw_im.size
         if orig_w <= 0 or orig_h <= 0:
             raise ValueError(f"invalid image dimensions: {orig_w}x{orig_h}")
+        if Image.MAX_IMAGE_PIXELS is not None and orig_w * orig_h > Image.MAX_IMAGE_PIXELS:
+            raise Image.DecompressionBombError(
+                f"image size ({orig_w * orig_h} pixels) exceeds limit of {Image.MAX_IMAGE_PIXELS} pixels"
+            )
         png_meta = _extract_png_text_meta(raw_im)
         rgb = raw_im.convert("RGB")
         small = rgb.resize((GRID_W, GRID_H), Image.Resampling.BILINEAR)
@@ -171,10 +187,8 @@ def encode_image_visual_features(image_path: str, image_sha256: str, model_versi
 
         lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
         lum_grid[idx] = lum
-        if lum < min_lum:
-            min_lum = lum
-        if lum > max_lum:
-            max_lum = lum
+        min_lum = min(min_lum, lum)
+        max_lum = max(max_lum, lum)
         bi = min(15, max(0, int(lum * 16.0)))
         lum_bins[bi] += 1
 
@@ -264,7 +278,7 @@ def encode_image_visual_features(image_path: str, image_sha256: str, model_versi
 
     # 64-dim L2-normalized visual feature embedding:
     # 16 lum bins + 16 spatial grid + 12 chromaticity/ratios + 12 RGB stats + 8 edge/structure
-    raw_vec: List[float] = []
+    raw_vec: list[float] = []
     raw_vec.extend([c / n for c in lum_bins])
     raw_vec.extend(grid_lum_mean)
     raw_vec.extend([
@@ -335,9 +349,9 @@ def encode_image_visual_features(image_path: str, image_sha256: str, model_versi
 
 
 def _check_negative_exclusions(
-    stats: Dict[str, Any],
+    stats: dict[str, Any],
     image_path: str,
-    negatives: List[str],
+    negatives: list[str],
 ) -> str:
     basename_l = os.path.basename(image_path).lower()
     meta_l = str(stats.get("png_meta", "")).lower()
@@ -352,21 +366,22 @@ def _check_negative_exclusions(
             return orig
 
     for orig, neg in norm_negs:
-        if neg in ("cartoon", "flat_color", "solid_color", "blank"):
-            if int(stats.get("non_empty_8_bins", 0)) <= 2 or float(stats.get("mean_edge", 0.0)) < 0.008:
-                return orig
+        if neg in ("cartoon", "flat_color", "solid_color", "blank") and (
+            int(stats.get("non_empty_8_bins", 0)) <= 2 or float(stats.get("mean_edge", 0.0)) < 0.008
+        ):
+            return orig
         if len(neg) >= 3 and neg in hay:
             return orig
     return ""
 
 
 def score_features_against_prompt(
-    rec: Dict[str, Any],
+    rec: dict[str, Any],
     image_path: str,
     prompt: str,
-    negatives: List[str],
+    negatives: list[str],
     seed: int,
-) -> Tuple[float, str]:
+) -> tuple[float, str]:
     stats = rec["stats"]
 
     neg_hit = _check_negative_exclusions(stats, image_path, negatives)
@@ -417,12 +432,13 @@ def score_features_against_prompt(
         elif warm_ratio >= 0.10 or bright_ratio >= 0.08:
             prompt_fit += 0.04
 
-    if any(k in p for k in ("baghdad", "tigris", "desert", "sandstone", "mesopotamia", "cuneiform", "souk", "iraq")):
-        if warm_ratio >= 0.08 or cool_ratio >= 0.08:
-            prompt_fit += 0.03
+    if any(k in p for k in ("baghdad", "tigris", "desert", "sandstone", "mesopotamia", "cuneiform", "souk", "iraq")) and (
+        warm_ratio >= 0.08 or cool_ratio >= 0.08
+    ):
+        prompt_fit += 0.03
 
     # Deterministic tie-breaking jitter bounded to +/-0.005 using seed + image sha + prompt
-    h_in = f"{seed}:{rec['image_sha256']}:{p}".encode("utf-8")
+    h_in = f"{seed}:{rec['image_sha256']}:{p}".encode()
     h_val = int(hashlib.sha256(h_in).hexdigest()[:8], 16) / 0xFFFFFFFF
     det_delta = (h_val - 0.5) * 0.01
 
@@ -436,11 +452,15 @@ def get_or_encode(
     sha256_hint: str,
     cache_dir: str,
     model_version: str,
-    mem_cache: Dict[Tuple[str, str], Dict[str, Any]],
-) -> Tuple[Dict[str, Any], bool]:
-    sha = sha256_hint.strip().lower() if sha256_hint else ""
-    if len(sha) != 64:
-        sha = compute_file_sha256(image_path)
+    mem_cache: dict[tuple[str, str], dict[str, Any]],
+) -> tuple[dict[str, Any], bool]:
+    actual_sha = compute_file_sha256(image_path)
+    hint = sha256_hint.strip().lower() if sha256_hint else ""
+    if hint and hint != actual_sha:
+        raise ValueError(
+            f"forged or mismatched sha256_hint for {image_path}: hint={hint}, disk={actual_sha}"
+        )
+    sha = actual_sha
     key = (model_version, sha)
     if key in mem_cache:
         return mem_cache[key], True
@@ -459,11 +479,11 @@ def run_single(args: argparse.Namespace) -> int:
     model_version = ONNX_MODEL_VERSION if onnx_ok else OFFLINE_MODEL_VERSION
     cache_dir = args.cache_dir or os.environ.get("BS_VLM_CACHE_DIR", DEFAULT_CACHE_DIR)
     negatives = [n.strip() for n in (args.negatives or "").split(",") if n.strip()]
-    mem_cache: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    mem_cache: dict[tuple[str, str], dict[str, Any]] = {}
     try:
         rec, _ = get_or_encode(args.image, "", cache_dir, model_version, mem_cache)
         sim, neg_hit = score_features_against_prompt(rec, args.image, args.prompt, negatives, args.seed)
-    except Exception as exc:
+    except (OSError, ValueError, TypeError, KeyError, Image.DecompressionBombError, UnidentifiedImageError) as exc:
         sys.stderr.write(f"vlm_scorer error: {exc}\n")
         return 1
     out = {
@@ -479,9 +499,9 @@ def run_batch(args: argparse.Namespace) -> int:
     onnx_ok, _ = _onnx_available()
     model_version = ONNX_MODEL_VERSION if onnx_ok else OFFLINE_MODEL_VERSION
     try:
-        with open(args.manifest_batch, "r", encoding="utf-8") as f:
+        with open(args.manifest_batch, encoding="utf-8") as f:
             payload = json.load(f)
-    except Exception as exc:
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
         sys.stderr.write(f"vlm_scorer batch read error: {exc}\n")
         return 1
 
@@ -496,8 +516,8 @@ def run_batch(args: argparse.Namespace) -> int:
         sys.stderr.write("vlm_scorer batch error: 'items' must be a list\n")
         return 1
 
-    mem_cache: Dict[Tuple[str, str], Dict[str, Any]] = {}
-    results: List[Dict[str, Any]] = []
+    mem_cache: dict[tuple[str, str], dict[str, Any]] = {}
+    results: list[dict[str, Any]] = []
     unique_encoded = 0
     cache_hits = 0
 
@@ -522,7 +542,7 @@ def run_batch(args: argparse.Namespace) -> int:
                 "negative_hit": neg_hit,
                 "cached": was_cached,
             })
-        except Exception as exc:
+        except (OSError, ValueError, TypeError, KeyError, Image.DecompressionBombError, UnidentifiedImageError) as exc:
             sys.stderr.write(f"vlm_scorer error on shot '{shot_id}' ({image_path}): {exc}\n")
             return 1
 

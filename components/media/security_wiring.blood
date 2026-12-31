@@ -213,22 +213,54 @@ pub fn validate_asset_entry_secure(
                                 })
                             }
                         }
-                    } else if a.width > 0u64 && a.height > 0u64 {
-                        if bs.security.has_c2pa_jumbf_marker(raw.view_of()) {
-                            diags.push(PreflightDiagnostic {
-                                code: "C2PA_JUMBF_DETECTED",
-                                asset_id: a.id.clone(),
-                                message: "raster asset '${a.path}' contains an embedded C2PA JUMBF provenance superbox",
-                                remediation: "Strip embedded C2PA/JUMBF provenance boxes or replace '${a.path}' with a clean studio-normalized asset before rendering",
-                            })
+                    } else {
+                        let v = raw.view_of()
+                        let has_c2pa = bs.security.has_c2pa_jumbf_marker(v)
+                        let is_raster = is_raster_image_ext(lower_path)
+                        let adm_w: u64 = 0u64
+                        let adm_h: u64 = 0u64
+                        if looks_like_svg_or_xml(v) {
+                            let emitted_svg_fail = false
+                            if raw.len() > bs.security.XML_MAX_BYTES {
+                                diags.push(PreflightDiagnostic { code: "SVG_SECURITY_FAIL", asset_id: a.id.clone(), message: "[XML_TOO_LARGE] disguised SVG/XML payload in '${a.path}' (${raw.len()} bytes) exceeds XML_MAX_BYTES (${bs.security.XML_MAX_BYTES})", remediation: "Remove disguised SVG/XML payloads or store clean sanitized SVG with .svg extension" })
+                                emitted_svg_fail = true
+                            } else {
+                                let svg_res = try std.text.from_utf8_slice(v)
+                                if svg_res is .Err(_) {
+                                    diags.push(PreflightDiagnostic { code: "SVG_SECURITY_FAIL", asset_id: a.id.clone(), message: "disguised XML/SVG payload in '${a.path}' is not valid UTF-8", remediation: "Replace '${a.path}' with a valid raster asset matching its extension" })
+                                    emitted_svg_fail = true
+                                } else if svg_res is .Ok(svg_text) {
+                                    if (try bs.security.validate_svg(svg_text)) is .Err(e) {
+                                        diags.push(PreflightDiagnostic { code: "SVG_SECURITY_FAIL", asset_id: a.id.clone(), message: "[${e.code}] ${e.message}", remediation: "Remove disguised SVG/XML payload and provide a valid asset matching '${a.path}'" })
+                                        emitted_svg_fail = true
+                                    }
+                                }
+                            }
+                            if !emitted_svg_fail {
+                                diags.push(PreflightDiagnostic { code: "SVG_SECURITY_FAIL", asset_id: a.id.clone(), message: "disguised SVG/XML payload detected under non-.svg path '${a.path}'", remediation: "Use a .svg extension for sanitized SVG assets or provide a valid raster image" })
+                            }
+                            if is_raster {
+                                diags.push(PreflightDiagnostic { code: "IMAGE_HEADER_INVALID", asset_id: a.id.clone(), message: "disguised SVG/XML payload does not match raster extension for '${a.path}'", remediation: "Provide a valid raster image matching '${a.path}'" })
+                            }
+                        } else if is_raster {
+                            let rinfo = inspect_raster_header_for_ext(lower_path, v, mut has_c2pa)
+                            if !rinfo.valid || rinfo.width == 0u64 || rinfo.height == 0u64 {
+                                diags.push(PreflightDiagnostic { code: "IMAGE_HEADER_INVALID", asset_id: a.id.clone(), message: "unreadable ${rinfo.format} header for '${a.path}': ${rinfo.error}", remediation: "Provide a valid ${rinfo.format} raster file matching its extension" })
+                            } else {
+                                adm_w = rinfo.width
+                                adm_h = rinfo.height
+                                if a.width != adm_w || a.height != adm_h {
+                                    diags.push(PreflightDiagnostic { code: "IMAGE_DIMENSIONS_MISMATCH", asset_id: a.id.clone(), message: "manifest dimensions ${a.width}x${a.height} do not match ${rinfo.format} header ${adm_w}x${adm_h} for '${a.path}'", remediation: "Update manifest width/height to match actual on-disk header dimensions" })
+                                }
+                            }
                         }
-                        if (try bs.security.check_image_admission(a.width, a.height, raw.len(), policy)) is .Err(e) {
-                            diags.push(PreflightDiagnostic {
-                                code: "IMAGE_ADMISSION_FAIL",
-                                asset_id: a.id.clone(),
-                                message: "[${e.code}] ${e.message}",
-                                remediation: "Keep raster assets within max_megapixels and max_bytes limits",
-                            })
+                        if has_c2pa {
+                            diags.push(PreflightDiagnostic { code: "C2PA_JUMBF_DETECTED", asset_id: a.id.clone(), message: "asset '${a.path}' contains an embedded C2PA JUMBF provenance superbox", remediation: "Strip embedded C2PA/JUMBF provenance boxes or replace '${a.path}' with a clean studio-normalized asset before rendering" })
+                        }
+                        if adm_w > 0u64 && adm_h > 0u64 {
+                            if (try bs.security.check_image_admission(adm_w, adm_h, raw.len(), policy)) is .Err(e) {
+                                diags.push(PreflightDiagnostic { code: "IMAGE_ADMISSION_FAIL", asset_id: a.id.clone(), message: "[${e.code}] ${e.message}", remediation: "Keep raster assets within max_megapixels and max_bytes limits" })
+                            }
                         }
                     }
                 }
@@ -248,41 +280,20 @@ pub fn validate_asset_manifest_secure(
 ) -> PreflightReport needs { std.sys.Fs } {
     let diags: Vec<PreflightDiagnostic> = []
     if m.schema_version != "1.0.0" {
-        diags.push(PreflightDiagnostic {
-            code: "SCHEMA_VERSION",
-            asset_id: m.video_slug.clone(),
-            message: "unsupported asset_manifest schema_version '${m.schema_version}'",
-            remediation: "Set schema_version to '1.0.0'",
-        })
+        diags.push(PreflightDiagnostic { code: "SCHEMA_VERSION", asset_id: m.video_slug.clone(), message: "unsupported asset_manifest schema_version '${m.schema_version}'", remediation: "Set schema_version to '1.0.0'" })
     }
     if m.video_slug.is_empty() {
-        diags.push(PreflightDiagnostic {
-            code: "EMPTY_VIDEO_SLUG",
-            asset_id: "",
-            message: "video_slug must not be empty",
-            remediation: "Provide a valid episode slug matching videos/<video-name>/",
-        })
+        diags.push(PreflightDiagnostic { code: "EMPTY_VIDEO_SLUG", asset_id: "", message: "video_slug must not be empty", remediation: "Provide a valid episode slug matching videos/<video-name>/" })
     }
     if m.assets.is_empty() {
-        diags.push(PreflightDiagnostic {
-            code: "EMPTY_ASSETS",
-            asset_id: m.video_slug.clone(),
-            message: "asset_manifest.json must declare at least one media asset",
-            remediation: "Register episode backgrounds, portraits, logos, or HDRI bindings in asset_manifest.json",
-        })
+        diags.push(PreflightDiagnostic { code: "EMPTY_ASSETS", asset_id: m.video_slug.clone(), message: "asset_manifest.json must declare at least one media asset", remediation: "Register episode backgrounds, portraits, logos, or HDRI bindings in asset_manifest.json" })
     }
     for a in m.assets {
-        let entry_diags = validate_asset_entry_secure(repo_root, a, list, enforce_strict_allowlist)
-        for d in entry_diags {
+        for d in validate_asset_entry_secure(repo_root, a, list, enforce_strict_allowlist) {
             diags.push(d.clone())
         }
     }
-    PreflightReport {
-        video_slug: m.video_slug.clone(),
-        passed: diags.is_empty(),
-        checked_assets: m.assets.len(),
-        diagnostics: diags,
-    }
+    PreflightReport { video_slug: m.video_slug.clone(), passed: diags.is_empty(), checked_assets: m.assets.len(), diagnostics: diags }
 }
 
 priv fn capture_spawn_opts(pipe_stdin: bool) -> std.sys.SpawnOptions {

@@ -1,0 +1,326 @@
+/// Fast W3C PNG Third Edition test-fixture encoder (`bs.seo_qc`).
+/// Emits compact valid 8-bit RGB PNGs (`cICP` 1/13/0/1 + canonical sRGB v2 `iCCP`, no `sRGB`,
+/// valid IEEE CRC-32, valid RFC 1951 fixed-Huffman DEFLATE `IDAT` with PNG Sub/Up filters, and `IEND`)
+/// in a few milliseconds without dev-mode per-pixel buffer loops.
+namespace bs.seo_qc
+
+priv struct FastDeflateWriter {
+    pub out: std.bytes.Bytes
+    pub acc: u64 = 0u64
+    pub nbits: u64 = 0u64
+    pub s1: u64 = 1u64
+    pub s2: u64 = 0u64
+}
+
+priv fn rev_bits(code: u64, len: u64) -> u64 {
+    let r: u64 = 0u64
+    for i in 0u64..len {
+        r = (r << 1u64) | ((code >> i) & 1u64)
+    }
+    r
+}
+
+priv fn dw_put_bits(mut dw: FastDeflateWriter, val: u64, count: u64) {
+    dw.acc = dw.acc | (val << dw.nbits)
+    dw.nbits += count
+    while dw.nbits >= 8u64 {
+        dw.out.push_byte((dw.acc & 255u64).to_u8())
+        dw.acc = dw.acc >> 8u64
+        dw.nbits -= 8u64
+    }
+}
+
+priv fn dw_put_sym(mut dw: FastDeflateWriter, sym: u64) {
+    if sym <= 143u64 {
+        dw_put_bits(mut dw, rev_bits(48u64 + sym, 8u64), 8u64)
+    } else if sym <= 255u64 {
+        dw_put_bits(mut dw, rev_bits(400u64 + (sym - 144u64), 9u64), 9u64)
+    } else if sym <= 279u64 {
+        dw_put_bits(mut dw, rev_bits(sym - 256u64, 7u64), 7u64)
+    } else {
+        dw_put_bits(mut dw, rev_bits(192u64 + (sym - 280u64), 8u64), 8u64)
+    }
+}
+
+priv fn dw_put_byte(mut dw: FastDeflateWriter, b: u8) {
+    dw.s1 = (dw.s1 + b.to_u64()) % 65521u64
+    dw.s2 = (dw.s2 + dw.s1) % 65521u64
+    dw_put_sym(mut dw, b.to_u64())
+}
+
+priv fn dw_put_zero_match(mut dw: FastDeflateWriter, len: u64) {
+    if len == 258u64 {
+        // sym 285 (rev_bits(197, 8) == 163) + dist code 0 (5 zero bits)
+        dw_put_bits(mut dw, 163u64, 13u64)
+        return
+    }
+    if len <= 10u64 {
+        dw_put_sym(mut dw, 257u64 + (len - 3u64))
+    } else if len <= 18u64 {
+        let d = len - 11u64
+        dw_put_sym(mut dw, 265u64 + (d >> 1u64))
+        dw_put_bits(mut dw, d & 1u64, 1u64)
+    } else if len <= 34u64 {
+        let d = len - 19u64
+        dw_put_sym(mut dw, 269u64 + (d >> 2u64))
+        dw_put_bits(mut dw, d & 3u64, 2u64)
+    } else if len <= 66u64 {
+        let d = len - 35u64
+        dw_put_sym(mut dw, 273u64 + (d >> 3u64))
+        dw_put_bits(mut dw, d & 7u64, 3u64)
+    } else if len <= 130u64 {
+        let d = len - 67u64
+        dw_put_sym(mut dw, 277u64 + (d >> 4u64))
+        dw_put_bits(mut dw, d & 15u64, 4u64)
+    } else {
+        let d = len - 131u64
+        dw_put_sym(mut dw, 281u64 + (d >> 5u64))
+        dw_put_bits(mut dw, d & 31u64, 5u64)
+    }
+    // Distance code 0 (distance = 1): 5 zero bits
+    dw_put_bits(mut dw, 0u64, 5u64)
+}
+
+priv fn dw_put_zeros(mut dw: FastDeflateWriter, count: u64) {
+    if count == 0u64 {
+        return
+    }
+    dw.s2 = (dw.s2 + (count % 65521u64) * dw.s1) % 65521u64
+    // Literal 0: rev_bits(48, 8) == 12
+    dw_put_bits(mut dw, 12u64, 8u64)
+    let rem = count - 1u64
+    while rem >= 258u64 {
+        dw_put_bits(mut dw, 163u64, 13u64)
+        rem -= 258u64
+    }
+    if rem >= 3u64 {
+        dw_put_zero_match(mut dw, rem)
+    } else {
+        for _ in 0u64..rem {
+            dw_put_bits(mut dw, 12u64, 8u64)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn fixture_crc32_parts(tag: [u8], data: [u8]) -> u32 {
+    let table: Vec<u32> = Vec.with_capacity(256u64)
+    for n in 0u32..256u32 {
+        let c = n
+        for _ in 0..8 {
+            if (c & 1u32) != 0u32 {
+                c = (c >> 1) ^ 0xedb88320u32
+            } else {
+                c = c >> 1
+            }
+        }
+        table.push(c)
+    }
+    let crc = 0xffffffffu32
+    for b in tag {
+        let idx = ((crc ^ b.to_u32()) & 0xffu32).to_u64()
+        crc = (crc >> 8) ^ table[idx]
+    }
+    for b in data {
+        let idx = ((crc ^ b.to_u32()) & 0xffu32).to_u64()
+        crc = (crc >> 8) ^ table[idx]
+    }
+    crc ^ 0xffffffffu32
+}
+
+priv fn fixture_push_chunk(mut out: std.bytes.Bytes, tag_str: str, payload: [u8]) {
+    let tag = std.bytes.of_str(tag_str)
+    out.push_u32_be(payload.len().to_u32())
+    out.push_bytes(tag.view_of())
+    out.push_bytes(payload)
+    out.push_u32_be(fixture_crc32_parts(tag.view_of(), payload))
+}
+
+priv fn fixture_read_u32_be(data: [u8], off: u64) -> u64 {
+    (data[off].to_u64() << 24u64)
+        | (data[off + 1u64].to_u64() << 16u64)
+        | (data[off + 2u64].to_u64() << 8u64)
+        | data[off + 3u64].to_u64()
+}
+
+/// Extracts canonical W3C `cICP` + `iCCP` chunks from a 1x1 strict PNG produced by `bs.seo`.
+priv fn canonical_srgb_color_chunks() -> Vec<u8> {
+    let tiny = bs.seo.encode_strict_rgb_png(1u64, 1u64, [0u8, 0u8, 0u8])
+    let data = tiny.view_of()
+    let out = std.bytes.Bytes.with_capacity(600u64)
+    let off: u64 = 8u64
+    while off + 12u64 <= data.len() {
+        let clen = fixture_read_u32_be(data, off)
+        let chunk_end = off + 12u64 + clen
+        if chunk_end > data.len() { break }
+        let t0 = data[off + 4u64]
+        let t1 = data[off + 5u64]
+        let t2 = data[off + 6u64]
+        let t3 = data[off + 7u64]
+        let is_cicp = t0 == 99u8 && t1 == 73u8 && t2 == 67u8 && t3 == 80u8
+        let is_iccp = t0 == 105u8 && t1 == 67u8 && t2 == 67u8 && t3 == 80u8
+        if is_cicp || is_iccp {
+            out.push_bytes(data[off..chunk_end])
+        }
+        off = chunk_end
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn finalize_fixture_png(w: u64, h: u64, move dw: FastDeflateWriter) -> Vec<u8> {
+    // End-of-block symbol 256 (7 zero bits) + byte align + Adler-32 trailer
+    dw_put_bits(mut dw, 0u64, 7u64)
+    if dw.nbits > 0u64 {
+        dw.out.push_byte((dw.acc & 255u64).to_u8())
+        dw.acc = 0u64
+        dw.nbits = 0u64
+    }
+    let adler = ((dw.s2 << 16u64) | dw.s1).to_u32()
+    dw.out.push_u32_be(adler)
+    let idat = std.bytes.Bytes.into_vec(move dw.out)
+
+    let png = std.bytes.Bytes.with_capacity(idat.len() + 1024u64)
+    let sig: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    png.push_bytes(sig.view_of())
+
+    let ihdr = std.bytes.Bytes.with_capacity(13u64)
+    ihdr.push_u32_be(w.to_u32())
+    ihdr.push_u32_be(h.to_u32())
+    ihdr.push_byte(8u8)
+    ihdr.push_byte(2u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    fixture_push_chunk(mut png, "IHDR", ihdr.view_of())
+
+    let color_chunks = canonical_srgb_color_chunks()
+    png.push_bytes(color_chunks.view_of())
+    fixture_push_chunk(mut png, "IDAT", idat.view_of())
+    let empty: Vec<u8> = []
+    fixture_push_chunk(mut png, "IEND", empty.view_of())
+    std.bytes.Bytes.into_vec(move png)
+}
+
+priv fn new_deflate_writer(cap: u64) -> FastDeflateWriter {
+    let out = std.bytes.Bytes.with_capacity(cap)
+    // Zlib header: CMF=0x78 (deflate, 32K window), FLG=0x01 (FCHECK valid)
+    out.push_byte(0x78u8)
+    out.push_byte(0x01u8)
+    let dw = FastDeflateWriter { out }
+    // BFINAL=1, BTYPE=01 (fixed Huffman) -> 3 bits 0b011 = 3
+    dw_put_bits(mut dw, 3u64, 3u64)
+    dw
+}
+
+priv fn push_unique_x(mut xs: Vec<u64>, v: u64, w: u64) {
+    let clamped = if v > w { w } else { v }
+    if !xs.contains(clamped) {
+        xs.push(clamped)
+    }
+}
+
+/// Encodes a solid-color W3C strict RGB PNG (`cICP` + `iCCP`, no `sRGB`) in O(height) time.
+priv fn encode_fast_solid_strict_png(w: u64, h: u64, color: bs.tokens.Srgb) -> Vec<u8> {
+    let dw = new_deflate_writer(1024u64)
+    // Row 0: filter=1 (Sub), first pixel = color, remaining (w - 1) pixels = 0
+    dw_put_byte(mut dw, 1u8)
+    dw_put_byte(mut dw, color.r)
+    dw_put_byte(mut dw, color.g)
+    dw_put_byte(mut dw, color.b)
+    if w > 1u64 {
+        dw_put_zeros(mut dw, (w - 1u64) * 3u64)
+    }
+    // Rows 1..h: filter=2 (Up), all zeros
+    let row_bytes = w * 3u64
+    for _ in 1u64..h {
+        dw_put_byte(mut dw, 2u8)
+        dw_put_zeros(mut dw, row_bytes)
+    }
+    finalize_fixture_png(w, h, move dw)
+}
+
+/// Fast drop-in replacement for `make_test_cover_png`: produces the exact same pixels
+/// (background + primary visual box + headline & subtitle contrast bands) as a compact
+/// W3C strict PNG without allocating or iterating over a 24 MB RGB buffer.
+priv fn encode_fast_cover_png(cover: bs.seo.PlatformCoverManifest, accent: bs.tokens.Srgb) -> Vec<u8> {
+    let w = cover.width
+    let h = cover.height
+    let bg = bs.tokens.Srgb.rgb(18u8, 0u8, 43u8)
+    let hl_col = bs.tokens.Srgb.rgb(255u8, 255u8, 255u8)
+    let sub_col = bs.tokens.Srgb.rgb(255u8, 247u8, 230u8)
+
+    let vis = cover.primary_visual_box
+    let hb = cover.rendered_boxes[0].bounds
+    let sb = cover.rendered_boxes[1].bounds
+    let vy0 = vis.y.to_u64()
+    let vy1 = vis.bottom().to_u64()
+    let vx0 = vis.x.to_u64()
+    let vx1 = vis.right().to_u64()
+    let h_mid = (hb.y.to_u64() + hb.bottom().to_u64()) / 2u64
+    let hy0 = h_mid - 20u64
+    let hy1 = h_mid + 20u64
+    let hx0 = hb.x.to_u64()
+    let hx1 = hb.right().to_u64()
+    let s_mid = (sb.y.to_u64() + sb.bottom().to_u64()) / 2u64
+    let sy0 = s_mid - 16u64
+    let sy1 = s_mid + 16u64
+    let sx0 = sb.x.to_u64()
+    let sx1 = sb.right().to_u64()
+
+    let xs: Vec<u64> = []
+    push_unique_x(mut xs, 0u64, w)
+    push_unique_x(mut xs, vx0, w)
+    push_unique_x(mut xs, vx1, w)
+    push_unique_x(mut xs, hx0, w)
+    push_unique_x(mut xs, hx1, w)
+    push_unique_x(mut xs, sx0, w)
+    push_unique_x(mut xs, sx1, w)
+    push_unique_x(mut xs, w, w)
+    xs.sort()
+
+    let dw = new_deflate_writer(262144u64)
+    let row_bytes = w * 3u64
+    let prev_mask: u64 = 999u64
+
+    for y in 0u64..h {
+        let in_vis = y >= vy0 && y < vy1
+        let in_hl = y >= hy0 && y < hy1
+        let in_sub = y >= sy0 && y < sy1
+        let mask = (if in_vis { 1u64 } else { 0u64 })
+            | (if in_hl { 2u64 } else { 0u64 })
+            | (if in_sub { 4u64 } else { 0u64 })
+        if y > 0u64 && mask == prev_mask {
+            dw_put_byte(mut dw, 2u8)
+            dw_put_zeros(mut dw, row_bytes)
+        } else {
+            prev_mask = mask
+            dw_put_byte(mut dw, 1u8)
+            let pr: u64 = 0u64
+            let pg: u64 = 0u64
+            let pb: u64 = 0u64
+            for i in 0u64..(xs.len() - 1u64) {
+                let x0 = xs[i]
+                let x1 = xs[i + 1u64]
+                if x1 <= x0 { continue }
+                let col = bg
+                if in_vis && x0 >= vx0 && x0 < vx1 { col = accent }
+                if in_hl && x0 >= hx0 && x0 < hx1 { col = hl_col }
+                if in_sub && x0 >= sx0 && x0 < sx1 { col = sub_col }
+                let dr = ((col.r.to_u64() + 256u64 - pr) & 255u64).to_u8()
+                let dg = ((col.g.to_u64() + 256u64 - pg) & 255u64).to_u8()
+                let db = ((col.b.to_u64() + 256u64 - pb) & 255u64).to_u8()
+                dw_put_byte(mut dw, dr)
+                dw_put_byte(mut dw, dg)
+                dw_put_byte(mut dw, db)
+                pr = col.r.to_u64()
+                pg = col.g.to_u64()
+                pb = col.b.to_u64()
+                let run_px = x1 - x0
+                if run_px > 1u64 {
+                    dw_put_zeros(mut dw, (run_px - 1u64) * 3u64)
+                }
+            }
+        }
+    }
+    finalize_fixture_png(w, h, move dw)
+}

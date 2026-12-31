@@ -7,7 +7,11 @@ BLOODSHOT ?= bloodshot
 BLOOD_VER ?= 0.0.28
 BLOOD_DB ?= $(CURDIR)/.blood-db
 QC_BIN_DIR ?= $(CURDIR)/target/qc-bin
-BLOOD_CPU ?= native
+HOST_ARCH := $(shell uname -m 2>/dev/null)
+BLOOD_CPU ?= $(if $(filter x86_64,$(HOST_ARCH)),x86-64-v3,)
+RUFF ?= ruff
+PYTEST ?= pytest
+PYTHON ?= python3
 BLOOD_JOBS ?= $(shell nproc 2>/dev/null || echo 4)
 BLOOD_THREADS ?= $(BLOOD_JOBS)
 BLOOD_BUILD_OPT ?= 3
@@ -17,7 +21,9 @@ BLOODSHOT_TRACE ?= auto
 BLOODSHOT_SPP ?= 32
 BLOODSHOT_CACHE_DIR ?= $(CURDIR)/.blood-cache/bloodshot
 BS_VLM_SCORER_BIN ?= $(CURDIR)/scripts/vlm_scorer.py
+ifneq ($(strip $(BLOOD_CPU)),)
 export BLOOD_CPU
+endif
 export BLOOD_JOBS
 export BLOOD_THREADS
 export BLOODSHOT_TRACE
@@ -36,7 +42,7 @@ FROZEN_FLAG := $(if $(wildcard package.lock),--frozen,)
 DB_FLAGS := --db $(BLOOD_DB) $(FROZEN_FLAG)
 TARGETED_EXTRA_FLAGS := $(if $(PREVIEW_CROP),--crop $(PREVIEW_CROP),) $(if $(PREVIEW_PICK),--pick $(PREVIEW_PICK),) $(if $(PREVIEW_PARAMS_JSON),--params-json $(PREVIEW_PARAMS_JSON),) $(if $(PREVIEW_SET),--set $(PREVIEW_SET),)
 
-.PHONY: help setup pkg-fetch shot-gate-report build-release preflight-bins qc-bins standards check test preflight smoke preview project-preview tune qc cache-prune bench profile
+.PHONY: help setup pkg-fetch shot-gate-report build-release preflight-bins qc-bins standards py-check py-test check test preflight smoke preview project-preview tune qc cache-prune bench profile
 
 help:
 	@echo "Local quality gate targets for mustafa-phd/bs:"
@@ -122,10 +128,22 @@ preflight-bins:
 	@$(BLOOD) $(DB_FLAGS) build --release bs.standards_qc.main -o "$(QC_BIN_DIR)/bs_standards_qc"
 	@$(BLOOD) $(DB_FLAGS) build --release bs.lookdev.main -o "$(QC_BIN_DIR)/bs_lookdev"
 	@$(BLOOD) $(DB_FLAGS) build --release bs.shot_qc.main -o "$(QC_BIN_DIR)/bs_shot_qc"
+	@$(BLOOD) $(DB_FLAGS) build --release bs.export.main -o "$(QC_BIN_DIR)/bs_export"
+	@$(BLOOD) $(DB_FLAGS) build --release bs.audio_master.main -o "$(QC_BIN_DIR)/bs_audio_master"
+	@for pkg in videos/*/package.blood; do \
+	  [ -f "$$pkg" ] || continue; \
+	  ep_entry=$$(sed -n 's/^[[:space:]]*entry:[[:space:]]*"\([^"]*\)".*/\1/p' "$$pkg" | head -n1); \
+	  if [ -n "$$ep_entry" ]; then \
+	    ep_bin="ep_$$(printf '%s' "$$ep_entry" | tr '.-' '__')"; \
+	    $(BLOOD) $(DB_FLAGS) build --release "$$ep_entry" -o "$(QC_BIN_DIR)/$$ep_bin"; \
+	  fi; \
+	done
 
 qc-bins: preflight-bins
 	@$(BLOOD) $(DB_FLAGS) build --release bs.media.main -o "$(QC_BIN_DIR)/bs_media"
 	@$(BLOOD) $(DB_FLAGS) build --release bs.seo_qc.main -o "$(QC_BIN_DIR)/bs_seo_qc"
+	@$(BLOOD) $(DB_FLAGS) build --release bs.brand_qc.main -o "$(QC_BIN_DIR)/bs_brand_qc"
+	@$(BLOOD) $(DB_FLAGS) build --release bs.retention_qa.main -o "$(QC_BIN_DIR)/bs_retention_qa"
 
 standards: preflight-bins
 	@mkdir -p "$(BLOOD_DB)"
@@ -143,33 +161,39 @@ standards: preflight-bins
 	  "$(QC_BIN_DIR)/bs_preflight" standards-check . "$$ep_dir"; \
 	done
 	@"$(QC_BIN_DIR)/bs_standards_qc" check-contract .
-	@$(BLOOD) $(DB_FLAGS) run bs.export.main -- validate-profile youtube_8k60
-	@$(BLOOD) $(DB_FLAGS) run bs.export.main -- validate-profile facebook_1080p60
-	@$(BLOOD) $(DB_FLAGS) run bs.export.main -- validate-profile mobile_preview_720p
-	@$(BLOOD) $(DB_FLAGS) run bs.audio_master.main -- validate-spec
-	@set +e; \
-	  env_out=$$("$(QC_BIN_DIR)/bs_preflight" check-env --strict 2>&1); \
-	  env_rc=$$?; \
-	  set -e; \
-	  printf '%s\n' "$$env_out"; \
-	  if [ "$$env_rc" -ne 0 ]; then \
-	    if printf '%s\n' "$$env_out" | grep -q 'GUARDRAIL ERROR:'; then \
-	      echo "ERROR: check-env --strict reported guardrail errors" >&2; \
-	      exit 1; \
-	    fi; \
-	    if [ "$${STRICT_ENV:-0}" = "1" ]; then \
-	      echo "ERROR: check-env --strict failed with warnings (STRICT_ENV=1)" >&2; \
-	      exit 1; \
-	    fi; \
-	    unexpected_warns=$$(printf '%s\n' "$$env_out" | grep '^GUARDRAIL WARN:' | grep -Ev '^GUARDRAIL WARN: (\./components/(audio_master|editorial|export|rtl_qc|seo)/|\./tools/(retention_qa|seo_qc)/|\./videos/iraq-digital-govt/|legacy waiver \(frozen ch01_render\.blood only\):)' || true); \
-	    if [ -n "$$unexpected_warns" ]; then \
-	      echo "ERROR: check-env --strict failed on guardrail warnings:" >&2; \
-	      printf '%s\n' "$$unexpected_warns" >&2; \
-	      exit 1; \
-	    fi; \
-	  fi
+	@"$(QC_BIN_DIR)/bs_export" validate-profile youtube_8k60
+	@"$(QC_BIN_DIR)/bs_export" validate-profile facebook_1080p60
+	@"$(QC_BIN_DIR)/bs_export" validate-profile mobile_preview_720p
+	@"$(QC_BIN_DIR)/bs_audio_master" validate-spec
+	@if [ "$${STRICT_ENV:-0}" = "1" ]; then \
+	  "$(QC_BIN_DIR)/bs_preflight" check-env --strict; \
+	else \
+	  "$(QC_BIN_DIR)/bs_preflight" check-env --strict --allow-waived-dir videos/iraq-digital-govt/ --allow-legacy-waiver; \
+	fi
 
-check:
+py-check:
+	@if command -v $(RUFF) >/dev/null 2>&1; then \
+	  $(RUFF) check .; \
+	elif [ -x /opt/pipx/bin/ruff ]; then \
+	  /opt/pipx/bin/ruff check .; \
+	else \
+	  echo "ERROR: ruff not found"; exit 1; \
+	fi
+
+py-test:
+	@if $(PYTHON) -m pytest --version >/dev/null 2>&1; then \
+	  $(PYTHON) -m pytest -q; \
+	elif command -v $(PYTEST) >/dev/null 2>&1; then \
+	  py_site=$$($(PYTHON) -c 'import site; print(":".join(site.getsitepackages()))'); \
+	  PYTHONPATH="$$py_site$${PYTHONPATH:+:$$PYTHONPATH}" $(PYTEST) -q; \
+	elif [ -x /opt/pipx/bin/pytest ]; then \
+	  py_site=$$($(PYTHON) -c 'import site; print(":".join(site.getsitepackages()))'); \
+	  PYTHONPATH="$$py_site$${PYTHONPATH:+:$$PYTHONPATH}" /opt/pipx/bin/pytest -q; \
+	else \
+	  echo "ERROR: pytest not found"; exit 1; \
+	fi
+
+check: py-check
 	@mkdir -p "$(BLOOD_DB)"
 	@$(BLOOD) $(DB_FLAGS) check
 	@set +e; \
@@ -184,7 +208,7 @@ check:
 	      exit 1; \
 	    fi; \
 	  else \
-	    unexpected_lint=$$(printf '%s\n' "$$lint_out" | grep 'advice lint\[' | grep -Ev '^(components/audio_master/|components/media/|standards/|videos/iraq-digital-govt/|tools/shot_qc/perceptual_adapters\.blood:19:)' || true); \
+	    unexpected_lint=$$(printf '%s\n' "$$lint_out" | grep 'advice lint\[' | grep -Ev '^videos/iraq-digital-govt/' || true); \
 	    if [ -n "$$unexpected_lint" ]; then \
 	      echo "ERROR: blood lint reported advisories:" >&2; \
 	      printf '%s\n' "$$unexpected_lint" >&2; \
@@ -192,7 +216,7 @@ check:
 	    fi; \
 	  fi
 
-test: check
+test: check py-test
 	@$(BLOOD) $(DB_FLAGS) test
 
 preflight: standards test
@@ -203,9 +227,10 @@ preflight: standards test
 	  if [ -f "$$ep_dir/package.blood" ]; then \
 	    ep_entry=$$(sed -n 's/^[[:space:]]*entry:[[:space:]]*"\([^"]*\)".*/\1/p' "$$ep_dir/package.blood" | head -n1); \
 	    if [ -n "$$ep_entry" ]; then \
-	      $(BLOOD) $(DB_FLAGS) run "$$ep_entry" -- --lint --json; \
-	      $(BLOOD) $(DB_FLAGS) run "$$ep_entry" -- --dump-layout f0 --json >/dev/null; \
-	      $(BLOOD) $(DB_FLAGS) run "$$ep_entry" -- --params --json >/dev/null; \
+	      ep_bin="$(QC_BIN_DIR)/ep_$$(printf '%s' "$$ep_entry" | tr '.-' '__')"; \
+	      "$$ep_bin" --lint --json; \
+	      "$$ep_bin" --dump-layout f0 --json >/dev/null; \
+	      "$$ep_bin" --params --json >/dev/null; \
 	    fi; \
 	  fi; \
 	  "$(QC_BIN_DIR)/bs_standards_qc" check-episode-pngs "$$ep_dir"; \
@@ -252,7 +277,7 @@ tune: standards test
 	    --size "$(PREVIEW_SIZE)" --scale "$(PREVIEW_SCALE)" --at "$(PREVIEW_STILLS)" $(TARGETED_EXTRA_FLAGS); \
 	fi
 
-qc: preflight qc-bins
+qc: qc-bins preflight
 	@"$(QC_BIN_DIR)/bs_media" check-plates assets/plates
 	@for ep in videos/*/episode.json; do \
 	  [ -f "$$ep" ] || continue; \
@@ -296,9 +321,9 @@ qc: preflight qc-bins
 	@if [ -n "$${PERCEPTUAL_JSON:-}" ]; then \
 	  "$(QC_BIN_DIR)/bs_standards_qc" check-perceptual "$$PERCEPTUAL_JSON"; \
 	fi
-	@$(BLOOD) $(DB_FLAGS) run bs.brand_qc.main -- audit assets/brand
-	@$(BLOOD) $(DB_FLAGS) run bs.retention_qa.main -- selftest
-	@$(BLOOD) $(DB_FLAGS) run bs.retention_qa.main -- audit-all --repo-root .
+	@"$(QC_BIN_DIR)/bs_brand_qc" audit assets/brand
+	@"$(QC_BIN_DIR)/bs_retention_qa" selftest
+	@"$(QC_BIN_DIR)/bs_retention_qa" audit-all --repo-root .
 	@"$(QC_BIN_DIR)/bs_seo_qc" validate --all --repo-root .
 	@if [ -n "$${MEDIA:-}" ]; then \
 	  "$(QC_BIN_DIR)/bs_preflight" qa "$$MEDIA" --audio --strict-peak; \
