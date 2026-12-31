@@ -22,6 +22,7 @@ pub struct Mp4BoxReport {
     pub mdhd_language: str = ""
     pub mdhd_languages: Vec<str> = []
     pub has_c2pa_jumbf: bool = false
+    pub avcc_cabac_enabled: Option<bool> = .None
 }
 
 priv fn be_u16(data: [u8], off: u64) -> u64 {
@@ -57,6 +58,77 @@ priv fn decode_iso639_lang(packed: u64) -> str {
     b.push_byte(c2.to_u8())
     b.push_byte(c3.to_u8())
     b.to_str() catch { std.Malformed { .. } => "und" }
+}
+
+priv fn qc_rbsp_read_bit(rbsp: [u8], bit_pos: u64) -> Option<u8> {
+    let byte_idx = bit_pos / 8u64
+    if byte_idx >= rbsp.len() {
+        return .None
+    }
+    let shift = (7u64 - (bit_pos % 8u64)).to_u8()
+    .Some((rbsp[byte_idx] >> shift) & 1u8)
+}
+
+priv fn qc_rbsp_skip_ue(rbsp: [u8], mut bit_pos: u64) -> bool {
+    let zeros: u64 = 0u64
+    while true {
+        let .Some(bit) = qc_rbsp_read_bit(rbsp, bit_pos) else { return false }
+        bit_pos += 1u64
+        if bit == 1u8 { break }
+        zeros += 1u64
+        if zeros > 31u64 { return false }
+    }
+    if bit_pos + zeros > rbsp.len() * 8u64 { return false }
+    bit_pos += zeros
+    true
+}
+
+/// Parses ISO/IEC 14496-15 `avcC` PPS NAL RBSP to extract H.264 `entropy_coding_mode_flag` (CABAC).
+pub fn parse_qc_avcc_cabac(data: [u8], start: u64, end: u64) -> Option<bool> {
+    if end < start + 7u64 { return .None }
+    let num_sps = (data[start + 5u64] & 0x1Fu8).to_u64()
+    let p = start + 6u64
+    for _ in 0u64..num_sps {
+        if p + 2u64 > end { return .None }
+        let sps_len = be_u16(data, p)
+        p += 2u64
+        if p + sps_len > end { return .None }
+        p += sps_len
+    }
+    if p >= end { return .None }
+    let num_pps = data[p].to_u64()
+    p += 1u64
+    if num_pps == 0u64 { return .None }
+    let found_any = false
+    let all_cabac = true
+    for _ in 0u64..num_pps {
+        if p + 2u64 > end { return .None }
+        let pps_len = be_u16(data, p)
+        p += 2u64
+        if pps_len < 2u64 || p + pps_len > end { return .None }
+        if (data[p] & 0x1Fu8) == 8u8 {
+            let rbsp: Vec<u8> = Vec.with_capacity(pps_len)
+            let zeros: u64 = 0u64
+            for k in (p + 1u64)..(p + pps_len) {
+                let b = data[k]
+                if zeros >= 2u64 && b == 0x03u8 {
+                    zeros = 0u64
+                    continue
+                }
+                rbsp.push(b)
+                if b == 0u8 { zeros += 1u64 } else { zeros = 0u64 }
+            }
+            let bit_pos: u64 = 0u64
+            if qc_rbsp_skip_ue(rbsp.view_of(), mut bit_pos) && qc_rbsp_skip_ue(rbsp.view_of(), mut bit_pos) {
+                if qc_rbsp_read_bit(rbsp.view_of(), bit_pos) is .Some(flag) {
+                    found_any = true
+                    if flag == 0u8 { all_cabac = false }
+                }
+            }
+        }
+        p += pps_len
+    }
+    if found_any { .Some(all_cabac) } else { .None }
 }
 
 priv fn scan_mp4_range(data: [u8], start: u64, end: u64, depth: u64, mut rep: Mp4BoxReport) {
@@ -133,13 +205,17 @@ priv fn scan_mp4_range(data: [u8], start: u64, end: u64, depth: u64, mut rep: Mp
                 rep.colr_matrix = be_u16(data, body_start + 8u64)
                 rep.colr_full_range = if data[body_start + 10u64] >= 128u8 { 1u64 } else { 0u64 }
             }
+        } else if kind == "avcC" {
+            if parse_qc_avcc_cabac(data, body_start, body_end) is .Some(cabac) {
+                rep.avcc_cabac_enabled = .Some(cabac)
+            }
         } else if kind == "trak" || kind == "mdia" || kind == "minf" || kind == "stbl" || kind == "edts" {
             scan_mp4_range(data, body_start, body_end, depth + 1u64, mut rep)
         } else if kind == "stsd" {
             if body_start + 8u64 <= body_end {
                 scan_mp4_range(data, body_start + 8u64, body_end, depth + 1u64, mut rep)
             }
-        } else if kind == "hvc1" || kind == "hev1" || kind == "avc1" {
+        } else if kind == "hvc1" || kind == "hev1" || kind == "avc1" || kind == "avc3" {
             if body_start + 78u64 <= body_end {
                 scan_mp4_range(data, body_start + 78u64, body_end, depth + 1u64, mut rep)
             }
@@ -272,13 +348,23 @@ priv fn scan_mp4_fd(
                     rep.colr_full_range = if cbuf[10u64] >= 128u8 { 1u64 } else { 0u64 }
                 }
             }
+        } else if kind == "avcC" {
+            if body_len >= 7u64 {
+                let to_read = if body_len > 65536u64 { 65536u64 } else { body_len }
+                let abuf = std.sys.Fs.read_exact_at(fd, body_start, to_read) catch {
+                    std.sys.IoError { .. } => []
+                }
+                if parse_qc_avcc_cabac(abuf.view_of(), 0u64, abuf.len()) is .Some(cabac) {
+                    rep.avcc_cabac_enabled = .Some(cabac)
+                }
+            }
         } else if kind == "trak" || kind == "mdia" || kind == "minf" || kind == "stbl" || kind == "edts" {
             scan_mp4_fd(fd, body_start, body_end, depth + 1u64, mut rep)
         } else if kind == "stsd" {
             if body_len >= 8u64 {
                 scan_mp4_fd(fd, body_start + 8u64, body_end, depth + 1u64, mut rep)
             }
-        } else if kind == "hvc1" || kind == "hev1" || kind == "avc1" {
+        } else if kind == "hvc1" || kind == "hev1" || kind == "avc1" || kind == "avc3" {
             if body_len >= 78u64 {
                 scan_mp4_fd(fd, body_start + 78u64, body_end, depth + 1u64, mut rep)
             }

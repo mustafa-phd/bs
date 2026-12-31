@@ -332,3 +332,62 @@ test "inspect_png_bytes flags C2PA JUMBF superboxes in non-standard chunks and L
     assert(rep.has_c2pa)
     assert(!eval_gate_q4(inspect_mp4_bytes([]), rep, inspect_jpeg_bytes([])).passed)
 }
+
+test "Wave 5 QC: avcC CABAC parsing, trailing GOP span, and fail-closed check-video-probe without --mp4" {
+    // Build minimal MP4 with avc1 -> avcC containing PPS CABAC=1
+    let avcc_body = std.bytes.Bytes.new()
+    avcc_body.push_bytes([1u8, 100u8, 0u8, 42u8, 0xFFu8, 0xE0u8, 1u8, 0u8, 2u8, 0x68u8, 0xE0u8])
+    let avcc_box = std.bytes.Bytes.new()
+    avcc_box.push_u32_be((8u64 + avcc_body.len()).to_u32())
+    avcc_box.push_str("avcC")
+    avcc_box.push_bytes(avcc_body.view_of())
+    let avc1_body = std.bytes.Bytes.new()
+    for _ in 0..78 { avc1_body.push_byte(0u8) }
+    avc1_body.push_bytes(avcc_box.view_of())
+    let avc1_box = std.bytes.Bytes.new()
+    avc1_box.push_u32_be((8u64 + avc1_body.len()).to_u32())
+    avc1_box.push_str("avc1")
+    avc1_box.push_bytes(avc1_body.view_of())
+    let mp4 = std.bytes.Bytes.new()
+    mp4.push_u32_be(12u32)
+    mp4.push_str("ftyp")
+    mp4.push_str("isom")
+    mp4.push_u32_be((8u64 + avc1_box.len()).to_u32())
+    mp4.push_str("moov")
+    mp4.push_bytes(avc1_box.view_of())
+    mp4.push_u32_be(12u32)
+    mp4.push_str("mdat")
+    mp4.push_str("1234")
+    let rep = inspect_mp4_bytes(mp4.view_of())
+    assert(rep.avcc_cabac_enabled == .Some(true))
+
+    // Real ffprobe H.264 JSON without cabac_enabled passes Q1 when paired with avcC CABAC=1 MP4
+    let h264_json = "{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"h264\",\"codec_tag_string\":\"avc1\",\"profile\":\"High\",\"level\":42,\"width\":1920,\"height\":1080,\"r_frame_rate\":\"60/1\",\"pix_fmt\":\"yuv420p\",\"color_range\":\"tv\",\"color_primaries\":\"bt709\",\"color_transfer\":\"bt709\",\"color_space\":\"bt709\",\"bit_rate\":\"9500000\",\"gop_frames\":120,\"closed_gop\":true}]}"
+    let spec = parse_ffprobe_video_spec_with_mp4(h264_json, "facebook", .Some(rep))?
+    assert(spec.cabac_enabled && eval_gate_q1(spec).passed)
+
+    // Without MP4 report, H.264 without cabac_enabled fails closed
+    assert((try parse_ffprobe_video_spec_with_mp4(h264_json, "facebook", .None)).is_err())
+
+    // Trailing GOP span exceeding 120 frames fails Q1
+    let pkts = std.bytes.Bytes.new()
+    pkts.push_str("{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"hevc\",\"codec_tag_string\":\"hvc1\",\"profile\":\"Main\",\"level\":186,\"width\":7680,\"height\":4320,\"r_frame_rate\":\"60/1\",\"pix_fmt\":\"yuv420p\",\"color_range\":\"tv\",\"color_primaries\":\"bt709\",\"color_transfer\":\"bt709\",\"color_space\":\"bt709\",\"bit_rate\":\"60000000\"}],\"packets\":[{\"codec_type\":\"video\",\"flags\":\"K_\",\"pts\":0},{\"codec_type\":\"video\",\"flags\":\"K_\",\"pts\":1}")
+    for i in 2..126 {
+        pkts.push_str(",{\"codec_type\":\"video\",\"flags\":\"__\",\"pts\":${i}}")
+    }
+    pkts.push_str("]}")
+    let trailing_spec = parse_ffprobe_video_spec(std.bytes.Bytes.into_str(move pkts)?, "youtube")?
+    assert(trailing_spec.gop_frames == 125u64)
+    assert(!eval_gate_q1(trailing_spec).passed)
+
+    // check-video-probe without --mp4 fails closed on Q3 instead of passing vacuously
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_probe_cli_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let jf = tmp.join("probe.json")?
+        let yt_json = "{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"hevc\",\"codec_tag_string\":\"hvc1\",\"profile\":\"Main\",\"level\":186,\"width\":7680,\"height\":4320,\"r_frame_rate\":\"60/1\",\"pix_fmt\":\"yuv420p\",\"color_range\":\"tv\",\"color_primaries\":\"bt709\",\"color_transfer\":\"bt709\",\"color_space\":\"bt709\",\"bit_rate\":\"60000000\",\"gop_frames\":120,\"closed_gop\":true}]}"
+        std.sys.Fs.write(jf, std.bytes.of_str(yt_json))?
+        assert(run_check_video_probe([jf, "--platform", "youtube"]) != 0)
+    }
+}
+

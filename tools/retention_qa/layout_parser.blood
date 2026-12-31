@@ -30,6 +30,8 @@ pub struct DumpLayoutEvent {
     pub t_ns: u64
     pub duration_ns: u64
     pub causes_flash: bool
+    pub mean_luminance: f64 = -1.0
+    pub red_ratio: f64 = 0.0
 }
 
 /// Episode chapter span (derived from `episode.json`) for R4 internal reset verification.
@@ -129,9 +131,114 @@ pub fn parse_dump_layout_json(raw: str) -> DumpLayoutTimeline fails { std.json.B
 /// Flags `./scripts/bloodshot image flash-limit --mode contrast` remediation when approaching or exceeding limit.
 pub fn analyze_flash_safety(events: Vec<DumpLayoutEvent>) -> FlashSafetyReport {
     let flash_ts: Vec<u64> = []
+    let px_samples: Vec<PixelFlashSample> = []
     for ev in events {
         if ev.causes_flash {
             flash_ts.push(ev.t_ns)
+        }
+        if ev.mean_luminance >= 0.0 {
+            px_samples.push(PixelFlashSample {
+                t_ns: ev.t_ns,
+                mean_luminance: ev.mean_luminance,
+                red_ratio: ev.red_ratio,
+            })
+        }
+    }
+
+    let max_c: u64 = 0u64
+    let peak_ns: u64 = 0u64
+    for i in 0..flash_ts.len() {
+        let start = flash_ts[i]
+        let count: u64 = 0u64
+        for j in 0..flash_ts.len() {
+            if flash_ts[j] >= start && flash_ts[j] - start < NS_PER_SEC {
+                count += 1u64
+            }
+        }
+        if count > max_c {
+            max_c = count
+            peak_ns = start
+        }
+    }
+    let px_rep = analyze_pixel_luminance_flashes(px_samples)
+    if px_rep.max_flashes_per_sec > max_c {
+        max_c = px_rep.max_flashes_per_sec
+        peak_ns = px_rep.peak_window_start_ns
+    }
+
+    let passed = max_c <= 2u64
+    let approaching = max_c >= 2u64
+    let fix_cmd = std.text.join(build_bloodshot_flash_limit_cmd("DIR", "DIR"), " ")
+    let remediation = if !passed {
+        "Run `$fix_cmd` to reduce flashes to <= 2/s (peak at ${peak_ns / 1000000u64}ms)"
+    } else if approaching {
+        "Pulse approaches WCAG 2.3.1 limit (2 flashes/s at ${peak_ns / 1000000u64}ms); consider `$fix_cmd`"
+    } else {
+        ""
+    }
+
+    FlashSafetyReport {
+        max_flashes_per_sec: max_c,
+        peak_window_start_ns: peak_ns,
+        passed,
+        approaching_limit: approaching,
+        remediation,
+    }
+}
+
+/// Per-frame pixel luminance & saturated-red sample for WCAG 2.3.1 pixel-level flash analysis.
+@derive(Copy, std.Json)
+pub struct PixelFlashSample {
+    pub t_ns: u64
+    pub mean_luminance: f64
+    pub red_ratio: f64 = 0.0
+}
+
+/// Builds the canonical `bloodshot image flash-limit --mode contrast` remediation command.
+pub fn build_bloodshot_flash_limit_cmd(in_dir: str, out_dir: str) -> Vec<str> {
+    [
+        "bloodshot",
+        "image",
+        "flash-limit",
+        "--in",
+        in_dir.clone(),
+        "--out",
+        out_dir.clone(),
+        "--mode",
+        "contrast",
+    ]
+}
+
+/// Analyzes pixel-level frame luminance and saturated-red transitions against WCAG 2.3.1:
+/// flags transitions with `|dL| >= 0.10` (when darker frame `< 0.80`) or saturated-red delta `>= 0.20`
+/// across a sliding 1-second window (`<= 2` flashes/s, never `> 3`).
+pub fn analyze_pixel_luminance_flashes(samples: Vec<PixelFlashSample>) -> FlashSafetyReport {
+    let flash_ts: Vec<u64> = []
+    for i in 1u64..samples.len() {
+        let prev = samples[i - 1u64]
+        let cur = samples[i]
+        let dl = if cur.mean_luminance >= prev.mean_luminance {
+            cur.mean_luminance - prev.mean_luminance
+        } else {
+            prev.mean_luminance - cur.mean_luminance
+        }
+        let darker = if cur.mean_luminance < prev.mean_luminance {
+            cur.mean_luminance
+        } else {
+            prev.mean_luminance
+        }
+        let general_flash = dl >= 0.10 && darker < 0.80
+
+        let dr = if cur.red_ratio >= prev.red_ratio {
+            cur.red_ratio - prev.red_ratio
+        } else {
+            prev.red_ratio - cur.red_ratio
+        }
+        let max_red = if cur.red_ratio > prev.red_ratio { cur.red_ratio } else { prev.red_ratio }
+        let red_flash = dr >= 0.20 && max_red >= 0.80
+
+        if general_flash || red_flash {
+            flash_ts.push(cur.t_ns)
         }
     }
 
@@ -154,13 +261,12 @@ pub fn analyze_flash_safety(events: Vec<DumpLayoutEvent>) -> FlashSafetyReport {
     let passed = max_c <= 2u64
     let approaching = max_c >= 2u64
     let remediation = if !passed {
-        "Run `./scripts/bloodshot image flash-limit --in DIR --out DIR --mode contrast` to reduce flashes to <= 2/s (peak at ${peak_ns / 1000000u64}ms)"
+        "Run `bloodshot image flash-limit --in DIR --out DIR --mode contrast` to reduce pixel luminance flashes to <= 2/s (peak at ${peak_ns / 1000000u64}ms)"
     } else if approaching {
-        "Pulse approaches WCAG 2.3.1 limit (2 flashes/s at ${peak_ns / 1000000u64}ms); consider `image flash-limit --mode contrast`"
+        "Pixel luminance transitions approach WCAG 2.3.1 limit (2/s at ${peak_ns / 1000000u64}ms); consider `bloodshot image flash-limit --mode contrast`"
     } else {
         ""
     }
-
     FlashSafetyReport {
         max_flashes_per_sec: max_c,
         peak_window_start_ns: peak_ns,
@@ -169,3 +275,20 @@ pub fn analyze_flash_safety(events: Vec<DumpLayoutEvent>) -> FlashSafetyReport {
         remediation,
     }
 }
+
+test "Wave 5 Insight 6: analyze_pixel_luminance_flashes and bloodshot flash-limit command" {
+    let flash_samples: Vec<PixelFlashSample> = [
+        PixelFlashSample { t_ns: 0u64, mean_luminance: 0.1 },
+        PixelFlashSample { t_ns: 150000000u64, mean_luminance: 0.9 },
+        PixelFlashSample { t_ns: 300000000u64, mean_luminance: 0.1 },
+        PixelFlashSample { t_ns: 450000000u64, mean_luminance: 0.9 },
+        PixelFlashSample { t_ns: 600000000u64, mean_luminance: 0.1 },
+    ]
+    let rep = analyze_pixel_luminance_flashes(flash_samples)
+    assert(!rep.passed && rep.max_flashes_per_sec >= 3u64)
+    assert(rep.remediation.contains("bloodshot image flash-limit"))
+
+    let cmd = build_bloodshot_flash_limit_cmd("in_dir", "out_dir")
+    assert(cmd.contains("flash-limit") && cmd.contains("--mode") && cmd.contains("contrast"))
+}
+

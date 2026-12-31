@@ -138,6 +138,10 @@ pub fn inspect_png_metadata(data: [u8]) -> PngMetadataInfo {
             info.height = read_u32_be(data, body_off + 4u64)
             info.bit_depth = data[body_off + 8u64]
             info.color_type = data[body_off + 9u64]
+        } else if !info.has_ihdr {
+            info.valid_signature = false
+            info.error = "PNG chunk encountered before IHDR at offset $pos"
+            break
         } else if tag_eq(data, tag_off, 99u8, 73u8, 67u8, 80u8) {
             // cICP
             info.has_cicp = true
@@ -166,8 +170,13 @@ pub fn inspect_png_metadata(data: [u8]) -> PngMetadataInfo {
                 info.iccp_major_version = major_v
                 info.iccp_profile_size = prof_sz
                 if exhausted {
-                    budget_exhausted = true
-                    info.error = "PNG metadata decompression budget exhausted"
+                    if inflate_budget == 0u64 {
+                        budget_exhausted = true
+                        info.valid_signature = false
+                    }
+                    if info.error.is_empty() {
+                        info.error = "PNG iCCP decompression failed or budget exhausted"
+                    }
                 }
             }
             if saw_idat {
@@ -196,48 +205,62 @@ pub fn inspect_png_metadata(data: [u8]) -> PngMetadataInfo {
                 info.has_c2pa = true
             }
         } else if tag_eq(data, tag_off, 105u8, 84u8, 88u8, 116u8) {
-            // iTXt (uncompressed or zlib-compressed)
-            if !budget_exhausted {
-                let (has_c, exhausted) = itxt_payload_has_c2pa_budgeted(
-                    data[body_off..(body_off + clen)],
-                    mut inflate_budget,
-                )
-                if has_c {
-                    info.has_c2pa = true
-                }
-                if exhausted {
-                    budget_exhausted = true
-                    info.valid_signature = false
+            // iTXt (always inspect uncompressed fields; fail closed on compressed inflate error/budget exhaustion)
+            let (has_c, exhausted) = itxt_payload_has_c2pa_budgeted(
+                data[body_off..(body_off + clen)],
+                mut inflate_budget,
+            )
+            if has_c {
+                info.has_c2pa = true
+            }
+            if exhausted {
+                budget_exhausted = true
+                inflate_budget = 0u64
+                info.has_c2pa = true
+                info.valid_signature = false
+                if info.error.is_empty() {
                     info.error = "PNG metadata decompression budget exhausted"
                 }
             }
         } else if tag_eq(data, tag_off, 122u8, 84u8, 88u8, 116u8) {
-            // zTXt
-            if !budget_exhausted {
-                let (has_c, exhausted) = ztxt_payload_has_c2pa_budgeted(
-                    data[body_off..(body_off + clen)],
-                    mut inflate_budget,
-                )
-                if has_c {
-                    info.has_c2pa = true
-                }
-                if exhausted {
-                    budget_exhausted = true
-                    info.valid_signature = false
+            // zTXt (always inspect keyword; fail closed on inflate error/budget exhaustion)
+            let (has_c, exhausted) = ztxt_payload_has_c2pa_budgeted(
+                data[body_off..(body_off + clen)],
+                mut inflate_budget,
+            )
+            if has_c {
+                info.has_c2pa = true
+            }
+            if exhausted {
+                budget_exhausted = true
+                inflate_budget = 0u64
+                info.has_c2pa = true
+                info.valid_signature = false
+                if info.error.is_empty() {
                     info.error = "PNG metadata decompression budget exhausted"
                 }
             }
         } else if tag_eq(data, tag_off, 73u8, 69u8, 78u8, 68u8) {
-            // IEND
+            // IEND must have length 0
+            if clen != 0u64 {
+                info.valid_signature = false
+                if info.error.is_empty() {
+                    info.error = "invalid IEND length $clen (expected 0)"
+                }
+            }
             saw_iend = true
             break
         }
         pos = chunk_end
     }
-    if info.valid_signature && !saw_iend && pos < data.len() && !info.truncated {
+    if info.valid_signature && !saw_iend && !info.truncated {
         info.truncated = true
         info.truncated_offset = pos
-        info.error = "truncated PNG chunk header at offset $pos"
+        if pos < data.len() {
+            info.error = "truncated PNG chunk header at offset $pos"
+        } else {
+            info.error = "missing IEND terminator chunk"
+        }
     }
     if !info.has_ihdr && info.error.is_empty() {
         info.error = "missing IHDR"

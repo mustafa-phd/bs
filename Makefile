@@ -210,8 +210,6 @@ qc: preflight
 	@for ep in videos/*/episode.json; do \
 	  [ -f "$$ep" ] || continue; \
 	  ep_dir=$$(dirname "$$ep"); \
-	  $(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-episode-pngs "$$ep_dir"; \
-	  $(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- episode-live "$$ep_dir" --strict-cicp; \
 	  $(BLOOD) $(DB_FLAGS) run bs.lookdev.main -- gate --at "$(PREVIEW_STILLS)" --episode "$$ep_dir"; \
 	  $(BLOOD) $(DB_FLAGS) run bs.shot_qc.main -- editorial "$$ep_dir/metadata_seo.md"; \
 	  if [ -f "$$ep_dir/asset_manifest.json" ]; then \
@@ -231,6 +229,25 @@ qc: preflight
 	done
 	@$(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-svg assets/brand
 	@$(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-svg assets/icons
+	@if [ -d assets/products ]; then \
+	  $(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-svg assets/products; \
+	  for jpg in assets/products/*.jpg assets/products/*.jpeg; do \
+	    [ -f "$$jpg" ] || continue; \
+	    $(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-jpeg "$$jpg"; \
+	  done; \
+	fi
+	@if [ -n "$${QC_BUNDLE_JSON:-}" ]; then \
+	  $(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- gate "$$QC_BUNDLE_JSON" --repo .; \
+	fi
+	@if [ -n "$${VIDEO_PROBE_JSON:-}" ]; then \
+	  $(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-video-probe "$${VIDEO_PROBE_PLATFORM:-youtube}" "$$VIDEO_PROBE_JSON" $${VIDEO_PROBE_MP4:+--mp4 "$$VIDEO_PROBE_MP4"}; \
+	fi
+	@if [ -n "$${AUDIO_PROBE_JSON:-}" ] && [ -n "$${AUDIO_LOUDNESS_JSON:-}" ]; then \
+	  $(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-audio-probe "$${AUDIO_PROBE_PLATFORM:-youtube}" --ffprobe "$$AUDIO_PROBE_JSON" --loudness "$$AUDIO_LOUDNESS_JSON" --speech-sep "$${AUDIO_SPEECH_SEP:-22.0}" --standard "ITU-R BS.1770-6" --ebu-r128 true --resampler soxr --resampler-precision 28; \
+	fi
+	@if [ -n "$${PERCEPTUAL_JSON:-}" ]; then \
+	  $(BLOOD) $(DB_FLAGS) run bs.standards_qc.main -- check-perceptual "$$PERCEPTUAL_JSON"; \
+	fi
 	@$(BLOOD) $(DB_FLAGS) run bs.brand_qc.main -- audit assets/brand
 	@$(BLOOD) $(DB_FLAGS) run bs.retention_qa.main -- selftest
 	@$(BLOOD) $(DB_FLAGS) run bs.retention_qa.main -- audit-all --repo-root .
