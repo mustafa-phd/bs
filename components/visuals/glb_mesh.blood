@@ -1,0 +1,362 @@
+/// Native Blood glTF 2.0 Binary (`.glb`) Mesh Loader & Flat AABB BVH Builder (`bs.visuals`).
+/// Pure (no `Fs` capability required): callers pass on-disk `.glb` byte slices.
+/// Extracts `POSITION`, optional `NORMAL`, and `indices` (`UNSIGNED_SHORT` / `UNSIGNED_INT`),
+/// normalizes geometry to ground-aligned SI unit height (`y in [0, 1]`, centered in X/Z),
+/// and builds a flat AABB BVH for fast O(log N) ray-triangle intersection (`glb_trace.blood`).
+namespace bs.visuals
+
+@derive(Eq, std.Json)
+pub struct GlbParseError {
+    pub code: str
+    pub message: str
+}
+
+@derive(Copy, std.Json)
+priv struct GltfBufferView {
+    pub byteOffset: u64 = 0u64
+    pub byteLength: u64 = 0u64
+    pub byteStride: u64 = 0u64
+}
+
+@derive(std.Json)
+priv struct GltfAccessor {
+    pub bufferView: u64 = 0u64
+    pub byteOffset: u64 = 0u64
+    pub componentType: u64 = 0u64
+    pub count: u64 = 0u64
+    pub type: str = ""
+}
+
+@derive(Copy, std.Json)
+priv struct GltfAttributes {
+    pub POSITION: Option<u64> = .None
+    pub NORMAL: Option<u64> = .None
+}
+
+@derive(Copy, std.Json)
+priv struct GltfPrimitive {
+    pub attributes: GltfAttributes
+    pub indices: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct GltfMeshJson {
+    pub primitives: Vec<GltfPrimitive> = []
+}
+
+@derive(std.Json)
+priv struct GltfDoc {
+    pub bufferViews: Vec<GltfBufferView> = []
+    pub accessors: Vec<GltfAccessor> = []
+    pub meshes: Vec<GltfMeshJson> = []
+}
+
+/// Flat AABB BVH node (`count > 0` => leaf `[left..left+count)`, `count == 0` => internal `(left, right)`).
+pub struct GlbBvhNode {
+    pub min_x: f64
+    pub min_y: f64
+    pub min_z: f64
+    pub max_x: f64
+    pub max_y: f64
+    pub max_z: f64
+    pub left: u64
+    pub right: u64
+    pub count: u64
+}
+
+/// Parsed, unit-height-normalized glTF 2.0 triangle mesh with flat AABB BVH.
+pub struct GlbMesh {
+    pub name: str
+    pub v_x: Vec<f64>
+    pub v_y: Vec<f64>
+    pub v_z: Vec<f64>
+    pub n_x: Vec<f64>
+    pub n_y: Vec<f64>
+    pub n_z: Vec<f64>
+    pub tri_i0: Vec<u64>
+    pub tri_i1: Vec<u64>
+    pub tri_i2: Vec<u64>
+    pub bvh: Vec<GlbBvhNode>
+    pub min_x: f64
+    pub min_y: f64
+    pub min_z: f64
+    pub max_x: f64
+    pub max_y: f64
+    pub max_z: f64
+}
+
+priv fn read_u16_le(b: [u8], off: u64) -> u64 {
+    b[off].to_u64() + b[off + 1u64].to_u64() * 256u64
+}
+
+priv fn read_u32_le(b: [u8], off: u64) -> u64 {
+    b[off].to_u64()
+        + b[off + 1u64].to_u64() * 256u64
+        + b[off + 2u64].to_u64() * 65536u64
+        + b[off + 3u64].to_u64() * 16777216u64
+}
+
+/// Decodes an IEEE-754 little-endian binary32 float into `f64`.
+priv fn read_f32_le(b: [u8], off: u64) -> f64 {
+    let bits = read_u32_le(b, off)
+    let sign = if bits >= 2147483648u64 { -1.0 } else { 1.0 }
+    let exp = (bits / 8388608u64) % 256u64
+    let frac = bits % 8388608u64
+    if exp == 0u64 {
+        if frac == 0u64 { return 0.0 }
+        return sign * (frac.to_f64() / 8388608.0) * std.f64.pow(2.0, -126.0)
+    }
+    if exp == 255u64 { return 0.0 }
+    sign * (1.0 + frac.to_f64() / 8388608.0) * std.f64.pow(2.0, exp.to_f64() - 127.0)
+}
+
+priv fn build_bvh_recursive(
+    v_x: Vec<f64>,
+    v_y: Vec<f64>,
+    v_z: Vec<f64>,
+    mut tri_i0: Vec<u64>,
+    mut tri_i1: Vec<u64>,
+    mut tri_i2: Vec<u64>,
+    mut bvh: Vec<GlbBvhNode>,
+    start: u64,
+    count: u64,
+    depth: u64,
+) -> u64 {
+    let min_x = 1e9
+    let min_y = 1e9
+    let min_z = 1e9
+    let max_x = -1e9
+    let max_y = -1e9
+    let max_z = -1e9
+    let cmin_x = 1e9
+    let cmin_y = 1e9
+    let cmin_z = 1e9
+    let cmax_x = -1e9
+    let cmax_y = -1e9
+    let cmax_z = -1e9
+    for ti in start..(start + count) {
+        let a = tri_i0[ti]
+        let b = tri_i1[ti]
+        let c = tri_i2[ti]
+        min_x = std.num.min(min_x, std.num.min(v_x[a], std.num.min(v_x[b], v_x[c])))
+        min_y = std.num.min(min_y, std.num.min(v_y[a], std.num.min(v_y[b], v_y[c])))
+        min_z = std.num.min(min_z, std.num.min(v_z[a], std.num.min(v_z[b], v_z[c])))
+        max_x = std.num.max(max_x, std.num.max(v_x[a], std.num.max(v_x[b], v_x[c])))
+        max_y = std.num.max(max_y, std.num.max(v_y[a], std.num.max(v_y[b], v_y[c])))
+        max_z = std.num.max(max_z, std.num.max(v_z[a], std.num.max(v_z[b], v_z[c])))
+        let cx = (v_x[a] + v_x[b] + v_x[c]) * 0.3333333333333333
+        let cy = (v_y[a] + v_y[b] + v_y[c]) * 0.3333333333333333
+        let cz = (v_z[a] + v_z[b] + v_z[c]) * 0.3333333333333333
+        cmin_x = std.num.min(cmin_x, cx)
+        cmin_y = std.num.min(cmin_y, cy)
+        cmin_z = std.num.min(cmin_z, cz)
+        cmax_x = std.num.max(cmax_x, cx)
+        cmax_y = std.num.max(cmax_y, cy)
+        cmax_z = std.num.max(cmax_z, cz)
+    }
+
+    let node_idx = bvh.len()
+    bvh.push(GlbBvhNode { min_x, min_y, min_z, max_x, max_y, max_z, left: start, right: 0u64, count })
+    if count <= 8u64 || depth >= 18u64 {
+        return node_idx
+    }
+
+    let ex = cmax_x - cmin_x
+    let ey = cmax_y - cmin_y
+    let ez = cmax_z - cmin_z
+    let axis = if ex >= ey && ex >= ez { 0u64 } else if ey >= ez { 1u64 } else { 2u64 }
+    let split = if axis == 0u64 { 0.5 * (cmin_x + cmax_x) } else if axis == 1u64 { 0.5 * (cmin_y + cmax_y) } else { 0.5 * (cmin_z + cmax_z) }
+
+    let mid = start
+    for ti in start..(start + count) {
+        let a = tri_i0[ti]
+        let b = tri_i1[ti]
+        let c = tri_i2[ti]
+        let cent = if axis == 0u64 {
+            (v_x[a] + v_x[b] + v_x[c]) * 0.3333333333333333
+        } else if axis == 1u64 {
+            (v_y[a] + v_y[b] + v_y[c]) * 0.3333333333333333
+        } else {
+            (v_z[a] + v_z[b] + v_z[c]) * 0.3333333333333333
+        }
+        if cent < split {
+            let t0 = tri_i0[mid]
+            let t1 = tri_i1[mid]
+            let t2 = tri_i2[mid]
+            tri_i0[mid] = a
+            tri_i1[mid] = b
+            tri_i2[mid] = c
+            tri_i0[ti] = t0
+            tri_i1[ti] = t1
+            tri_i2[ti] = t2
+            mid += 1u64
+        }
+    }
+    let left_cnt = mid - start
+    if left_cnt == 0u64 || left_cnt == count {
+        return node_idx
+    }
+
+    let left_idx = build_bvh_recursive(v_x, v_y, v_z, mut tri_i0, mut tri_i1, mut tri_i2, mut bvh, start, left_cnt, depth + 1u64)
+    let right_idx = build_bvh_recursive(v_x, v_y, v_z, mut tri_i0, mut tri_i1, mut tri_i2, mut bvh, mid, count - left_cnt, depth + 1u64)
+    bvh[node_idx] = GlbBvhNode { min_x, min_y, min_z, max_x, max_y, max_z, left: left_idx, right: right_idx, count: 0u64 }
+    node_idx
+}
+
+/// Parses a self-contained glTF 2.0 Binary (`.glb`) byte buffer into a BVH-accelerated `GlbMesh`.
+pub fn parse_glb_mesh(name: str, raw: [u8]) -> GlbMesh fails { GlbParseError } {
+    if raw.len() < 28u64 {
+        fail GlbParseError { code: "GLB_TOO_SHORT", message: "GLB buffer '$name' is shorter than 28 bytes" }
+    }
+    let magic = read_u32_le(raw, 0u64)
+    let version = read_u32_le(raw, 4u64)
+    if magic != 0x46546C67u64 || version != 2u64 {
+        fail GlbParseError { code: "GLB_BAD_HEADER", message: "GLB '$name' invalid header magic/version" }
+    }
+    let json_len = read_u32_le(raw, 12u64)
+    let json_type = read_u32_le(raw, 16u64)
+    if json_type != 0x4E4F534Au64 || 20u64 + json_len + 8u64 > raw.len() {
+        fail GlbParseError { code: "GLB_BAD_JSON_CHUNK", message: "GLB '$name' missing valid JSON chunk" }
+    }
+    let json_str = std.text.from_utf8_slice(raw[20u64..(20u64 + json_len)]) catch {
+        _ => fail GlbParseError { code: "GLB_JSON_UTF8", message: "GLB '$name' JSON chunk is not valid UTF-8" }
+    }
+    let doc = std.json.decode<GltfDoc>(json_str) catch {
+        std.json.Bad { .. } => fail GlbParseError { code: "GLB_JSON_DECODE", message: "GLB '$name' JSON decode failed" }
+    }
+    let bin_hdr = 20u64 + json_len
+    let bin_len = read_u32_le(raw, bin_hdr)
+    let bin_type = read_u32_le(raw, bin_hdr + 4u64)
+    let bin_start = bin_hdr + 8u64
+    if bin_type != 0x004E4942u64 || bin_start + bin_len > raw.len() {
+        fail GlbParseError { code: "GLB_BAD_BIN_CHUNK", message: "GLB '$name' missing valid BIN chunk" }
+    }
+    if doc.meshes.is_empty() || doc.meshes[0].primitives.is_empty() {
+        fail GlbParseError { code: "GLB_NO_MESH", message: "GLB '$name' contains no mesh primitives" }
+    }
+
+    let v_x: Vec<f64> = []
+    let v_y: Vec<f64> = []
+    let v_z: Vec<f64> = []
+    let n_x: Vec<f64> = []
+    let n_y: Vec<f64> = []
+    let n_z: Vec<f64> = []
+    let tri_i0: Vec<u64> = []
+    let tri_i1: Vec<u64> = []
+    let tri_i2: Vec<u64> = []
+
+    for prim in doc.meshes[0].primitives {
+        let pos_idx = match prim.attributes.POSITION {
+            .Some(i) => i,
+            .None => continue,
+        }
+        let pos_acc = doc.accessors[pos_idx]
+        let pos_bv = doc.bufferViews[pos_acc.bufferView]
+        let pos_stride = if pos_bv.byteStride >= 12u64 { pos_bv.byteStride } else { 12u64 }
+        let pos_base = bin_start + pos_bv.byteOffset + pos_acc.byteOffset
+        let v_base = v_x.len()
+
+        let has_norm = prim.attributes.NORMAL is .Some(_)
+        let norm_stride = 12u64
+        let norm_base = 0u64
+        if prim.attributes.NORMAL is .Some(ni) {
+            let na = doc.accessors[ni]
+            let nbv = doc.bufferViews[na.bufferView]
+            norm_stride = if nbv.byteStride >= 12u64 { nbv.byteStride } else { 12u64 }
+            norm_base = bin_start + nbv.byteOffset + na.byteOffset
+        }
+
+        for vi in 0..pos_acc.count {
+            let po = pos_base + vi * pos_stride
+            v_x.push(read_f32_le(raw, po))
+            v_y.push(read_f32_le(raw, po + 4u64))
+            v_z.push(read_f32_le(raw, po + 8u64))
+            if has_norm {
+                let no = norm_base + vi * norm_stride
+                let nv = v3_norm(v3(read_f32_le(raw, no), read_f32_le(raw, no + 4u64), read_f32_le(raw, no + 8u64)))
+                n_x.push(nv.x)
+                n_y.push(nv.y)
+                n_z.push(nv.z)
+            } else {
+                n_x.push(0.0)
+                n_y.push(1.0)
+                n_z.push(0.0)
+            }
+        }
+
+        if prim.indices is .Some(ii) {
+            let ia = doc.accessors[ii]
+            let ibv = doc.bufferViews[ia.bufferView]
+            let ibase = bin_start + ibv.byteOffset + ia.byteOffset
+            let n_tris = ia.count / 3u64
+            let is_u16 = ia.componentType == 5123u64
+            let step = if is_u16 { 2u64 } else { 4u64 }
+            for ti in 0..n_tris {
+                let o0 = ibase + (ti * 3u64) * step
+                let i0 = if is_u16 { read_u16_le(raw, o0) } else { read_u32_le(raw, o0) }
+                let i1 = if is_u16 { read_u16_le(raw, o0 + step) } else { read_u32_le(raw, o0 + step) }
+                let i2 = if is_u16 { read_u16_le(raw, o0 + 2u64 * step) } else { read_u32_le(raw, o0 + 2u64 * step) }
+                tri_i0.push(v_base + i0)
+                tri_i1.push(v_base + i1)
+                tri_i2.push(v_base + i2)
+            }
+        } else {
+            let n_tris = pos_acc.count / 3u64
+            for ti in 0..n_tris {
+                tri_i0.push(v_base + ti * 3u64)
+                tri_i1.push(v_base + ti * 3u64 + 1u64)
+                tri_i2.push(v_base + ti * 3u64 + 2u64)
+            }
+        }
+    }
+
+    if tri_i0.is_empty() {
+        fail GlbParseError { code: "GLB_EMPTY_TRIS", message: "GLB '$name' has zero triangles" }
+    }
+
+    // Normalize vertices so bottom sits at y = 0.0, X/Z centered at 0.0, height = 1.0 SI metre
+    let bmin_x = 1e9
+    let bmin_y = 1e9
+    let bmin_z = 1e9
+    let bmax_x = -1e9
+    let bmax_y = -1e9
+    let bmax_z = -1e9
+    for i in 0..v_x.len() {
+        bmin_x = std.num.min(bmin_x, v_x[i])
+        bmin_y = std.num.min(bmin_y, v_y[i])
+        bmin_z = std.num.min(bmin_z, v_z[i])
+        bmax_x = std.num.max(bmax_x, v_x[i])
+        bmax_y = std.num.max(bmax_y, v_y[i])
+        bmax_z = std.num.max(bmax_z, v_z[i])
+    }
+    let cx = 0.5 * (bmin_x + bmax_x)
+    let cz = 0.5 * (bmin_z + bmax_z)
+    let inv_h = 1.0 / std.num.max(bmax_y - bmin_y, 0.0001)
+    for i in 0..v_x.len() {
+        v_x[i] = (v_x[i] - cx) * inv_h
+        v_y[i] = (v_y[i] - bmin_y) * inv_h
+        v_z[i] = (v_z[i] - cz) * inv_h
+    }
+    let bvh_out: Vec<GlbBvhNode> = []
+    let _ = build_bvh_recursive(v_x, v_y, v_z, mut tri_i0, mut tri_i1, mut tri_i2, mut bvh_out, 0u64, tri_i0.len(), 0u64)
+
+    GlbMesh {
+        name: name.clone(),
+        v_x,
+        v_y,
+        v_z,
+        n_x,
+        n_y,
+        n_z,
+        tri_i0,
+        tri_i1,
+        tri_i2,
+        bvh: bvh_out,
+        min_x: (bmin_x - cx) * inv_h,
+        min_y: 0.0,
+        min_z: (bmin_z - cz) * inv_h,
+        max_x: (bmax_x - cx) * inv_h,
+        max_y: 1.0,
+        max_z: (bmax_z - cz) * inv_h,
+    }
+}

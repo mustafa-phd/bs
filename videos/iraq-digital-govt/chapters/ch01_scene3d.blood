@@ -96,7 +96,16 @@ priv fn eval_paper_pbr(
     }
 }
 
-/// Shades a 3D architectural surface hit with time-varying lighting transitions, AO, shadows & 1-bounce reflections.
+priv fn soft_clamp_hdri(c: bs.visuals.V3) -> bs.visuals.V3 {
+    bs.visuals.v3(
+        c.x / (1.0 + c.x * 0.35),
+        c.y / (1.0 + c.y * 0.35),
+        c.z / (1.0 + c.z * 0.35),
+    )
+}
+
+/// Shades a 3D architectural surface hit with time-varying lighting transitions, AO, shadows,
+/// 1-bounce reflections, and optional decoded studio HDRI IBL fill.
 priv fn shade_hit(
     p: bs.visuals.V3,
     n_in: bs.visuals.V3,
@@ -108,6 +117,8 @@ priv fn shade_hit(
     accent_lin: bs.visuals.V3,
     shade_anim: bs.motion.ShadingTransitionSample,
     textures: Ch01PaperTextureSet,
+    studio_hdri: bs.visuals.HdriEnvMap,
+    backdrop_mode: BackdropMode,
     allow_bounce: bool,
 ) -> bs.visuals.V3 {
     let is_ishtar = shot_idx == 1u64
@@ -216,13 +227,18 @@ priv fn shade_hit(
     } else {
         bs.visuals.eval_arch_env(r_dir, env_mode, accent_lin)
     }
+    let hdr_ibl_w = if backdrop_mode == .HybridPlateAndHdri { 0.28 } else { 0.12 }
+    if studio_hdri.is_valid() {
+        let hdr_spec = soft_clamp_hdri(bs.visuals.sample_hdri_equirect(studio_hdri, r_dir))
+        env_spec = bs.visuals.v3_mix(env_spec, hdr_spec, hdr_ibl_w)
+    }
     if allow_bounce && (mat_id == 102u64 || mat_id == 105u64 || mat_id == 108u64 || (mat_id == 123u64 && p.z > -18.0) || surf.metallic > 0.70) {
         let bounce_ro = bs.visuals.v3_add(p, bs.visuals.v3_scale(n_in, 0.025))
         let bh = raymarch(bounce_ro, r_dir, shot_idx, t_s, 22.0, 38u64)
         if bh.mat != 0u64 {
             let bp = bs.visuals.v3_add(bounce_ro, bs.visuals.v3_scale(r_dir, bh.d))
             let bn = calc_normal(bp, shot_idx, t_s)
-            let bcol = shade_hit(bp, bn, bs.visuals.v3_scale(r_dir, -1.0), bh.mat, shot_idx, env_mode, t_s, accent_lin, shade_anim, textures, false)
+            let bcol = shade_hit(bp, bn, bs.visuals.v3_scale(r_dir, -1.0), bh.mat, shot_idx, env_mode, t_s, accent_lin, shade_anim, textures, studio_hdri, backdrop_mode, false)
             let dist_fade = std.f64.exp(-bh.d * 0.10)
             let gloss = std.num.clamp((1.0 - surf.roughness * 1.25) * dist_fade, 0.08, 0.72)
             env_spec = bs.visuals.v3_mix(env_spec, bcol, gloss)
@@ -233,6 +249,10 @@ priv fn shade_hit(
         eval_ishtar_sky(n)
     } else {
         bs.visuals.eval_arch_env(n, env_mode, accent_lin)
+    }
+    if studio_hdri.is_valid() {
+        let hdr_diff = soft_clamp_hdri(bs.visuals.sample_hdri_equirect(studio_hdri, n))
+        env_diff = bs.visuals.v3_mix(env_diff, hdr_diff, hdr_ibl_w)
     }
     let ibl_diff_w = if is_ishtar { 0.30 } else { 0.42 }
     let ibl_diff = bs.visuals.v3_scale(bs.visuals.v3_mul(surf.albedo, env_diff), (1.0 - surf.metallic) * ibl_diff_w * ao)
@@ -291,7 +311,8 @@ priv fn ch01_raymarch_config(shot_idx: u64, full_ssaa: bool) -> bs.visuals.Rayma
     }
 }
 
-/// Evaluates one camera ray `(eye, rd)` including shading, fog, and volumetric light shafts.
+/// Evaluates one camera ray `(eye, rd)` including SDF raymarch, imported CC0 GLB meshes,
+/// studio HDRI IBL fill, optional `HybridPlateAndHdri` sky-miss plate sampling, fog, and light shafts.
 priv fn eval_ch01_camera_ray(
     eye: bs.visuals.V3,
     rd: bs.visuals.V3,
@@ -302,15 +323,34 @@ priv fn eval_ch01_camera_ray(
     accent_lin: bs.visuals.V3,
     shade_anim: bs.motion.ShadingTransitionSample,
     textures: Ch01PaperTextureSet,
+    glb_scene: bs.visuals.GlbScene,
+    backdrop_mode: BackdropMode,
+    media: LoadedShotMedia,
+    screen_u: f64,
+    screen_v: f64,
 ) -> (bs.visuals.V3, u64) {
     let hit = raymarch(eye, rd, shot_idx, t_s, cfg.max_dist, cfg.max_steps)
-    let lin = if hit.mat != 0u64 {
-        let p = bs.visuals.v3_add(eye, bs.visuals.v3_scale(rd, hit.d))
-        let n = calc_normal(p, shot_idx, t_s)
+    let sdf_d = if hit.mat != 0u64 { hit.d } else { cfg.max_dist }
+    let glb_hit = bs.visuals.ray_intersect_glb_scene(glb_scene, eye, rd, sdf_d)
+    let use_glb = glb_hit.hit && glb_hit.d < sdf_d
+    let hit_mat = if use_glb { glb_hit.mat } else { hit.mat }
+    let hit_d = if use_glb { glb_hit.d } else { hit.d }
+    let lin = if hit_mat != 0u64 {
+        let p = bs.visuals.v3_add(eye, bs.visuals.v3_scale(rd, hit_d))
+        let n = if use_glb { glb_hit.n } else { calc_normal(p, shot_idx, t_s) }
         let v = bs.visuals.v3_scale(rd, -1.0)
-        let shaded = shade_hit(p, n, v, hit.mat, shot_idx, cam.env_mode, t_s, accent_lin, shade_anim, textures, cfg.max_steps >= 90u64)
-        let fog = 1.0 - std.f64.exp(-hit.d * hit.d * cam.fog_density)
+        let shaded = shade_hit(p, n, v, hit_mat, shot_idx, cam.env_mode, t_s, accent_lin, shade_anim, textures, media.hdri, backdrop_mode, cfg.max_steps >= 90u64)
+        let fog = 1.0 - std.f64.exp(-hit_d * hit_d * cam.fog_density)
         bs.visuals.v3_mix(shaded, cam.fog_col, std.num.clamp(fog, 0.0, 0.82))
+    } else if backdrop_mode == .HybridPlateAndHdri && media.plate_width > 0u64 && media.plate_height > 0u64 && media.plate_rgb.len() >= media.plate_width * media.plate_height * 3u64 {
+        let plate_lin = bs.visuals.sample_plate_rgb_bilinear(media.plate_rgb.view_of(), media.plate_width, media.plate_height, screen_u, screen_v)
+        let proc_sky = bs.visuals.eval_arch_env(rd, cam.env_mode, accent_lin)
+        let sky_base = if media.hdri.is_valid() {
+            bs.visuals.v3_mix(proc_sky, soft_clamp_hdri(bs.visuals.sample_hdri_equirect(media.hdri, rd)), 0.25)
+        } else {
+            proc_sky
+        }
+        bs.visuals.v3_mix(sky_base, bs.visuals.v3_scale(plate_lin, 0.85), 0.72)
     } else if shot_idx == 1u64 {
         eval_ishtar_sky(rd)
     } else {
@@ -329,18 +369,21 @@ priv fn eval_ch01_camera_ray(
         bs.visuals.v3_add(lin, bs.visuals.v3_scale(cam.shaft_a_col, ga)),
         bs.visuals.v3_scale(cam.shaft_b_col, gb),
     )
-    (lin2, hit.mat)
+    (lin2, hit_mat)
 }
 
-/// Renders a full `width x height` architectural 3D OpenPBR/SDF plate with live `t_s` camera/lighting
-/// motion, `ShotControls`, loaded 3D textures, and explicit 2x2 rotated-grid SSAA control.
-pub fn render_ch01_3d_plate_with_textures_ssaa(
+/// Renders a full `width x height` architectural 3D OpenPBR/SDF + imported GLB plate with live `t_s`
+/// camera/lighting motion, `ShotControls`, loaded 3D textures, imported CC0 GLB scene,
+/// pre-loaded `LoadedShotMedia` (resolved plate + decoded studio HDRI), and explicit 2x2 SSAA control.
+pub fn render_ch01_3d_plate_with_media_glb_ssaa(
     spec: Ch01ShotSpec,
     width: u64,
     height: u64,
     t_s: f64,
     controls: bs.params.ShotControls,
     textures: Ch01PaperTextureSet,
+    glb_scene: bs.visuals.GlbScene,
+    media: LoadedShotMedia,
     enable_ssaa: bool,
 ) -> Vec<u8> {
     let out = Vec.filled(width * height * 3u64, 0u8)
@@ -383,18 +426,22 @@ pub fn render_ch01_3d_plate_with_textures_ssaa(
                         2u64 => (0.125, 0.75),
                         _ => (0.625, 0.875),
                     }
-                    let ny = 1.0 - 2.0 * (y.to_f64() + oy) / hf
-                    let nx = (2.0 * (x.to_f64() + ox) / wf - 1.0) * aspect
+                    let su = (x.to_f64() + ox) / wf
+                    let sv = (y.to_f64() + oy) / hf
+                    let ny = 1.0 - 2.0 * sv
+                    let nx = (2.0 * su - 1.0) * aspect
                     let rd = bs.visuals.camera_ray_dir(basis, nx, ny)
-                    let (lin_s, _) = eval_ch01_camera_ray(eye, rd, spec.index, cam, cfg, t_s, accent_lin, shade_anim, textures)
+                    let (lin_s, _) = eval_ch01_camera_ray(eye, rd, spec.index, cam, cfg, t_s, accent_lin, shade_anim, textures, glb_scene, spec.backdrop_mode, media, su, sv)
                     acc = bs.visuals.v3_add(acc, lin_s)
                 }
                 bs.visuals.v3_scale(acc, 0.25)
             } else {
-                let ny0 = 1.0 - 2.0 * (y.to_f64() + 0.5) / hf
-                let nx0 = (2.0 * (x.to_f64() + 0.5) / wf - 1.0) * aspect
+                let su0 = (x.to_f64() + 0.5) / wf
+                let sv0 = (y.to_f64() + 0.5) / hf
+                let ny0 = 1.0 - 2.0 * sv0
+                let nx0 = (2.0 * su0 - 1.0) * aspect
                 let rd0 = bs.visuals.camera_ray_dir(basis, nx0, ny0)
-                let (lin0, _) = eval_ch01_camera_ray(eye, rd0, spec.index, cam, cfg, t_s, accent_lin, shade_anim, textures)
+                let (lin0, _) = eval_ch01_camera_ray(eye, rd0, spec.index, cam, cfg, t_s, accent_lin, shade_anim, textures, glb_scene, spec.backdrop_mode, media, su0, sv0)
                 lin0
             }
             let c = bs.visuals.agx_tonemap_to_srgb(bs.visuals.v3_scale(lin_avg, vig))
@@ -407,27 +454,13 @@ pub fn render_ch01_3d_plate_with_textures_ssaa(
     out
 }
 
-/// Renders a full `width x height` architectural 3D OpenPBR/SDF plate with live `t_s` camera/lighting
-/// motion, `ShotControls`, and loaded 3D UV-mapped `Kufam` paper textures (`Ch01PaperTextureSet`).
-pub fn render_ch01_3d_plate_with_textures(
-    spec: Ch01ShotSpec,
-    width: u64,
-    height: u64,
-    t_s: f64,
-    controls: bs.params.ShotControls,
-    textures: Ch01PaperTextureSet,
-) -> Vec<u8> {
-    render_ch01_3d_plate_with_textures_ssaa(spec, width, height, t_s, controls, textures, true)
-}
-
-/// Renders a full `width x height` architectural 3D OpenPBR/SDF plate with live `t_s` camera/lighting
-/// motion and `ShotControls` (pure-CPU fallback without external paper textures).
-pub fn render_ch01_3d_plate_with_controls(
+/// Pure-CPU test convenience wrapper without external paper textures or on-disk media.
+priv fn render_ch01_3d_plate_with_controls(
     spec: Ch01ShotSpec,
     width: u64,
     height: u64,
     t_s: f64,
     controls: bs.params.ShotControls,
 ) -> Vec<u8> {
-    render_ch01_3d_plate_with_textures(spec, width, height, t_s, controls, empty_paper_texture_set())
+    render_ch01_3d_plate_with_media_glb_ssaa(spec, width, height, t_s, controls, empty_paper_texture_set(), bs.visuals.empty_glb_scene(), empty_loaded_shot_media(), true)
 }

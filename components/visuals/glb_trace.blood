@@ -1,0 +1,186 @@
+/// World-space GLB Instance & Flat AABB BVH Ray-Triangle Intersector (`bs.visuals`).
+/// Complements `glb_mesh.blood` with O(1) world-AABB rejection and O(log N) Möller-Trumbore
+/// ray-triangle intersection with smooth barycentric vertex normals.
+namespace bs.visuals
+
+/// World-space placed instance of a `GlbMesh` with precomputed trig & world AABB.
+pub struct GlbInstance {
+    pub mesh_idx: u64
+    pub pos: V3
+    pub scale: f64
+    pub cos_y: f64
+    pub sin_y: f64
+    pub mat: u64
+    pub w_min: V3
+    pub w_max: V3
+}
+
+/// Ray-triangle intersection result against a `GlbScene`.
+@derive(Copy)
+pub struct GlbHit {
+    pub hit: bool
+    pub d: f64
+    pub n: V3
+    pub mat: u64
+}
+
+/// Collection of parsed GLB meshes and their world-space instances for one shot.
+pub struct GlbScene {
+    pub meshes: Vec<GlbMesh>
+    pub instances: Vec<GlbInstance>
+}
+
+pub fn empty_glb_scene() -> GlbScene {
+    GlbScene { meshes: [], instances: [] }
+}
+
+/// Creates a world-space placed `GlbInstance` with conservative world AABB for O(1) ray rejection.
+pub fn make_glb_instance(mesh_idx: u64, mesh: GlbMesh, pos: V3, scale: f64, yaw: f64, mat: u64) -> GlbInstance {
+    let rx = std.num.max(std.f64.abs(mesh.min_x), std.f64.abs(mesh.max_x))
+    let rz = std.num.max(std.f64.abs(mesh.min_z), std.f64.abs(mesh.max_z))
+    let rad_xz = std.f64.sqrt(rx * rx + rz * rz) * scale + 0.02
+    GlbInstance {
+        mesh_idx,
+        pos,
+        scale,
+        cos_y: std.f64.cos(yaw),
+        sin_y: std.f64.sin(yaw),
+        mat,
+        w_min: v3(pos.x - rad_xz, pos.y - 0.02, pos.z - rad_xz),
+        w_max: v3(pos.x + rad_xz, pos.y + scale + 0.02, pos.z + rad_xz),
+    }
+}
+
+priv fn ray_aabb_hit(
+    ro: V3,
+    inv_d: V3,
+    min_x: f64,
+    min_y: f64,
+    min_z: f64,
+    max_x: f64,
+    max_y: f64,
+    max_z: f64,
+    t_max: f64,
+) -> bool {
+    let tx1 = (min_x - ro.x) * inv_d.x
+    let tx2 = (max_x - ro.x) * inv_d.x
+    let tmin = std.num.min(tx1, tx2)
+    let tmax = std.num.max(tx1, tx2)
+
+    let ty1 = (min_y - ro.y) * inv_d.y
+    let ty2 = (max_y - ro.y) * inv_d.y
+    tmin = std.num.max(tmin, std.num.min(ty1, ty2))
+    tmax = std.num.min(tmax, std.num.max(ty1, ty2))
+
+    let tz1 = (min_z - ro.z) * inv_d.z
+    let tz2 = (max_z - ro.z) * inv_d.z
+    tmin = std.num.max(tmin, std.num.min(tz1, tz2))
+    tmax = std.num.min(tmax, std.num.max(tz1, tz2))
+
+    tmax >= std.num.max(0.001, tmin) && tmin < t_max
+}
+
+priv fn safe_inv(v: f64) -> f64 {
+    if std.f64.abs(v) < 1e-12 { if v < 0.0 { -1e12 } else { 1e12 } } else { 1.0 / v }
+}
+
+/// Intersects ray `(ro, rd)` against all `GlbInstance`s in `scene` up to `max_t`.
+pub fn ray_intersect_glb_scene(scene: GlbScene, ro: V3, rd: V3, max_t: f64) -> GlbHit {
+    if scene.instances.is_empty() {
+        return GlbHit { hit: false, d: max_t, n: v3(0.0, 1.0, 0.0), mat: 0u64 }
+    }
+    let inv_w = v3(safe_inv(rd.x), safe_inv(rd.y), safe_inv(rd.z))
+    let best_t = max_t
+    let best_n = v3(0.0, 1.0, 0.0)
+    let best_mat = 0u64
+    let found = false
+
+    for inst in scene.instances {
+        if !ray_aabb_hit(ro, inv_w, inst.w_min.x, inst.w_min.y, inst.w_min.z, inst.w_max.x, inst.w_max.y, inst.w_max.z, best_t) {
+            continue
+        }
+        let mesh = scene.meshes[inst.mesh_idx]
+        if mesh.bvh.is_empty() {
+            continue
+        }
+        let inv_s = 1.0 / inst.scale
+        let dx = ro.x - inst.pos.x
+        let dy = ro.y - inst.pos.y
+        let dz = ro.z - inst.pos.z
+        let lro = v3(
+            (dx * inst.cos_y - dz * inst.sin_y) * inv_s,
+            dy * inv_s,
+            (dx * inst.sin_y + dz * inst.cos_y) * inv_s,
+        )
+        let lrd = v3(
+            rd.x * inst.cos_y - rd.z * inst.sin_y,
+            rd.y,
+            rd.x * inst.sin_y + rd.z * inst.cos_y,
+        )
+        let inv_l = v3(safe_inv(lrd.x), safe_inv(lrd.y), safe_inv(lrd.z))
+        let local_best = best_t * inv_s
+
+        let stack: Vec<u64> = [0u64]
+        while !stack.is_empty() {
+            let ni = stack.pop() ?? 0u64
+            let node = mesh.bvh[ni]
+            if !ray_aabb_hit(lro, inv_l, node.min_x, node.min_y, node.min_z, node.max_x, node.max_y, node.max_z, local_best) {
+                continue
+            }
+            if node.count > 0u64 {
+                for ti in node.left..(node.left + node.count) {
+                    let a = mesh.tri_i0[ti]
+                    let b = mesh.tri_i1[ti]
+                    let c = mesh.tri_i2[ti]
+                    let v0x = mesh.v_x[a]
+                    let v0y = mesh.v_y[a]
+                    let v0z = mesh.v_z[a]
+                    let e1x = mesh.v_x[b] - v0x
+                    let e1y = mesh.v_y[b] - v0y
+                    let e1z = mesh.v_z[b] - v0z
+                    let e2x = mesh.v_x[c] - v0x
+                    let e2y = mesh.v_y[c] - v0y
+                    let e2z = mesh.v_z[c] - v0z
+                    let hx = lrd.y * e2z - lrd.z * e2y
+                    let hy = lrd.z * e2x - lrd.x * e2z
+                    let hz = lrd.x * e2y - lrd.y * e2x
+                    let det = e1x * hx + e1y * hy + e1z * hz
+                    if std.f64.abs(det) < 1e-9 { continue }
+                    let f = 1.0 / det
+                    let sx = lro.x - v0x
+                    let sy = lro.y - v0y
+                    let sz = lro.z - v0z
+                    let u = f * (sx * hx + sy * hy + sz * hz)
+                    if u < 0.0 || u > 1.0 { continue }
+                    let qx = sy * e1z - sz * e1y
+                    let qy = sz * e1x - sx * e1z
+                    let qz = sx * e1y - sy * e1x
+                    let vv = f * (lrd.x * qx + lrd.y * qy + lrd.z * qz)
+                    if vv < 0.0 || u + vv > 1.0 { continue }
+                    let t_loc = f * (e2x * qx + e2y * qy + e2z * qz)
+                    if t_loc > 0.001 && t_loc < local_best {
+                        local_best = t_loc
+                        best_t = t_loc * inst.scale
+                        let w0 = 1.0 - u - vv
+                        let lnx = mesh.n_x[a] * w0 + mesh.n_x[b] * u + mesh.n_x[c] * vv
+                        let lny = mesh.n_y[a] * w0 + mesh.n_y[b] * u + mesh.n_y[c] * vv
+                        let lnz = mesh.n_z[a] * w0 + mesh.n_z[b] * u + mesh.n_z[c] * vv
+                        let wn = v3_norm(v3(
+                            lnx * inst.cos_y + lnz * inst.sin_y,
+                            lny,
+                            -lnx * inst.sin_y + lnz * inst.cos_y,
+                        ))
+                        best_n = if v3_dot(wn, rd) > 0.0 { v3_scale(wn, -1.0) } else { wn }
+                        best_mat = inst.mat
+                        found = true
+                    }
+                }
+            } else {
+                stack.push(node.right)
+                stack.push(node.left)
+            }
+        }
+    }
+
+    GlbHit { hit: found, d: best_t, n: best_n, mat: best_mat }
+}

@@ -3,8 +3,8 @@
 /// with W3C `cICP`/`iCCP`/`sRGB` chunks for `ch-02`..`ch-14` (`bs.iraq_digital_govt`).
 namespace bs.iraq_digital_govt
 
-/// Composites the 3D architectural studio floor grid, monolith rim lighting, and radial bloom
-/// over an optional real decoded photographic plate (`bg_plate_rgb`, `width * height * 3` RGB24).
+/// Composites the 3D architectural studio floor grid, monolith rim/fill lighting (sampled from
+/// the decoded studio HDRI when valid), and radial bloom over a decoded photographic plate.
 pub fn composite_chapter_3d_over_plate(
     spec: ChapterShotSpec,
     width: u64,
@@ -13,6 +13,7 @@ pub fn composite_chapter_3d_over_plate(
     controls: bs.params.ShotControls,
     backend: bs.scene.RenderBackend,
     bg_plate_rgb: Option<Vec<u8>>,
+    studio_hdri: bs.visuals.HdriEnvMap,
 ) -> Vec<u8> {
     let rgb = Vec.filled(width * height * 3u64, 0u8)
     let expected_len = width * height * 3u64
@@ -20,6 +21,7 @@ pub fn composite_chapter_3d_over_plate(
         .Some(p) => p.len() == expected_len
         .None => false
     }
+    let has_hdri = studio_hdri.is_valid()
     let acc = shot_accent_color(spec.accent_kind)
     let ev_gain = std.num.clamp(std.f64.pow(2.0, controls.exposure_ev * 0.25), 0.75, 1.35)
     let rim_boost = if backend == .BloodshotNative { 1.12 } else { 1.0 }
@@ -62,16 +64,28 @@ pub fn composite_chapter_3d_over_plate(
                 }
             }
 
-            // Right-side 3D architectural monolith / server bay silhouette with OpenPBR rim light
+            // Right-side 3D architectural monolith / server bay silhouette with OpenPBR + studio HDRI rim/fill light
             let dx = nx - (0.72 + cam_shift * 0.35)
             let dy = ny - 0.52
             let in_monolith = std.f64.abs(dx) < 0.14 && std.f64.abs(dy) < 0.22
             if in_monolith {
-                let rim = if std.f64.abs(dx) > 0.125 || std.f64.abs(dy) > 0.205 { 0.48 * rim_boost } else { 0.10 }
+                let is_rim = std.f64.abs(dx) > 0.125 || std.f64.abs(dy) > 0.205
+                let rim = if is_rim { 0.48 * rim_boost } else { 0.10 }
                 let facet = 0.6 + 0.4 * std.f64.cos((dx * 16.0) + t_s)
                 r = r * 0.45 + (28.0 + acc.r.to_f64() * rim) * facet
                 g = g * 0.45 + (24.0 + acc.g.to_f64() * rim) * facet
                 b = b * 0.45 + (46.0 + acc.b.to_f64() * rim) * facet
+                if has_hdri {
+                    let n_dir = bs.visuals.v3_norm(bs.visuals.v3(dx * 5.0, -dy * 2.4, 0.72))
+                    let rim_dir = bs.visuals.v3_norm(bs.visuals.v3(dx * 6.5, 0.35 - dy * 2.0, -0.55))
+                    let hdr_fill = bs.visuals.sample_hdri_equirect(studio_hdri, n_dir)
+                    let hdr_rim = bs.visuals.sample_hdri_equirect(studio_hdri, rim_dir)
+                    let fill_gain = 36.0 * ev_gain
+                    let rim_gain = if is_rim { 64.0 * rim_boost * ev_gain } else { 18.0 * ev_gain }
+                    r += (hdr_fill.x / (1.0 + hdr_fill.x)) * fill_gain + (hdr_rim.x / (1.0 + hdr_rim.x)) * rim_gain
+                    g += (hdr_fill.y / (1.0 + hdr_fill.y)) * fill_gain + (hdr_rim.y / (1.0 + hdr_rim.y)) * rim_gain
+                    b += (hdr_fill.z / (1.0 + hdr_fill.z)) * fill_gain + (hdr_rim.z / (1.0 + hdr_rim.z)) * rim_gain
+                }
             }
 
             // Soft radial studio key light bloom behind right-side 3D hero
@@ -90,7 +104,26 @@ pub fn composite_chapter_3d_over_plate(
 }
 
 /// Renders a deterministic 3D architectural/mechanical studio plate (`width x height`)
-/// composited over the shot's manifest-resolved on-disk sRGB photographic plate.
+/// composited over the shot's manifest-resolved on-disk sRGB photographic plate and
+/// lit with the decoded studio HDRI using an explicit `MediaResolver` (fail-closed).
+pub fn render_chapter_3d_plate_with_resolver(
+    resolver: bs.visuals.MediaResolver,
+    root: str,
+    spec: ChapterShotSpec,
+    width: u64,
+    height: u64,
+    t_s: f64,
+    controls: bs.params.ShotControls,
+    backend: bs.scene.RenderBackend,
+) -> Vec<u8> needs { std.sys.Fs } fails { bs.visuals.AssetLayoutError } {
+    let plate_rgb = load_resolved_plate_rgb_with_resolver(resolver, root, spec.shot_id, spec.plate_id, width, height)?
+    let (_, studio_hdri) = load_resolved_studio_hdri_with_resolver(resolver, root)?
+    composite_chapter_3d_over_plate(spec, width, height, t_s, controls, backend, .Some(plate_rgb), studio_hdri)
+}
+
+/// Renders a deterministic 3D architectural/mechanical studio plate (`width x height`)
+/// composited over the shot's manifest-resolved on-disk sRGB photographic plate and
+/// lit with the decoded studio HDRI (fail-closed on missing plates, HDRI, or forbidden flag/map paths).
 pub fn render_chapter_3d_plate(
     spec: ChapterShotSpec,
     width: u64,
@@ -98,12 +131,13 @@ pub fn render_chapter_3d_plate(
     t_s: f64,
     controls: bs.params.ShotControls,
     backend: bs.scene.RenderBackend,
-) -> Vec<u8> needs { std.sys.Fs } {
-    let plate_rgb = load_resolved_plate_rgb(spec, width, height)
-    composite_chapter_3d_over_plate(spec, width, height, t_s, controls, backend, plate_rgb)
+) -> Vec<u8> needs { std.sys.Fs } fails { bs.visuals.AssetLayoutError } {
+    let resolver = load_episode_media_resolver()?
+    let root = resolve_episode_repo_root()
+    render_chapter_3d_plate_with_resolver(resolver, root, spec, width, height, t_s, controls, backend)?
 }
 
-/// Pixel readout (`--pick x,y`) on any chapter shot.
+/// Pixel readout (`--pick x,y`) on any chapter shot (fail-closed on missing media).
 pub fn pick_chapter_pixel_at(
     spec: ChapterShotSpec,
     x: u64,
@@ -111,8 +145,8 @@ pub fn pick_chapter_pixel_at(
     t_s: f64,
     controls: bs.params.ShotControls,
     backend: bs.scene.RenderBackend,
-) -> Ch01PixelPick needs { std.sys.Fs } {
-    let rgb = render_chapter_3d_plate(spec, 320u64, 180u64, t_s, controls, backend)
+) -> Ch01PixelPick needs { std.sys.Fs } fails { bs.visuals.AssetLayoutError } {
+    let rgb = render_chapter_3d_plate(spec, 320u64, 180u64, t_s, controls, backend)?
     let sx = std.num.min((x * 320u64) / RENDER_W, 319u64)
     let sy = std.num.min((y * 180u64) / RENDER_H, 179u64)
     let idx = (sy * 320u64 + sx) * 3u64
@@ -181,29 +215,10 @@ pub fn build_chapter_overlay_html(
     h
 }
 
-priv fn resolve_chapter_asset_root() -> str needs { std.sys.Fs } {
+/// Resolves the repository root for `file://` chapter font/plate URLs (pure `Fs`, zero `Process`).
+pub fn resolve_chapter_asset_root() -> str needs { std.sys.Fs } {
     let resolved = std.path.resolve(".") catch {
         std.sys.IoError { .. } => return "."
     }
     if resolved.is_empty() { "." } else { resolved }
-}
-
-/// Renders a targeted `1280x720` HD PNG still for any `ch-02`..`ch-14` shot purely in Blood
-/// (zero headless Chrome, zero `/tmp/bs_*` paths, zero `rm -rf` or `pwd` subprocesses)
-/// with `cICP`/`iCCP`/`sRGB` W3C PNG chunks preserved.
-pub fn render_chapter_shot_png_at(
-    spec: ChapterShotSpec,
-    out_dir: str,
-    filename: str,
-    t_s: f64,
-    controls: bs.params.ShotControls,
-    backend: bs.scene.RenderBackend,
-) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all(out_dir)?
-    let rgb = render_chapter_3d_plate(spec, RENDER_W, RENDER_H, t_s, controls, backend)
-    let raw_png = bs.png.encode_rgb_png(RENDER_W, RENDER_H, rgb)
-    let tagged_png = bs.seo.inject_srgb_png_chunks(raw_png)
-    let out_png = std.path.join(out_dir, filename)
-    std.sys.Fs.write(out_png, tagged_png)?
-    out_png
 }
