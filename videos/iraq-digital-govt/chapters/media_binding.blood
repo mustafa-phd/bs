@@ -55,23 +55,48 @@ pub fn load_episode_media_resolver() -> bs.visuals.MediaResolver needs { std.sys
     bs.visuals.MediaResolver.from_manifest_json(raw_json, existing)?
 }
 
-/// Resolves a chapter shot's photographic `Tex2D` plate from `media_manifest.json`,
-/// reads the verified sRGB PNG from disk, and area-average downsamples it to `width x height` RGB24.
-pub fn load_resolved_plate_rgb(
-    spec: ChapterShotSpec,
+/// Loaded photographic plate + decoded studio HDRI environment map for a single shot.
+pub struct LoadedShotMedia {
+    pub plate_id: str
+    pub plate_path: str
+    pub plate_width: u64
+    pub plate_height: u64
+    pub plate_rgb: Vec<u8>
+    pub hdri_path: str
+    pub hdri: bs.visuals.HdriEnvMap
+}
+
+/// Empty sentinel `LoadedShotMedia` for pure-CPU unit tests that bypass on-disk I/O.
+priv fn empty_loaded_shot_media() -> LoadedShotMedia {
+    LoadedShotMedia {
+        plate_id: "",
+        plate_path: "",
+        plate_width: 0u64,
+        plate_height: 0u64,
+        plate_rgb: [],
+        hdri_path: "",
+        hdri: bs.visuals.empty_hdri_env(),
+    }
+}
+
+/// Resolves and decodes a photographic `Tex2D` plate using an explicit `MediaResolver` and repo root.
+/// Fails closed on missing manifest mapping, forbidden Iraqi flag / Iraq map paths, missing file,
+/// or PNG decode failure (never silently returns `.None`).
+pub fn load_resolved_plate_rgb_with_resolver(
+    resolver: bs.visuals.MediaResolver,
+    root: str,
+    shot_id: str,
+    plate_id: str,
     width: u64,
     height: u64,
-) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    let resolver = load_episode_media_resolver() catch {
-        bs.visuals.AssetLayoutError { .. } => return .None
-    }
-    let plate = resolver.resolve_plate_for_shot(spec.shot_id, spec.plate_id) catch {
-        bs.visuals.AssetLayoutError { .. } => return .None
-    }
-    let root = resolve_episode_repo_root()
+) -> Vec<u8> needs { std.sys.Fs } fails { bs.visuals.AssetLayoutError } {
+    let plate = resolver.resolve_plate_for_shot(shot_id, plate_id)?
     let full_path = std.path.join(root, plate.source_path)
     let png_bytes = std.sys.Fs.read(full_path) catch {
-        std.sys.IoError { .. } => return .None
+        std.sys.IoError { .. } => fail bs.visuals.AssetLayoutError {
+            code: "PLATE_IO_ERROR",
+            message: "failed to read resolved plate '$full_path' for shot '$shot_id'",
+        }
     }
     let loaded = bs.visuals.decode_and_downsample_plate_png(
         plate.id,
@@ -81,9 +106,136 @@ pub fn load_resolved_plate_rgb(
         width,
         height,
     ) catch {
-        bs.visuals.Plate8KError { .. } => return .None
+        e => fail bs.visuals.AssetLayoutError {
+            code: e.code,
+            message: e.message,
+        }
     }
-    .Some(loaded.rgb)
+    loaded.rgb
+}
+
+/// Resolves a chapter shot's photographic `Tex2D` plate from `media_manifest.json`,
+/// reads the verified sRGB PNG from disk, and area-average downsamples it to `width x height` RGB24.
+/// Fails closed on missing plates, missing files, or forbidden flag/map paths.
+pub fn load_resolved_plate_rgb(
+    spec: ChapterShotSpec,
+    width: u64,
+    height: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { bs.visuals.AssetLayoutError } {
+    let resolver = load_episode_media_resolver()?
+    let root = resolve_episode_repo_root()
+    load_resolved_plate_rgb_with_resolver(resolver, root, spec.shot_id, spec.plate_id, width, height)?
+}
+
+/// Resolves and decodes the verified on-disk studio HDRI (`Color2D.upload_env_hdr`, defaulting to
+/// `assets/hdri/poly_haven_f01830a4271b.hdr`) via `MediaResolver.resolve_hdri_path`.
+/// Fails closed on missing HDRI files, forbidden flag/map paths, or invalid `.hdr` data.
+pub fn load_resolved_studio_hdri_with_resolver(
+    resolver: bs.visuals.MediaResolver,
+    root: str,
+) -> (str, bs.visuals.HdriEnvMap) needs { std.sys.Fs } fails { bs.visuals.AssetLayoutError } {
+    let hdri_rel = resolver.resolve_hdri_path()?
+    if bs.visuals.is_forbidden_video_flag_path(hdri_rel) {
+        fail bs.visuals.AssetLayoutError {
+            code: "FLAG_FORBIDDEN_IN_HDRI",
+            message: "Iraqi flag path '$hdri_rel' is forbidden as studio HDRI",
+        }
+    }
+    if bs.visuals.is_forbidden_video_iraq_map_path(hdri_rel) {
+        fail bs.visuals.AssetLayoutError {
+            code: "IRAQ_MAP_FORBIDDEN_IN_HDRI",
+            message: "Iraq map path '$hdri_rel' is forbidden as studio HDRI",
+        }
+    }
+    let full_path = std.path.join(root, hdri_rel)
+    let raw = std.sys.Fs.read(full_path) catch {
+        std.sys.IoError { .. } => fail bs.visuals.AssetLayoutError {
+            code: "HDRI_IO_ERROR",
+            message: "failed to read studio HDRI '$full_path'",
+        }
+    }
+    let env = bs.visuals.decode_radiance_hdr_downsampled(raw.view_of(), 256u64, 128u64) catch {
+        e => fail bs.visuals.AssetLayoutError {
+            code: e.code,
+            message: e.message,
+        }
+    }
+    (hdri_rel, env)
+}
+
+/// Loads `media_manifest.json` and decodes the verified on-disk studio HDRI fail-closed.
+pub fn load_resolved_studio_hdri() -> (str, bs.visuals.HdriEnvMap) needs { std.sys.Fs } fails { bs.visuals.AssetLayoutError } {
+    let resolver = load_episode_media_resolver()?
+    let root = resolve_episode_repo_root()
+    load_resolved_studio_hdri_with_resolver(resolver, root)?
+}
+
+/// Returns the canonical `media_manifest.json` plate ID for a Chapter 1 shot.
+pub fn ch01_plate_id_for_shot(spec: Ch01ShotSpec) -> str {
+    if !spec.plate_id.is_empty() {
+        return spec.plate_id.clone()
+    }
+    match spec.index {
+        1u64 => "ziggurat_first",
+        2u64 => "s02_courthouse_entry",
+        3u64 => "s02b_court_decision",
+        4u64 => "s02c_legislation",
+        5u64 => "datacenter",
+        6u64 => "oilfield",
+        7u64 => "s05_gtmi_datacenter_racks",
+        8u64 => "cuneiform",
+        9u64 => "s12_ur_portal_1048",
+        _ => "baghdad_skyline",
+    }
+}
+
+/// Fail-closed Chapter 1 shot media loader backed by `MediaResolver`.
+/// Always validates both the resolved photographic plate and studio HDRI paths (enforcing
+/// on-disk existence and Iraqi flag / Iraq map rejection), decodes the studio HDRI once,
+/// and decodes the photographic plate RGB buffer when `spec.backdrop_mode == .HybridPlateAndHdri`.
+pub fn load_ch01_shot_media_with_resolver(
+    resolver: bs.visuals.MediaResolver,
+    root: str,
+    spec: Ch01ShotSpec,
+    width: u64,
+    height: u64,
+) -> LoadedShotMedia needs { std.sys.Fs } fails { bs.visuals.AssetLayoutError } {
+    let pid = ch01_plate_id_for_shot(spec)
+    let plate_spec = resolver.resolve_plate_for_shot(spec.shot_id, pid)?
+    let (hdri_path, hdri) = load_resolved_studio_hdri_with_resolver(resolver, root)?
+    let plate_full = std.path.join(root, plate_spec.source_path)
+    if !(std.sys.Fs.exists(plate_full) ?? false) {
+        fail bs.visuals.AssetLayoutError {
+            code: "ASSET_MISSING_ON_DISK",
+            message: "resolved plate '$plate_full' for Chapter 1 shot '${spec.shot_id}' does not exist on disk",
+        }
+    }
+    let (pw, ph, prgb): (u64, u64, Vec<u8>) = if spec.backdrop_mode == .HybridPlateAndHdri {
+        let rgb = load_resolved_plate_rgb_with_resolver(resolver, root, spec.shot_id, pid, width, height)?
+        (width, height, rgb)
+    } else {
+        (0u64, 0u64, [])
+    }
+    LoadedShotMedia {
+        plate_id: plate_spec.id,
+        plate_path: plate_spec.source_path,
+        plate_width: pw,
+        plate_height: ph,
+        plate_rgb: prgb,
+        hdri_path,
+        hdri,
+    }
+}
+
+/// Loads `media_manifest.json` and resolves/decodes Chapter 1 shot media fail-closed.
+pub fn load_ch01_shot_media(
+    spec: Ch01ShotSpec,
+    width: u64,
+    height: u64,
+) -> LoadedShotMedia needs { std.sys.Fs } fails { bs.visuals.AssetLayoutError } {
+    let resolver = load_episode_media_resolver()?
+    let root = resolve_episode_repo_root()
+    load_ch01_shot_media_with_resolver(resolver, root, spec, width, height)?
 }
 
 /// Additive schedule adapter mapping Chapter 1's 10 compiled shots (`ch01_shot_specs()`)
