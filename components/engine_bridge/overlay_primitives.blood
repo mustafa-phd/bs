@@ -1,0 +1,228 @@
+/// Unified 8-bit/16-bit native overlay drawing primitives (`bs.engine_bridge`).
+/// Split from `native_overlays.blood` to deduplicate 8-bit and 16-bit compositing
+/// and enforce a strict `>= 24pt` (`MIN_SAFE_TEXT_PT`) floor on all rendered text.
+namespace bs.engine_bridge
+
+priv fn accent_srgb_for_kind(kind: str) -> bs.tokens.Srgb {
+    match kind {
+        "teal" => bs.tokens.Srgb { r: 46u8, g: 212u8, b: 191u8 }
+        "coral" => bs.tokens.Srgb { r: 245u8, g: 118u8, b: 140u8 }
+        "sky" => bs.tokens.Srgb { r: 90u8, g: 194u8, b: 248u8 }
+        _ => bs.tokens.Srgb { r: 245u8, g: 196u8, b: 82u8 }
+    }
+}
+
+priv struct OverlayTarget {
+    is_u16: bool
+    width: u64
+    height: u64
+    rgb8: Vec<u8>
+    rgb16: Vec<u16>
+}
+
+priv fn overlay_blend_px(mut tgt: OverlayTarget, x: u64, y: u64, c: bs.tokens.Srgb, alpha: f64) {
+    if tgt.is_u16 {
+        blend_px_u16(mut tgt.rgb16, tgt.width, tgt.height, x, y, c, alpha)
+    } else {
+        blend_px_u8(mut tgt.rgb8, tgt.width, tgt.height, x, y, c, alpha)
+    }
+}
+
+priv fn overlay_draw_filled_rect(
+    mut tgt: OverlayTarget,
+    x0: u64,
+    y0: u64,
+    x1: u64,
+    y1: u64,
+    c: bs.tokens.Srgb,
+    alpha: f64,
+) {
+    let cx0 = std.num.min(x0, tgt.width)
+    let cy0 = std.num.min(y0, tgt.height)
+    let cx1 = std.num.min(x1, tgt.width)
+    let cy1 = std.num.min(y1, tgt.height)
+    for y in cy0..cy1 {
+        for x in cx0..cx1 {
+            overlay_blend_px(mut tgt, x, y, c, alpha)
+        }
+    }
+}
+
+priv fn overlay_draw_circle(
+    mut tgt: OverlayTarget,
+    cx: f64,
+    cy: f64,
+    r: f64,
+    fill: bs.tokens.Srgb,
+    border: bs.tokens.Srgb,
+    alpha: f64,
+) {
+    let x0 = std.f64.floor(std.num.max(0.0, cx - r - 2.0)).to_u64()
+    let y0 = std.f64.floor(std.num.max(0.0, cy - r - 2.0)).to_u64()
+    let x1 = std.num.min(tgt.width, std.f64.ceil(std.num.max(0.0, cx + r + 2.0)).to_u64())
+    let y1 = std.num.min(tgt.height, std.f64.ceil(std.num.max(0.0, cy + r + 2.0)).to_u64())
+    for y in y0..y1 {
+        let dy = y.to_f64() + 0.5 - cy
+        for x in x0..x1 {
+            let dx = x.to_f64() + 0.5 - cx
+            let d = std.f64.sqrt(dx * dx + dy * dy)
+            if d <= r + 1.0 {
+                let aa = std.num.clamp(r + 1.0 - d, 0.0, 1.0) * alpha
+                let col = if d >= r - 2.5 { border } else { fill }
+                overlay_blend_px(mut tgt, x, y, col, aa)
+            }
+        }
+    }
+}
+
+priv fn overlay_blit_rgb_box(
+    mut tgt: OverlayTarget,
+    src: Vec<u8>,
+    sw: u64,
+    sh: u64,
+    x0: u64,
+    y0: u64,
+    bw: u64,
+    bh: u64,
+    alpha: f64,
+    skip_dark_key: bool,
+) {
+    if sw == 0u64 || sh == 0u64 || bw == 0u64 || bh == 0u64 || src.len() < sw * sh * 3u64 { return }
+    let x1 = std.num.min(tgt.width, x0 + bw)
+    let y1 = std.num.min(tgt.height, y0 + bh)
+    for y in y0..y1 {
+        let sy = std.num.min(((y - y0) * sh) / bh, sh - 1u64)
+        for x in x0..x1 {
+            let sx = std.num.min(((x - x0) * sw) / bw, sw - 1u64)
+            let si = (sy * sw + sx) * 3u64
+            let r = src[si]
+            let g = src[si + 1u64]
+            let b = src[si + 2u64]
+            if skip_dark_key && r < 14u8 && g < 14u8 && b < 14u8 { continue }
+            overlay_blend_px(mut tgt, x, y, bs.tokens.Srgb { r, g, b }, alpha)
+        }
+    }
+}
+
+/// Rasterizes UTF-8 Arabic/mixed text inside `[x0_f, x1_f] x [y0_f, y1_f]` strictly enforcing
+/// `>= MIN_SAFE_TEXT_PT` (24.0pt) with zero width shrinking below 24pt.
+priv fn overlay_rasterize_text_in_box(
+    mut tgt: OverlayTarget,
+    font: TtfFont,
+    text: str,
+    pt: f64,
+    bold: bool,
+    x0_f: f64,
+    x1_f: f64,
+    y0_f: f64,
+    y1_f: f64,
+    sy: f64,
+    ink: bs.tokens.Srgb,
+    alpha: f64,
+    center_h: bool,
+) -> (u64, f64) {
+    if text.trim().is_empty() || x1_f <= x0_f + 4.0 || y1_f <= y0_f + 4.0 { return (0u64, 0.0) }
+    let clamped_pt = std.num.max(pt, MIN_SAFE_TEXT_PT)
+    let min_scale = (MIN_SAFE_TEXT_PT * sy) / font.units_per_em.to_f64()
+    let scale = (clamped_pt * sy) / font.units_per_em.to_f64()
+    let max_w = std.num.max(8.0, x1_f - x0_f)
+    let lines = wrap_text_lines(font, text, scale, max_w)
+    let line_gids: Vec<Vec<u64>> = []
+    let max_lw = 0.0
+    for ln in lines {
+        let gids = shape_text_to_visual_gids(font, ln)
+        let lw = measure_gids_width(font, gids, scale)
+        if lw > max_lw { max_lw = lw }
+        line_gids.push(gids)
+    }
+    if max_lw > max_w && max_lw > 1.0 {
+        scale = std.num.max(min_scale, scale * (max_w / max_lw))
+    }
+    let eff_pt = std.num.max(MIN_SAFE_TEXT_PT, if sy > 0.0001 { (scale * font.units_per_em.to_f64()) / sy } else { clamped_pt })
+    let ascent = font.ascender.to_f64() * scale
+    let descent = std.f64.abs(font.descender.to_f64()) * scale
+    let line_h = ascent + descent
+    let gap = std.num.max(2.0, line_h * 0.20)
+    let edges: Vec<EdgeSeg> = []
+    for li in 0u64..line_gids.len() {
+        let gids = line_gids[li]
+        let lw = measure_gids_width(font, gids, scale)
+        let base_y = y0_f + ascent + li.to_f64() * (line_h + gap)
+        if base_y > y1_f { break }
+        let cx = if center_h {
+            x0_f + std.num.max(0.0, (max_w - lw) * 0.5)
+        } else {
+            std.num.max(x0_f, x1_f - lw)
+        }
+        for gid in gids {
+            let outline = ttf_decode_glyph(font, gid, 0u64)
+            let ge = flatten_outline_edges(outline, cx, base_y, scale)
+            for e in ge { edges.push(e) }
+            cx += outline.advance * scale
+        }
+    }
+    let bx0 = std.num.min(tgt.width, std.f64.floor(std.num.max(0.0, x0_f)).to_u64())
+    let by0 = std.num.min(tgt.height, std.f64.floor(std.num.max(0.0, y0_f)).to_u64())
+    let bx1 = std.num.min(tgt.width, std.f64.ceil(std.num.max(x0_f, x1_f)).to_u64())
+    let by1 = std.num.min(tgt.height, std.f64.ceil(std.num.max(y0_f, y1_f)).to_u64())
+    if bx1 <= bx0 || by1 <= by0 { return (0u64, eff_pt) }
+    let cov = rasterize_edges_mask(edges, bx0, by0, bx1, by1, bold)
+    let bw = bx1 - bx0
+    let drawn = 0u64
+    for py in by0..by1 {
+        let ro = (py - by0) * bw
+        for px in bx0..bx1 {
+            let c = std.num.clamp(cov[ro + (px - bx0)], 0.0, 1.0)
+            if c > 0.02 {
+                overlay_blend_px(mut tgt, px, py, ink, c * alpha)
+                drawn += 1u64
+            }
+        }
+    }
+    (drawn, eff_pt)
+}
+
+priv fn draw_filled_rect_u8(
+    mut rgb: Vec<u8>,
+    w: u64,
+    h: u64,
+    x0: u64,
+    y0: u64,
+    x1: u64,
+    y1: u64,
+    c: bs.tokens.Srgb,
+    alpha: f64,
+) {
+    let cx0 = std.num.min(x0, w)
+    let cy0 = std.num.min(y0, h)
+    let cx1 = std.num.min(x1, w)
+    let cy1 = std.num.min(y1, h)
+    for y in cy0..cy1 {
+        for x in cx0..cx1 {
+            blend_px_u8(mut rgb, w, h, x, y, c, alpha)
+        }
+    }
+}
+
+priv fn rasterize_text_in_box_u8(
+    mut rgb: Vec<u8>,
+    w: u64,
+    h: u64,
+    font: TtfFont,
+    text: str,
+    pt: f64,
+    bold: bool,
+    x0_f: f64,
+    x1_f: f64,
+    y0_f: f64,
+    y1_f: f64,
+    sy: f64,
+    ink: bs.tokens.Srgb,
+    alpha: f64,
+    center_h: bool,
+) -> u64 {
+    let tgt = OverlayTarget { is_u16: false, width: w, height: h, rgb8: std.mem.take(mut rgb), rgb16: [] }
+    let (drawn, _) = overlay_rasterize_text_in_box(mut tgt, font, text, pt, bold, x0_f, x1_f, y0_f, y1_f, sy, ink, alpha, center_h)
+    rgb = tgt.rgb8
+    drawn
+}

@@ -1,0 +1,267 @@
+/// Native Blood glTF 2.0 Binary (`.glb`) Exporter (`bs.visuals`).
+/// Split from `glb_qa.blood` to keep every Blood module `<= 450` lines.
+/// Preserves all per-triangle secondary mesh materials as distinct glTF primitives
+/// and JSON-escapes scene, mesh, node, and material names.
+namespace bs.visuals
+
+priv fn push_u32_le_qa(mut buf: Vec<u8>, v: u64) {
+    buf.push((v % 256u64).to_u8())
+    buf.push(((v / 256u64) % 256u64).to_u8())
+    buf.push(((v / 65536u64) % 256u64).to_u8())
+    buf.push(((v / 16777216u64) % 256u64).to_u8())
+}
+
+/// Encodes an `f64` value into IEEE-754 little-endian binary32 (`f32`) 4 bytes.
+priv fn encode_f32_le_bits(val: f64) -> u64 {
+    if val == 0.0 || val != val { return 0u64 }
+    let sign_bit = if val < 0.0 { 2147483648u64 } else { 0u64 }
+    let a = if val < 0.0 { -val } else { val }
+    if a < 1.17549435e-38 { return sign_bit }
+    if a > 3.40282346e38 { return sign_bit + 2139095040u64 }
+    let exp_i: i64 = 0
+    let m = a
+    while m >= 2.0 { m *= 0.5; exp_i += 1 }
+    while m < 1.0 { m *= 2.0; exp_i -= 1 }
+    let biased = exp_i + 127
+    if biased <= 0 { return sign_bit }
+    if biased >= 255 { return sign_bit + 2139095040u64 }
+    let frac = std.f64.round((m - 1.0) * 8388608.0).to_u64()
+    if frac >= 8388608u64 { return sign_bit + (biased + 1).to_u64() * 8388608u64 }
+    sign_bit + biased.to_u64() * 8388608u64 + frac
+}
+
+priv fn push_f32_le(mut buf: Vec<u8>, v: f64) { push_u32_le_qa(mut buf, encode_f32_le_bits(v)) }
+
+/// Encodes a string as a valid JSON string literal (including surrounding quotes and escapes).
+priv fn json_quote(raw: str) -> str {
+    std.json.encode<str>(raw)
+}
+
+priv fn gltf_material_json(mat_id: u64) -> str {
+    let (r, g, b, met, rough): (f64, f64, f64, f64, f64) = match mat_id {
+        101u64 => (0.74, 0.67, 0.56, 0.02, 0.62)
+        102u64 => (0.04, 0.04, 0.06, 0.04, 0.18)
+        103u64 => (0.83, 0.79, 0.73, 0.02, 0.24)
+        104u64 => (0.95, 0.69, 0.21, 0.95, 0.22)
+        105u64 => (0.10, 0.22, 0.34, 0.20, 0.08)
+        106u64 => (0.18, 0.20, 0.24, 0.86, 0.30)
+        107u64 => (0.34, 0.20, 0.12, 0.02, 0.42)
+        109u64 => (0.11, 0.13, 0.16, 0.78, 0.36)
+        110u64 => (0.18, 0.83, 0.75, 0.10, 0.20)
+        111u64 => (0.96, 0.77, 0.32, 0.10, 0.22)
+        _ => (0.45, 0.47, 0.52, 0.40, 0.45)
+    }
+    let qname = json_quote("bs_mat_${mat_id}")
+    "{\"name\":$qname,\"pbrMetallicRoughness\":{\"baseColorFactor\":[$r,$g,$b,1.0],\"metallicFactor\":$met,\"roughnessFactor\":$rough}}"
+}
+
+priv fn find_or_push_mat_slot(mut mat_ids: Vec<u64>, mut mat_parts: Vec<str>, mat_id: u64) -> u64 {
+    for i in 0u64..mat_ids.len() {
+        if mat_ids[i] == mat_id { return i }
+    }
+    let slot = mat_ids.len()
+    mat_ids.push(mat_id)
+    mat_parts.push(gltf_material_json(mat_id))
+    slot
+}
+
+priv fn collect_distinct_tri_materials(mesh: GlbMesh, fallback_mat: u64) -> Vec<u64> {
+    let t_cnt = mesh.tri_i0.len()
+    let mats: Vec<u64> = []
+    for ti in 0u64..t_cnt {
+        let m = if ti < mesh.tri_mat.len() && mesh.tri_mat[ti] != 0u64 {
+            mesh.tri_mat[ti]
+        } else {
+            fallback_mat
+        }
+        if !mats.contains(m) {
+            mats.push(m)
+        }
+    }
+    if mats.is_empty() {
+        mats.push(fallback_mat)
+    }
+    mats
+}
+
+/// Exports a world-space `GlbScene` (all placed instances transformed to world coordinates) into a
+/// standards-compliant glTF 2.0 Binary (`.glb`) byte buffer with POSITION, NORMAL, TEXCOORD_0,
+/// multi-material per-primitive glTF 2.0 `materials`, JSON-escaped names, and u32 indices.
+pub fn export_glb_scene_bytes(scene_name: str, scene: GlbScene) -> Vec<u8> {
+    let bin: Vec<u8> = []
+    let bv_parts: Vec<str> = []
+    let acc_parts: Vec<str> = []
+    let mesh_parts: Vec<str> = []
+    let node_parts: Vec<str> = []
+    let node_indices: Vec<str> = []
+    let mat_ids: Vec<u64> = []
+    let mat_parts: Vec<str> = []
+
+    let inst_idx = 0u64
+    for inst in scene.instances {
+        if inst.mesh_idx >= scene.meshes.len() {
+            inst_idx += 1u64
+            continue
+        }
+        let mesh = scene.meshes[inst.mesh_idx]
+        let v_cnt = mesh.v_x.len()
+        let t_cnt = mesh.tri_i0.len()
+        if v_cnt == 0u64 || t_cnt == 0u64 {
+            inst_idx += 1u64
+            continue
+        }
+
+        let pos_off = bin.len()
+        let min_x = 1e9
+        let min_y = 1e9
+        let min_z = 1e9
+        let max_x = -1e9
+        let max_y = -1e9
+        let max_z = -1e9
+        for i in 0..v_cnt {
+            let lx = mesh.v_x[i] * inst.scale
+            let ly = mesh.v_y[i] * inst.scale
+            let lz = mesh.v_z[i] * inst.scale
+            let wx = inst.pos.x + lx * inst.cos_y + lz * inst.sin_y
+            let wy = inst.pos.y + ly
+            let wz = inst.pos.z - lx * inst.sin_y + lz * inst.cos_y
+            min_x = std.num.min(min_x, wx)
+            min_y = std.num.min(min_y, wy)
+            min_z = std.num.min(min_z, wz)
+            max_x = std.num.max(max_x, wx)
+            max_y = std.num.max(max_y, wy)
+            max_z = std.num.max(max_z, wz)
+            push_f32_le(mut bin, wx)
+            push_f32_le(mut bin, wy)
+            push_f32_le(mut bin, wz)
+        }
+        let pos_len = bin.len() - pos_off
+
+        let norm_off = bin.len()
+        for i in 0..v_cnt {
+            let lnx = mesh.n_x[i]
+            let lny = mesh.n_y[i]
+            let lnz = mesh.n_z[i]
+            let wn = v3_norm(v3(
+                lnx * inst.cos_y + lnz * inst.sin_y,
+                lny,
+                -lnx * inst.sin_y + lnz * inst.cos_y,
+            ))
+            push_f32_le(mut bin, wn.x)
+            push_f32_le(mut bin, wn.y)
+            push_f32_le(mut bin, wn.z)
+        }
+        let norm_len = bin.len() - norm_off
+
+        let uv_off = bin.len()
+        let has_mesh_uv = mesh.uv_u.len() == v_cnt && mesh.uv_v.len() == v_cnt
+        let span_x = std.num.max(max_x - min_x, 0.001)
+        let span_y = std.num.max(max_y - min_y, 0.001)
+        let span_z = std.num.max(max_z - min_z, 0.001)
+        for i in 0..v_cnt {
+            if has_mesh_uv {
+                push_f32_le(mut bin, mesh.uv_u[i])
+                push_f32_le(mut bin, mesh.uv_v[i])
+            } else {
+                let lx = mesh.v_x[i] * inst.scale
+                let ly = mesh.v_y[i] * inst.scale
+                let lz = mesh.v_z[i] * inst.scale
+                let wx = inst.pos.x + lx * inst.cos_y + lz * inst.sin_y
+                let wy = inst.pos.y + ly
+                let wz = inst.pos.z - lx * inst.sin_y + lz * inst.cos_y
+                let u = ((wx - min_x) / span_x + (wz - min_z) / span_z) * 0.5
+                let v = (wy - min_y) / span_y
+                push_f32_le(mut bin, u)
+                push_f32_le(mut bin, v)
+            }
+        }
+        let uv_len = bin.len() - uv_off
+
+        let bv_pos = bv_parts.len()
+        bv_parts.push("{\"buffer\":0,\"byteOffset\":$pos_off,\"byteLength\":$pos_len,\"target\":34962}")
+        let bv_norm = bv_parts.len()
+        bv_parts.push("{\"buffer\":0,\"byteOffset\":$norm_off,\"byteLength\":$norm_len,\"target\":34962}")
+        let bv_uv = bv_parts.len()
+        bv_parts.push("{\"buffer\":0,\"byteOffset\":$uv_off,\"byteLength\":$uv_len,\"target\":34962}")
+
+        let acc_pos = acc_parts.len()
+        acc_parts.push("{\"bufferView\":$bv_pos,\"componentType\":5126,\"count\":$v_cnt,\"type\":\"VEC3\",\"min\":[$min_x,$min_y,$min_z],\"max\":[$max_x,$max_y,$max_z]}")
+        let acc_norm = acc_parts.len()
+        acc_parts.push("{\"bufferView\":$bv_norm,\"componentType\":5126,\"count\":$v_cnt,\"type\":\"VEC3\"}")
+        let acc_uv = acc_parts.len()
+        acc_parts.push("{\"bufferView\":$bv_uv,\"componentType\":5126,\"count\":$v_cnt,\"type\":\"VEC2\"}")
+
+        // Emit one glTF primitive per distinct material ID on this mesh to preserve secondary materials
+        let distinct_mats = collect_distinct_tri_materials(mesh, inst.mat)
+        let prim_parts: Vec<str> = []
+        for eff_mat in distinct_mats {
+            let idx_off = bin.len()
+            let prim_tris = 0u64
+            for ti in 0u64..t_cnt {
+                let tm = if ti < mesh.tri_mat.len() && mesh.tri_mat[ti] != 0u64 {
+                    mesh.tri_mat[ti]
+                } else {
+                    inst.mat
+                }
+                if tm == eff_mat {
+                    push_u32_le_qa(mut bin, mesh.tri_i0[ti])
+                    push_u32_le_qa(mut bin, mesh.tri_i1[ti])
+                    push_u32_le_qa(mut bin, mesh.tri_i2[ti])
+                    prim_tris += 1u64
+                }
+            }
+            if prim_tris == 0u64 { continue }
+            let idx_len = bin.len() - idx_off
+            let bv_idx = bv_parts.len()
+            bv_parts.push("{\"buffer\":0,\"byteOffset\":$idx_off,\"byteLength\":$idx_len,\"target\":34963}")
+            let acc_idx = acc_parts.len()
+            let idx_count = prim_tris * 3u64
+            acc_parts.push("{\"bufferView\":$bv_idx,\"componentType\":5125,\"count\":$idx_count,\"type\":\"SCALAR\"}")
+            let mat_slot = find_or_push_mat_slot(mut mat_ids, mut mat_parts, eff_mat)
+            prim_parts.push("{\"attributes\":{\"POSITION\":$acc_pos,\"NORMAL\":$acc_norm,\"TEXCOORD_0\":$acc_uv},\"indices\":$acc_idx,\"material\":$mat_slot}")
+        }
+
+        let mesh_i = mesh_parts.len()
+        let q_node_name = json_quote("${mesh.name}_${inst_idx}")
+        let prims_s = std.text.join(prim_parts, ",")
+        mesh_parts.push("{\"name\":$q_node_name,\"primitives\":[$prims_s]}")
+        let node_i = node_parts.len()
+        node_parts.push("{\"name\":$q_node_name,\"mesh\":$mesh_i}")
+        node_indices.push("$node_i")
+        inst_idx += 1u64
+    }
+
+    while bin.len() % 4u64 != 0u64 {
+        bin.push(0u8)
+    }
+
+    let bvs_s = std.text.join(bv_parts, ",")
+    let accs_s = std.text.join(acc_parts, ",")
+    let meshes_s = std.text.join(mesh_parts, ",")
+    let nodes_s = std.text.join(node_parts, ",")
+    let root_nodes_s = std.text.join(node_indices, ",")
+    let mats_s = std.text.join(mat_parts, ",")
+    let bin_len = bin.len()
+    let q_scene_name = json_quote(scene_name)
+    let json = "{\"asset\":{\"version\":\"2.0\",\"generator\":\"bloodshot-bs-glb-exporter\"},\"scene\":0,\"scenes\":[{\"name\":$q_scene_name,\"nodes\":[$root_nodes_s]}],\"nodes\":[$nodes_s],\"materials\":[$mats_s],\"meshes\":[$meshes_s],\"buffers\":[{\"byteLength\":$bin_len}],\"bufferViews\":[$bvs_s],\"accessors\":[$accs_s]}"
+
+    let jb_buf = std.bytes.Bytes.new()
+    jb_buf.push_str(json)
+    let jb = std.bytes.Bytes.into_vec(move jb_buf)
+    while jb.len() % 4u64 != 0u64 {
+        jb.push(0x20u8)
+    }
+
+    let glb: Vec<u8> = []
+    let total_len = 12u64 + 8u64 + jb.len() + 8u64 + bin.len()
+    push_u32_le_qa(mut glb, 0x46546C67u64)
+    push_u32_le_qa(mut glb, 2u64)
+    push_u32_le_qa(mut glb, total_len)
+    push_u32_le_qa(mut glb, jb.len())
+    push_u32_le_qa(mut glb, 0x4E4F534Au64)
+    for b in jb { glb.push(b) }
+    push_u32_le_qa(mut glb, bin.len())
+    push_u32_le_qa(mut glb, 0x004E4942u64)
+    for b in bin { glb.push(b) }
+    glb
+}

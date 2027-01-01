@@ -1,6 +1,12 @@
 /// Pure-Blood TrueType `loca` + `glyf` (simple & composite) outline decoder (`bs.engine_bridge`).
 namespace bs.engine_bridge
 
+@derive(Eq, std.Json)
+pub struct TtfGlyfError {
+    pub code: str
+    pub message: str
+}
+
 @derive(Copy)
 pub struct GlyphPoint {
     pub x: f64
@@ -13,37 +19,93 @@ pub struct GlyphOutline {
     pub advance: f64
 }
 
-priv fn glyph_data_range(font: TtfFont, gid: u64) -> (u64, u64) {
-    if gid >= font.num_glyphs { return (0u64, 0u64) }
-    let b = font.data.view_of()
-    if font.index_to_loc_format == 0i64 {
-        let o0 = be_u16(b, font.loca_off + gid * 2u64) * 2u64
-        let o1 = be_u16(b, font.loca_off + (gid + 1u64) * 2u64) * 2u64
-        (o0, o1)
-    } else {
-        let o0 = be_u32(b, font.loca_off + gid * 4u64)
-        let o1 = be_u32(b, font.loca_off + (gid + 1u64) * 4u64)
-        (o0, o1)
+priv fn read_u8_in(b: [u8], pos: u64, limit: u64) -> u8 fails { TtfGlyfError } {
+    if pos >= limit || pos >= b.len() {
+        fail TtfGlyfError { code: "GLYF_TRUNCATED_U8", message: "glyf byte read out of bounds at $pos (limit $limit)" }
     }
+    b[pos]
 }
 
-priv fn decode_simple_glyph(b: [u8], pos: u64, n_contours: u64) -> Vec<Vec<GlyphPoint>> {
+priv fn read_u16_in(b: [u8], pos: u64, limit: u64) -> u64 fails { TtfGlyfError } {
+    if pos > limit || limit - pos < 2u64 || pos > b.len() || b.len() - pos < 2u64 {
+        fail TtfGlyfError { code: "GLYF_TRUNCATED_U16", message: "glyf u16 read out of bounds at $pos (limit $limit)" }
+    }
+    b[pos].to_u64() * 256u64 + b[pos + 1u64].to_u64()
+}
+
+priv fn read_i16_in(b: [u8], pos: u64, limit: u64) -> i64 fails { TtfGlyfError } {
+    let v = read_u16_in(b, pos, limit)?
+    if v >= 32768u64 { v.to_i64() - 65536i64 } else { v.to_i64() }
+}
+
+priv fn read_u32_in(b: [u8], pos: u64, limit: u64) -> u64 fails { TtfGlyfError } {
+    if pos > limit || limit - pos < 4u64 || pos > b.len() || b.len() - pos < 4u64 {
+        fail TtfGlyfError { code: "GLYF_TRUNCATED_U32", message: "glyf u32 read out of bounds at $pos (limit $limit)" }
+    }
+    b[pos].to_u64() * 16777216u64
+        + b[pos + 1u64].to_u64() * 65536u64
+        + b[pos + 2u64].to_u64() * 256u64
+        + b[pos + 3u64].to_u64()
+}
+
+priv fn glyph_data_range_checked(font: TtfFont, gid: u64) -> (u64, u64) fails { TtfGlyfError } {
+    if gid >= font.num_glyphs { return (0u64, 0u64) }
+    let b = font.data.view_of()
+    let blen = b.len()
+    let (o0, o1) = if font.index_to_loc_format == 0i64 {
+        let p0 = font.loca_off + gid * 2u64
+        let p1 = font.loca_off + (gid + 1u64) * 2u64
+        (read_u16_in(b, p0, blen)? * 2u64, read_u16_in(b, p1, blen)? * 2u64)
+    } else {
+        let p0 = font.loca_off + gid * 4u64
+        let p1 = font.loca_off + (gid + 1u64) * 4u64
+        (read_u32_in(b, p0, blen)?, read_u32_in(b, p1, blen)?)
+    }
+    if o0 > o1 {
+        fail TtfGlyfError { code: "LOCA_INVERTED_RANGE", message: "loca range inverted for gid $gid ($o0 > $o1)" }
+    }
+    if o0 == o1 { return (0u64, 0u64) }
+    if font.glyf_off > blen || o1 > blen - font.glyf_off {
+        fail TtfGlyfError { code: "GLYF_RANGE_OOB", message: "glyf slice out of bounds for gid $gid" }
+    }
+    (o0, o1)
+}
+
+priv fn decode_simple_glyph(b: [u8], pos: u64, end_limit: u64, n_contours: u64) -> Vec<Vec<GlyphPoint>> fails { TtfGlyfError } {
+    if n_contours == 0u64 || n_contours > 4096u64 {
+        fail TtfGlyfError { code: "GLYF_BAD_CONTOURS", message: "invalid simple glyph contour count $n_contours" }
+    }
+    let header_bytes = 10u64 + n_contours * 2u64 + 2u64
+    if pos > end_limit || end_limit - pos < header_bytes {
+        fail TtfGlyfError { code: "GLYF_TRUNCATED_SIMPLE_HEADER", message: "simple glyph header truncated" }
+    }
     let ends: Vec<u64> = Vec.with_capacity(n_contours)
     for c in 0u64..n_contours {
-        ends.push(be_u16(b, pos + 10u64 + c * 2u64))
+        let ep = read_u16_in(b, pos + 10u64 + c * 2u64, end_limit)?
+        if c > 0u64 && ep < ends[c - 1u64] {
+            fail TtfGlyfError { code: "GLYF_NONMONOTONIC_CONTOUR", message: "contour end index decreases at $c" }
+        }
+        ends.push(ep)
     }
     let n_pts = ends[n_contours - 1u64] + 1u64
+    if n_pts > 65535u64 {
+        fail TtfGlyfError { code: "GLYF_TOO_MANY_POINTS", message: "simple glyph point count $n_pts exceeds cap" }
+    }
     let inst_len_pos = pos + 10u64 + n_contours * 2u64
-    let inst_len = be_u16(b, inst_len_pos)
-    let cur = inst_len_pos + 2u64 + inst_len
+    let inst_len = read_u16_in(b, inst_len_pos, end_limit)?
+    let after_inst_hdr = inst_len_pos + 2u64
+    if inst_len > end_limit - after_inst_hdr {
+        fail TtfGlyfError { code: "GLYF_TRUNCATED_INSTRUCTIONS", message: "simple glyph instructions truncated" }
+    }
+    let cur = after_inst_hdr + inst_len
 
     let flags: Vec<u8> = Vec.with_capacity(n_pts)
-    while flags.len() < n_pts && cur < b.len() {
-        let fl = b[cur]
+    while flags.len() < n_pts {
+        let fl = read_u8_in(b, cur, end_limit)?
         cur += 1u64
         flags.push(fl)
-        if (fl / 8u8) % 2u8 == 1u8 && cur < b.len() {
-            let rep = b[cur].to_u64()
+        if (fl / 8u8) % 2u8 == 1u8 {
+            let rep = read_u8_in(b, cur, end_limit)?.to_u64()
             cur += 1u64
             for _ in 0u64..rep {
                 if flags.len() < n_pts { flags.push(fl) }
@@ -57,11 +119,11 @@ priv fn decode_simple_glyph(b: [u8], pos: u64, n_contours: u64) -> Vec<Vec<Glyph
         let x_short = (fl / 2u8) % 2u8 == 1u8
         let x_same = (fl / 16u8) % 2u8 == 1u8
         if x_short {
-            let d = if cur < b.len() { b[cur].to_i64() } else { 0i64 }
+            let d = read_u8_in(b, cur, end_limit)?.to_i64()
             cur += 1u64
             x_acc += if x_same { d } else { -d }
         } else if !x_same {
-            x_acc += be_i16(b, cur)
+            x_acc += read_i16_in(b, cur, end_limit)?
             cur += 2u64
         }
         xs.push(x_acc.to_f64())
@@ -73,11 +135,11 @@ priv fn decode_simple_glyph(b: [u8], pos: u64, n_contours: u64) -> Vec<Vec<Glyph
         let y_short = (fl / 4u8) % 2u8 == 1u8
         let y_same = (fl / 32u8) % 2u8 == 1u8
         if y_short {
-            let d = if cur < b.len() { b[cur].to_i64() } else { 0i64 }
+            let d = read_u8_in(b, cur, end_limit)?.to_i64()
             cur += 1u64
             y_acc += if y_same { d } else { -d }
         } else if !y_same {
-            y_acc += be_i16(b, cur)
+            y_acc += read_i16_in(b, cur, end_limit)?
             cur += 2u64
         }
         ys.push(y_acc.to_f64())
@@ -97,27 +159,16 @@ priv fn decode_simple_glyph(b: [u8], pos: u64, n_contours: u64) -> Vec<Vec<Glyph
     contours
 }
 
-/// Decodes a TrueType glyph (both simple and composite) into font-unit quadratic Bezier contours.
-pub fn ttf_decode_glyph(font: TtfFont, gid: u64, depth: u64) -> GlyphOutline {
-    let adv = ttf_advance_width(font, gid)
-    if depth >= 4u64 { return GlyphOutline { contours: [], advance: adv } }
-    let (o0, o1) = glyph_data_range(font, gid)
-    if o0 >= o1 { return GlyphOutline { contours: [], advance: adv } }
-    let b = font.data.view_of()
-    let pos = font.glyf_off + o0
-    let nc = be_i16(b, pos)
-    if nc > 0i64 {
-        return GlyphOutline { contours: decode_simple_glyph(b, pos, nc.to_u64()), advance: adv }
-    }
-    if nc >= 0i64 {
-        return GlyphOutline { contours: [], advance: adv }
+priv fn decode_composite_glyph(font: TtfFont, b: [u8], pos: u64, end_limit: u64, depth: u64) -> Vec<Vec<GlyphPoint>> fails { TtfGlyfError } {
+    if pos > end_limit || end_limit - pos < 10u64 {
+        fail TtfGlyfError { code: "GLYF_TRUNCATED_COMPOSITE_HEADER", message: "composite glyph header truncated" }
     }
     let contours: Vec<Vec<GlyphPoint>> = []
     let cur = pos + 10u64
     let more = true
-    while more && cur + 4u64 <= b.len() {
-        let fl = be_u16(b, cur)
-        let sub_gid = be_u16(b, cur + 2u64)
+    while more {
+        let fl = read_u16_in(b, cur, end_limit)?
+        let sub_gid = read_u16_in(b, cur + 2u64, end_limit)?
         cur += 4u64
         let arg_words = (fl % 2u64) == 1u64
         let args_xy = ((fl / 2u64) % 2u64) == 1u64
@@ -129,13 +180,13 @@ pub fn ttf_decode_glyph(font: TtfFont, gid: u64, depth: u64) -> GlyphOutline {
         let dx = 0.0
         let dy = 0.0
         if arg_words {
-            let a1 = be_i16(b, cur)
-            let a2 = be_i16(b, cur + 2u64)
+            let a1 = read_i16_in(b, cur, end_limit)?
+            let a2 = read_i16_in(b, cur + 2u64, end_limit)?
             cur += 4u64
             if args_xy { dx = a1.to_f64(); dy = a2.to_f64() }
         } else {
-            let b1 = b[cur].to_i64()
-            let b2 = b[cur + 1u64].to_i64()
+            let b1 = read_u8_in(b, cur, end_limit)?.to_i64()
+            let b2 = read_u8_in(b, cur + 1u64, end_limit)?.to_i64()
             cur += 2u64
             if args_xy {
                 dx = (if b1 >= 128i64 { b1 - 256i64 } else { b1 }).to_f64()
@@ -147,21 +198,21 @@ pub fn ttf_decode_glyph(font: TtfFont, gid: u64, depth: u64) -> GlyphOutline {
         let m10 = 0.0
         let m11 = 1.0
         if has_scale {
-            let s = be_i16(b, cur).to_f64() / 16384.0
+            let s = read_i16_in(b, cur, end_limit)?.to_f64() / 16384.0
             cur += 2u64
             m00 = s; m11 = s
         } else if has_xy_scale {
-            m00 = be_i16(b, cur).to_f64() / 16384.0
-            m11 = be_i16(b, cur + 2u64).to_f64() / 16384.0
+            m00 = read_i16_in(b, cur, end_limit)?.to_f64() / 16384.0
+            m11 = read_i16_in(b, cur + 2u64, end_limit)?.to_f64() / 16384.0
             cur += 4u64
         } else if has_2x2 {
-            m00 = be_i16(b, cur).to_f64() / 16384.0
-            m01 = be_i16(b, cur + 2u64).to_f64() / 16384.0
-            m10 = be_i16(b, cur + 4u64).to_f64() / 16384.0
-            m11 = be_i16(b, cur + 6u64).to_f64() / 16384.0
+            m00 = read_i16_in(b, cur, end_limit)?.to_f64() / 16384.0
+            m01 = read_i16_in(b, cur + 2u64, end_limit)?.to_f64() / 16384.0
+            m10 = read_i16_in(b, cur + 4u64, end_limit)?.to_f64() / 16384.0
+            m11 = read_i16_in(b, cur + 6u64, end_limit)?.to_f64() / 16384.0
             cur += 8u64
         }
-        let sub = ttf_decode_glyph(font, sub_gid, depth + 1u64)
+        let sub = ttf_decode_glyph_checked(font, sub_gid, depth + 1u64)?
         for c in sub.contours {
             let tc: Vec<GlyphPoint> = Vec.with_capacity(c.len())
             for pt in c {
@@ -174,5 +225,35 @@ pub fn ttf_decode_glyph(font: TtfFont, gid: u64, depth: u64) -> GlyphOutline {
             contours.push(tc)
         }
     }
-    GlyphOutline { contours, advance: adv }
+    contours
+}
+
+/// Bounds-checked TrueType glyph decoder (simple & composite); fails cleanly on truncated/malformed records.
+pub fn ttf_decode_glyph_checked(font: TtfFont, gid: u64, depth: u64) -> GlyphOutline fails { TtfGlyfError } {
+    let adv = ttf_advance_width(font, gid)
+    if depth >= 4u64 { return GlyphOutline { contours: [], advance: adv } }
+    let (o0, o1) = glyph_data_range_checked(font, gid)?
+    if o0 >= o1 { return GlyphOutline { contours: [], advance: adv } }
+    let b = font.data.view_of()
+    let pos = font.glyf_off + o0
+    let end_limit = font.glyf_off + o1
+    if end_limit - pos < 10u64 {
+        fail TtfGlyfError { code: "GLYF_TRUNCATED_HEADER", message: "glyf header shorter than 10 bytes for gid $gid" }
+    }
+    let nc = read_i16_in(b, pos, end_limit)?
+    if nc > 0i64 {
+        return GlyphOutline { contours: decode_simple_glyph(b, pos, end_limit, nc.to_u64())?, advance: adv }
+    }
+    if nc >= 0i64 {
+        return GlyphOutline { contours: [], advance: adv }
+    }
+    GlyphOutline { contours: decode_composite_glyph(font, b, pos, end_limit, depth)?, advance: adv }
+}
+
+/// Decodes a TrueType glyph (both simple and composite) into font-unit quadratic Bezier contours.
+/// Returns an empty outline instead of panicking on truncated or malformed records.
+pub fn ttf_decode_glyph(font: TtfFont, gid: u64, depth: u64) -> GlyphOutline {
+    ttf_decode_glyph_checked(font, gid, depth) catch {
+        TtfGlyfError { .. } => GlyphOutline { contours: [], advance: ttf_advance_width(font, gid) }
+    }
 }
