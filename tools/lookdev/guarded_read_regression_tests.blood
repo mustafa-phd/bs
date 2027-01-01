@@ -2,10 +2,29 @@
 /// `tools/lookdev/episode_gate.blood`.
 namespace bs.lookdev
 
-priv layer LookdevOversizedNoReadFs(big_path: str, fake_size: u64): std.sys.Fs needs { std.sys.Fs } {
+priv layer LookdevOversizedNoReadFs(
+    big_path: str,
+    fake_size: u64,
+    move big_open: std.sync.Atomic<bool>,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open(path, how)?
+        if path == big_path {
+            std.sync.Atomic.store(big_open, true, std.sync.Ordering.SeqCst)
+        }
+        fd
+    }
     fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
         let st = std.sys.Fs.stat(path)?
         if path == big_path {
+            st.kind = .File
+            st.len = fake_size
+        }
+        st
+    }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat_fd(fd)?
+        if std.sync.Atomic.load(big_open, std.sync.Ordering.SeqCst) {
             st.kind = .File
             st.len = fake_size
         }
@@ -16,6 +35,16 @@ priv layer LookdevOversizedNoReadFs(big_path: str, fake_size: u64): std.sys.Fs n
             assert(false)
         }
         std.sys.Fs.read(path)?
+    }
+    fn read_some_max(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        if std.sync.Atomic.load(big_open, std.sync.Ordering.SeqCst) {
+            assert(false)
+        }
+        std.sys.Fs.read_some_max(fd, mut into, max_bytes)?
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sync.Atomic.store(big_open, false, std.sync.Ordering.SeqCst)
+        std.sys.Fs.close(move fd)?
     }
     ..
 }
@@ -33,12 +62,13 @@ test "lookdev episode_gate rejects oversized and non-regular clip PNGs before Fs
         }
         assert(saw_non_reg)
 
-        // 2. Oversized clip PNG rejected before Fs.read is invoked
+        // 2. Oversized clip PNG rejected before Fs.read / Fs.read_some_max is invoked
         let ep_big = "videos/ep_ld_big"
         std.sys.Fs.make_dir_all("$ep_big/clips")?
         let big_png = "$ep_big/clips/s01.png"
         std.sys.Fs.write(big_png, [137u8, 80u8, 78u8, 71u8])?
-        provide { LookdevOversizedNoReadFs(big_png, bs.security.DEFAULT_MAX_IMAGE_BYTES + 1u64) } {
+        let big_open = std.sync.Atomic.new(false)
+        provide { LookdevOversizedNoReadFs(big_png, bs.security.DEFAULT_MAX_IMAGE_BYTES + 1u64, move big_open) } {
             let big_rep = audit_episode_clips_for_lookdev_with_opts(ep_big, false)
             assert(!big_rep.passed)
             let saw_limit = false
