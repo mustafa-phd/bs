@@ -198,16 +198,37 @@ pub fn LinearFrame16.has_active_buffer(buf: LinearFrame16) -> bool {
     buf.width > 0u64 && buf.height > 0u64 && buf.samples_u16.len() == buf.width * buf.height * 3u64
 }
 
+priv const AGX_MIN_EV: f64 = -12.47393
+priv const AGX_MAX_EV: f64 = 4.026069
+priv const LN_2: f64 = 0.6931471805599453
+
+/// OCIO AgX Base Rec.1886 log2 encoding + 6th-order default contrast sigmoid.
+/// Maps a linear channel value (after AgX inset matrix) into display-encoded AgX space `[0.0, 1.0]`.
 priv fn agx_curve_eval(x: f64) -> f64 {
-    let v = std.num.max(x, 0.0)
-    let a = v * (2.51 * v + 0.03)
-    let b = v * (2.43 * v + 0.59) + 0.14
-    std.num.clamp(a / b, 0.0, 1.0)
+    if x <= 0.0 { return 0.0 }
+    let v = std.num.max(x, 1e-10)
+    let log2_v = std.f64.ln(v) / LN_2
+    let t = std.num.clamp((log2_v - AGX_MIN_EV) / (AGX_MAX_EV - AGX_MIN_EV), 0.0, 1.0)
+    let s = (((((15.5 * t - 40.14) * t + 31.96) * t - 6.868) * t + 0.4298) * t + 0.1191) * t - 0.00232
+    std.num.clamp(s, 0.0, 1.0)
 }
 
-priv fn bt709_oetf(linear: f64) -> f64 {
-    let c = std.num.clamp(linear, 0.0, 1.0)
-    if c <= 0.0031308 { 12.92 * c } else { 1.055 * std.f64.pow(c, 1.0 / 2.4) - 0.055 }
+/// Applies the OCIO AgX Base Rec.1886 inset matrix (Linear Rec.709 -> AgX working primaries).
+priv fn agx_inset_rgb(r: f64, g: f64, b: f64) -> Vec3 {
+    Vec3 {
+        x: std.num.max(0.842479062253094 * r + 0.0784335999999992 * g + 0.0792237451477643 * b, 0.0),
+        y: std.num.max(0.0423282422610123 * r + 0.878468636469772 * g + 0.0791661274605434 * b, 0.0),
+        z: std.num.max(0.0423756549057051 * r + 0.0784336 * g + 0.879142973793104 * b, 0.0),
+    }
+}
+
+/// Applies the OCIO AgX Base Rec.1886 outset matrix (AgX display-encoded -> Rec.1886 / BT.709 display).
+priv fn agx_outset_rgb(r: f64, g: f64, b: f64) -> Vec3 {
+    Vec3 {
+        x: std.num.clamp(1.19687900512017 * r - 0.0980208811401368 * g - 0.0990297440797205 * b, 0.0, 1.0),
+        y: std.num.clamp(-0.0528968517574562 * r + 1.15190312990417 * g - 0.0989611768448433 * b, 0.0, 1.0),
+        z: std.num.clamp(-0.0529716355144438 * r - 0.0980434501171241 * g + 1.15107367264116 * b, 0.0, 1.0),
+    }
 }
 
 priv fn build_agx_bt709_lut_u16(size: u64, peak_linear: f64) -> Vec<u16> {
@@ -216,7 +237,7 @@ priv fn build_agx_bt709_lut_u16(size: u64, peak_linear: f64) -> Vec<u16> {
     let denom = (n - 1u64).to_f64()
     for i in 0u64..n {
         let lin = (i.to_f64() / denom) * peak_linear
-        let display = bt709_oetf(agx_curve_eval(lin))
+        let display = agx_curve_eval(lin)
         lut.push(std.f64.round(std.num.clamp(display * 65535.0, 0.0, 65535.0)).to_u16())
     }
     lut
@@ -224,13 +245,32 @@ priv fn build_agx_bt709_lut_u16(size: u64, peak_linear: f64) -> Vec<u16> {
 
 priv fn sample_lut_u16(lut: Vec<u16>, x: f64, peak_linear: f64) -> f64 {
     let n = lut.len()
-    if n < 2u64 { return bt709_oetf(agx_curve_eval(x)) }
+    if n < 2u64 || x <= 0.0 || x > peak_linear { return agx_curve_eval(x) }
     let t = std.num.clamp(x / peak_linear, 0.0, 1.0) * (n - 1u64).to_f64()
     let i0 = std.num.min(std.f64.floor(t).to_u64(), n - 2u64)
     let frac = std.num.clamp(t - i0.to_f64(), 0.0, 1.0)
     let v0 = lut[i0].to_f64() / 65535.0
     let v1 = lut[i0 + 1u64].to_f64() / 65535.0
     v0 * (1.0 - frac) + v1 * frac
+}
+
+/// Evaluates one linear HDR pixel through exposure EV, soft bloom, OCIO AgX Base Rec.1886
+/// inset -> log-encoded sigmoid (or 16-bit LUT) -> outset into display `[0.0, 1.0]` RGB.
+priv fn grade_pixel_ocio_agx(
+    g: CinemaGrade,
+    lr: f64,
+    lg: f64,
+    lb: f64,
+    lut_peak: f64,
+    use_lut: bool,
+) -> Vec3 {
+    let luma = 0.2126 * lr + 0.7152 * lg + 0.0722 * lb
+    let bloom = if luma > g.bloom_threshold { (luma - g.bloom_threshold) * g.bloom_intensity } else { 0.0 }
+    let inset = agx_inset_rgb(lr + bloom, lg + bloom, lb + bloom)
+    let sr = if use_lut && !g.agx_ocio { sample_lut_u16(g.tone_lut_u16, inset.x, lut_peak) } else { agx_curve_eval(inset.x) }
+    let sg = if use_lut && !g.agx_ocio { sample_lut_u16(g.tone_lut_u16, inset.y, lut_peak) } else { agx_curve_eval(inset.y) }
+    let sb = if use_lut && !g.agx_ocio { sample_lut_u16(g.tone_lut_u16, inset.z, lut_peak) } else { agx_curve_eval(inset.z) }
+    agx_outset_rgb(sr, sg, sb)
 }
 
 /// Post-render AgX / OCIO grading mirroring `bloodshot.gpu.CinemaGrade`,
@@ -277,8 +317,30 @@ pub fn CinemaGrade.has_active_lut(g: CinemaGrade) -> bool {
     g.lut_size >= 16u64 && g.tone_lut_u16.len() == g.lut_size
 }
 
-/// Grades a 16-bit linear `LinearFrame16` through exposure EV, AgX inset/compression LUT,
-/// highlight bloom lift, and BT.709 OETF into an 8-bit sRGB RGB24 buffer.
+/// Grades a 16-bit linear `LinearFrame16` through exposure EV, bloom lift, and OCIO AgX Base
+/// Rec.1886 inset/log-sigmoid/outset directly into a genuine 16-bit RGB48 buffer (`0..65535`).
+pub fn CinemaGrade.grade_linear_buffer_u16(g: CinemaGrade, buf: LinearFrame16) -> Vec<u16> {
+    let n_pix = buf.width * buf.height
+    let out = Vec.filled(n_pix * 3u64, 0u16)
+    let ev_gain = std.f64.pow(2.0, g.exposure_ev)
+    let scale = buf.peak_linear / 65535.0
+    let lut_peak = if g.lut_peak_linear > 0.0 { g.lut_peak_linear } else { 4.0 }
+    let use_lut = g.has_active_lut()
+    for p in 0u64..n_pix {
+        let idx = p * 3u64
+        let lr = buf.samples_u16[idx].to_f64() * scale * ev_gain
+        let lg = buf.samples_u16[idx + 1u64].to_f64() * scale * ev_gain
+        let lb = buf.samples_u16[idx + 2u64].to_f64() * scale * ev_gain
+        let graded = grade_pixel_ocio_agx(g, lr, lg, lb, lut_peak, use_lut)
+        out[idx] = std.f64.round(std.num.clamp(graded.x * 65535.0, 0.0, 65535.0)).to_u16()
+        out[idx + 1u64] = std.f64.round(std.num.clamp(graded.y * 65535.0, 0.0, 65535.0)).to_u16()
+        out[idx + 2u64] = std.f64.round(std.num.clamp(graded.z * 65535.0, 0.0, 65535.0)).to_u16()
+    }
+    out
+}
+
+/// Grades a 16-bit linear `LinearFrame16` through exposure EV, bloom lift, and OCIO AgX Base
+/// Rec.1886 inset/log-sigmoid/outset into an 8-bit display RGB24 buffer.
 pub fn CinemaGrade.grade_linear_buffer(g: CinemaGrade, buf: LinearFrame16) -> Vec<u8> {
     let n_pix = buf.width * buf.height
     let out = Vec.filled(n_pix * 3u64, 0u8)
@@ -291,22 +353,10 @@ pub fn CinemaGrade.grade_linear_buffer(g: CinemaGrade, buf: LinearFrame16) -> Ve
         let lr = buf.samples_u16[idx].to_f64() * scale * ev_gain
         let lg = buf.samples_u16[idx + 1u64].to_f64() * scale * ev_gain
         let lb = buf.samples_u16[idx + 2u64].to_f64() * scale * ev_gain
-        // Soft bloom lift above bloom_threshold
-        let luma = 0.2126 * lr + 0.7152 * lg + 0.0722 * lb
-        let bloom = if luma > g.bloom_threshold { (luma - g.bloom_threshold) * g.bloom_intensity } else { 0.0 }
-        let br = lr + bloom
-        let bg = lg + bloom
-        let bb = lb + bloom
-        // AgX inset matrix for gentle highlight desaturation
-        let ar = 0.842479 * br + 0.078433 * bg + 0.079223 * bb
-        let ag = 0.042328 * br + 0.878468 * bg + 0.079166 * bb
-        let ab = 0.042375 * br + 0.078433 * bg + 0.879142 * bb
-        let sr = if use_lut { sample_lut_u16(g.tone_lut_u16, ar, lut_peak) } else { bt709_oetf(agx_curve_eval(ar)) }
-        let sg = if use_lut { sample_lut_u16(g.tone_lut_u16, ag, lut_peak) } else { bt709_oetf(agx_curve_eval(ag)) }
-        let sb = if use_lut { sample_lut_u16(g.tone_lut_u16, ab, lut_peak) } else { bt709_oetf(agx_curve_eval(ab)) }
-        out[idx] = std.f64.round(std.num.clamp(sr * 255.0, 0.0, 255.0)).to_u8()
-        out[idx + 1u64] = std.f64.round(std.num.clamp(sg * 255.0, 0.0, 255.0)).to_u8()
-        out[idx + 2u64] = std.f64.round(std.num.clamp(sb * 255.0, 0.0, 255.0)).to_u8()
+        let graded = grade_pixel_ocio_agx(g, lr, lg, lb, lut_peak, use_lut)
+        out[idx] = std.f64.round(std.num.clamp(graded.x * 255.0, 0.0, 255.0)).to_u8()
+        out[idx + 1u64] = std.f64.round(std.num.clamp(graded.y * 255.0, 0.0, 255.0)).to_u8()
+        out[idx + 2u64] = std.f64.round(std.num.clamp(graded.z * 255.0, 0.0, 255.0)).to_u8()
     }
     out
 }

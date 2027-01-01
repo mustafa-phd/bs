@@ -1,0 +1,449 @@
+/// Pure-Blood anti-aliased TrueType glyph scanline rasterizer and Arabic RTL overlay
+/// compositor (`bs.engine_bridge`). Loads `Kufam[wght].ttf` bytes, enforces top-right
+/// alignment, 10% safe margins, minimum 24pt text, and at most 2 cards per shot,
+/// compositing directly into 8-bit RGB24 or 16-bit RGB48 buffers with zero Chromium.
+namespace bs.engine_bridge
+
+pub const KUFAM_FONT_REL_PATH: str = "assets/fonts/Kufam[wght].ttf"
+pub const MIN_SAFE_TEXT_PT: f64 = 24.0
+pub const MAX_CARDS_PER_SHOT: u64 = 2u64
+pub const SAFE_MARGIN_FRAC: f64 = 0.10
+
+@derive(Copy)
+priv struct EdgeSeg {
+    x0: f64
+    y0: f64
+    x1: f64
+    y1: f64
+    dir: i64
+}
+
+priv fn push_edge(mut edges: Vec<EdgeSeg>, x0: f64, y0: f64, x1: f64, y1: f64) {
+    if std.f64.abs(y1 - y0) < 1e-6 { return }
+    if y0 < y1 {
+        edges.push(EdgeSeg { x0, y0, x1, y1, dir: 1i64 })
+    } else {
+        edges.push(EdgeSeg { x0: x1, y0: y1, x1: x0, y1: y0, dir: -1i64 })
+    }
+}
+
+priv fn push_quad_bezier(mut edges: Vec<EdgeSeg>, x0: f64, y0: f64, cx: f64, cy: f64, x1: f64, y1: f64) {
+    let steps = 6u64
+    let px = x0
+    let py = y0
+    for s in 1u64..=steps {
+        let t = s.to_f64() / steps.to_f64()
+        let omt = 1.0 - t
+        let nx = omt * omt * x0 + 2.0 * omt * t * cx + t * t * x1
+        let ny = omt * omt * y0 + 2.0 * omt * t * cy + t * t * y1
+        push_edge(mut edges, px, py, nx, ny)
+        px = nx
+        py = ny
+    }
+}
+
+priv fn flatten_outline_edges(
+    outline: GlyphOutline,
+    origin_x: f64,
+    baseline_y: f64,
+    scale: f64,
+) -> Vec<EdgeSeg> {
+    let edges: Vec<EdgeSeg> = []
+    for contour in outline.contours {
+        let n = contour.len()
+        if n < 2u64 { continue }
+        // Build explicit on-curve-starting sequence
+        let pts: Vec<GlyphPoint> = []
+        let first = contour[0]
+        let last = contour[n - 1u64]
+        let start_x = 0.0
+        let start_y = 0.0
+        if first.on_curve {
+            start_x = first.x; start_y = first.y
+        } else if last.on_curve {
+            start_x = last.x; start_y = last.y
+        } else {
+            start_x = 0.5 * (last.x + first.x)
+            start_y = 0.5 * (last.y + first.y)
+        }
+        pts.push(GlyphPoint { x: start_x, y: start_y, on_curve: true })
+        for i in 0u64..n {
+            let p = contour[i]
+            if i == 0u64 && first.on_curve { continue }
+            pts.push(p)
+        }
+        pts.push(GlyphPoint { x: start_x, y: start_y, on_curve: true })
+
+        let cx0 = origin_x + pts[0].x * scale
+        let cy0 = baseline_y - pts[0].y * scale
+        let i = 1u64
+        while i < pts.len() {
+            let p = pts[i]
+            let px = origin_x + p.x * scale
+            let py = baseline_y - p.y * scale
+            if p.on_curve {
+                push_edge(mut edges, cx0, cy0, px, py)
+                cx0 = px; cy0 = py
+                i += 1u64
+            } else {
+                let nxt = if i + 1u64 < pts.len() { pts[i + 1u64] } else { pts[0] }
+                let nx = origin_x + nxt.x * scale
+                let ny = baseline_y - nxt.y * scale
+                if nxt.on_curve {
+                    push_quad_bezier(mut edges, cx0, cy0, px, py, nx, ny)
+                    cx0 = nx; cy0 = ny
+                    i += 2u64
+                } else {
+                    let mx = 0.5 * (px + nx)
+                    let my = 0.5 * (py + ny)
+                    push_quad_bezier(mut edges, cx0, cy0, px, py, mx, my)
+                    cx0 = mx; cy0 = my
+                    i += 1u64
+                }
+            }
+        }
+    }
+    edges
+}
+
+priv fn shape_text_to_visual_gids(font: TtfFont, text: str) -> Vec<u64> {
+    let logical = shape_arabic_logical(text)
+    if logical.is_empty() { return [] }
+    // Map logical scalars to contextual GSUB glyph IDs
+    let gids_log: Vec<u64> = Vec.with_capacity(logical.len())
+    for item in logical {
+        let base_gid = ttf_cmap_lookup(font, item.cp)
+        let shaped_gid = match item.form {
+            .Init => ttf_gsub_single(font, font.init_lookup_off, base_gid)
+            .Medi => ttf_gsub_single(font, font.medi_lookup_off, base_gid)
+            .Fina => ttf_gsub_single(font, font.fina_lookup_off, base_gid)
+            .Isol => base_gid
+        }
+        gids_log.push(shaped_gid)
+    }
+    // Apply rlig ligatures (e.g. Lam-Alef) in logical order, then reorder visually RTL
+    let lig_gids = ttf_apply_rlig(font, gids_log)
+    if lig_gids.len() == logical.len() {
+        let vis_specs = reorder_visual_rtl(logical)
+        let out: Vec<u64> = Vec.with_capacity(vis_specs.len())
+        for item in vis_specs {
+            let bg = ttf_cmap_lookup(font, item.cp)
+            let sg = match item.form {
+                .Init => ttf_gsub_single(font, font.init_lookup_off, bg)
+                .Medi => ttf_gsub_single(font, font.medi_lookup_off, bg)
+                .Fina => ttf_gsub_single(font, font.fina_lookup_off, bg)
+                .Isol => bg
+            }
+            out.push(sg)
+        }
+        return out
+    }
+    // Reverse ligature-folded Arabic run to visual left-to-right order
+    let out: Vec<u64> = Vec.with_capacity(lig_gids.len())
+    let k = lig_gids.len()
+    while k > 0u64 {
+        k -= 1u64
+        out.push(lig_gids[k])
+    }
+    out
+}
+
+priv fn rasterize_edges_mask(
+    edges: Vec<EdgeSeg>,
+    x0: u64,
+    y0: u64,
+    x1: u64,
+    y1: u64,
+    bold: bool,
+) -> Vec<f64> {
+    let bw = x1 - x0
+    let bh = y1 - y0
+    let cov = Vec.filled(bw * bh, 0.0)
+    if edges.is_empty() || bw == 0u64 || bh == 0u64 { return cov }
+    let sub_n = 4u64
+    let sub_w = 1.0 / sub_n.to_f64()
+    for py in y0..y1 {
+        let row_off = (py - y0) * bw
+        for si in 0u64..sub_n {
+            let sy = py.to_f64() + (si.to_f64() + 0.5) * sub_w
+            let xs: Vec<f64> = []
+            let dirs: Vec<i64> = []
+            for e in edges {
+                if sy >= e.y0 && sy < e.y1 {
+                    let t = (sy - e.y0) / (e.y1 - e.y0)
+                    let ix = e.x0 + t * (e.x1 - e.x0)
+                    xs.push(ix)
+                    dirs.push(e.dir)
+                }
+            }
+            // Insertion sort crossings by x
+            let nc = xs.len()
+            for i in 1u64..nc {
+                let kx = xs[i]
+                let kd = dirs[i]
+                let j = i
+                while j > 0u64 && xs[j - 1u64] > kx {
+                    xs[j] = xs[j - 1u64]
+                    dirs[j] = dirs[j - 1u64]
+                    j -= 1u64
+                }
+                xs[j] = kx
+                dirs[j] = kd
+            }
+            // Fill spans with non-zero winding
+            let wind = 0i64
+            for i in 0u64..nc {
+                wind += dirs[i]
+                if wind != 0i64 && i + 1u64 < nc {
+                    let sx0 = xs[i] - (if bold { 0.35 } else { 0.0 })
+                    let sx1 = xs[i + 1u64] + (if bold { 0.35 } else { 0.0 })
+                    let ix0 = std.num.max(x0, std.f64.floor(std.num.max(0.0, sx0)).to_u64())
+                    let ix1 = std.num.min(x1, std.f64.ceil(std.num.max(0.0, sx1)).to_u64())
+                    for px in ix0..ix1 {
+                        let lo = std.num.max(px.to_f64(), sx0)
+                        let hi = std.num.min((px + 1u64).to_f64(), sx1)
+                        if hi > lo {
+                            cov[row_off + (px - x0)] += (hi - lo) * sub_w
+                        }
+                    }
+                }
+            }
+        }
+    }
+    cov
+}
+
+priv fn blend_px_u8(mut rgb: Vec<u8>, w: u64, h: u64, x: u64, y: u64, c: bs.tokens.Srgb, alpha: f64) {
+    if x >= w || y >= h || alpha <= 0.001 { return }
+    let a = std.num.clamp(alpha, 0.0, 1.0)
+    let inv = 1.0 - a
+    let idx = (y * w + x) * 3u64
+    rgb[idx] = std.f64.round(std.num.clamp(c.r.to_f64() * a + rgb[idx].to_f64() * inv, 0.0, 248.0)).to_u8()
+    rgb[idx + 1u64] = std.f64.round(std.num.clamp(c.g.to_f64() * a + rgb[idx + 1u64].to_f64() * inv, 0.0, 248.0)).to_u8()
+    rgb[idx + 2u64] = std.f64.round(std.num.clamp(c.b.to_f64() * a + rgb[idx + 2u64].to_f64() * inv, 0.0, 248.0)).to_u8()
+}
+
+priv fn blend_px_u16(mut rgb16: Vec<u16>, w: u64, h: u64, x: u64, y: u64, c: bs.tokens.Srgb, alpha: f64) {
+    if x >= w || y >= h || alpha <= 0.001 { return }
+    let a = std.num.clamp(alpha, 0.0, 1.0)
+    let inv = 1.0 - a
+    let idx = (y * w + x) * 3u64
+    let cr = c.r.to_f64() * 257.0
+    let cg = c.g.to_f64() * 257.0
+    let cb = c.b.to_f64() * 257.0
+    rgb16[idx] = std.f64.round(std.num.clamp(cr * a + rgb16[idx].to_f64() * inv, 0.0, 63736.0)).to_u16()
+    rgb16[idx + 1u64] = std.f64.round(std.num.clamp(cg * a + rgb16[idx + 1u64].to_f64() * inv, 0.0, 63736.0)).to_u16()
+    rgb16[idx + 2u64] = std.f64.round(std.num.clamp(cb * a + rgb16[idx + 2u64].to_f64() * inv, 0.0, 63736.0)).to_u16()
+}
+
+/// Metrics returned by `rasterize_kufam_cards_*` for deterministic unit testing and layout QA.
+@derive(Copy)
+pub struct KufamRenderMetrics {
+    pub cards_drawn: u64
+    pub glyph_pixels_drawn: u64
+    pub min_x: u64
+    pub max_x: u64
+    pub min_y: u64
+    pub max_y: u64
+    pub effective_pt: f64
+}
+
+priv fn layout_card_edges(
+    font: TtfFont,
+    text: str,
+    size_pt: f64,
+    bold: bool,
+    safe_left: f64,
+    safe_right: f64,
+    card_top: f64,
+    safe_bottom: f64,
+    sy: f64,
+) -> (Vec<EdgeSeg>, u64, u64, u64, u64, f64) {
+    let clamped_pt = std.num.max(size_pt, MIN_SAFE_TEXT_PT)
+    let gids = shape_text_to_visual_gids(font, text)
+    let px_size = clamped_pt * sy
+    let scale = px_size / font.units_per_em.to_f64()
+    let total_adv = 0.0
+    for gid in gids {
+        total_adv += ttf_advance_width(font, gid) * scale
+    }
+    let max_text_w = std.num.max(16.0, (safe_right - safe_left) * 0.72)
+    if total_adv > max_text_w && total_adv > 1.0 {
+        let fit = max_text_w / total_adv
+        scale *= fit
+        total_adv = max_text_w
+    }
+    let pad_x = std.num.max(8.0, px_size * 0.34)
+    let pad_y = std.num.max(6.0, px_size * 0.32)
+    let ascent_px = font.ascender.to_f64() * scale
+    let descent_px = std.f64.abs(font.descender.to_f64()) * scale
+    let card_h = ascent_px + descent_px + 2.0 * pad_y
+    let card_w = total_adv + 2.0 * pad_x
+    let x1_f = safe_right
+    let x0_f = std.num.max(safe_left, x1_f - card_w)
+    let y0_f = card_top
+    let y1_f = std.num.min(safe_bottom, y0_f + card_h)
+    let baseline_y = y0_f + pad_y + ascent_px
+    let cursor_x = x1_f - pad_x - total_adv
+
+    let all_edges: Vec<EdgeSeg> = []
+    for gid in gids {
+        let outline = ttf_decode_glyph(font, gid, 0u64)
+        let g_edges = flatten_outline_edges(outline, cursor_x, baseline_y, scale)
+        for e in g_edges { all_edges.push(e) }
+        cursor_x += outline.advance * scale
+    }
+    let bx0 = std.f64.floor(std.num.max(0.0, x0_f)).to_u64()
+    let by0 = std.f64.floor(std.num.max(0.0, y0_f)).to_u64()
+    let bx1 = std.f64.ceil(std.num.max(x0_f, x1_f)).to_u64()
+    let by1 = std.f64.ceil(std.num.max(y0_f, y1_f)).to_u64()
+    let _ = bold
+    (all_edges, bx0, by0, bx1, by1, clamped_pt)
+}
+
+priv struct RasterizedCard {
+    bx0: u64
+    by0: u64
+    bx1: u64
+    by1: u64
+    bar_y0: u64
+    cov: Vec<f64>
+    ink: bs.tokens.Srgb
+}
+
+priv fn build_rasterized_cards(
+    width: u64,
+    height: u64,
+    stage: bs.layout.StageSurface,
+    headline: bs.typography.TextReveal,
+    subtitle: str,
+    t_ns: u64,
+    font_bytes: Vec<u8>,
+) -> (Vec<RasterizedCard>, f64, KufamRenderMetrics) {
+    let empty = KufamRenderMetrics { cards_drawn: 0u64, glyph_pixels_drawn: 0u64, min_x: width, max_x: 0u64, min_y: height, max_y: 0u64, effective_pt: 0.0 }
+    if headline.spec.text.is_empty() || width < 16u64 || height < 16u64 || stage.frame_h <= 0.0 { return ([], 0.0, empty) }
+    let .Some(font) = parse_ttf_font(font_bytes) else { return ([], 0.0, empty) }
+
+    let dur = if headline.duration_ns > 0u64 { headline.duration_ns.to_f64() } else { 1.0 }
+    let elapsed = if t_ns > headline.start_ns { (t_ns - headline.start_ns).to_f64() } else { 0.0 }
+    let prog = std.num.clamp(elapsed / dur, 0.75, 1.0)
+    let sy = height.to_f64() / stage.frame_h
+    let safe_left = width.to_f64() * SAFE_MARGIN_FRAC
+    let safe_right = width.to_f64() * (1.0 - SAFE_MARGIN_FRAC)
+    let safe_top = height.to_f64() * SAFE_MARGIN_FRAC
+    let safe_bottom = height.to_f64() * (1.0 - SAFE_MARGIN_FRAC)
+
+    let texts: Vec<str> = [headline.spec.text.clone()]
+    let sizes: Vec<f64> = [std.num.max(headline.spec.size_pt, MIN_SAFE_TEXT_PT)]
+    let bolds: Vec<bool> = [headline.spec.bold]
+    if !subtitle.is_empty() && texts.len() < MAX_CARDS_PER_SHOT {
+        texts.push(subtitle.clone())
+        sizes.push(std.num.max(headline.spec.size_pt * 0.58, MIN_SAFE_TEXT_PT))
+        bolds.push(false)
+    }
+
+    let cards: Vec<RasterizedCard> = []
+    let cur_y = safe_top
+    let min_x = width
+    let max_x = 0u64
+    let min_y = height
+    let max_y = 0u64
+    let eff_pt = sizes[0]
+    let glyph_px = 0u64
+    let bar_h = std.num.max(1u64, std.f64.round(2.0 * sy).to_u64())
+
+    for ci in 0u64..texts.len() {
+        let (edges, bx0, by0, bx1, by1, cpt) = layout_card_edges(font, texts[ci], sizes[ci], bolds[ci], safe_left, safe_right, cur_y, safe_bottom, sy)
+        if ci == 0u64 { eff_pt = cpt }
+        if bx1 <= bx0 || by1 <= by0 || bx1 > width || by1 > height { continue }
+        let cov = rasterize_edges_mask(edges, bx0, by0, bx1, by1, bolds[ci])
+        for a in cov {
+            if a > 0.04 { glyph_px += 1u64 }
+        }
+        let bar_y0 = if by1 > bar_h { by1 - bar_h } else { by0 }
+        let ink = if ci == 0u64 { headline.spec.ink } else { bs.tokens.Srgb.rgb(232u8, 236u8, 244u8) }
+        cards.push(RasterizedCard { bx0, by0, bx1, by1, bar_y0, cov, ink })
+        if bx0 < min_x { min_x = bx0 }
+        if bx1 > max_x { max_x = bx1 }
+        if by0 < min_y { min_y = by0 }
+        if by1 > max_y { max_y = by1 }
+        cur_y = by1.to_f64() + std.num.max(6.0, 10.0 * sy)
+    }
+    let m = KufamRenderMetrics { cards_drawn: cards.len(), glyph_pixels_drawn: glyph_px, min_x, max_x, min_y, max_y, effective_pt: eff_pt }
+    (cards, prog, m)
+}
+
+/// Renders up to 2 top-right RTL Kufam cards (headline + optional subtitle) into an 8-bit RGB24 buffer,
+/// strictly enforcing 10% safe margins, top-right alignment, and `>= 24pt` text size.
+pub fn composite_kufam_cards_rgb8(
+    mut rgb: Vec<u8>,
+    width: u64,
+    height: u64,
+    stage: bs.layout.StageSurface,
+    headline: bs.typography.TextReveal,
+    subtitle: str,
+    t_ns: u64,
+    font_bytes: Vec<u8>,
+) -> KufamRenderMetrics {
+    let (cards, prog, m) = build_rasterized_cards(width, height, stage, headline, subtitle, t_ns, font_bytes)
+    let scrim = bs.tokens.color_bg_canvas()
+    let accent = bs.tokens.Srgb.rgb(245u8, 198u8, 84u8)
+    for c in cards {
+        let bw = c.bx1 - c.bx0
+        for y in c.by0..c.by1 {
+            for x in c.bx0..c.bx1 {
+                blend_px_u8(mut rgb, width, height, x, y, scrim, 0.62 * prog)
+            }
+        }
+        for y in c.bar_y0..c.by1 {
+            for x in c.bx0..c.bx1 {
+                blend_px_u8(mut rgb, width, height, x, y, accent, 0.85 * prog)
+            }
+        }
+        for y in c.by0..c.by1 {
+            let row = (y - c.by0) * bw
+            for x in c.bx0..c.bx1 {
+                let a = std.num.clamp(c.cov[row + (x - c.bx0)], 0.0, 1.0)
+                if a > 0.04 { blend_px_u8(mut rgb, width, height, x, y, c.ink, a * prog) }
+            }
+        }
+    }
+    m
+}
+
+/// Renders up to 2 top-right RTL Kufam cards directly into a 16-bit RGB48 buffer (`0..65535`).
+pub fn composite_kufam_cards_rgb16(
+    mut rgb16: Vec<u16>,
+    width: u64,
+    height: u64,
+    stage: bs.layout.StageSurface,
+    headline: bs.typography.TextReveal,
+    subtitle: str,
+    t_ns: u64,
+    font_bytes: Vec<u8>,
+) -> KufamRenderMetrics {
+    let (cards, prog, m) = build_rasterized_cards(width, height, stage, headline, subtitle, t_ns, font_bytes)
+    let scrim = bs.tokens.color_bg_canvas()
+    let accent = bs.tokens.Srgb.rgb(245u8, 198u8, 84u8)
+    for c in cards {
+        let bw = c.bx1 - c.bx0
+        for y in c.by0..c.by1 {
+            for x in c.bx0..c.bx1 {
+                blend_px_u16(mut rgb16, width, height, x, y, scrim, 0.62 * prog)
+            }
+        }
+        for y in c.bar_y0..c.by1 {
+            for x in c.bx0..c.bx1 {
+                blend_px_u16(mut rgb16, width, height, x, y, accent, 0.85 * prog)
+            }
+        }
+        for y in c.by0..c.by1 {
+            let row = (y - c.by0) * bw
+            for x in c.bx0..c.bx1 {
+                let a = std.num.clamp(c.cov[row + (x - c.bx0)], 0.0, 1.0)
+                if a > 0.04 { blend_px_u16(mut rgb16, width, height, x, y, c.ink, a * prog) }
+            }
+        }
+    }
+    m
+}

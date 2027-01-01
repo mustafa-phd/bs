@@ -1,0 +1,302 @@
+/// Pure-Blood TrueType (`sfnt`) parser for `assets/fonts/Kufam[wght].ttf` (`bs.engine_bridge`).
+/// Parses `head`, `hhea`, `maxp`, `hmtx`, `cmap` (Format 4), `loca` (16/32-bit), `glyf`
+/// (simple & composite quadratic Bezier outlines), and `GSUB` (`init`, `medi`, `fina`
+/// SingleSubst type 1 + `rlig` LigatureSubst type 4 for Arabic contextual shaping).
+namespace bs.engine_bridge
+
+pub struct TtfFont {
+    pub data: Vec<u8>
+    pub units_per_em: u64
+    pub ascender: i64
+    pub descender: i64
+    pub num_glyphs: u64
+    pub num_hmetrics: u64
+    pub index_to_loc_format: i64
+    pub cmap_sub_off: u64
+    pub hmtx_off: u64
+    pub loca_off: u64
+    pub glyf_off: u64
+    pub gsub_off: u64
+    pub init_lookup_off: u64
+    pub medi_lookup_off: u64
+    pub fina_lookup_off: u64
+    pub rlig_lookup_offs: Vec<u64>
+}
+
+priv fn be_u16(b: [u8], off: u64) -> u64 {
+    if off + 2u64 > b.len() { return 0u64 }
+    b[off].to_u64() * 256u64 + b[off + 1u64].to_u64()
+}
+
+priv fn be_i16(b: [u8], off: u64) -> i64 {
+    let v = be_u16(b, off)
+    if v >= 32768u64 { v.to_i64() - 65536i64 } else { v.to_i64() }
+}
+
+priv fn be_u32(b: [u8], off: u64) -> u64 {
+    if off + 4u64 > b.len() { return 0u64 }
+    b[off].to_u64() * 16777216u64
+        + b[off + 1u64].to_u64() * 65536u64
+        + b[off + 2u64].to_u64() * 256u64
+        + b[off + 3u64].to_u64()
+}
+
+priv fn tag_eq(b: [u8], off: u64, t0: u8, t1: u8, t2: u8, t3: u8) -> bool {
+    off + 4u64 <= b.len()
+        && b[off] == t0 && b[off + 1u64] == t1 && b[off + 2u64] == t2 && b[off + 3u64] == t3
+}
+
+priv fn find_cmap_format4(b: [u8], cmap_off: u64) -> u64 {
+    if cmap_off == 0u64 || cmap_off + 4u64 > b.len() { return 0u64 }
+    let nsub = be_u16(b, cmap_off + 2u64)
+    let fallback = 0u64
+    for i in 0u64..nsub {
+        let rec = cmap_off + 4u64 + i * 8u64
+        let pid = be_u16(b, rec)
+        let eid = be_u16(b, rec + 2u64)
+        let sub = cmap_off + be_u32(b, rec + 4u64)
+        if be_u16(b, sub) == 4u64 {
+            if pid == 3u64 && eid == 1u64 { return sub }
+            if fallback == 0u64 { fallback = sub }
+        }
+    }
+    fallback
+}
+
+priv fn parse_gsub_features(b: [u8], gsub_off: u64) -> (u64, u64, u64, Vec<u64>) {
+    let init_off = 0u64
+    let medi_off = 0u64
+    let fina_off = 0u64
+    let rlig_offs: Vec<u64> = []
+    if gsub_off == 0u64 || gsub_off + 10u64 > b.len() {
+        return (0u64, 0u64, 0u64, rlig_offs)
+    }
+    let feat_list = gsub_off + be_u16(b, gsub_off + 6u64)
+    let lookup_list = gsub_off + be_u16(b, gsub_off + 8u64)
+    let fcount = be_u16(b, feat_list)
+    let lcount = be_u16(b, lookup_list)
+    for i in 0u64..fcount {
+        let rec = feat_list + 2u64 + i * 6u64
+        let fpos = feat_list + be_u16(b, rec + 4u64)
+        let lc = be_u16(b, fpos + 2u64)
+        if lc == 0u64 { continue }
+        let is_init = tag_eq(b, rec, 105u8, 110u8, 105u8, 116u8) // "init"
+        let is_medi = tag_eq(b, rec, 109u8, 101u8, 100u8, 105u8) // "medi"
+        let is_fina = tag_eq(b, rec, 102u8, 105u8, 110u8, 97u8)  // "fina"
+        let is_rlig = tag_eq(b, rec, 114u8, 108u8, 105u8, 103u8) // "rlig"
+        if !is_init && !is_medi && !is_fina && !is_rlig { continue }
+        for k in 0u64..lc {
+            let lidx = be_u16(b, fpos + 4u64 + k * 2u64)
+            if lidx >= lcount { continue }
+            let loff = lookup_list + be_u16(b, lookup_list + 2u64 + lidx * 2u64)
+            if is_init && init_off == 0u64 { init_off = loff }
+            else if is_medi && medi_off == 0u64 { medi_off = loff }
+            else if is_fina && fina_off == 0u64 { fina_off = loff }
+            else if is_rlig {
+                if !rlig_offs.contains(loff) { rlig_offs.push(loff) }
+            }
+        }
+    }
+    (init_off, medi_off, fina_off, rlig_offs)
+}
+
+/// Parses a TrueType (`.ttf`) byte buffer into a `TtfFont` ready for glyph shaping & decoding.
+pub fn parse_ttf_font(raw: Vec<u8>) -> Option<TtfFont> {
+    let b = raw.view_of()
+    if b.len() < 12u64 { return .None }
+    let num_tables = be_u16(b, 4u64)
+    if num_tables == 0u64 || 12u64 + num_tables * 16u64 > b.len() { return .None }
+
+    let head_off = 0u64
+    let hhea_off = 0u64
+    let maxp_off = 0u64
+    let hmtx_off = 0u64
+    let cmap_off = 0u64
+    let loca_off = 0u64
+    let glyf_off = 0u64
+    let gsub_off = 0u64
+
+    for i in 0u64..num_tables {
+        let rec = 12u64 + i * 16u64
+        let toff = be_u32(b, rec + 8u64)
+        if tag_eq(b, rec, 104u8, 101u8, 97u8, 100u8) { head_off = toff }
+        else if tag_eq(b, rec, 104u8, 104u8, 101u8, 97u8) { hhea_off = toff }
+        else if tag_eq(b, rec, 109u8, 97u8, 120u8, 112u8) { maxp_off = toff }
+        else if tag_eq(b, rec, 104u8, 109u8, 116u8, 120u8) { hmtx_off = toff }
+        else if tag_eq(b, rec, 99u8, 109u8, 97u8, 112u8) { cmap_off = toff }
+        else if tag_eq(b, rec, 108u8, 111u8, 99u8, 97u8) { loca_off = toff }
+        else if tag_eq(b, rec, 103u8, 108u8, 121u8, 102u8) { glyf_off = toff }
+        else if tag_eq(b, rec, 71u8, 83u8, 85u8, 66u8) { gsub_off = toff }
+    }
+    if head_off == 0u64 || hhea_off == 0u64 || maxp_off == 0u64
+        || hmtx_off == 0u64 || cmap_off == 0u64 || loca_off == 0u64 || glyf_off == 0u64
+    {
+        return .None
+    }
+    let upm = be_u16(b, head_off + 18u64)
+    if upm == 0u64 { return .None }
+    let cmap_sub = find_cmap_format4(b, cmap_off)
+    if cmap_sub == 0u64 { return .None }
+    let (init_off, medi_off, fina_off, rlig_offs) = parse_gsub_features(b, gsub_off)
+
+    .Some(TtfFont {
+        data: raw.clone(),
+        units_per_em: upm,
+        ascender: be_i16(b, hhea_off + 4u64),
+        descender: be_i16(b, hhea_off + 6u64),
+        num_glyphs: be_u16(b, maxp_off + 4u64),
+        num_hmetrics: be_u16(b, hhea_off + 34u64),
+        index_to_loc_format: be_i16(b, head_off + 50u64),
+        cmap_sub_off: cmap_sub,
+        hmtx_off,
+        loca_off,
+        glyf_off,
+        gsub_off,
+        init_lookup_off: init_off,
+        medi_lookup_off: medi_off,
+        fina_lookup_off: fina_off,
+        rlig_lookup_offs: rlig_offs,
+    })
+}
+
+/// Maps a Unicode BMP code point to a TrueType glyph ID via `cmap` Format 4.
+pub fn ttf_cmap_lookup(font: TtfFont, cp: u32) -> u64 {
+    if cp > 65535u32 { return 0u64 }
+    let b = font.data.view_of()
+    let sub = font.cmap_sub_off
+    let seg_count = be_u16(b, sub + 6u64) / 2u64
+    let end_base = sub + 14u64
+    let start_base = end_base + seg_count * 2u64 + 2u64
+    let delta_base = start_base + seg_count * 2u64
+    let range_base = delta_base + seg_count * 2u64
+    let c = cp.to_u64()
+    for i in 0u64..seg_count {
+        let end_c = be_u16(b, end_base + i * 2u64)
+        if c > end_c { continue }
+        let start_c = be_u16(b, start_base + i * 2u64)
+        if c < start_c { return 0u64 }
+        let delta = be_i16(b, delta_base + i * 2u64)
+        let roff = be_u16(b, range_base + i * 2u64)
+        if roff == 0u64 {
+            return ((c.to_i64() + delta) % 65536i64 + 65536i64).to_u64() % 65536u64
+        }
+        let gpos = range_base + i * 2u64 + roff + (c - start_c) * 2u64
+        let gid = be_u16(b, gpos)
+        if gid == 0u64 { return 0u64 }
+        return ((gid.to_i64() + delta) % 65536i64 + 65536i64).to_u64() % 65536u64
+    }
+    0u64
+}
+
+priv fn coverage_index(b: [u8], cov_off: u64, gid: u64) -> Option<u64> {
+    let fmt = be_u16(b, cov_off)
+    if fmt == 1u64 {
+        let cnt = be_u16(b, cov_off + 2u64)
+        for i in 0u64..cnt {
+            if be_u16(b, cov_off + 4u64 + i * 2u64) == gid {
+                return .Some(i)
+            }
+        }
+        return .None
+    }
+    if fmt == 2u64 {
+        let rcnt = be_u16(b, cov_off + 2u64)
+        for i in 0u64..rcnt {
+            let rec = cov_off + 4u64 + i * 6u64
+            let s_gid = be_u16(b, rec)
+            let e_gid = be_u16(b, rec + 2u64)
+            let s_cov = be_u16(b, rec + 4u64)
+            if gid >= s_gid && gid <= e_gid {
+                return .Some(s_cov + (gid - s_gid))
+            }
+        }
+    }
+    .None
+}
+
+/// Applies an OpenType `GSUB` LookupType 1 SingleSubst (`init`, `medi`, `fina`) to `gid`.
+pub fn ttf_gsub_single(font: TtfFont, lookup_off: u64, gid: u64) -> u64 {
+    if lookup_off == 0u64 || gid == 0u64 { return gid }
+    let b = font.data.view_of()
+    if be_u16(b, lookup_off) != 1u64 { return gid }
+    let sc = be_u16(b, lookup_off + 4u64)
+    for si in 0u64..sc {
+        let sub = lookup_off + be_u16(b, lookup_off + 6u64 + si * 2u64)
+        let fmt = be_u16(b, sub)
+        let cov = sub + be_u16(b, sub + 2u64)
+        if coverage_index(b, cov, gid) is .Some(cidx) {
+            if fmt == 1u64 {
+                let delta = be_i16(b, sub + 4u64)
+                return ((gid.to_i64() + delta) % 65536i64 + 65536i64).to_u64() % 65536u64
+            }
+            if fmt == 2u64 {
+                let cnt = be_u16(b, sub + 4u64)
+                if cidx < cnt {
+                    return be_u16(b, sub + 6u64 + cidx * 2u64)
+                }
+            }
+        }
+    }
+    gid
+}
+
+/// Applies OpenType `GSUB` `rlig` LookupType 4 ligature substitutions (e.g. Lam-Alef) in logical order.
+pub fn ttf_apply_rlig(font: TtfFont, gids: Vec<u64>) -> Vec<u64> {
+    if font.rlig_lookup_offs.is_empty() || gids.len() < 2u64 { return gids.clone() }
+    let b = font.data.view_of()
+    let cur = gids.clone()
+    for loff in font.rlig_lookup_offs {
+        if be_u16(b, loff) != 4u64 { continue }
+        let sc = be_u16(b, loff + 4u64)
+        let next_gids: Vec<u64> = []
+        let i = 0u64
+        while i < cur.len() {
+            let matched = false
+            for si in 0u64..sc {
+                let sub = loff + be_u16(b, loff + 6u64 + si * 2u64)
+                if be_u16(b, sub) != 1u64 { continue }
+                let cov = sub + be_u16(b, sub + 2u64)
+                if coverage_index(b, cov, cur[i]) is .Some(cidx) {
+                    let set_cnt = be_u16(b, sub + 4u64)
+                    if cidx >= set_cnt { continue }
+                    let lset = sub + be_u16(b, sub + 6u64 + cidx * 2u64)
+                    let lcnt = be_u16(b, lset)
+                    for li in 0u64..lcnt {
+                        let lig = lset + be_u16(b, lset + 2u64 + li * 2u64)
+                        let lig_gid = be_u16(b, lig)
+                        let comp_cnt = be_u16(b, lig + 2u64)
+                        if comp_cnt >= 2u64 && i + comp_cnt <= cur.len() {
+                            let ok = for ci in 1u64..comp_cnt {
+                                if cur[i + ci] != be_u16(b, lig + 4u64 + (ci - 1u64) * 2u64) {
+                                    break false
+                                }
+                            } else {
+                                true
+                            }
+                            if ok {
+                                next_gids.push(lig_gid)
+                                i += comp_cnt
+                                matched = true
+                                break
+                            }
+                        }
+                    }
+                    if matched { break }
+                }
+            }
+            if !matched {
+                next_gids.push(cur[i])
+                i += 1u64
+            }
+        }
+        cur = next_gids
+    }
+    cur
+}
+
+/// Returns the horizontal advance width (in font units) for `gid` from `hmtx`.
+pub fn ttf_advance_width(font: TtfFont, gid: u64) -> f64 {
+    if font.num_hmetrics == 0u64 { return (font.units_per_em / 2u64).to_f64() }
+    let idx = if gid < font.num_hmetrics { gid } else { font.num_hmetrics - 1u64 }
+    be_u16(font.data.view_of(), font.hmtx_off + idx * 4u64).to_f64()
+}

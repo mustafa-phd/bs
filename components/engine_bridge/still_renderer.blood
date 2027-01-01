@@ -1,9 +1,8 @@
 /// Scene-driven pure-Blood native still renderer (`bs.engine_bridge`).
-/// Consumes `NativeFilmDescriptor` meshes (`Mesh3D`), volumetric `SdfGrid` buffers,
-/// studio `Light3D` rigs, pinned `materials` OpenPBR catalog recipes, 16-bit linear
-/// `LinearFrame16` + `CinemaGrade` LUT grading, and `StageSurface` / `TextReveal` RTL
-/// overlays at full requested target resolution (`width x height`), writing W3C PNG
-/// Third Edition stills (`cICP`/`iCCP`) via canonical `bs.png` without headless Chrome.
+/// Consumes `NativeFilmDescriptor` `FacilitySpec` + `DiegeticMount` + `GlbScene` + `Mesh3D`
+/// + `SdfGrid` + `Light3D` rigs, evaluates `eval_native_material` (procedural weathering masks),
+/// grades through 16-bit OCIO AgX Base Rec.1886 (`grade_linear_buffer_u16`), composites 8K
+/// photographic plates and pure-Blood `Kufam` RTL glyphs, and writes genuine 16-bit RGB48 PNGs.
 namespace bs.engine_bridge
 
 @derive(Copy)
@@ -11,57 +10,6 @@ priv struct CachedLight {
     pos: bs.visuals.V3
     color_lin: bs.visuals.V3
     intensity: f64
-}
-
-@derive(Copy)
-priv struct CachedMaterial {
-    has_recipe: bool
-    recipe: materials.RecipeId
-    tint_r: f64
-    tint_g: f64
-    tint_b: f64
-    roughness: f64
-    metallic: f64
-    ao_strength: f64
-}
-
-priv fn cache_scene_materials(mats: Vec<bs.scene.Material3D>) -> Vec<CachedMaterial> {
-    let out: Vec<CachedMaterial> = []
-    for mat in mats {
-        let slug = resolve_material_catalog_slug(mat.recipe)
-        let tint = color.Rgb.from_srgb_u8(mat.base_color.r, mat.base_color.g, mat.base_color.b)
-        let has_r = false
-        let rid: materials.RecipeId = .Flat
-        if !slug.is_empty() {
-            if materials.find(slug) is .Some(spec) {
-                has_r = true
-                rid = spec.recipe
-            }
-        }
-        out.push(CachedMaterial {
-            has_recipe: has_r,
-            recipe: rid,
-            tint_r: tint.r.to_f64(),
-            tint_g: tint.g.to_f64(),
-            tint_b: tint.b.to_f64(),
-            roughness: mat.roughness,
-            metallic: mat.metallic,
-            ao_strength: mat.weather.ao_strength,
-        })
-    }
-    if out.is_empty() {
-        out.push(CachedMaterial {
-            has_recipe: false,
-            recipe: .Flat,
-            tint_r: 0.45,
-            tint_g: 0.42,
-            tint_b: 0.38,
-            roughness: 0.45,
-            metallic: 0.2,
-            ao_strength: 0.3,
-        })
-    }
-    out
 }
 
 priv fn cache_scene_lights(lights: Vec<bs.scene.Light3D>, scene_exposure: f64) -> Vec<CachedLight> {
@@ -85,32 +33,55 @@ priv fn cache_scene_lights(lights: Vec<bs.scene.Light3D>, scene_exposure: f64) -
     out
 }
 
-priv fn shade_scene_hit(
+priv fn accent_v3_for_kind(kind: str) -> bs.visuals.V3 {
+    match kind {
+        "teal" => bs.visuals.v3(0.18, 0.83, 0.75)
+        "coral" => bs.visuals.v3(1.0, 0.46, 0.55)
+        "sky" => bs.visuals.v3(0.35, 0.76, 1.0)
+        _ => bs.visuals.v3(0.96, 0.77, 0.32)
+    }
+}
+
+/// Shades a `SceneHit` using `eval_native_material` (which evaluates pinned OpenPBR catalog
+/// recipes AND `bs.visuals.eval_procedural_material_masks` weathering/roughness/AO masks),
+/// 3-point direct Cook-Torrance PBR, studio HDRI IBL, and distance fog.
+pub fn shade_scene_hit(
     h: SceneHit,
     rd: bs.visuals.V3,
-    mats: Vec<CachedMaterial>,
+    mats: Vec<bs.scene.Material3D>,
+    lights: Vec<bs.scene.Light3D>,
+    scene_exposure: f64,
+    studio_hdri: bs.visuals.HdriEnvMap,
+    has_hdri: bool,
+    seed: u32,
+) -> bs.visuals.V3 {
+    let cached_lights = cache_scene_lights(lights, scene_exposure)
+    shade_scene_hit_cached(h, rd, mats, cached_lights, studio_hdri, has_hdri, seed)
+}
+
+priv fn shade_scene_hit_cached(
+    h: SceneHit,
+    rd: bs.visuals.V3,
+    mats: Vec<bs.scene.Material3D>,
     lights: Vec<CachedLight>,
     studio_hdri: bs.visuals.HdriEnvMap,
     has_hdri: bool,
     seed: u32,
 ) -> bs.visuals.V3 {
-    let m_idx = if h.mat_idx < mats.len() { h.mat_idx } else { 0u64 }
-    let cm = mats[m_idx]
-    let albedo_r = cm.tint_r
-    let albedo_g = cm.tint_g
-    let albedo_b = cm.tint_b
-    let rough = cm.roughness
-    let metal = cm.metallic
-    let ao = 1.0 - cm.ao_strength * 0.25
-    if cm.has_recipe {
-        let sample = materials.eval_recipe(cm.recipe, (h.p.x * 0.5).to_f32(), (h.p.z * 0.5 + h.p.y * 0.5).to_f32(), seed)
-        albedo_r = 0.55 * sample.color.r.to_f64() + 0.45 * cm.tint_r
-        albedo_g = 0.55 * sample.color.g.to_f64() + 0.45 * cm.tint_g
-        albedo_b = 0.55 * sample.color.b.to_f64() + 0.45 * cm.tint_b
-        rough = std.num.clamp(0.5 * sample.roughness.to_f64() + 0.5 * cm.roughness, 0.04, 0.96)
-        metal = std.num.clamp(0.5 * sample.metallic.to_f64() + 0.5 * cm.metallic, 0.0, 1.0)
-        ao = std.num.clamp(sample.ao.to_f64(), 0.25, 1.0)
+    let mat = if !mats.is_empty() {
+        let m_idx = if h.mat_idx < mats.len() { h.mat_idx } else { 0u64 }
+        mats[m_idx].clone()
+    } else {
+        bs.scene.Material3D.brushed_copper()
     }
+    let ev = eval_native_material(mat, h.p.x * 0.5, h.p.z * 0.5 + h.p.y * 0.5, seed)
+    let albedo_r = ev.linear_r
+    let albedo_g = ev.linear_g
+    let albedo_b = ev.linear_b
+    let rough = ev.roughness
+    let metal = ev.metallic
+    let ao = ev.ao
+
     if h.is_floor {
         let gx = std.f64.abs(std.f64.sin(h.p.x * 2.618))
         let gz = std.f64.abs(std.f64.sin(h.p.z * 2.618))
@@ -156,65 +127,89 @@ priv fn shade_scene_hit(
     bs.visuals.v3_mix(accum, bs.visuals.v3(0.025, 0.035, 0.070), fog_t)
 }
 
-priv fn blend_rgb_px(mut rgb: Vec<u8>, width: u64, height: u64, x: u64, y: u64, c: bs.tokens.Srgb, alpha: f64) {
-    if x >= width || y >= height { return }
-    let a = std.num.clamp(alpha, 0.0, 1.0)
-    let inv = 1.0 - a
-    let idx = (y * width + x) * 3u64
-    rgb[idx] = std.f64.round(std.num.clamp(c.r.to_f64() * a + rgb[idx].to_f64() * inv, 0.0, 244.0)).to_u8()
-    rgb[idx + 1u64] = std.f64.round(std.num.clamp(c.g.to_f64() * a + rgb[idx + 1u64].to_f64() * inv, 0.0, 244.0)).to_u8()
-    rgb[idx + 2u64] = std.f64.round(std.num.clamp(c.b.to_f64() * a + rgb[idx + 2u64].to_f64() * inv, 0.0, 244.0)).to_u8()
-}
-
-priv fn composite_stage_headline(
-    mut rgb: Vec<u8>,
-    width: u64,
-    height: u64,
-    stage: bs.layout.StageSurface,
-    headline: bs.typography.TextReveal,
-    t_ns: u64,
-) {
-    if headline.spec.text.is_empty() || stage.frame_w <= 0.0 || stage.frame_h <= 0.0 { return }
-    let dur = if headline.duration_ns > 0u64 { headline.duration_ns.to_f64() } else { 1.0 }
-    let elapsed = if t_ns > headline.start_ns { (t_ns - headline.start_ns).to_f64() } else { 0.0 }
-    let prog = std.num.clamp(elapsed / dur, 0.25, 1.0)
-
-    let sx = width.to_f64() / stage.frame_w
-    let sy = height.to_f64() / stage.frame_h
-    let text_w = std.num.clamp(headline.spec.text.len().to_f64() * headline.spec.size_pt * 0.28, 120.0, stage.safe_rect.w * 0.65)
-    let text_h = std.num.clamp(headline.spec.size_pt * 0.85, 18.0, stage.safe_rect.h * 0.14)
-    let lift = (1.0 - prog) * headline.lift_pt
-    let rx = if headline.spec.rtl {
-        std.num.clamp(headline.spec.x - text_w, stage.safe_rect.x, stage.safe_rect.right() - text_w)
+priv fn shade_facility_hit(
+    h: SceneHit,
+    rd: bs.visuals.V3,
+    desc: NativeFilmDescriptor,
+    env_mode: u64,
+    acc: bs.visuals.V3,
+    has_hdri: bool,
+    ev_gain: f64,
+    seed: u32,
+) -> bs.visuals.V3 {
+    let base_surf = if h.is_diegetic {
+        bs.visuals.eval_diegetic_mount_pbr(h.mat_idx, desc.diegetic_mounts, h.p, desc.diegetic_textures, acc)
     } else {
-        std.num.clamp(headline.spec.x, stage.safe_rect.x, stage.safe_rect.right() - text_w)
+        bs.visuals.eval_arch_pbr(h.mat_idx, h.p, acc)
     }
-    let ry = std.num.clamp(headline.spec.y + lift, stage.safe_rect.y, stage.safe_rect.bottom() - text_h)
-
-    let x0 = std.f64.floor(std.num.clamp(rx * sx, 0.0, width.to_f64())).to_u64()
-    let y0 = std.f64.floor(std.num.clamp(ry * sy, 0.0, height.to_f64())).to_u64()
-    let x1 = std.f64.ceil(std.num.clamp((rx + text_w) * sx, 0.0, width.to_f64())).to_u64()
-    let y1 = std.f64.ceil(std.num.clamp((ry + text_h) * sy, 0.0, height.to_f64())).to_u64()
-
-    let scrim = bs.tokens.color_bg_canvas()
-    for y in y0..y1 {
-        for x in x0..x1 {
-            blend_rgb_px(mut rgb, width, height, x, y, scrim, 0.52 * prog)
+    let weather_mat = if !desc.materials.is_empty() {
+        desc.materials[h.mat_idx % desc.materials.len()].clone()
+    } else {
+        bs.scene.Material3D.anodized_slate()
+    }
+    let mask = bs.visuals.eval_procedural_material_masks(weather_mat, h.p.x * 0.5, h.p.z * 0.5 + h.p.y * 0.5, seed.to_f64() * 0.01)
+    let surf = if h.is_diegetic {
+        base_surf
+    } else {
+        bs.visuals.PbrSurface {
+            albedo: bs.visuals.v3(
+                std.num.clamp(base_surf.albedo.x * mask.mottle_factor, 0.0, 1.0),
+                std.num.clamp(base_surf.albedo.y * mask.mottle_factor, 0.0, 1.0),
+                std.num.clamp(base_surf.albedo.z * mask.mottle_factor, 0.0, 1.0),
+            ),
+            metallic: std.num.clamp(base_surf.metallic + mask.metallic_delta * 0.25, 0.0, 1.0),
+            roughness: std.num.clamp(base_surf.roughness + mask.roughness_delta * 0.5, 0.04, 0.96),
+            emissive: base_surf.emissive,
+            coat: base_surf.coat,
         }
     }
-    let bar_h = std.num.max(1u64, std.f64.round(2.0 * sy).to_u64())
-    let by0 = if y1 > bar_h { y1 - bar_h } else { y0 }
-    for y in by0..y1 {
-        for x in x0..x1 {
-            blend_rgb_px(mut rgb, width, height, x, y, headline.spec.ink, 0.65 * prog)
-        }
+    let v = bs.visuals.v3_scale(rd, -1.0)
+    let key_dir = bs.visuals.v3_norm(bs.visuals.v3(0.58, 0.74, 0.35))
+    let fill_dir = bs.visuals.v3_norm(bs.visuals.v3(-0.62, 0.38, 0.68))
+    let rim_dir = bs.visuals.v3_norm(bs.visuals.v3(0.10, 0.55, -0.82))
+    let key_col = bs.visuals.v3(2.35, 2.15, 1.90)
+    let fill_col = bs.visuals.v3(0.62, 0.72, 0.92)
+    let rim_col = bs.visuals.v3_scale(acc, 1.25)
+
+    let col = bs.visuals.v3_add(
+        bs.visuals.v3_add(
+            bs.visuals.eval_direct_pbr(h.n, v, key_dir, key_col, surf, 1.0),
+            bs.visuals.eval_direct_pbr(h.n, v, fill_dir, fill_col, surf, 1.0),
+        ),
+        bs.visuals.v3_add(
+            bs.visuals.eval_direct_pbr(h.n, v, rim_dir, rim_col, surf, 1.0),
+            surf.emissive,
+        ),
+    )
+    let refl = bs.visuals.v3_sub(rd, bs.visuals.v3_scale(h.n, 2.0 * bs.visuals.v3_dot(rd, h.n)))
+    let env_diff = bs.visuals.eval_arch_env(h.n, env_mode, acc)
+    let env_spec = bs.visuals.eval_arch_env(refl, env_mode, acc)
+    let (ibl_diff, ibl_spec) = if has_hdri {
+        (
+            bs.visuals.v3_mix(env_diff, bs.visuals.sample_hdri_equirect(desc.studio_hdri, h.n), 0.50),
+            bs.visuals.v3_mix(env_spec, bs.visuals.sample_hdri_equirect(desc.studio_hdri, refl), 0.55),
+        )
+    } else {
+        (env_diff, env_spec)
     }
+    let fres = std.f64.pow(1.0 - std.num.max(0.0, bs.visuals.v3_dot(h.n, v)), 4.0)
+    let ibl_d_gain = 0.28 * mask.ao_factor * (1.0 - surf.metallic * 0.65)
+    let ibl_s_gain = (0.14 + 0.44 * surf.metallic + 0.24 * fres) * (1.0 - surf.roughness * 0.62)
+    col = bs.visuals.v3_add(col, bs.visuals.v3(
+        surf.albedo.x * ibl_diff.x * ibl_d_gain + ibl_spec.x * ibl_s_gain,
+        surf.albedo.y * ibl_diff.y * ibl_d_gain + ibl_spec.y * ibl_s_gain,
+        surf.albedo.z * ibl_diff.z * ibl_d_gain + ibl_spec.z * ibl_s_gain,
+    ))
+    let fog = std.f64.exp(-h.t * 0.032)
+    let fog_col = bs.visuals.v3_scale(bs.visuals.eval_arch_env(rd, env_mode, acc), 0.18)
+    bs.visuals.v3_add(bs.visuals.v3_scale(col, fog * ev_gain), bs.visuals.v3_scale(fog_col, 1.0 - fog))
 }
 
 /// Renders a deterministic PNG still (`width x height`) directly from `NativeFilmDescriptor`
-/// meshes, `SdfGrid` volumes, `Light3D` rigs, catalog `Material3D` recipes, 16-bit linear
-/// `LinearFrame16` + `CinemaGrade` LUT grading, and `StageSurface` / `TextReveal` overlays
-/// (16-bit RGB48 when `desc.canvas.deep` is `true`, otherwise 8-bit RGB24).
+/// (`FacilitySpec` + `DiegeticMount` + `GlbScene` + `Mesh3D` + `SdfGrid`), shading with
+/// `eval_native_material` weathering masks, grading via true 16-bit OCIO AgX Base Rec.1886
+/// (`grade_linear_buffer_u16` when `desc.canvas.deep` is `true`), and compositing 8K plates
+/// and pure-Blood `Kufam` RTL glyphs without headless Chrome.
 pub fn render_native_still_png(
     desc: NativeFilmDescriptor,
     t_ns: u64,
@@ -243,12 +238,9 @@ pub fn render_native_still_png(
     let ngen = noise.Noise { seed: desc.controls.seed.to_u32() }
 
     let bounds: Vec<MeshBounds> = []
-    for m in desc.scene.meshes {
-        bounds.push(compute_mesh_bounds(m))
-    }
-    let cached_mats = cache_scene_materials(desc.materials)
+    for m in desc.scene.meshes { bounds.push(compute_mesh_bounds(m)) }
     let cached_lights = cache_scene_lights(desc.scene.lights, desc.scene.exposure)
-    let floor_mat_idx = if cached_mats.len() > 2u64 { 2u64 } else { 0u64 }
+    let floor_mat_idx = if desc.materials.len() > 2u64 { 2u64 } else { 0u64 }
 
     let lin_buf = bs.scene.LinearFrame16.new(w, h, 4.0)
     let aspect = w.to_f64() / h.to_f64()
@@ -258,19 +250,43 @@ pub fn render_native_still_png(
     let has_plate = desc.plate_width > 0u64
         && desc.plate_height > 0u64
         && desc.bg_plate_rgb.len() == desc.plate_width * desc.plate_height * 3u64
-    let miss_mask: Vec<bool> = if has_plate { Vec.filled(w * h, false) } else { [] }
+    let plate_w: Vec<f64> = if has_plate { Vec.filled(w * h, 0.0) } else { [] }
+    let acc = accent_v3_for_kind(desc.accent_kind)
+    let env_mode = match desc.facility {
+        .Some(f) => bs.visuals.arch_kit_env_mode(bs.visuals.facility_kit_id(f.kit))
+        .None => 2u64
+    }
 
     for y in 0u64..h {
         let v = 1.0 - 2.0 * ((y.to_f64() + 0.5) / h.to_f64())
         for x in 0u64..w {
             let u = (2.0 * ((x.to_f64() + 0.5) / w.to_f64()) - 1.0) * aspect
             let rd = bs.visuals.camera_ray_dir(basis, u, v)
-            let hit = trace_descriptor_scene(desc.scene, bounds, basis.eye, rd, floor_mat_idx)
+            let hit = match desc.facility {
+                .Some(fac) => trace_facility_descriptor_scene(fac, desc.diegetic_mounts, desc.glb_scene, basis.eye, rd)
+                .None => trace_descriptor_scene(desc.scene, bounds, basis.eye, rd, floor_mat_idx)
+            }
             let lin_col = if hit.hit {
-                shade_scene_hit(hit, rd, cached_mats, cached_lights, desc.studio_hdri, has_hdri, seed_u32)
+                if hit.is_arch_mat {
+                    if has_plate && (hit.mat_idx == 105u64 || (!hit.is_glb && !hit.is_diegetic && hit.t > 7.5)) {
+                        plate_w[y * w + x] = if hit.mat_idx == 105u64 { 0.35 } else { 0.24 }
+                    }
+                    shade_facility_hit(hit, rd, desc, env_mode, acc, has_hdri, ev_sky, seed_u32)
+                } else {
+                    shade_scene_hit_cached(hit, rd, desc.materials, cached_lights, desc.studio_hdri, has_hdri, seed_u32)
+                }
             } else if has_plate {
-                miss_mask[y * w + x] = true
-                bs.visuals.v3(0.0, 0.0, 0.0)
+                plate_w[y * w + x] = if desc.facility.is_some() { 0.80 } else { 1.0 }
+                if desc.facility.is_some() {
+                    let env_sky = bs.visuals.eval_arch_env(rd, env_mode, acc)
+                    if has_hdri {
+                        bs.visuals.v3_scale(bs.visuals.v3_mix(env_sky, bs.visuals.sample_hdri_equirect(desc.studio_hdri, rd), 0.55), 0.65 * ev_sky)
+                    } else {
+                        bs.visuals.v3_scale(env_sky, 0.72 * ev_sky)
+                    }
+                } else {
+                    bs.visuals.v3(0.0, 0.0, 0.0)
+                }
             } else if has_hdri {
                 bs.visuals.v3_scale(bs.visuals.sample_hdri_equirect(desc.studio_hdri, rd), 0.55 * ev_sky)
             } else {
@@ -283,31 +299,53 @@ pub fn render_native_still_png(
         }
     }
 
+    if desc.canvas.deep {
+        let rgb16 = desc.grade.grade_linear_buffer_u16(lin_buf)
+        if has_plate {
+            for y in 0u64..h {
+                let py = std.num.min((y * desc.plate_height) / h, desc.plate_height - 1u64)
+                for x in 0u64..w {
+                    let pix_i = y * w + x
+                    let pw = plate_w[pix_i]
+                    if pw > 0.001 {
+                        let px = std.num.min((x * desc.plate_width) / w, desc.plate_width - 1u64)
+                        let p_off = (py * desc.plate_width + px) * 3u64
+                        let r_off = pix_i * 3u64
+                        let pr = std.num.min(desc.bg_plate_rgb[p_off], 248u8).to_f64() * 257.0
+                        let pg = std.num.min(desc.bg_plate_rgb[p_off + 1u64], 248u8).to_f64() * 257.0
+                        let pb = std.num.min(desc.bg_plate_rgb[p_off + 2u64], 248u8).to_f64() * 257.0
+                        rgb16[r_off] = std.f64.round(std.num.clamp(rgb16[r_off].to_f64() * (1.0 - pw) + pr * pw, 0.0, 63736.0)).to_u16()
+                        rgb16[r_off + 1u64] = std.f64.round(std.num.clamp(rgb16[r_off + 1u64].to_f64() * (1.0 - pw) + pg * pw, 0.0, 63736.0)).to_u16()
+                        rgb16[r_off + 2u64] = std.f64.round(std.num.clamp(rgb16[r_off + 2u64].to_f64() * (1.0 - pw) + pb * pw, 0.0, 63736.0)).to_u16()
+                    }
+                }
+            }
+        }
+        let _ = composite_kufam_cards_rgb16(mut rgb16, w, h, desc.stage, desc.headline, desc.subtitle_text, t_ns, desc.font_ttf_bytes)
+        return bs.png.encode_rgb16_png(w, h, rgb16)
+    }
+
     let rgb = desc.grade.grade_linear_buffer(lin_buf)
     if has_plate {
         for y in 0u64..h {
             let py = std.num.min((y * desc.plate_height) / h, desc.plate_height - 1u64)
             for x in 0u64..w {
                 let pix_i = y * w + x
-                if miss_mask[pix_i] {
+                let pw = plate_w[pix_i]
+                if pw > 0.001 {
                     let px = std.num.min((x * desc.plate_width) / w, desc.plate_width - 1u64)
                     let p_off = (py * desc.plate_width + px) * 3u64
                     let r_off = pix_i * 3u64
-                    rgb[r_off] = std.num.min(desc.bg_plate_rgb[p_off], 248u8)
-                    rgb[r_off + 1u64] = std.num.min(desc.bg_plate_rgb[p_off + 1u64], 248u8)
-                    rgb[r_off + 2u64] = std.num.min(desc.bg_plate_rgb[p_off + 2u64], 248u8)
+                    let pr = std.num.min(desc.bg_plate_rgb[p_off], 248u8).to_f64()
+                    let pg = std.num.min(desc.bg_plate_rgb[p_off + 1u64], 248u8).to_f64()
+                    let pb = std.num.min(desc.bg_plate_rgb[p_off + 2u64], 248u8).to_f64()
+                    rgb[r_off] = std.f64.round(std.num.clamp(rgb[r_off].to_f64() * (1.0 - pw) + pr * pw, 0.0, 248.0)).to_u8()
+                    rgb[r_off + 1u64] = std.f64.round(std.num.clamp(rgb[r_off + 1u64].to_f64() * (1.0 - pw) + pg * pw, 0.0, 248.0)).to_u8()
+                    rgb[r_off + 2u64] = std.f64.round(std.num.clamp(rgb[r_off + 2u64].to_f64() * (1.0 - pw) + pb * pw, 0.0, 248.0)).to_u8()
                 }
             }
         }
     }
-    composite_stage_headline(mut rgb, w, h, desc.stage, desc.headline, t_ns)
-    if desc.canvas.deep {
-        let rgb16 = Vec.with_capacity(rgb.len())
-        for b in rgb {
-            rgb16.push(b.to_u16() * 257u16)
-        }
-        bs.png.encode_rgb16_png(w, h, rgb16)
-    } else {
-        bs.png.encode_rgb_png(w, h, rgb)
-    }
+    let _ = composite_kufam_cards_rgb8(mut rgb, w, h, desc.stage, desc.headline, desc.subtitle_text, t_ns, desc.font_ttf_bytes)
+    bs.png.encode_rgb_png(w, h, rgb)
 }

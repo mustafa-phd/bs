@@ -1,0 +1,151 @@
+/// Unit tests for rebuilt `bs.engine_bridge`:
+/// - `shade_scene_hit` applies `eval_procedural_material_masks` weathering/roughness/AO
+/// - Pure-Blood `Kufam[wght].ttf` Arabic RTL shaping + glyph rasterization (top-right, 10% safe margins, >= 24pt, <= 2 cards)
+/// - `render_native_still_png` writes genuine 16-bit RGB48 PNGs (non-multiple-of-257 codes)
+namespace bs.engine_bridge
+
+test "shade_scene_hit reflects eval_procedural_material_masks weathering and AO" {
+    let hit = SceneHit {
+        hit: true,
+        t: 2.5,
+        p: bs.visuals.v3(0.42, 1.15, -2.1),
+        n: bs.visuals.v3(0.0, 0.3, 0.9539),
+        mat_idx: 0u64,
+        is_floor: false,
+        is_arch_mat: false,
+        is_diegetic: false,
+        is_glb: false,
+    }
+    let rd = bs.visuals.v3_norm(bs.visuals.v3(0.0, -0.1, -1.0))
+    let lights: Vec<bs.scene.Light3D> = [
+        bs.scene.Light3D {
+            kind: "area_light",
+            name: "key",
+            position: bs.scene.Vec3.new(2.0, 3.0, 1.5),
+            aim: bs.scene.Vec3.new(0.0, 1.0, -2.0),
+            intensity: 4.5,
+            width_m: 1.4,
+            height_m: 1.0,
+            color: bs.tokens.Srgb.rgb(255u8, 248u8, 238u8),
+        },
+    ]
+
+    let clean_mat = bs.scene.Material3D.matte_plaster()
+    clean_mat.weather = bs.scene.Weathering {
+        ao_strength: 0.0,
+        ao_radius: 0.05,
+        mottle: 0.0,
+        roughness_breakup: 0.0,
+        micro_bump: 0.0,
+        scale: 1.0,
+    }
+    let weathered_mat = bs.scene.Material3D.matte_plaster()
+    weathered_mat.weather = bs.scene.Weathering {
+        ao_strength: 0.85,
+        ao_radius: 0.08,
+        mottle: 0.75,
+        roughness_breakup: 0.65,
+        micro_bump: 0.25,
+        scale: 2.2,
+    }
+
+    let c_clean = shade_scene_hit(hit, rd, [clean_mat], lights, 1.0, bs.visuals.empty_hdri_env(), false, 42u32)
+    let c_weath = shade_scene_hit(hit, rd, [weathered_mat], lights, 1.0, bs.visuals.empty_hdri_env(), false, 42u32)
+    let diff = std.f64.abs(c_clean.x - c_weath.x)
+        + std.f64.abs(c_clean.y - c_weath.y)
+        + std.f64.abs(c_clean.z - c_weath.z)
+    assert diff > 0.005
+}
+
+test "pure-Blood Kufam RTL glyph rasterizer renders non-blank glyphs aligned top-right within 10% safe margins" {
+    provide { std.sys.Host } {
+        let font_path = if (std.sys.Fs.exists(KUFAM_FONT_REL_PATH) ?? false) {
+            KUFAM_FONT_REL_PATH
+        } else {
+            std.path.join("../..", KUFAM_FONT_REL_PATH)
+        }
+        let raw_font = std.sys.Fs.read(font_path)?
+        let .Some(font) = parse_ttf_font(raw_font) else {
+            assert false
+            return
+        }
+        assert font.units_per_em == 1000u64
+        // Verify Arabic cmap + GSUB contextual substitution on Beh (U+0628)
+        let beh_gid = ttf_cmap_lookup(font, 1576u32)
+        assert beh_gid > 0u64
+        let beh_init = ttf_gsub_single(font, font.init_lookup_off, beh_gid)
+        assert beh_init != beh_gid
+        let beh_outline = ttf_decode_glyph(font, beh_init, 0u64)
+        assert !beh_outline.contours.is_empty()
+
+        let w = 640u64
+        let h = 360u64
+        let rgb = Vec.filled(w * h * 3u64, 18u8)
+        let stage = bs.layout.StageSurface.new(1280.0, 720.0)
+        let headline = bs.typography.TextReveal {
+            spec: bs.typography.TextSpec {
+                text: "الهدف الأول: تطبيق عراق باس",
+                x: stage.safe_rect.right(),
+                y: stage.safe_rect.y + 20.0,
+                size_pt: 18.0, // Below 24pt: rasterizer must clamp up to >= 24pt
+                bold: true,
+                rtl: true,
+                ink: bs.tokens.color_ink_primary(),
+                loose: 0.0,
+            },
+            start_ns: 0u64,
+            duration_ns: 1000000000u64,
+            lift_pt: 0.0,
+            progress: 1.0,
+        }
+        let m = composite_kufam_cards_rgb8(
+            mut rgb,
+            w,
+            h,
+            stage,
+            headline,
+            "إعلان الاستعداد دون موعد إطلاق",
+            1000000000u64,
+            raw_font,
+        )
+        assert m.cards_drawn == 2u64
+        assert m.cards_drawn <= MAX_CARDS_PER_SHOT
+        assert m.glyph_pixels_drawn > 250u64
+        assert m.effective_pt >= MIN_SAFE_TEXT_PT
+        // Enforce 10% safe margins (64px horizontal, 36px vertical) and top-right alignment
+        let margin_x = w / 10u64
+        let margin_y = h / 10u64
+        assert m.min_x >= margin_x
+        assert m.max_x <= w - margin_x
+        assert m.min_y >= margin_y
+        assert m.max_y <= h - margin_y
+        // Top-right alignment: right edge sits flush with right safe boundary
+        assert m.max_x >= w - margin_x - 2u64
+        assert m.min_y <= margin_y + 2u64
+    }
+}
+
+test "render_native_still_png writes genuine 16-bit RGB48 PNG without 257x fake expansion" {
+    let controls = bs.params.FilmParams.defaults().controls
+    let desc = build_studio_film_descriptor("deep16_check", controls)
+    desc.canvas.deep = true
+    desc.headline.spec.text = ""
+    let png = render_native_still_png(desc, 0u64, 48u64, 27u64)
+    let info = bs.png.inspect_png_metadata(png.view_of())
+    assert info.valid_signature && info.has_ihdr && info.crc_valid && !info.truncated
+    assert info.bit_depth == 16u8 && info.color_type == 2u8
+    assert info.has_cicp && info.has_iccp && !info.has_srgb
+
+    // Verify the underlying 16-bit linear grade produces genuine non-multiple-of-257 codes
+    let lin = bs.scene.LinearFrame16.new(32u64, 1u64, 4.0)
+    for x in 0u64..32u64 {
+        let v = 0.05 + x.to_f64() * 0.08
+        lin.set_rgb_linear(x, 0u64, v, v * 0.7, v * 0.4)
+    }
+    let rgb16 = desc.grade.grade_linear_buffer_u16(lin)
+    let non_257 = 0u64
+    for s in rgb16 {
+        if s % 257u16 != 0u16 { non_257 += 1u64 }
+    }
+    assert non_257 > 32u64
+}

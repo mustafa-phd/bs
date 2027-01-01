@@ -1,0 +1,178 @@
+/// Pure-Blood TrueType `loca` + `glyf` (simple & composite) outline decoder (`bs.engine_bridge`).
+namespace bs.engine_bridge
+
+@derive(Copy)
+pub struct GlyphPoint {
+    pub x: f64
+    pub y: f64
+    pub on_curve: bool
+}
+
+pub struct GlyphOutline {
+    pub contours: Vec<Vec<GlyphPoint>>
+    pub advance: f64
+}
+
+priv fn glyph_data_range(font: TtfFont, gid: u64) -> (u64, u64) {
+    if gid >= font.num_glyphs { return (0u64, 0u64) }
+    let b = font.data.view_of()
+    if font.index_to_loc_format == 0i64 {
+        let o0 = be_u16(b, font.loca_off + gid * 2u64) * 2u64
+        let o1 = be_u16(b, font.loca_off + (gid + 1u64) * 2u64) * 2u64
+        (o0, o1)
+    } else {
+        let o0 = be_u32(b, font.loca_off + gid * 4u64)
+        let o1 = be_u32(b, font.loca_off + (gid + 1u64) * 4u64)
+        (o0, o1)
+    }
+}
+
+priv fn decode_simple_glyph(b: [u8], pos: u64, n_contours: u64) -> Vec<Vec<GlyphPoint>> {
+    let ends: Vec<u64> = Vec.with_capacity(n_contours)
+    for c in 0u64..n_contours {
+        ends.push(be_u16(b, pos + 10u64 + c * 2u64))
+    }
+    let n_pts = ends[n_contours - 1u64] + 1u64
+    let inst_len_pos = pos + 10u64 + n_contours * 2u64
+    let inst_len = be_u16(b, inst_len_pos)
+    let cur = inst_len_pos + 2u64 + inst_len
+
+    let flags: Vec<u8> = Vec.with_capacity(n_pts)
+    while flags.len() < n_pts && cur < b.len() {
+        let fl = b[cur]
+        cur += 1u64
+        flags.push(fl)
+        if (fl / 8u8) % 2u8 == 1u8 && cur < b.len() {
+            let rep = b[cur].to_u64()
+            cur += 1u64
+            for _ in 0u64..rep {
+                if flags.len() < n_pts { flags.push(fl) }
+            }
+        }
+    }
+    let xs: Vec<f64> = Vec.with_capacity(n_pts)
+    let x_acc = 0i64
+    for i in 0u64..n_pts {
+        let fl = flags[i]
+        let x_short = (fl / 2u8) % 2u8 == 1u8
+        let x_same = (fl / 16u8) % 2u8 == 1u8
+        if x_short {
+            let d = if cur < b.len() { b[cur].to_i64() } else { 0i64 }
+            cur += 1u64
+            x_acc += if x_same { d } else { -d }
+        } else if !x_same {
+            x_acc += be_i16(b, cur)
+            cur += 2u64
+        }
+        xs.push(x_acc.to_f64())
+    }
+    let ys: Vec<f64> = Vec.with_capacity(n_pts)
+    let y_acc = 0i64
+    for i in 0u64..n_pts {
+        let fl = flags[i]
+        let y_short = (fl / 4u8) % 2u8 == 1u8
+        let y_same = (fl / 32u8) % 2u8 == 1u8
+        if y_short {
+            let d = if cur < b.len() { b[cur].to_i64() } else { 0i64 }
+            cur += 1u64
+            y_acc += if y_same { d } else { -d }
+        } else if !y_same {
+            y_acc += be_i16(b, cur)
+            cur += 2u64
+        }
+        ys.push(y_acc.to_f64())
+    }
+    let contours: Vec<Vec<GlyphPoint>> = Vec.with_capacity(n_contours)
+    let start = 0u64
+    for end_pt in ends {
+        let pts: Vec<GlyphPoint> = []
+        for pi in start..=end_pt {
+            if pi < n_pts {
+                pts.push(GlyphPoint { x: xs[pi], y: ys[pi], on_curve: (flags[pi] % 2u8) == 1u8 })
+            }
+        }
+        contours.push(pts)
+        start = end_pt + 1u64
+    }
+    contours
+}
+
+/// Decodes a TrueType glyph (both simple and composite) into font-unit quadratic Bezier contours.
+pub fn ttf_decode_glyph(font: TtfFont, gid: u64, depth: u64) -> GlyphOutline {
+    let adv = ttf_advance_width(font, gid)
+    if depth >= 4u64 { return GlyphOutline { contours: [], advance: adv } }
+    let (o0, o1) = glyph_data_range(font, gid)
+    if o0 >= o1 { return GlyphOutline { contours: [], advance: adv } }
+    let b = font.data.view_of()
+    let pos = font.glyf_off + o0
+    let nc = be_i16(b, pos)
+    if nc > 0i64 {
+        return GlyphOutline { contours: decode_simple_glyph(b, pos, nc.to_u64()), advance: adv }
+    }
+    if nc >= 0i64 {
+        return GlyphOutline { contours: [], advance: adv }
+    }
+    let contours: Vec<Vec<GlyphPoint>> = []
+    let cur = pos + 10u64
+    let more = true
+    while more && cur + 4u64 <= b.len() {
+        let fl = be_u16(b, cur)
+        let sub_gid = be_u16(b, cur + 2u64)
+        cur += 4u64
+        let arg_words = (fl % 2u64) == 1u64
+        let args_xy = ((fl / 2u64) % 2u64) == 1u64
+        let has_scale = ((fl / 8u64) % 2u64) == 1u64
+        more = ((fl / 32u64) % 2u64) == 1u64
+        let has_xy_scale = ((fl / 64u64) % 2u64) == 1u64
+        let has_2x2 = ((fl / 128u64) % 2u64) == 1u64
+
+        let dx = 0.0
+        let dy = 0.0
+        if arg_words {
+            let a1 = be_i16(b, cur)
+            let a2 = be_i16(b, cur + 2u64)
+            cur += 4u64
+            if args_xy { dx = a1.to_f64(); dy = a2.to_f64() }
+        } else {
+            let b1 = b[cur].to_i64()
+            let b2 = b[cur + 1u64].to_i64()
+            cur += 2u64
+            if args_xy {
+                dx = (if b1 >= 128i64 { b1 - 256i64 } else { b1 }).to_f64()
+                dy = (if b2 >= 128i64 { b2 - 256i64 } else { b2 }).to_f64()
+            }
+        }
+        let m00 = 1.0
+        let m01 = 0.0
+        let m10 = 0.0
+        let m11 = 1.0
+        if has_scale {
+            let s = be_i16(b, cur).to_f64() / 16384.0
+            cur += 2u64
+            m00 = s; m11 = s
+        } else if has_xy_scale {
+            m00 = be_i16(b, cur).to_f64() / 16384.0
+            m11 = be_i16(b, cur + 2u64).to_f64() / 16384.0
+            cur += 4u64
+        } else if has_2x2 {
+            m00 = be_i16(b, cur).to_f64() / 16384.0
+            m01 = be_i16(b, cur + 2u64).to_f64() / 16384.0
+            m10 = be_i16(b, cur + 4u64).to_f64() / 16384.0
+            m11 = be_i16(b, cur + 6u64).to_f64() / 16384.0
+            cur += 8u64
+        }
+        let sub = ttf_decode_glyph(font, sub_gid, depth + 1u64)
+        for c in sub.contours {
+            let tc: Vec<GlyphPoint> = Vec.with_capacity(c.len())
+            for pt in c {
+                tc.push(GlyphPoint {
+                    x: pt.x * m00 + pt.y * m10 + dx,
+                    y: pt.x * m01 + pt.y * m11 + dy,
+                    on_curve: pt.on_curve,
+                })
+            }
+            contours.push(tc)
+        }
+    }
+    GlyphOutline { contours, advance: adv }
+}
