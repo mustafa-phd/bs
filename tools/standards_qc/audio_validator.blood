@@ -110,3 +110,68 @@ pub fn eval_gate_q8(a: AudioQcInput) -> GateResult {
         remediation: if ok { "" } else { "Enforce >=20 dB auto-ducking under dialogue, export 48 kHz 24-bit pcm_s24le stems, and strip ADM payloads" },
     }
 }
+
+/// Aggregated Q7 + Q8 validation report for an episode `audio_qa.json` file.
+@derive(std.Json)
+pub struct AudioQaFileReport {
+    pub path: str
+    pub q7: GateResult
+    pub q8: GateResult
+    pub passed: bool
+}
+
+/// Decodes and validates an episode `audio_qa.json` JSON string against both Q7 (loudness/peak/AAC-LC)
+/// and Q8 (WCAG 2.2 SC 1.4.7 speech separation >= 20 dB, 48 kHz 24-bit pcm_s24le stems, zero ADM).
+/// Fails closed if any required compliance field is omitted or invalid.
+pub fn validate_audio_qa_json_str(path: str, raw: str) -> AudioQaFileReport fails { std.json.Bad } {
+    let inp = std.json.decode<AudioQcInput>(raw)?
+    if inp.codec == "AAC-LC" || inp.codec == "aac_lc" {
+        inp.codec = "aac"
+        if inp.profile.is_empty() {
+            inp.profile = "LC"
+        }
+    }
+    let q7 = eval_gate_q7(inp)
+    let q8 = eval_gate_q8(inp)
+    AudioQaFileReport {
+        path: path.clone(),
+        passed: q7.passed && q8.passed,
+        q7,
+        q8,
+    }
+}
+
+/// Runs `bs.standards_qc check-audio-qa <audio_qa.json>`, failing closed when missing or non-compliant.
+pub fn run_check_audio_qa(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if !validate_positional_args("check-audio-qa", args, 2u64, 2u64, "bs.standards_qc check-audio-qa <audio_qa.json>") {
+        return 2u8
+    }
+    let raw = bs.security.read_text_guarded(args[1]) catch {
+        bs.security.GuardedReadError { message, .. } => {
+            std.sys.Stdio.eprintln("FAIL [AUDIO_QA_UNREADABLE]: ${args[1]}: $message")
+            return 1u8
+        }
+    }
+    let rep = validate_audio_qa_json_str(args[1], raw) catch {
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("FAIL [AUDIO_QA_MISSING_FIELDS]: ${args[1]} omitted required Q7/Q8 fields (speech_separation_db, stem_codec, stem_sample_rate_hz, stem_bit_depth, stem_channels, has_adm_metadata, etc.)")
+            return 1u8
+        }
+    }
+    bs.cli_runtime.write_line(std.json.encode(rep))
+    if rep.passed { 0u8 } else { 1u8 }
+}
+
+test "validate_audio_qa_json_str fails closed when SC 1.4.7 fields are missing or invalid" {
+    let legacy_missing = "{\"integrated_lufs\": -14.0, \"true_peak_dbtp\": -1.5, \"sample_rate_hz\": 48000, \"codec\": \"AAC-LC\"}"
+    let err_res = try validate_audio_qa_json_str("audio_qa.json", legacy_missing)
+    assert(err_res.is_err())
+
+    let valid_json = "{\"standard\":\"ITU-R BS.1770-6\",\"ebu_r128_compliant\":true,\"resampler\":\"soxr\",\"resampler_precision\":28,\"target_platform\":\"youtube\",\"integrated_lufs\":-14.0,\"true_peak_dbtp\":-1.5,\"aac_headroom_dbtp\":-1.5,\"pre_aac_headroom_measured\":true,\"codec\":\"AAC-LC\",\"profile\":\"LC\",\"sample_rate_hz\":48000,\"channels\":2,\"bitrate_kbps\":384,\"target_bitrate_kbps\":384,\"language\":\"ara\",\"speech_separation_db\":22.0,\"stem_codec\":\"pcm_s24le\",\"stem_sample_rate_hz\":48000,\"stem_bit_depth\":24,\"stem_channels\":2,\"has_adm_metadata\":false}"
+    let ok_res = try validate_audio_qa_json_str("audio_qa.json", valid_json)
+    assert(ok_res is .Ok(ok_rep) && ok_rep.passed && ok_rep.q7.passed && ok_rep.q8.passed)
+
+    let low_sep_json = valid_json.replace("\"speech_separation_db\":22.0", "\"speech_separation_db\":16.0")
+    let low_res = try validate_audio_qa_json_str("audio_qa.json", low_sep_json)
+    assert(low_res is .Ok(low_rep) && !low_rep.passed && !low_rep.q8.passed)
+}

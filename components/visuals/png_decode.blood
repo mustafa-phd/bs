@@ -59,10 +59,35 @@ pub fn sample_png_pixel(img: DecodedPng, x: u64, y: u64) -> bs.tokens.Srgb fails
     bs.tokens.Srgb.rgb(img.rgb[idx], img.rgb[idx + 1u64], img.rgb[idx + 2u64])
 }
 
-/// Computes local WCAG 2.2 contrast ratio and APCA `|Lc|` inside a rectangular region `(x, y, w, h)`.
-pub fn compute_local_region_contrast(img: DecodedPng, x: u64, y: u64, w: u64, h: u64) -> (f64, f64) {
+@derive(Copy)
+priv struct LumSample {
+    pub lum: f64
+    pub c: bs.tokens.Srgb
+}
+
+priv fn cmp_lum_sample(a: LumSample, b: LumSample) -> Ordering {
+    if a.lum < b.lum {
+        Ordering.Less
+    } else if a.lum > b.lum {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+/// Computes deterministic foreground and background cluster median sRGB colors inside `(x, y, w, h)`
+/// using 2% tail-trimmed exact Otsu thresholding so isolated bright pixels or dark drop shadows
+/// cannot inflate box contrast. Returns `(dark_bg, light_fg)`.
+pub fn cluster_region_contrast_colors(
+    img: DecodedPng,
+    x: u64,
+    y: u64,
+    w: u64,
+    h: u64,
+) -> (bs.tokens.Srgb, bs.tokens.Srgb) {
+    let zero = bs.tokens.Srgb.rgb(0u8, 0u8, 0u8)
     if img.width == 0u64 || img.height == 0u64 || w == 0u64 || h == 0u64 || x >= img.width || y >= img.height {
-        return (1.0, 0.0)
+        return (zero, zero)
     }
     let x_end = if x + w > img.width { img.width } else { x + w }
     let y_end = if y + h > img.height { img.height } else { y + h }
@@ -71,10 +96,7 @@ pub fn compute_local_region_contrast(img: DecodedPng, x: u64, y: u64, w: u64, h:
     let stride_x = if rw > 64u64 { rw / 32u64 } else { 1u64 }
     let stride_y = if rh > 64u64 { rh / 32u64 } else { 1u64 }
 
-    let min_lum = 2.0
-    let max_lum = -1.0
-    let dark_c = bs.tokens.Srgb.rgb(0u8, 0u8, 0u8)
-    let light_c = bs.tokens.Srgb.rgb(0u8, 0u8, 0u8)
+    let samples: Vec<LumSample> = []
     let py = y
     while py < y_end {
         let px = x
@@ -82,21 +104,77 @@ pub fn compute_local_region_contrast(img: DecodedPng, x: u64, y: u64, w: u64, h:
             let idx = (py * img.width + px) * 3u64
             let c = bs.tokens.Srgb.rgb(img.rgb[idx], img.rgb[idx + 1u64], img.rgb[idx + 2u64])
             let lum = bs.tokens.relative_luminance(c)
-            if lum < min_lum {
-                min_lum = lum
-                dark_c = c
-            }
-            if lum > max_lum {
-                max_lum = lum
-                light_c = c
-            }
+            samples.push(LumSample { lum, c })
             px += stride_x
         }
         py += stride_y
     }
-    if max_lum < 0.0 {
+    let n = samples.len()
+    if n == 0u64 {
+        return (zero, zero)
+    }
+    if n == 1u64 {
+        return (samples[0].c, samples[0].c)
+    }
+    samples.sort_by(cmp_lum_sample)
+
+    let trim = if n >= 100u64 {
+        2u64
+    } else if n >= 32u64 {
+        1u64
+    } else {
+        0u64
+    }
+    let lo = trim
+    let hi = n - trim
+    let m = hi - lo
+    if m < 2u64 {
+        let c0 = samples[0].c
+        let c1 = samples[n - 1u64].c
+        return (c0, c1)
+    }
+    if samples[hi - 1u64].lum <= samples[lo].lum {
+        return (samples[lo].c, samples[lo].c)
+    }
+
+    let total_sum = 0.0
+    for i in lo..hi {
+        total_sum += samples[i].lum
+    }
+    let mf = m.to_f64()
+    let best_k = m / 2u64
+    let best_var = -1.0
+    let prefix_sum = 0.0
+    for k in 1u64..m {
+        prefix_sum += samples[lo + k - 1u64].lum
+        if samples[lo + k - 1u64].lum == samples[lo + k].lum {
+            continue
+        }
+        let w0 = k.to_f64() / mf
+        let w1 = (m - k).to_f64() / mf
+        let mu0 = prefix_sum / k.to_f64()
+        let mu1 = (total_sum - prefix_sum) / (m - k).to_f64()
+        let diff = mu0 - mu1
+        let var_b = w0 * w1 * diff * diff
+        if var_b > best_var {
+            best_var = var_b
+            best_k = k
+        }
+    }
+    let dark_idx = lo + best_k / 2u64
+    let light_len = m - best_k
+    let light_off = (light_len * 9u64) / 10u64
+    let light_idx = lo + best_k + if light_off >= light_len { light_len - 1u64 } else { light_off }
+    (samples[dark_idx].c, samples[light_idx].c)
+}
+
+/// Computes local WCAG 2.2 contrast ratio and APCA `|Lc|` inside a rectangular region `(x, y, w, h)`
+/// using deterministic tail-trimmed Otsu luminance clustering and cluster medians.
+pub fn compute_local_region_contrast(img: DecodedPng, x: u64, y: u64, w: u64, h: u64) -> (f64, f64) {
+    if img.width == 0u64 || img.height == 0u64 || w == 0u64 || h == 0u64 || x >= img.width || y >= img.height {
         return (1.0, 0.0)
     }
+    let (dark_c, light_c) = cluster_region_contrast_colors(img, x, y, w, h)
     let ratio = bs.tokens.wcag_contrast_ratio(light_c, dark_c)
     let lc = bs.tokens.apca_lc(light_c, dark_c)
     let abs_lc = if lc < 0.0 { -lc } else { lc }

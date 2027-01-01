@@ -1,0 +1,101 @@
+/// Real PNG still luminance & saturated-red ratio sampler for `retention_timeline.blood`.
+/// Decodes existing `1280x720` PNG stills in `clips/` via `bs.png.decode_png_rgb` and
+/// `bs.tokens.relative_luminance`, caching per `shot_id` so local QA stays fast.
+namespace bs.iraq_digital_govt
+
+/// Cached real pixel luminance and saturated-red ratio for one rendered clip still.
+@derive(Copy)
+pub struct ClipLuminanceSample {
+    pub mean_luminance: f64
+    pub red_ratio: f64
+}
+
+/// Resolves the on-disk `clips/` directory for `videos/iraq-digital-govt`.
+pub fn resolve_episode_clips_dir() -> str needs { std.sys.Fs } {
+    if (std.sys.Fs.exists("videos/iraq-digital-govt/clips") ?? false) {
+        return "videos/iraq-digital-govt/clips"
+    }
+    if (std.sys.Fs.exists("clips") ?? false) {
+        return "clips"
+    }
+    "videos/iraq-digital-govt/clips"
+}
+
+/// Samples real `mean_luminance` (`[0.0, 1.0]`) and WCAG 2.3.1 saturated `red_ratio` (`[0.0, 1.0]`)
+/// from `<clips_dir>/<shot_id>.png` using `bs.png.decode_png_rgb` and `bs.tokens.relative_luminance`.
+/// Returns `mean_luminance: -1.0` if the PNG is missing or unreadable (fail-closed downstream).
+pub fn sample_clip_png_luminance(
+    clips_dir: str,
+    shot_id: str,
+    mut cache: Map<str, ClipLuminanceSample>,
+) -> ClipLuminanceSample needs { std.sys.Fs } {
+    if cache.lookup(shot_id) is .Some(cached) {
+        return cached
+    }
+    let missing = ClipLuminanceSample { mean_luminance: -1.0, red_ratio: 0.0 }
+    if shot_id.is_empty() {
+        return missing
+    }
+    let png_path = std.path.join(clips_dir, "${shot_id}.png")
+    let raw = bs.security.read_bytes_guarded_capped(png_path, bs.security.DEFAULT_MAX_IMAGE_BYTES) catch {
+        bs.security.GuardedReadError { .. } => {
+            cache.insert(shot_id.clone(), missing)
+            return missing
+        }
+    }
+    let dec = bs.visuals.decode_png_rgb(raw.view_of()) catch {
+        bs.visuals.PngDecodeError { .. } => {
+            cache.insert(shot_id.clone(), missing)
+            return missing
+        }
+    }
+    let n_pix = dec.width * dec.height
+    if n_pix == 0u64 {
+        cache.insert(shot_id.clone(), missing)
+        return missing
+    }
+    let step = if n_pix > 65536u64 { n_pix / 16384u64 } else { 1u64 }
+    let sampled: u64 = 0u64
+    let sum_lum: f64 = 0.0
+    let red_pix: u64 = 0u64
+    let p: u64 = 0u64
+    while p < n_pix {
+        let idx = p * 3u64
+        let r = dec.rgb[idx]
+        let g = dec.rgb[idx + 1u64]
+        let b = dec.rgb[idx + 2u64]
+        let c = bs.tokens.Srgb.rgb(r, g, b)
+        sum_lum += bs.tokens.relative_luminance(c)
+        let rgb_sum = r.to_u64() + g.to_u64() + b.to_u64()
+        if r >= 160u8 && rgb_sum > 0u64 && (r.to_f64() / rgb_sum.to_f64()) >= 0.80 {
+            red_pix += 1u64
+        }
+        sampled += 1u64
+        p += step
+    }
+    let res = if sampled > 0u64 {
+        ClipLuminanceSample {
+            mean_luminance: sum_lum / sampled.to_f64(),
+            red_ratio: red_pix.to_f64() / sampled.to_f64(),
+        }
+    } else {
+        missing
+    }
+    cache.insert(shot_id.clone(), res)
+    res
+}
+
+/// Evaluates WCAG 2.3.1 general flash (`|dL| >= 0.10` with darker frame `< 0.80`) or
+/// saturated-red flash (`|dR| >= 0.20` with max red `>= 0.80`) between two consecutive samples.
+pub fn is_wcag231_flash_transition(prev_lum: f64, prev_red: f64, cur_lum: f64, cur_red: f64) -> bool {
+    if prev_lum < 0.0 || cur_lum < 0.0 {
+        return false
+    }
+    let dl = if cur_lum >= prev_lum { cur_lum - prev_lum } else { prev_lum - cur_lum }
+    let darker = if cur_lum < prev_lum { cur_lum } else { prev_lum }
+    let general_flash = dl >= 0.10 && darker < 0.80
+    let dr = if cur_red >= prev_red { cur_red - prev_red } else { prev_red - cur_red }
+    let max_red = if cur_red > prev_red { cur_red } else { prev_red }
+    let red_flash = dr >= 0.20 && max_red >= 0.80
+    general_flash || red_flash
+}
