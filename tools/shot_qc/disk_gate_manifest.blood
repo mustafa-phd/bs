@@ -64,8 +64,8 @@ pub fn load_episode_manifest_plan_context(episode_dir: str) -> EpisodeManifestPl
     }
 }
 
-/// Resolves an episode clip's underlying photographic plate path from `media_manifest.json`
-/// when available (so rendered Arabic infographic clips are VLM-verified via their bound plate).
+/// Resolves an episode clip's bound photographic plate path from `media_manifest.json`
+/// for secondary plate-level VLM verification (never silently substituted for rendered clip pixels).
 pub fn resolve_clip_plate_for_vlm(
     shot_id: str,
     themes: Vec<LocalThemeRecord>,
@@ -81,6 +81,52 @@ pub fn resolve_clip_plate_for_vlm(
     let root = if repo_root.trim().is_empty() { "." } else { repo_root.trim() }
     let full = bs.security.check_contained_path(root, m.asset_path) catch { bs.security.SecurityError { .. } => return .None }
     if (std.sys.Fs.exists(full) ?? false) { .Some(full) } else { .None }
+}
+
+/// Evaluates rendered `clips/*.png` pixels directly with the VLM and records the rendered
+/// similarity (`clip_vlm`) alongside the bound manifest plate check (`plate_vlm`) as distinct,
+/// non-aliased measurements.
+pub fn evaluate_dual_clip_plate_semantic(
+    shot_id: str, clip_png_path: str, img_opt: Option<bs.visuals.DecodedPng>,
+    stats: bs.visuals.PngPixelStats, themes: Vec<LocalThemeRecord>, theme_map: Map<str, str>,
+    ctx: EpisodeManifestPlanContext, external_vlm_bin: Option<str>, require_vlm: bool, repo_root: str,
+) -> LocalSemanticResult needs { std.sys.Fs, std.sys.Process } {
+    let clip_sem = if repo_root.is_empty() && !require_vlm && theme_map.is_empty() {
+        evaluate_shot_semantic_local(shot_id, clip_png_path, img_opt, stats, themes, external_vlm_bin)
+    } else if repo_root.is_empty() {
+        evaluate_shot_semantic_local_with_opts(shot_id, clip_png_path, img_opt, stats, themes, theme_map, external_vlm_bin, require_vlm)
+    } else {
+        evaluate_shot_semantic_local_with_root(shot_id, clip_png_path, img_opt, stats, themes, theme_map, external_vlm_bin, require_vlm, repo_root)
+    }
+    let vlm_bin_str = match external_vlm_bin { .Some(b) => b.trim().clone(), .None => "" }
+    if vlm_bin_str.is_empty() { return clip_sem }
+    let (theme_opt, _) = resolve_theme_for_shot(shot_id, themes, theme_map)
+    let .Some(theme) = theme_opt else { return clip_sem }
+    let .Some(plate_path) = resolve_clip_plate_for_vlm(shot_id, themes, theme_map, ctx, repo_root) else { return clip_sem }
+
+    let plate_ext = run_external_vlm_scorer(
+        vlm_bin_str, plate_path, theme.query, default_vlm_negative_terms(), LOCAL_SEMANTIC_SEED, repo_root,
+    ) catch {
+        SubprocessError { message, .. } => {
+            return LocalSemanticResult {
+                shot_id: clip_sem.shot_id, matched_theme: clip_sem.matched_theme,
+                model_version: clip_sem.model_version, seed: clip_sem.seed,
+                similarity: clip_sem.similarity, visual_score: clip_sem.visual_score,
+                prompt_score: clip_sem.prompt_score, negative_hit: "vlm_unavailable", passed: false,
+                detail: "theme=${theme.theme_id} clip_vlm=${clip_sem.visual_score} clip_neg='${clip_sem.negative_hit}' plate_vlm=0.0 plate_neg='vlm_unavailable' ($message)",
+            }
+        }
+    }
+    let plate_ok = plate_ext.negative_hit.is_empty() && plate_ext.similarity >= LOCAL_SEMANTIC_THRESHOLD
+    let clip_ok = clip_sem.negative_hit.is_empty() && clip_sem.model_version != LOCAL_SEMANTIC_MODEL_VERSION
+    let combined_neg = if !clip_sem.negative_hit.is_empty() { clip_sem.negative_hit.clone() } else { plate_ext.negative_hit.clone() }
+    LocalSemanticResult {
+        shot_id: clip_sem.shot_id, matched_theme: clip_sem.matched_theme,
+        model_version: clip_sem.model_version, seed: clip_sem.seed,
+        similarity: clip_sem.similarity, visual_score: clip_sem.visual_score,
+        prompt_score: clip_sem.prompt_score, negative_hit: combined_neg, passed: clip_ok && plate_ok,
+        detail: "theme=${theme.theme_id} clip_vlm=${clip_sem.visual_score} clip_neg='${clip_sem.negative_hit}' plate_vlm=${plate_ext.similarity} plate_neg='${plate_ext.negative_hit}' prompt=${clip_sem.prompt_score}",
+    }
 }
 
 priv fn build_failed_manifest_shot(shot_id: str, reason: str) -> DiskShotScoreResult {

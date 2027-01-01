@@ -1,0 +1,117 @@
+/// Regression tests for dual clip-plate semantic gate and expanded negative terms.
+namespace bs.shot_qc
+
+test "default_vlm_negative_terms preserves Iraq flag/map bans and expanded off-topic negatives" {
+    let negs = default_vlm_negative_terms()
+    assert negs.contains("iraqi flag")
+    assert negs.contains("flag of iraq")
+    assert negs.contains("map of iraq")
+    assert negs.contains("litter")
+    assert negs.contains("subway litter")
+    assert negs.contains("supermarket shelf")
+    assert negs.contains("circuit pinout diagram")
+    assert negs.contains("military soldiers")
+    assert negs.contains("napkin sketch")
+    assert negs.contains("historical engraving")
+    assert negs.contains("monastery figurines")
+}
+
+test "evaluate_dual_clip_plate_semantic records distinct clip_vlm and plate_vlm without silent substitution" {
+    provide { std.sys.Host } {
+        let tmp_root = "target/test-dual-gate-sem"
+        let _ = try std.sys.Fs.make_dir_all("${tmp_root}/clips")
+        let _ = try std.sys.Fs.make_dir_all("${tmp_root}/plates")
+        let clip_path = "${tmp_root}/clips/ch02_s01_test.png"
+        let plate_path = "${tmp_root}/plates/plate_test.png"
+        let _ = try std.sys.write_text(clip_path, "stub-clip")
+        let _ = try std.sys.write_text(plate_path, "stub-plate")
+
+        // Fake VLM scorer script returning distinct scores for clip vs plate
+        let scorer_path = "${tmp_root}/fake_vlm.sh"
+        let script = "#!/bin/sh\ncase \"$*\" in\n  *plate_test.png*) echo '{\"similarity\":0.9123,\"negative_hit\":\"\",\"model_version\":\"bs-vlm-siglip-base-patch16-224-int8-v3\"}' ;;\n  *) echo '{\"similarity\":0.5432,\"negative_hit\":\"\",\"model_version\":\"bs-vlm-siglip-base-patch16-224-int8-v3\"}' ;;\nesac\n"
+        let _ = try std.sys.write_text(scorer_path, script)
+        let ch1 = std.sys.command("chmod")
+        ch1.args.push("+x")
+        ch1.args.push(scorer_path.clone())
+        let _ = std.sys.Process.run(ch1)?
+
+        let z = bs.tokens.Srgb.rgb(0u8, 0u8, 0u8)
+        let stats = bs.visuals.PngPixelStats {
+            width: 1280u64, height: 720u64, sampled_pixels: 100u64,
+            mean_luminance: 0.25, min_luminance: 0.05, max_luminance: 0.90,
+            clipped_pixels: 0u64, dark_bg: z, light_fg: z,
+            max_wcag_ratio: 10.0, max_apca_abs_lc: 85.0,
+        }
+        let themes: Vec<LocalThemeRecord> = [
+            LocalThemeRecord {
+                theme_id: "test_theme",
+                query: "modern datacenter server racks aisle",
+                context_ar: "",
+                motif: "servers",
+                accent: "CYAN",
+            },
+        ]
+        let theme_map: Map<str, str> = Map.new()
+        theme_map.insert("ch02_s01_test", "test_theme")
+
+        let mapping = MediaManifestMapping {
+            shot_id: "test_theme",
+            asset_path: "plates/plate_test.png",
+            provider: "wikimedia_commons",
+            license: "CC0",
+            sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            width: 3840u64,
+            height: 2160u64,
+            binding_api: "Tex2D",
+        }
+        let map_by_id: Map<str, MediaManifestMapping> = Map.new()
+        map_by_id.insert("test_theme", mapping.clone())
+        let ctx = EpisodeManifestPlanContext {
+            has_manifest: true,
+            has_plan: false,
+            mappings: [mapping],
+            mapping_by_id: map_by_id,
+            plan_shot_ids: [],
+            load_errors: [],
+        }
+
+        let stub_img = bs.visuals.DecodedPng {
+            width: 2u64,
+            height: 2u64,
+            bit_depth: 8u8,
+            color_type: 2u8,
+            rgb: [40u8, 60u8, 90u8, 220u8, 220u8, 220u8, 40u8, 60u8, 90u8, 220u8, 220u8, 220u8],
+        }
+        let res = evaluate_dual_clip_plate_semantic(
+            "ch02_s01_test", clip_path, .Some(stub_img.clone()), stats, themes, theme_map,
+            ctx, .Some(scorer_path), true, tmp_root,
+        )
+        assert res.passed
+        assert res.detail.contains("clip_vlm=0.5432")
+        assert res.detail.contains("plate_vlm=0.9123")
+        assert res.detail.contains("clip_neg=''")
+        assert res.detail.contains("plate_neg=''")
+
+        // Now verify fail-closed when clip pixels hit a negative exclusion even though plate passes
+        let neg_scorer = "${tmp_root}/fake_vlm_neg.sh"
+        let neg_script = "#!/bin/sh\ncase \"$*\" in\n  *plate_test.png*) echo '{\"similarity\":0.9123,\"negative_hit\":\"\",\"model_version\":\"bs-vlm-siglip-base-patch16-224-int8-v3\"}' ;;\n  *) echo '{\"similarity\":0.22,\"negative_hit\":\"iraqi flag\",\"model_version\":\"bs-vlm-siglip-base-patch16-224-int8-v3\"}' ;;\nesac\n"
+        let _ = try std.sys.write_text(neg_scorer, neg_script)
+        let ch2 = std.sys.command("chmod")
+        ch2.args.push("+x")
+        ch2.args.push(neg_scorer.clone())
+        let _ = std.sys.Process.run(ch2)?
+        let neg_res = evaluate_dual_clip_plate_semantic(
+            "ch02_s01_test", clip_path, .Some(stub_img), stats, themes, theme_map,
+            ctx, .Some(neg_scorer), true, tmp_root,
+        )
+        assert !neg_res.passed
+        assert neg_res.negative_hit == "iraqi flag"
+        assert neg_res.detail.contains("clip_neg='iraqi flag'")
+        assert neg_res.detail.contains("plate_vlm=0.9123")
+
+        let rm_cmd = std.sys.command("rm")
+        rm_cmd.args.push("-rf")
+        rm_cmd.args.push(tmp_root.clone())
+        let _ = std.sys.Process.run(rm_cmd)?
+    }
+}
