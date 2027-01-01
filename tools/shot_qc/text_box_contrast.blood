@@ -1,6 +1,19 @@
 /// Local text-box pixel contrast evaluation and Arabic OCR accuracy scoring for `bs.shot_qc`.
 namespace bs.shot_qc
 
+/// Default maximum allowed foreground ink density along any perimeter edge of a text bounding box.
+pub const MAX_TEXT_BOX_EDGE_INK_RATIO: f64 = 0.70
+
+/// Result of checking rendered text-box edges for clipped/overflowing glyph ink.
+@derive(std.Json)
+pub struct TextBoxEdgeClippingResult {
+    pub worst_edge_ink_ratio: f64
+    pub boxes_checked: u64
+    pub clipped_boxes: u64
+    pub passed: bool
+    pub detail: str
+}
+
 /// Result of measuring worst-case local WCAG 2.2 + APCA contrast across all text boxes in a layout frame.
 @derive(std.Json)
 pub struct LocalTextContrastResult {
@@ -8,8 +21,116 @@ pub struct LocalTextContrastResult {
     pub worst_apca: f64
     pub boxes_checked: u64
     pub out_of_bounds: bool
+    pub clipped_boxes: u64 = 0u64
+    pub worst_edge_ink_ratio: f64 = 0.0
     pub passed: bool
     pub detail: str
+}
+
+priv fn cmp_f64_asc(a: f64, b: f64) -> Ordering {
+    if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+}
+
+priv fn pixel_rel_lum(img: bs.visuals.DecodedPng, x: u64, y: u64) -> f64 {
+    let idx = (y * img.width + x) * 3u64
+    if idx + 2u64 >= img.rgb.len() { return 0.0 }
+    bs.tokens.relative_luminance(bs.tokens.Srgb.rgb(img.rgb[idx], img.rgb[idx + 1u64], img.rgb[idx + 2u64]))
+}
+
+priv fn edge_ink_ratio_for_box(img: bs.visuals.DecodedPng, x0: u64, y0: u64, w: u64, h: u64) -> (f64, str) {
+    if w < 4u64 || h < 4u64 || x0 + w > img.width || y0 + h > img.height { return (0.0, "none") }
+    let lums: Vec<f64> = []
+    let sx = if w > 16u64 { w / 16u64 } else { 1u64 }
+    let sy = if h > 16u64 { h / 16u64 } else { 1u64 }
+    let y = y0
+    while y < y0 + h {
+        let x = x0
+        while x < x0 + w {
+            lums.push(pixel_rel_lum(img, x, y))
+            x += sx
+        }
+        y += sy
+    }
+    if lums.is_empty() { return (0.0, "none") }
+    lums.sort_by(cmp_f64_asc)
+    let bg_lum = lums[lums.len() / 4u64]
+    let ink_thresh = 0.65
+    let top_ink = 0u64
+    let bot_ink = 0u64
+    for x in x0..(x0 + w) {
+        let lt = pixel_rel_lum(img, x, y0)
+        if (if lt > bg_lum { lt - bg_lum } else { bg_lum - lt }) >= ink_thresh { top_ink += 1u64 }
+        let lb = pixel_rel_lum(img, x, y0 + h - 1u64)
+        if (if lb > bg_lum { lb - bg_lum } else { bg_lum - lb }) >= ink_thresh { bot_ink += 1u64 }
+    }
+    let left_ink = 0u64
+    let right_ink = 0u64
+    for yy in y0..(y0 + h) {
+        let ll = pixel_rel_lum(img, x0, yy)
+        if (if ll > bg_lum { ll - bg_lum } else { bg_lum - ll }) >= ink_thresh { left_ink += 1u64 }
+        let lr = pixel_rel_lum(img, x0 + w - 1u64, yy)
+        if (if lr > bg_lum { lr - bg_lum } else { bg_lum - lr }) >= ink_thresh { right_ink += 1u64 }
+    }
+    let top_r = top_ink.to_f64() / w.to_f64()
+    let bot_r = bot_ink.to_f64() / w.to_f64()
+    let left_r = left_ink.to_f64() / h.to_f64()
+    let right_r = right_ink.to_f64() / h.to_f64()
+    let best_r = top_r
+    let best_edge = "top"
+    if bot_r > best_r { best_r = bot_r; best_edge = "bottom" }
+    if left_r > best_r { best_r = left_r; best_edge = "left" }
+    if right_r > best_r { best_r = right_r; best_edge = "right" }
+    (best_r, best_edge)
+}
+
+/// Detects rendered text-box clipping/overflow by measuring foreground ink density along each
+/// declared text bounding box perimeter against decoded PNG pixels.
+pub fn detect_text_box_edge_clipping(
+    img: bs.visuals.DecodedPng,
+    frame: bs.rtl_qc.DumpLayoutFrame,
+    max_edge_ink_ratio: f64,
+) -> TextBoxEdgeClippingResult {
+    if img.width == 0u64 || img.height == 0u64 || frame.frame_w <= 0.0 || frame.frame_h <= 0.0 {
+        return TextBoxEdgeClippingResult {
+            worst_edge_ink_ratio: 1.0,
+            boxes_checked: 0u64,
+            clipped_boxes: 1u64,
+            passed: false,
+            detail: "edge_clip=invalid_dimensions",
+        }
+    }
+    let sx = img.width.to_f64() / frame.frame_w
+    let sy = img.height.to_f64() / frame.frame_h
+    let worst_ratio = 0.0
+    let boxes_checked = 0u64
+    let clipped_boxes = 0u64
+    let worst_label = ""
+    for el in frame.elements {
+        if !is_text_role(el.role) || el.x < 0.0 || el.y < 0.0 || el.w <= 0.0 || el.h <= 0.0 { continue }
+        let px = (el.x * sx).to_u64()
+        let py = (el.y * sy).to_u64()
+        let pw = (el.w * sx).to_u64()
+        let ph = (el.h * sy).to_u64()
+        if pw == 0u64 || ph == 0u64 || px + pw > img.width || py + ph > img.height { continue }
+        let inset = if el.framed && pw > 24u64 && ph > 24u64 { 6u64 } else if el.framed && pw > 8u64 && ph > 8u64 { 2u64 } else { 0u64 }
+        let (ratio, edge) = edge_ink_ratio_for_box(img, px + inset, py + inset, pw - inset * 2u64, ph - inset * 2u64)
+        boxes_checked += 1u64
+        if ratio > worst_ratio {
+            worst_ratio = ratio
+            worst_label = "${el.id}:$edge"
+        }
+        if ratio > max_edge_ink_ratio {
+            clipped_boxes += 1u64
+        }
+    }
+    let ok = clipped_boxes == 0u64
+    TextBoxEdgeClippingResult {
+        worst_edge_ink_ratio: worst_ratio,
+        boxes_checked,
+        clipped_boxes,
+        passed: ok,
+        detail: "edge_ink=$worst_ratio clipped_boxes=$clipped_boxes worst_edge=$worst_label",
+    }
 }
 
 /// Evaluates local pixel contrast inside every text-role bounding box of `frame` mapped onto `img`.
@@ -105,16 +226,19 @@ pub fn evaluate_layout_text_box_contrast(
             detail: "wcag=$wcag apca_lc=$apca boxes=0",
         }
     }
+    let clip_res = detect_text_box_edge_clipping(img, frame, MAX_TEXT_BOX_EDGE_INK_RATIO)
     let reported_apca = if body_boxes > 0u64 { worst_apca } else { worst_title_apca }
-    let ok = !any_failed
+    let ok = !any_failed && clip_res.passed
     let title_suffix = if title_boxes > 0u64 { " title_apca_lc=$worst_title_apca" } else { "" }
     LocalTextContrastResult {
         worst_wcag,
         worst_apca: reported_apca,
         boxes_checked,
         out_of_bounds: false,
+        clipped_boxes: clip_res.clipped_boxes,
+        worst_edge_ink_ratio: clip_res.worst_edge_ink_ratio,
         passed: ok,
-        detail: "wcag=$worst_wcag apca_lc=$reported_apca boxes=$boxes_checked worst_box=$worst_id$title_suffix",
+        detail: "wcag=$worst_wcag apca_lc=$reported_apca boxes=$boxes_checked worst_box=$worst_id$title_suffix ${clip_res.detail}",
     }
 }
 
