@@ -31,10 +31,29 @@ priv layer PngColorSymlinkEscapeFs(link_path: str, outside_target: str): std.sys
     ..
 }
 
-priv layer PngColorOversizedNoReadFs(big_path: str, fake_size: u64): std.sys.Fs needs { std.sys.Fs } {
+priv layer PngColorOversizedNoReadFs(
+    big_path: str,
+    fake_size: u64,
+    move big_open: std.sync.Atomic<bool>,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open(path, how)?
+        if path == big_path {
+            std.sync.Atomic.store(big_open, true, std.sync.Ordering.SeqCst)
+        }
+        fd
+    }
     fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
         let st = std.sys.Fs.stat(path)?
         if path == big_path {
+            st.kind = .File
+            st.len = fake_size
+        }
+        st
+    }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat_fd(fd)?
+        if std.sync.Atomic.load(big_open, std.sync.Ordering.SeqCst) {
             st.kind = .File
             st.len = fake_size
         }
@@ -45,6 +64,16 @@ priv layer PngColorOversizedNoReadFs(big_path: str, fake_size: u64): std.sys.Fs 
             assert(false)
         }
         std.sys.Fs.read(path)?
+    }
+    fn read_some_max(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        if std.sync.Atomic.load(big_open, std.sync.Ordering.SeqCst) {
+            assert(false)
+        }
+        std.sys.Fs.read_some_max(fd, mut into, max_bytes)?
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sync.Atomic.store(big_open, false, std.sync.Ordering.SeqCst)
+        std.sys.Fs.close(move fd)?
     }
     ..
 }
@@ -66,8 +95,9 @@ test "png_color tag_png_file_in_place and tag_preview_png_atomic reject symlink 
             assert(r_atomic is .Err(e) && e.code == "SYMLINK_ESCAPE")
         }
 
-        // 2. Oversized PNG rejected before Fs.read() is ever invoked
-        provide { PngColorOversizedNoReadFs(png_full, 2048u64) } {
+        // 2. Oversized PNG rejected before Fs.read() / Fs.read_some_max() is ever invoked
+        let big_open = std.sync.Atomic.new(false)
+        provide { PngColorOversizedNoReadFs(png_full, 2048u64, move big_open) } {
             let r_big1 = try tag_png_file_in_place_in_root(root, png_rel, true, 1024u64)
             assert(r_big1 is .Err(e) && e.code == "PNG_TOO_LARGE")
 
