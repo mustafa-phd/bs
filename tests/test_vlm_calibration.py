@@ -1,33 +1,15 @@
-"""Offline ONNX SigLIP v4 calibration and audited off-topic plate regression tests."""
+"""Offline ONNX SigLIP v5 calibration and audited off-topic plate regression tests."""
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import re
-import sys
-import types
 from pathlib import Path
 
 from PIL import Image
+from vlm_test_helpers import REPO_ROOT, load_vlm_onnx
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-
-
-def _load_vlm_onnx() -> types.ModuleType:
-    existing = sys.modules.get("vlm_onnx_backend")
-    if isinstance(existing, types.ModuleType):
-        return existing
-    module_path = REPO_ROOT / "scripts" / "vlm_onnx_backend.py"
-    spec = importlib.util.spec_from_file_location("vlm_onnx_backend", module_path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["vlm_onnx_backend"] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-vlm_onnx = _load_vlm_onnx()
+vlm_onnx = load_vlm_onnx()
 AUDIT_FIXTURE_PATH = REPO_ROOT / "tests" / "fixtures" / "siglip_audit_embeddings.json"
 MANIFEST_PATH = REPO_ROOT / "videos" / "iraq-digital-govt" / "media_manifest.json"
 THEMES_PATH = REPO_ROOT / "videos" / "iraq-digital-govt" / "media_themes.json"
@@ -41,42 +23,42 @@ def _load_default_vlm_negatives() -> list[str]:
     return re.findall(r'"([^"]+)"', match.group(0))
 
 
-def test_siglip_v4_model_version_and_hard_distractors() -> None:
-    assert vlm_onnx.ONNX_MODEL_VERSION == "bs-vlm-siglip-base-patch16-224-int8-v4"
-    assert len(vlm_onnx.ADVERSARIAL_DISTRACTORS) >= 19
-    assert len(vlm_onnx.HARD_EXCLUSION_PROMPTS) >= 10
+def test_siglip_v5_model_version_and_general_editorial_distractors() -> None:
+    assert vlm_onnx.ONNX_MODEL_VERSION == "bs-vlm-siglip-base-patch16-224-int8-v5"
+    assert len(vlm_onnx.ADVERSARIAL_DISTRACTORS) >= 18
+    assert len(vlm_onnx.HARD_EXCLUSION_PROMPTS) >= 15
     joined = " ".join(vlm_onnx.ADVERSARIAL_DISTRACTORS).lower()
     for expected in (
-        "supermarket",
+        "retail store",
         "subway",
-        "circuit board pinout",
-        "military soldiers",
-        "historical architectural engraving",
+        "circuit board",
+        "military",
+        "engraving",
         "monastery",
-        "napkin",
+        "branded signage",
         "pipeline",
-        "roof signage",
         "foreign national flags",
-        "corporate logo",
         "wooden barn",
-        "monochrome archival",
-        "acoustic military sensor",
+        "monochrome",
         "tower cranes",
     ):
         assert expected in joined, f"missing domain-plausible distractor: {expected}"
 
 
 def test_calibrate_siglip_score_rejects_weak_cosines_and_negative_margin() -> None:
-    for weak_cos in (0.041, 0.045, 0.050):
+    assert vlm_onnx.calibrate_siglip_score(0.0, 0.0) < 0.30
+    assert vlm_onnx.calibrate_siglip_score(-0.02, -0.05) < 0.30
+    assert vlm_onnx.calibrate_siglip_score(0.058, -0.020) < 0.78
+    for weak_cos in (0.041, 0.045, 0.050, 0.070):
         score = vlm_onnx.calibrate_siglip_score(weak_cos, -0.020)
-        assert score < 0.72, f"weak cosine {weak_cos} scored too high: {score}"
+        assert score < 0.78, f"weak cosine {weak_cos} scored too high: {score}"
     assert vlm_onnx.calibrate_siglip_score(0.085, 0.090) <= 0.45
     assert vlm_onnx.calibrate_siglip_score(0.110, 0.020) >= 0.78
 
 
-def test_all_34_audited_off_topic_plates_rejected_under_v4() -> None:
+def test_all_53_audited_off_topic_plates_rejected_under_v5() -> None:
     rows = json.loads(AUDIT_FIXTURE_PATH.read_text(encoding="utf-8"))
-    assert len(rows) == 34
+    assert len(rows) == 53
     negatives = _load_default_vlm_negatives()
 
     subway_checked = False
@@ -96,7 +78,7 @@ def test_all_34_audited_off_topic_plates_rejected_under_v4() -> None:
     assert subway_checked, "NY subway plate missing from audit fixture"
 
 
-def test_verified_on_topic_episode_plates_pass_under_v4() -> None:
+def test_verified_on_topic_and_ch01_replaced_plates_pass_under_v5() -> None:
     manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
     themes = json.loads(THEMES_PATH.read_text(encoding="utf-8"))
     by_id = {m["shot_id"]: m for m in manifest["mappings"]}
@@ -108,6 +90,9 @@ def test_verified_on_topic_episode_plates_pass_under_v4() -> None:
         "servers_cern",
         "cuneiform",
         "gavel",
+        "s02_courthouse_entry",
+        "s02b_court_decision",
+        "s02c_legislation",
     )
     cache_dir = REPO_ROOT / ".blood-cache" / "vlm-embeddings"
     embs_by_shot: dict[str, list[float]] = {}

@@ -7,26 +7,23 @@ import hashlib
 import io
 import json
 import math
-import sys
 import urllib.request
 from pathlib import Path
 
 import pytest
-from PIL import Image
+from vlm_test_helpers import (
+    REPO_ROOT,
+    load_vlm_onnx,
+    load_vlm_scorer,
+    make_solid_image,
+)
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS_DIR = str(REPO_ROOT / "scripts")
-if SCRIPTS_DIR not in sys.path:
-    sys.path.insert(0, SCRIPTS_DIR)
-
-import vlm_onnx_backend  # noqa: E402
-import vlm_scorer  # noqa: E402
+vlm_onnx_backend = load_vlm_onnx()
+vlm_scorer = load_vlm_scorer()
 
 
 def _make_png(path: Path, color: tuple[int, int, int] = (40, 100, 180)) -> Path:
-    im = Image.new("RGB", (64, 64), color)
-    im.save(path, format="PNG")
-    return path
+    return make_solid_image(path, color, width=64, height=64)
 
 
 def test_is_allowed_download_url_and_safe_redirect_handler() -> None:

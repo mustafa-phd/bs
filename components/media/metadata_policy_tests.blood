@@ -1,0 +1,211 @@
+/// Unit tests for fetch-time metadata provenance policy, tightened Wikimedia categories,
+/// neutral-context checks on legal/legislative clusters, and 100 MiB VLM rerank cap.
+namespace bs.media
+
+test "metadata_policy rejects foreign parliaments, US courthouses, Rupiah notes, ISIS/Saddam, and monochrome tags" {
+    // Foreign parliament (Quebec Legislative Council Chamber)
+    assert(check_metadata_provenance_policy(MetadataPolicyInput {
+        title: "File:Legislative_Council_Chamber,_Quebec_City.jpg",
+        description: "Parliament chamber",
+        categories: "Parliament_chambers",
+        source_url: "https://upload.wikimedia.org/wikipedia/commons/2/27/Legislative_Council_Chamber%2C_Quebec.jpg",
+        tags: ["quebec", "parliament"],
+    }).is_some())
+
+    // US Federal Courthouse
+    assert(check_metadata_provenance_policy(MetadataPolicyInput {
+        title: "File:Federal_Building_and_United_States_Courthouse_Dothan.jpg",
+        description: "Courthouse exterior",
+        categories: "Courtrooms_in_the_United_States",
+        source_url: "https://upload.wikimedia.org/wikipedia/commons/a/ad/Federal_Building_and_United_States_Courthouse.jpg",
+        tags: ["courthouse"],
+    }).is_some())
+
+    // Indonesian Rupiah banknote
+    assert(check_metadata_provenance_policy(MetadataPolicyInput {
+        title: "File:5000_rupiah_bill,_2001_series.jpg",
+        description: "Indonesian currency",
+        categories: "Banknotes_of_Indonesia",
+        source_url: "https://upload.wikimedia.org/wikipedia/commons/0/01/5000_rupiah_bill.jpg",
+        tags: ["rupiah"],
+    }).is_some())
+
+    // ISIS / Saddam provenance
+    assert(check_metadata_provenance_policy(MetadataPolicyInput {
+        title: "File:Old_Saddam-era_notes_found_on_the_body_of_an_ISIS_fighter.jpg",
+        description: "Captured notes",
+        categories: "Banknotes_of_Iraq",
+        source_url: "https://upload.wikimedia.org/wikipedia/commons/d/d8/Old_Saddam-era_notes.jpg",
+        tags: ["dinar"],
+    }).is_some())
+
+    // Military club with coat of arms & Czech castle billiard room
+    assert(check_metadata_provenance_policy(MetadataPolicyInput {
+        title: "File:Antiguo_Círculo_Militar,_Quito_21.jpg",
+        description: "Ecuadorian coat of arms",
+        categories: "Military_clubs",
+        source_url: "https://upload.wikimedia.org/wikipedia/commons/0/0c/Antiguo_Circulo_Militar.jpg",
+        tags: ["military"],
+    }).is_some())
+    assert(check_metadata_provenance_policy(MetadataPolicyInput {
+        title: "File:Königswart_Schloss_-_Billiardzimmer_2.jpg",
+        description: "Castle interior",
+        categories: "Castles",
+        source_url: "https://upload.wikimedia.org/wikipedia/commons/c/ca/Schloss_Billiardzimmer.jpg",
+        tags: ["castle"],
+    }).is_some())
+
+    // Monochrome / grayscale archival tag
+    assert(check_metadata_provenance_policy(MetadataPolicyInput {
+        title: "File:Historic_Hall_1952.jpg",
+        description: "Black and white archival photograph",
+        categories: "Monochrome_photographs",
+        source_url: "https://upload.wikimedia.org/wikipedia/commons/1/11/Historic_Hall.jpg",
+        tags: ["monochrome"],
+    }).is_some())
+
+    // Clean neutral courtroom and Iraqi dinar pass
+    assert(check_metadata_provenance_policy(MetadataPolicyInput {
+        title: "File:Modern_Courtroom_Bench_Interior.jpg",
+        description: "Wood panelled courtroom bench and scales of justice",
+        categories: "Courtrooms|Scales_of_justice",
+        source_url: "https://upload.wikimedia.org/wikipedia/commons/a/aa/Courtroom_Interior.jpg",
+        tags: ["courtroom", "bench", "justice"],
+    }).is_none())
+    assert(check_metadata_provenance_policy(MetadataPolicyInput {
+        title: "File:Central_Bank_of_Iraq_Dinar_Banknote.jpg",
+        description: "Modern Iraqi dinar currency in daylight",
+        categories: "Banknotes_of_Iraq",
+        source_url: "https://upload.wikimedia.org/wikipedia/commons/b/bb/Iraqi_Dinar.jpg",
+        tags: ["iraqi", "dinar", "currency"],
+    }).is_none())
+}
+
+test "curated_wiki_categories_for_cluster drops overly broad and foreign institutional categories" {
+    let court_cats = curated_wiki_categories_for_cluster("courtroom_law")
+    assert(!court_cats.contains("Courtrooms_in_the_United_States"))
+
+    let parl_cats = curated_wiki_categories_for_cluster("legislative_parliament")
+    assert(!parl_cats.contains("Lecture_halls"))
+
+    let min_cats = curated_wiki_categories_for_cluster("ministry_office")
+    assert(!min_cats.contains("Parliament_buildings"))
+    assert(!min_cats.contains("Federal_buildings"))
+
+    let sav_cats = curated_wiki_categories_for_cluster("savings_piggy_bank")
+    assert(!sav_cats.contains("Banknotes"))
+}
+
+test "courtroom_law and legislative_parliament enforce foreign institutional rejection while allowing neutral interiors" {
+    let parl = MotifQueryCluster {
+        cluster_id: "legislative_parliament",
+        search_query: "parliament chamber interior",
+        tags: ["parliament", "chamber"],
+        role: "background_8k",
+        prefer_8k: true,
+        shot_count: 3u64,
+    }
+    assert(is_foreign_landmark_mismatch("Quebec Legislative Council Chamber", "Assembly in Canada", "Parliament_chambers", parl))
+    assert(is_foreign_landmark_mismatch("United States Senate Chamber", "Capitol Hill", "United_States", parl))
+    assert(!is_foreign_landmark_mismatch("Modern Assembly Chamber Interior", "Curved wood seating hall", "Conference_halls", parl))
+    assert(!is_foreign_landmark_mismatch("Council of Representatives of Iraq", "Baghdad parliament chamber", "Baghdad", parl))
+}
+
+priv layer MockVlmEchoProcess(mock_tmp_dir: str, expected_img: str): std.sys.Process needs { std.sys.Fs, std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "mktemp" {
+            std.sys.Fs.make_dir_all(mock_tmp_dir)?
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 0u8 },
+                stdout: "$mock_tmp_dir\n",
+                stderr: "",
+            }
+        }
+        if cmd.program != "mock_vlm_scorer" {
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 0u8 },
+                stdout: "",
+                stderr: "",
+            }
+        }
+        let saw_batch = false
+        for i in 0..cmd.args.len() {
+            if cmd.args[i] == "--manifest-batch" && i + 1u64 < cmd.args.len() {
+                let raw_bytes = std.sys.Fs.read(cmd.args[i + 1u64])?
+                let raw = std.text.from_utf8(raw_bytes) catch {
+                    std.Malformed { .. } => "MALFORMED"
+                }
+                if raw.contains(expected_img) {
+                    saw_batch = true
+                }
+            }
+        }
+        assert(saw_batch)
+        std.sys.Output {
+            status: std.sys.Exit.Code { code: 0u8 },
+            stdout: "{\"model_version\":\"bs-vlm-siglip-base-patch16-224-int8-v5\",\"results\":[{\"shot_id\":\"s01_75m|assets/plates/wikimedia_commons_cccccccccccc.png\",\"image\":\"$expected_img\",\"similarity\":0.88,\"negative_hit\":\"\"}]}",
+            stderr: "",
+        }
+    }
+    ..
+}
+
+test "score_candidate_pool_vlm admits a synthetic 75 MiB PNG plate under 100 MiB cap" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Random.Fixed } {
+        let repo = "ws_vlm_75m"
+        std.sys.Fs.make_dir_all("$repo/assets/plates")?
+        std.sys.Fs.make_dir_all("$repo/.blood-cache")?
+        let sha = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        let rel = "assets/plates/wikimedia_commons_cccccccccccc.png"
+        let abs_p = std.path.join(repo, rel)
+        std.sys.Fs.write(abs_p, [137u8, 80u8, 78u8, 71u8])?
+
+        let fake_75m: u64 = 78643200u64
+        assert(fake_75m > bs.security.DEFAULT_MAX_IMAGE_BYTES)
+        assert(fake_75m < bs.security.DEFAULT_MAX_PLATE_BYTES)
+
+        let plan = ShotPlan {
+            schema_version: "1.0.0",
+            video_slug: "ep_75m",
+            shots: [
+                ShotRequest {
+                    shot_id: "s01_75m",
+                    prompt: "modern datacenter server racks aisle",
+                    required_tags: ["datacenter", "server"],
+                    negative_tags: [],
+                    role: "background_8k",
+                    prefer_8k: true,
+                },
+            ],
+        }
+        let cand = MediaCandidate {
+            candidate_id: "wiki_75m",
+            provider: "wikimedia_commons",
+            role: "background_8k",
+            source_url: "https://upload.wikimedia.org/wikipedia/commons/server_75m.png",
+            creator: "Author",
+            license: "CC0",
+            width: 7680u64,
+            height: 4320u64,
+            color_space: "ITU-R BT.709",
+            pix_fmt: "yuv420p",
+            color_range: "tv",
+            hdr_enabled: false,
+            sha256: sha,
+            tags: ["datacenter", "server"],
+            sharpness_score: 0.94,
+            byte_size: fake_75m,
+            redirect_hops: [],
+            cluster_id: "datacenter_servers",
+        }
+        let rule = bs.security.FdMockRule { target_path: abs_p.clone(), fake_len: .Some(fake_75m) }
+        let scores = provide {
+            MockVlmEchoProcess("$repo/.blood-cache/bs_media_vlm_mock", abs_p.clone()),
+            bs.security.FdTrackingMockFs(rule, bs.security.new_fd_mock_state()),
+        } {
+            score_candidate_pool_vlm(plan, [cand], repo, "mock_vlm_scorer")?
+        }
+        let pkey = vlm_pair_key("s01_75m", rel)
+        assert(scores.lookup(pkey) is .Some(sc) && sc.similarity >= 0.78)
+    }
+}

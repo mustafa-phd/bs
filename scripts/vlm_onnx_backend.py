@@ -1,200 +1,137 @@
 #!/usr/bin/env python3
-"""Pinned offline ONNX Runtime SigLIP backend for scripts/vlm_scorer.py."""
+"""Pinned offline ONNX Runtime SigLIP v5 backend for scripts/vlm_scorer.py."""
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import math
 import os
-import stat
 import sys
-from urllib import parse as _urlparse, request as _urlreq
 from pathlib import Path
 from typing import Any
 
 from PIL import Image
 
-ONNX_MODEL_VERSION = "bs-vlm-siglip-base-patch16-224-int8-v4"
-MODEL_SUBDIR = "siglip-base-patch16-224-int8"
-HF_COMMIT = "4649052661e53c7000355844105f8a1792088239"
-HF_BASE_URL = (
-    f"https://huggingface.co/Xenova/siglip-base-patch16-224/resolve/{HF_COMMIT}"
-)
-PINNED_ARTIFACTS: tuple[tuple[str, str, str], ...] = (
-    (
-        "vision_model_int8.onnx", f"{HF_BASE_URL}/onnx/vision_model_int8.onnx",
-        "6d00762fcb4aef9bdee1b886fcccc7df466f9eae321e180f97d88e24fa13ac72",
-    ),
-    (
-        "text_model_int8.onnx", f"{HF_BASE_URL}/onnx/text_model_int8.onnx",
-        "9cb5102160e2a2b90c0a999ed6c2b4090865c9d5aa08f09cd10993ad9b38bd5f",
-    ),
-    (
-        "tokenizer.json", f"{HF_BASE_URL}/tokenizer.json",
-        "4a17c975210be5ab4c36b47d8dae4eefb866dbfb1e676e394aad85dc30a3ae08",
-    ),
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from vlm_onnx_artifacts import (  # noqa: E402
+    ALLOWED_DOWNLOAD_HOST_SUFFIXES,
+    DEFAULT_MAX_ARTIFACT_BYTES,
+    HF_BASE_URL,
+    HF_COMMIT,
+    MAX_ARTIFACT_BYTES,
+    MAX_TEXT_CACHE_BYTES,
+    MODEL_SUBDIR,
+    PINNED_ARTIFACTS,
+    VlmUnavailableError,
+    _is_allowed_download_url,
+    _open_regular_nofollow,
+    _read_verified_artifact_bytes,
+    _SafeRedirectHandler,
+    _sha256_file,
+    _validate_model_dir_path,
+    resolve_model_dir,
+    setup_pinned_models_with,
+    verify_pinned_artifacts,
 )
 
+__all__ = [
+    "ADVERSARIAL_DISTRACTORS",
+    "ALLOWED_DOWNLOAD_HOST_SUFFIXES",
+    "DEFAULT_MAX_ARTIFACT_BYTES",
+    "HARD_EXCLUSION_PROMPTS",
+    "HF_BASE_URL",
+    "HF_COMMIT",
+    "MAX_ARTIFACT_BYTES",
+    "MAX_TEXT_CACHE_BYTES",
+    "MODEL_SUBDIR",
+    "ONNX_MODEL_VERSION",
+    "PINNED_ARTIFACTS",
+    "SIGLIP_EMBED_DIM",
+    "SIGLIP_EOS_PAD_ID",
+    "SIGLIP_IMAGE_SIZE",
+    "SIGLIP_MAX_TOKENS",
+    "VlmUnavailableError",
+    "_SafeRedirectHandler",
+    "_dot",
+    "_is_allowed_download_url",
+    "_open_regular_nofollow",
+    "_read_verified_artifact_bytes",
+    "_sha256_file",
+    "_validate_model_dir_path",
+    "calibrate_siglip_score",
+    "get_runtime",
+    "main",
+    "reset_runtime_cache",
+    "resolve_model_dir",
+    "score_embedding_against_prompt",
+    "setup_pinned_models",
+    "verify_pinned_artifacts",
+]
+
+ONNX_MODEL_VERSION = "bs-vlm-siglip-base-patch16-224-int8-v5"
 SIGLIP_IMAGE_SIZE, SIGLIP_MAX_TOKENS = 224, 64
 SIGLIP_EOS_PAD_ID, SIGLIP_EMBED_DIM = 1, 768
-MAX_TEXT_CACHE_BYTES, DEFAULT_MAX_ARTIFACT_BYTES = 16 * 1024 * 1024, 150 * 1024 * 1024
-MAX_ARTIFACT_BYTES: dict[str, int] = {
-    "vision_model_int8.onnx": 150 * 1024 * 1024,
-    "text_model_int8.onnx": 150 * 1024 * 1024, "tokenizer.json": 16 * 1024 * 1024,
-}
-ALLOWED_DOWNLOAD_HOST_SUFFIXES: tuple[str, ...] = ("huggingface.co", "hf.co")
 
 ADVERSARIAL_DISTRACTORS: tuple[str, ...] = (
-    "a supermarket retail store shelf displaying mobile phones and price tags",
-    "a New York City subway platform, train station, or metro fare card litter",
+    "a retail store shelf displaying mobile phones and price tags",
+    "a subway platform, train station, or metro fare card litter",
     "an electronic circuit board pinout schematic diagram with text labels",
-    "military soldiers in camouflage uniforms and combat helmets on patrol",
-    "an 18th-century monochrome historical architectural engraving print",
-    "a medieval European episcopal palace hall or carved wooden monastery figurines",
-    "a hand-drawn ink diagram sketched on a paper napkin with a pen",
-    "a flat close-up scan of an antique vintage currency bill reverse side",
+    "military soldiers in camouflage uniforms and combat helmets",
+    "a vintage black-and-white monochrome archival photograph or engraving print",
+    "a European palace hall, castle interior, or carved wooden monastery figurines",
+    "a hand-drawn cartoon illustration, comic strip, or ink sketch on paper",
+    "a flat close-up scan of an antique or foreign paper currency banknote",
     "a geographic map diagram of crude oil pipelines and refineries",
-    "a trade show exhibition booth table with banners and demo monitors",
-    "a group of tourists standing with a guide inside a museum hallway",
-    "a cartoon illustration or comic strip drawing",
-    "a brick commercial medical building exterior with large corporate roof signage"
-    " and parking lot",
-    "a courtroom interior displaying foreign national flags behind a Taiwanese or"
-    " American judge",
-    "a branded corporate logo sign printed on a white enclosure or prison security"
-    " monitor",
-    "an open double wooden barn door seen from inside a dark rustic stone shed",
-    "a vintage 1950s black-and-white monochrome archival physics laboratory scan",
-    "a person outdoors holding a smartphone testing an acoustic military sensor on"
-    " a tripod",
-    "daytime high-rise building construction site with yellow tower cranes and"
-    " concrete scaffolding",
+    "a trade show exhibition booth or tourists standing in a museum hallway",
+    "a commercial storefront or office building exterior with large branded signage",
+    "a courtroom or assembly interior displaying foreign national flags",
+    "an open double wooden barn door seen from inside a rustic stone shed",
+    "a daytime construction site with yellow tower cranes and concrete scaffolding",
+    "a person outdoors holding a smartphone next to a tripod sensor",
+    "a closed wooden street door on a building facade with blue ceramic tiles",
+    "a small corner shop storefront with a painted signboard",
+    "ornate Islamic mosque domes and minaret exterior under a blue sky",
+    "rows of folded one dollar paper bills arranged in a homemade money display",
+    "a stack of hardcover legal and insurance textbooks on a library shelf",
 )
 
 HARD_EXCLUSION_PROMPTS: tuple[str, ...] = (
-    "a Metrans railway freight container gantry crane with branded shipping containers",
-    "two foreign officials in dark suits signing a paper treaty at a banquet table"
-    " with flags",
-    "a German Bundestag Reichstag parliament hall with blue tiered seating",
-    "the United States Supreme Court marble neoclassical pediment with Equal Justice"
-    " Under Law",
-    "a 1970s East German Stasimuseum Berlin retro wood-paneled office exhibit",
-    "a faded vintage 1950s Fortepan archival film photograph of a desert town",
-    "a close-up of a German rapid COVID-19 antigen test kit with printed text",
-    "an empty Japanese Ritsumeikan university classroom mock courtroom with light"
-    " wood desks",
-    "a flat scanned vintage Central Bank one dinar paper currency bill",
-    "military troops standing in formation on a dirt field in front of a palace",
+    "a railway freight container gantry crane with branded shipping containers",
+    "officials in dark suits signing a paper treaty at a banquet table"
+    " with national flags",
+    "a foreign parliament legislative chamber with tiered red or blue seating",
+    "a neoclassical American marble or brick federal courthouse facade with columns",
+    "a retro wood-paneled museum office exhibit with vintage furniture",
+    "a close-up of a rapid medical antigen diagnostic test kit with printed text",
+    "a courtroom or classroom with wooden desks and white walls",
+    "soldiers in uniform standing in military formation on a dirt field"
+    " in front of a palace",
+    "a flat scanned antique or foreign paper currency bill reverse side",
+    "a foreign non-Iraqi rupiah rupee or peso currency banknote",
+    "a faded vintage 1950s archival film photograph of a desert town",
+    "a vintage 1950s black-and-white monochrome archival laboratory photograph",
+    "two hanging pendant lamps suspended from a horizontal bar on a ceiling",
+    "an indoor grand staircase displaying a foreign national flag in a display case",
+    "a small corner shop storefront with a painted signboard",
+    "a government official in a suit speaking at a conference desk"
+    " with microphone and American flag",
+    "a hand holding an Android smartphone showing the Wikipedia mobile app",
+    "an antique ornate inkwell and calligraphy pen museum artifact",
+    "a ceremonial wooden gavel with an engraved brass plaque in a museum display case",
+    "a closed wooden street door framed by blue ceramic wall tiles",
+    "a modern European glass skyscraper office tower with a corporate logo",
+    "an open double wooden barn door inside a dark rustic stone shed",
+    "military officers in dress uniforms signing a document at a ceremony desk",
 )
 
-_SCRIPT_REPO_ROOT = Path(__file__).resolve().parents[1]
 _SKIP_TEXT_NEGS = frozenset({
     "neon_pink", "green_screen", "greenscreen", "flat_color",
     "solid_color", "blank", "low_res", "text_overlay",
 })
-
-
-class VlmUnavailableError(RuntimeError):
-    """Raised when ONNX Runtime or pinned SigLIP artifacts are unavailable."""
-
-
-def _is_allowed_download_url(url: str) -> bool:
-    p = _urlparse.urlparse(url)
-    host = (p.hostname or "").lower().rstrip(".")
-    return p.scheme.lower() == "https" and bool(host) and any(
-        host == s or host.endswith(f".{s}") for s in ALLOWED_DOWNLOAD_HOST_SUFFIXES
-    )
-
-
-class _SafeRedirectHandler(_urlreq.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        resolved = _urlparse.urljoin(req.full_url, newurl)
-        if not _is_allowed_download_url(resolved):
-            raise ValueError(f"refusing disallowed redirect target: {resolved}")
-        return super().redirect_request(req, fp, code, msg, headers, resolved)
-
-
-def _open_regular_nofollow(path: Path, max_bytes: int) -> bytes:
-    try:
-        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-    except OSError as exc:
-        raise VlmUnavailableError(f"vlm_unavailable: open {path}: {exc}") from exc
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise VlmUnavailableError(f"vlm_unavailable: not a regular file: {path}")
-        if st.st_size > max_bytes:
-            raise VlmUnavailableError(f"vlm_unavailable: {path} exceeds {max_bytes}")
-        chunks, total = [], 0
-        with os.fdopen(fd, "rb", closefd=False) as f:
-            while chunk := f.read(1024 * 1024):
-                if (total := total + len(chunk)) > max_bytes:
-                    raise VlmUnavailableError(f"vlm_unavailable: {path} exceeded cap")
-                chunks.append(chunk)
-        return b"".join(chunks)
-    finally:
-        os.close(fd)
-
-
-def _read_verified_artifact_bytes(md: Path, fn: str, expected: str) -> bytes:
-    p = md / fn
-    if p.is_symlink():
-        raise VlmUnavailableError(f"vlm_unavailable: symlink not allowed: {p}")
-    cap = MAX_ARTIFACT_BYTES.get(fn, DEFAULT_MAX_ARTIFACT_BYTES)
-    data = _open_regular_nofollow(p, cap)
-    if (actual := hashlib.sha256(data).hexdigest()) != expected:
-        raise VlmUnavailableError(
-            f"vlm_unavailable: SHA-256 mismatch for {fn}: "
-            f"expected={expected}, actual={actual}"
-        )
-    return data
-
-
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        while chunk := f.read(1024 * 1024):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def _validate_model_dir_path(model_dir: Path, repo_root: str | None = None) -> Path:
-    if model_dir.is_symlink():
-        raise VlmUnavailableError(f"vlm_unavailable: symlink model dir: {model_dir}")
-    if repo_root is not None and not model_dir.is_absolute():
-        real_root = Path(repo_root).resolve()
-        candidate = (real_root / model_dir).resolve()
-        try:
-            candidate.relative_to(real_root)
-        except ValueError as exc:
-            raise VlmUnavailableError(
-                f"vlm_unavailable: BS_VLM_MODEL_DIR escapes repo_root: {model_dir}"
-            ) from exc
-        model_dir = candidate
-    for p in (model_dir, *model_dir.parents):
-        if p.is_symlink():
-            raise VlmUnavailableError(f"vlm_unavailable: symlink in path: {p}")
-    return model_dir
-
-
-def resolve_model_dir(repo_root: str | None = None) -> Path:
-    env_dir = os.environ.get("BS_VLM_MODEL_DIR", "").strip()
-    if env_dir:
-        return _validate_model_dir_path(Path(env_dir), repo_root=repo_root)
-    if repo_root:
-        cand = Path(repo_root) / ".blood-cache" / "vlm-models" / MODEL_SUBDIR
-        if cand.is_dir():
-            return _validate_model_dir_path(cand, repo_root=repo_root)
-    return _SCRIPT_REPO_ROOT / ".blood-cache" / "vlm-models" / MODEL_SUBDIR
-
-
-def verify_pinned_artifacts(model_dir: Path) -> None:
-    if model_dir.is_symlink() or not model_dir.is_dir():
-        raise VlmUnavailableError(f"vlm_unavailable: model dir missing: {model_dir}")
-    for filename, _url, expected_sha in PINNED_ARTIFACTS:
-        _read_verified_artifact_bytes(model_dir, filename, expected_sha)
 
 
 def _norm_vec(np: Any, out: Any) -> list[float]:
@@ -213,7 +150,11 @@ class _SiglipRuntime:
         except ImportError as exc:
             raise VlmUnavailableError(f"vlm_unavailable: missing dep ({exc})") from exc
         model_dir = _validate_model_dir_path(model_dir)
-        verify_pinned_artifacts(model_dir)
+        verify_pinned_artifacts(
+            model_dir,
+            pinned_artifacts=PINNED_ARTIFACTS,
+            max_artifact_bytes=MAX_ARTIFACT_BYTES,
+        )
         self.np, self._ort, self.model_dir = np, ort, model_dir
         self._sha_by_name = {fn: sha for fn, _u, sha in PINNED_ARTIFACTS}
         self._sess_opts = ort.SessionOptions()
@@ -222,7 +163,10 @@ class _SiglipRuntime:
         self._vis_sess = self._txt_sess = None
         try:
             tok_b = _read_verified_artifact_bytes(
-                model_dir, "tokenizer.json", self._sha_by_name["tokenizer.json"]
+                model_dir,
+                "tokenizer.json",
+                self._sha_by_name["tokenizer.json"],
+                max_artifact_bytes=MAX_ARTIFACT_BYTES,
             )
             rtok = Tokenizer.from_str(tok_b.decode("utf-8"))
             has_comp = hasattr(rtok, "compile") and not hasattr(rtok, "encode")
@@ -240,7 +184,9 @@ class _SiglipRuntime:
     def _load_onnx_session(self, fn: str, label: str):
         try:
             sha = self._sha_by_name[fn]
-            data = _read_verified_artifact_bytes(self.model_dir, fn, sha)
+            data = _read_verified_artifact_bytes(
+                self.model_dir, fn, sha, max_artifact_bytes=MAX_ARTIFACT_BYTES
+            )
             return self._ort.InferenceSession(
                 data, sess_options=self._sess_opts, providers=["CPUExecutionProvider"]
             )
@@ -272,10 +218,14 @@ class _SiglipRuntime:
             return {
                 k: [float(x) for x in v]
                 for k, v in raw.items()
-                if isinstance(k, str) and isinstance(v, list)
-                and len(v) == SIGLIP_EMBED_DIM and all(
-                    isinstance(x, (int, float)) and not isinstance(x, bool)
-                    and math.isfinite(float(x)) for x in v
+                if isinstance(k, str)
+                and isinstance(v, list)
+                and len(v) == SIGLIP_EMBED_DIM
+                and all(
+                    isinstance(x, (int, float))
+                    and not isinstance(x, bool)
+                    and math.isfinite(float(x))
+                    for x in v
                 )
             }
         except (OSError, ValueError, VlmUnavailableError):
@@ -301,7 +251,10 @@ class _SiglipRuntime:
         if not rgb_images:
             return []
         np, sess, res, step = (
-            self.np, self._get_vis_sess(), [], max(1, int(batch_size))
+            self.np,
+            self._get_vis_sess(),
+            [],
+            max(1, int(batch_size)),
         )
         sz, bicubic = (SIGLIP_IMAGE_SIZE, SIGLIP_IMAGE_SIZE), Image.Resampling.BICUBIC
         for i in range(0, len(rgb_images), step):
@@ -396,17 +349,21 @@ def _sigmoid(x: float) -> float:
 
 def calibrate_siglip_score(pos_cos: float, max_distractor_cos: float) -> float:
     margin = pos_cos - max_distractor_cos
-    s1 = _sigmoid(24.0 * (pos_cos - 0.016))
-    sim = 0.42 * s1 + 0.58 * _sigmoid(28.0 * (margin - 0.014))
-    if pos_cos < 0.058:
-        sim = min(sim, 0.45 + max(0.0, pos_cos) * 4.5)
+    s1 = _sigmoid(28.0 * (pos_cos - 0.028))
+    sim = 0.45 * s1 + 0.55 * _sigmoid(30.0 * (margin - 0.015))
+    if pos_cos <= 0.0:
+        sim = min(sim, 0.25 * _sigmoid(24.0 * pos_cos))
+    elif pos_cos < 0.075:
+        sim = min(sim, 0.25 + (pos_cos / 0.075) * 0.49)
     if margin <= 0.0:
         sim = min(sim, 0.45)
     return round(min(0.995, max(0.0, sim)), 4)
 
 
 def score_embedding_against_prompt(
-    image_embedding: list[float], prompt: str, negatives: list[str],
+    image_embedding: list[float],
+    prompt: str,
+    negatives: list[str],
     repo_root: str | None = None,
 ) -> tuple[float, str]:
     rt = get_runtime(repo_root)
@@ -416,7 +373,8 @@ def score_embedding_against_prompt(
     if not prompt.lower().strip().startswith(("a photo of ", "a photograph of ")):
         pos_prompts.append(f"a photo of {prompt.strip()}")
     negs = [
-        n for raw in negatives
+        n
+        for raw in negatives
         if len(n := raw.strip()) >= 3 and n.lower() not in _SKIP_TEXT_NEGS
     ]
     img_vec = rt.np.asarray(image_embedding, dtype=rt.np.float32)
@@ -431,11 +389,11 @@ def score_embedding_against_prompt(
     dots = (all_mat @ img_vec).tolist()
     pos_cos = max(dots[: len(pos_prompts)])
     for neg, nc in zip(negs, dots[len(pos_prompts) :], strict=True):
-        if nc > 0.086 or (nc > 0.078 and nc >= pos_cos - 0.008):
+        if nc > 0.080 or (nc > 0.070 and nc >= pos_cos - 0.010):
             return 0.22, neg
     excl_dots = (rt.hard_exclusion_matrix() @ img_vec).tolist()
     for excl, ec in zip(HARD_EXCLUSION_PROMPTS, excl_dots, strict=True):
-        if ec > 0.086 or (ec > 0.082 and ec >= pos_cos):
+        if ec > 0.078 or (ec > 0.075 and ec >= pos_cos - 0.005):
             return 0.22, excl
     dm = rt.distractor_matrix()
     md = float((dm @ img_vec).max()) if dm.size else -1.0
@@ -443,35 +401,11 @@ def score_embedding_against_prompt(
 
 
 def setup_pinned_models(model_dir: Path) -> int:
-    model_dir.mkdir(parents=True, exist_ok=True)
-    opener = _urlreq.build_opener(_SafeRedirectHandler)
-    for fn, url, expected_sha in PINNED_ARTIFACTS:
-        dst = model_dir / fn
-        if dst.is_file() and not dst.is_symlink():
-            if _sha256_file(dst) == expected_sha:
-                continue
-            dst.unlink()
-        if not _is_allowed_download_url(url):
-            raise ValueError(f"refusing disallowed artifact URL: {url}")
-        cap = MAX_ARTIFACT_BYTES.get(fn, DEFAULT_MAX_ARTIFACT_BYTES)
-        tmp = model_dir / f".{fn}.tmp.{os.getpid()}"
-        req = _urlreq.Request(url, headers={"User-Agent": "BloodshotSetup/1.0"})  # noqa: S310
-        hasher, total = hashlib.sha256(), 0
-        try:
-            with opener.open(req, timeout=180) as resp, open(tmp, "wb") as out_f:
-                while chunk := resp.read(1024 * 1024):
-                    if (total := total + len(chunk)) > cap:
-                        sys.stderr.write(f"ERROR: {fn} exceeded byte cap ({cap})\n")
-                        return 1
-                    hasher.update(chunk)
-                    out_f.write(chunk)
-            if (actual := hasher.hexdigest()) != expected_sha:
-                sys.stderr.write(f"ERROR: SHA-256 mismatch for {fn}: {actual}\n")
-                return 1
-            os.replace(tmp, dst)
-        finally:
-            tmp.unlink(missing_ok=True)
-    return 0
+    return setup_pinned_models_with(
+        model_dir,
+        pinned_artifacts=PINNED_ARTIFACTS,
+        max_artifact_bytes=MAX_ARTIFACT_BYTES,
+    )
 
 
 def main() -> int:
@@ -485,7 +419,11 @@ def main() -> int:
         return setup_pinned_models(md)
     if args.verify:
         try:
-            verify_pinned_artifacts(md)
+            verify_pinned_artifacts(
+                md,
+                pinned_artifacts=PINNED_ARTIFACTS,
+                max_artifact_bytes=MAX_ARTIFACT_BYTES,
+            )
         except VlmUnavailableError as exc:
             sys.stderr.write(f"{exc}\n")
             return 1
