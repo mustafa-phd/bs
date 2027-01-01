@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import pathlib
 import re
+import subprocess
+import sys
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 WORKSPACE_PATH = REPO_ROOT / "workspace.blood"
@@ -179,3 +182,98 @@ def test_makefile_hygiene_scoped_deps_cpu_and_schema_stamp() -> None:
         "standards/contract.schema.json standards/contract.v1.json"
     )
     assert stamp_rule in makefile_text
+
+
+def _extract_audio_telemetry_script(makefile_text: str) -> str:
+    match = re.search(
+        r"telem_line=\$\$\(\$\(PYTHON\) -c '([^']+)' \"\$\$AUDIO_TELEMETRY_JSON\"",
+        makefile_text,
+    )
+    assert match, "Makefile must contain AUDIO_TELEMETRY_JSON python extractor"
+    return match.group(1)
+
+
+def test_makefile_qc_hooks_require_mp4_and_stem_wav() -> None:
+    makefile_text = MAKEFILE_PATH.read_text(encoding="utf-8")
+    assert "ERROR [VIDEO_PROBE_MP4]" in makefile_text
+    assert "${VIDEO_PROBE_MP4:+--mp4" not in makefile_text
+    assert '--mp4 "$$VIDEO_PROBE_MP4"' in makefile_text
+    assert "ERROR [AUDIO_STEM_WAV]" in makefile_text
+    assert "${AUDIO_STEM_WAV:+--stem-wav" not in makefile_text
+    assert '--stem-wav "$$AUDIO_STEM_WAV"' in makefile_text
+
+
+def _run_telemetry_extractor(
+    script: str, json_path: pathlib.Path, platform: str
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(  # noqa: S603
+        [sys.executable, "-c", script, str(json_path), platform],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_makefile_audio_telemetry_fails_closed_on_null_platform(
+    tmp_path: pathlib.Path,
+) -> None:
+    makefile_text = MAKEFILE_PATH.read_text(encoding="utf-8")
+    script = _extract_audio_telemetry_script(makefile_text)
+
+    multi_payload = {
+        "standard": "ITU-R BS.1770-6",
+        "ebu_r128_compliant": True,
+        "resampler": "soxr",
+        "resampler_precision": 28,
+        "pre_aac_true_peak_dbtp": -1.6,
+        "speech_separation_db": 22.0,
+        "target_bitrate_kbps": 384,
+        "youtube_post_aac": {
+            "integrated_lufs": -14.0,
+            "true_peak_dbtp": -1.2,
+            "target_bitrate_kbps": 384,
+        },
+        "facebook_post_aac": None,
+        "mobile_post_aac": {
+            "integrated_lufs": -14.0,
+            "true_peak_dbtp": -1.2,
+        },
+    }
+    multi_file = tmp_path / "audio_telemetry_multi.json"
+    multi_file.write_text(json.dumps(multi_payload), encoding="utf-8")
+
+    # Null platform block (facebook_post_aac: null) exits 2 instead of borrowing 384
+    r_fb = _run_telemetry_extractor(script, multi_file, "facebook")
+    assert r_fb.returncode == 2
+    assert "ERROR [AUDIO_TELEMETRY_PLATFORM]" in r_fb.stderr
+
+    # Missing platform block (mla_post_aac omitted) in multi-platform JSON exits 2
+    r_mla = _run_telemetry_extractor(script, multi_file, "mla")
+    assert r_mla.returncode == 2
+    assert "ERROR [AUDIO_TELEMETRY_PLATFORM]" in r_mla.stderr
+
+    # Present YouTube block extracts 384
+    r_yt = _run_telemetry_extractor(script, multi_file, "youtube")
+    assert r_yt.returncode == 0
+    assert r_yt.stdout.strip().split("\t")[-1] == "384"
+
+    # Platform block without target_bitrate_kbps must not fall back to top-level 384
+    r_mob = _run_telemetry_extractor(script, multi_file, "mobile")
+    assert r_mob.returncode == 0
+    assert r_mob.stdout.strip().split("\t")[-1] == "-"
+
+    # Single-platform flat JSON (no *_post_aac) still reads top-level bitrate
+    flat_payload = {
+        "standard": "ITU-R BS.1770-6",
+        "ebu_r128_compliant": True,
+        "resampler": "soxr",
+        "resampler_precision": 28,
+        "pre_aac_true_peak_dbtp": -1.6,
+        "speech_separation_db": 22.0,
+        "target_bitrate_kbps": 256,
+    }
+    flat_file = tmp_path / "audio_telemetry_flat.json"
+    flat_file.write_text(json.dumps(flat_payload), encoding="utf-8")
+    r_flat = _run_telemetry_extractor(script, flat_file, "facebook")
+    assert r_flat.returncode == 0
+    assert r_flat.stdout.strip().split("\t")[-1] == "256"

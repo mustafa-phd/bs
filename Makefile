@@ -584,7 +584,11 @@ qc: qc-bins preflight
 	  "$(QC_BIN_DIR)/bs_standards_qc" gate "$$QC_BUNDLE_JSON" --repo .; \
 	fi
 	@if [ -n "$${VIDEO_PROBE_JSON:-}" ]; then \
-	  "$(QC_BIN_DIR)/bs_standards_qc" check-video-probe "$${VIDEO_PROBE_PLATFORM:-youtube}" "$$VIDEO_PROBE_JSON" $${VIDEO_PROBE_MP4:+--mp4 "$$VIDEO_PROBE_MP4"}; \
+	  if [ -z "$${VIDEO_PROBE_MP4:-}" ]; then \
+	    echo "ERROR [VIDEO_PROBE_MP4]: video QC hook requires VIDEO_PROBE_MP4 when VIDEO_PROBE_JSON is set" >&2; \
+	    exit 2; \
+	  fi; \
+	  "$(QC_BIN_DIR)/bs_standards_qc" check-video-probe "$${VIDEO_PROBE_PLATFORM:-youtube}" "$$VIDEO_PROBE_JSON" --mp4 "$$VIDEO_PROBE_MP4"; \
 	fi
 	@if [ -n "$${AUDIO_PROBE_JSON:-}" ] || [ -n "$${AUDIO_LOUDNESS_JSON:-}" ] || [ -n "$${AUDIO_TELEMETRY_JSON:-}" ] || [ -n "$${AUDIO_DIALOGUE_EBUR128:-}" ] || [ -n "$${AUDIO_BG_EBUR128:-}" ]; then \
 	  audio_platform="$${AUDIO_PROBE_PLATFORM:-youtube}"; \
@@ -600,7 +604,7 @@ qc: qc-bins preflight
 	      echo "ERROR [AUDIO_TELEMETRY_MISSING]: AUDIO_TELEMETRY_JSON not found: $$AUDIO_TELEMETRY_JSON" >&2; \
 	      exit 2; \
 	    fi; \
-	    telem_line=$$($(PYTHON) -c 'import json, sys; d = json.load(open(sys.argv[1], encoding="utf-8")); plat = sys.argv[2]; req = ("standard", "ebu_r128_compliant", "resampler", "resampler_precision", "pre_aac_true_peak_dbtp", "speech_separation_db"); missing = [k for k in req if k not in d or d[k] is None or d[k] == ""]; sys.exit("ERROR [AUDIO_TELEMETRY_FIELDS]: missing " + ",".join(missing)) if missing else None; ebu = "true" if d["ebu_r128_compliant"] is True else ("false" if d["ebu_r128_compliant"] is False else sys.exit("ERROR [AUDIO_TELEMETRY_FIELDS]: ebu_r128_compliant must be boolean")); pmap = {"youtube": "youtube_post_aac", "facebook": "facebook_post_aac", "mla": "mla_post_aac", "mobile": "mobile_post_aac", "mobile_preview": "mobile_post_aac", "mobile_preview_720p": "mobile_post_aac", "preview": "preview_post_aac", "preview_360p15": "preview_post_aac"}; pkey = pmap.get(plat, plat + "_post_aac"); pblk = d.get(pkey); tbr = pblk.get("target_bitrate_kbps") if isinstance(pblk, dict) and pblk.get("target_bitrate_kbps") is not None else d.get("target_bitrate_kbps"); tbr_s = "-" if (tbr is None or tbr == "") else str(tbr); print("\t".join([str(d["standard"]), ebu, str(d["resampler"]), str(d["resampler_precision"]), str(d["pre_aac_true_peak_dbtp"]), str(d["speech_separation_db"]), tbr_s]))' "$$AUDIO_TELEMETRY_JSON" "$$audio_platform"); \
+	    telem_line=$$($(PYTHON) -c 'import json, sys; d = json.load(open(sys.argv[1], encoding="utf-8")); plat = sys.argv[2]; req = ("standard", "ebu_r128_compliant", "resampler", "resampler_precision", "pre_aac_true_peak_dbtp", "speech_separation_db"); missing = [k for k in req if k not in d or d[k] is None or d[k] == ""]; sys.exit("ERROR [AUDIO_TELEMETRY_FIELDS]: missing " + ",".join(missing)) if missing else None; ebu = "true" if d["ebu_r128_compliant"] is True else ("false" if d["ebu_r128_compliant"] is False else sys.exit("ERROR [AUDIO_TELEMETRY_FIELDS]: ebu_r128_compliant must be boolean")); pmap = {"youtube": "youtube_post_aac", "facebook": "facebook_post_aac", "mla": "mla_post_aac", "mobile": "mobile_post_aac", "mobile_preview": "mobile_post_aac", "mobile_preview_720p": "mobile_post_aac", "preview": "preview_post_aac", "preview_360p15": "preview_post_aac"}; pkey = pmap.get(plat, plat + "_post_aac"); has_pblks = any(k.endswith("_post_aac") for k in d); pblk = d.get(pkey); (print("ERROR [AUDIO_TELEMETRY_PLATFORM]: platform block " + pkey + " is null or missing for platform " + plat, file=sys.stderr), sys.exit(2)) if (has_pblks and not isinstance(pblk, dict)) else None; tbr = pblk.get("target_bitrate_kbps") if has_pblks else d.get("target_bitrate_kbps"); tbr_s = "-" if (tbr is None or tbr == "") else str(tbr); print("\t".join([str(d["standard"]), ebu, str(d["resampler"]), str(d["resampler_precision"]), str(d["pre_aac_true_peak_dbtp"]), str(d["speech_separation_db"]), tbr_s]))' "$$AUDIO_TELEMETRY_JSON" "$$audio_platform"); \
 	    IFS=$$'\t' read -r t_std t_ebu t_resamp t_prec t_pre_tp t_sep t_target_br <<< "$$telem_line"; \
 	    audio_std="$${audio_std:-$$t_std}"; \
 	    audio_ebu="$${audio_ebu:-$$t_ebu}"; \
@@ -616,6 +620,10 @@ qc: qc-bins preflight
 	  fi; \
 	  if [ -z "$${AUDIO_PROBE_JSON:-}" ] || [ -z "$${AUDIO_LOUDNESS_JSON:-}" ] || [ -z "$$audio_pre_tp" ] || [ -z "$$audio_std" ] || [ -z "$$audio_ebu" ] || [ -z "$$audio_resamp" ] || [ -z "$$audio_prec" ]; then \
 	    echo "ERROR [AUDIO_PROVENANCE]: audio QC hook requires AUDIO_PROBE_JSON, AUDIO_LOUDNESS_JSON, and measured provenance via AUDIO_TELEMETRY_JSON or explicit AUDIO_PRE_AAC_TP, AUDIO_STANDARD, AUDIO_EBU_R128, AUDIO_RESAMPLER, AUDIO_RESAMPLER_PRECISION (no hardcoded defaults)" >&2; \
+	    exit 2; \
+	  fi; \
+	  if [ -z "$${AUDIO_STEM_WAV:-}" ]; then \
+	    echo "ERROR [AUDIO_STEM_WAV]: audio QC hook requires AUDIO_STEM_WAV" >&2; \
 	    exit 2; \
 	  fi; \
 	  sep_flags=(); \
@@ -635,7 +643,7 @@ qc: qc-bins preflight
 	    echo "ERROR [AUDIO_SEP]: audio QC hook requires either AUDIO_DIALOGUE_EBUR128 + AUDIO_BG_EBUR128 or AUDIO_SPEECH_SEP / AUDIO_TELEMETRY_JSON" >&2; \
 	    exit 2; \
 	  fi; \
-	  "$(QC_BIN_DIR)/bs_standards_qc" check-audio-probe "$$audio_platform" --ffprobe "$$AUDIO_PROBE_JSON" --loudness "$$AUDIO_LOUDNESS_JSON" "$${sep_flags[@]}" --pre-aac-tp "$$audio_pre_tp" --standard "$$audio_std" --ebu-r128 "$$audio_ebu" --resampler "$$audio_resamp" --resampler-precision "$$audio_prec" $${audio_target_br:+--target-bitrate-kbps "$$audio_target_br"} $${AUDIO_LOUDNESS_MODE:+--loudness-mode "$$AUDIO_LOUDNESS_MODE"} $${AUDIO_STEM_WAV:+--stem-wav "$$AUDIO_STEM_WAV"}; \
+	  "$(QC_BIN_DIR)/bs_standards_qc" check-audio-probe "$$audio_platform" --ffprobe "$$AUDIO_PROBE_JSON" --loudness "$$AUDIO_LOUDNESS_JSON" "$${sep_flags[@]}" --pre-aac-tp "$$audio_pre_tp" --standard "$$audio_std" --ebu-r128 "$$audio_ebu" --resampler "$$audio_resamp" --resampler-precision "$$audio_prec" $${audio_target_br:+--target-bitrate-kbps "$$audio_target_br"} $${AUDIO_LOUDNESS_MODE:+--loudness-mode "$$AUDIO_LOUDNESS_MODE"} --stem-wav "$$AUDIO_STEM_WAV"; \
 	fi
 	@if [ -n "$${PERCEPTUAL_JSON:-}" ] || [ -n "$${VMAF_JSON:-}" ] || [ -n "$${XPSNR_LOG:-}" ] || [ -n "$${SSIMULACRA2_OUT:-}" ] || [ -n "$${OCR_LEGIBILITY:-}" ]; then \
 	  if [ -n "$${PERCEPTUAL_JSON:-}" ]; then \
