@@ -1,4 +1,4 @@
-/// Canonical pre-read `std.sys.Fs.stat()` regular-file and byte-cap UTF-8 text reader for `bs.security`.
+/// Canonical FD-based `ReadNonBlockNoFollow` + `stat_fd` + bounded `read_some_max` reader for `bs.security`.
 namespace bs.security
 
 /// Default 10 MiB text-read cap enforced before reading files into memory.
@@ -17,16 +17,40 @@ pub struct GuardedReadError {
     pub message: str
 }
 
-/// Reads a UTF-8 text file after verifying via `std.sys.Fs.stat()` that it is a regular file
-/// and its byte length does not exceed `max_bytes`.
-pub fn read_text_guarded_capped(
+/// Reads raw bytes from a file by opening once with `ReadNonBlockNoFollow`, verifying
+/// `FileKind.File` via `stat_fd`, failing closed when `max_bytes == 0u64`, and streaming
+/// bounded chunks via `read_some_max` so concurrent growth cannot exceed `max_bytes`.
+pub fn read_bytes_guarded_capped(
     path: str,
     max_bytes: u64,
-) -> str needs { std.sys.Fs } fails { GuardedReadError } {
-    let st = std.sys.Fs.stat(path) catch {
+) -> Vec<u8> needs { std.sys.Fs } fails { GuardedReadError } {
+    if max_bytes == 0u64 {
+        fail GuardedReadError {
+            kind: .TooLarge,
+            message: "'$path' rejected: max_bytes limit must be greater than 0",
+        }
+    }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow) catch {
+        std.sys.IoError { kind, .. } => match kind {
+            std.sys.IoKind.IsDir | std.sys.IoKind.Invalid => fail GuardedReadError {
+                kind: .NonRegular,
+                message: "'$path' is not a regular file",
+            }
+            std.sys.IoKind.Other { code } if code == std.os.ELOOP => fail GuardedReadError {
+                kind: .NonRegular,
+                message: "'$path' is a symbolic link or non-regular file",
+            }
+            _ => fail GuardedReadError {
+                kind: .Io,
+                message: "unable to open '$path'",
+            }
+        }
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let st = std.sys.Fs.stat_fd(fd) catch {
         std.sys.IoError { .. } => fail GuardedReadError {
             kind: .Io,
-            message: "unable to stat '$path'",
+            message: "unable to stat open descriptor for '$path'",
         }
     }
     if st.kind != std.sys.FileKind.File {
@@ -35,17 +59,43 @@ pub fn read_text_guarded_capped(
             message: "'$path' is not a regular file",
         }
     }
-    if max_bytes > 0u64 && st.len > max_bytes {
+    if st.len > max_bytes {
         fail GuardedReadError {
             kind: .TooLarge,
             message: "'$path' is ${st.len} bytes (exceeds ${max_bytes}-byte limit)",
         }
     }
-    std.sys.Fs.read_text(path) catch {
-        std.sys.IoError { .. } => fail GuardedReadError {
-            kind: .Io,
-            message: "unable to read '$path'",
+    let init_cap = if st.len < 65536u64 { st.len } else { 65536u64 }
+    let buf = std.bytes.Bytes.with_capacity(init_cap)
+    while true {
+        let remaining = max_bytes - buf.len()
+        let want = if remaining >= 65536u64 { 65536u64 } else { remaining + 1u64 }
+        let n = std.sys.Fs.read_some_max(fd, mut buf, want) catch {
+            std.sys.IoError { .. } => fail GuardedReadError {
+                kind: .Io,
+                message: "unable to read '$path'",
+            }
         }
+        if n == 0u64 {
+            break
+        }
+        if buf.len() > max_bytes {
+            fail GuardedReadError {
+                kind: .TooLarge,
+                message: "'$path' exceeds ${max_bytes}-byte limit during read",
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Reads a UTF-8 text file via `read_bytes_guarded_capped` and validates UTF-8.
+pub fn read_text_guarded_capped(
+    path: str,
+    max_bytes: u64,
+) -> str needs { std.sys.Fs } fails { GuardedReadError } {
+    let raw = read_bytes_guarded_capped(path, max_bytes)?
+    std.text.from_utf8(raw) catch {
         std.Malformed { .. } => fail GuardedReadError {
             kind: .InvalidUtf8,
             message: "'$path' contains invalid UTF-8 bytes",
@@ -56,38 +106,6 @@ pub fn read_text_guarded_capped(
 /// Reads a UTF-8 text file guarded by `DEFAULT_MAX_TEXT_READ_BYTES` (10 MiB).
 pub fn read_text_guarded(path: str) -> str needs { std.sys.Fs } fails { GuardedReadError } {
     read_text_guarded_capped(path, DEFAULT_MAX_TEXT_READ_BYTES)?
-}
-
-/// Reads raw bytes from a file after verifying via `std.sys.Fs.stat()` that it is a regular file
-/// and its byte length does not exceed `max_bytes`.
-pub fn read_bytes_guarded_capped(
-    path: str,
-    max_bytes: u64,
-) -> Vec<u8> needs { std.sys.Fs } fails { GuardedReadError } {
-    let st = std.sys.Fs.stat(path) catch {
-        std.sys.IoError { .. } => fail GuardedReadError {
-            kind: .Io,
-            message: "unable to stat '$path'",
-        }
-    }
-    if st.kind != std.sys.FileKind.File {
-        fail GuardedReadError {
-            kind: .NonRegular,
-            message: "'$path' is not a regular file",
-        }
-    }
-    if max_bytes > 0u64 && st.len > max_bytes {
-        fail GuardedReadError {
-            kind: .TooLarge,
-            message: "'$path' is ${st.len} bytes (exceeds ${max_bytes}-byte limit)",
-        }
-    }
-    std.sys.Fs.read(path) catch {
-        std.sys.IoError { .. } => fail GuardedReadError {
-            kind: .Io,
-            message: "unable to read '$path'",
-        }
-    }
 }
 
 /// Default maximum directory recursion depth for safe workspace traversal.

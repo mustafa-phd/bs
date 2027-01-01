@@ -274,3 +274,135 @@ pub fn has_process_ref(src: str) -> bool {
 pub fn has_new_unsafe_process_pattern(src: str) -> bool {
     scan_process_ref_impl(src, true)
 }
+
+priv fn push_unique_str(mut xs: Vec<str>, val: str) {
+    if !xs.contains(val) {
+        xs.push(val.clone())
+    }
+}
+
+priv fn collect_grouped_member_aliases(
+    toks: [BloodToken],
+    start: u64,
+    member: str,
+    mut out: Vec<str>,
+) {
+    let n = toks.len()
+    let j = start
+    let depth: u64 = 1u64
+    while j < n && depth > 0u64 {
+        if toks[j].kind == "punct" && toks[j].text == "{" {
+            depth += 1u64
+        } else if toks[j].kind == "punct" && toks[j].text == "}" {
+            depth -= 1u64
+        } else if depth == 1u64 && toks[j].kind == "ident" && toks[j].text == member {
+            if j + 2u64 < n
+                && toks[j + 1u64].kind == "ident" && toks[j + 1u64].text == "as"
+                && toks[j + 2u64].kind == "ident"
+            {
+                push_unique_str(mut out, toks[j + 2u64].text)
+                j += 3u64
+                continue
+            }
+            if j + 1u64 >= n || toks[j + 1u64].kind != "dot" {
+                push_unique_str(mut out, member)
+            }
+        }
+        j += 1u64
+    }
+}
+
+/// Structurally detects raw `std.sys.Fs.<member>` (`read` or `read_text`) references
+/// across direct paths, split-line dot chains, module aliases (`use std as ...`,
+/// `use std.sys as ...`, `use std.sys.Fs as ...`), grouped imports (`use std.sys.Fs.{read}`),
+/// and wildcard imports (`use std.sys.Fs.*`), while ignoring comments and string literals.
+pub fn has_raw_fs_read_ref(src: str, member: str) -> bool {
+    let toks = tokenize_blood_source(src)
+    let n = toks.len()
+    if n < 3u64 { return false }
+    let tv = toks.view_of()
+    let std_aliases = collect_module_aliases(tv, "std")
+    let sys_aliases: Vec<str> = []
+    let fs_aliases: Vec<str> = ["Fs"]
+
+    // Pass 1: collect `sys` aliases from `std.sys as ...` and `std.{..., sys as ...}`
+    for i in 0u64..n {
+        if i + 2u64 >= n || toks[i].kind != "ident" || toks[i + 1u64].kind != "dot" {
+            continue
+        }
+        if toks[i].text != "std" && !std_aliases.contains(toks[i].text) {
+            continue
+        }
+        if toks[i + 2u64].kind == "ident" && toks[i + 2u64].text == "sys" {
+            if i + 4u64 < n
+                && toks[i + 3u64].kind == "ident" && toks[i + 3u64].text == "as"
+                && toks[i + 4u64].kind == "ident"
+            {
+                push_unique_str(mut sys_aliases, toks[i + 4u64].text)
+            } else if i > 0u64 && toks[i - 1u64].kind == "ident" && toks[i - 1u64].text == "use"
+                && (i + 3u64 >= n || toks[i + 3u64].kind != "dot")
+            {
+                push_unique_str(mut sys_aliases, "sys")
+            }
+        } else if toks[i + 2u64].kind == "punct" && toks[i + 2u64].text == "{" {
+            collect_grouped_member_aliases(tv, i + 3u64, "sys", mut sys_aliases)
+        }
+    }
+
+    // Pass 2: collect `Fs` aliases from `sys.Fs as ...`, `<sys_alias>.Fs as ...`, grouped imports, and `use Fs as ...`
+    for i in 0u64..n {
+        if i + 3u64 < n
+            && toks[i].kind == "ident" && toks[i].text == "use"
+            && toks[i + 1u64].kind == "ident" && toks[i + 1u64].text == "Fs"
+            && toks[i + 2u64].kind == "ident" && toks[i + 2u64].text == "as"
+            && toks[i + 3u64].kind == "ident"
+        {
+            push_unique_str(mut fs_aliases, toks[i + 3u64].text)
+        }
+        if i + 2u64 >= n || toks[i].kind != "ident" || toks[i + 1u64].kind != "dot" {
+            continue
+        }
+        let is_sys = toks[i].text == "sys" || sys_aliases.contains(toks[i].text)
+        if !is_sys {
+            continue
+        }
+        if toks[i + 2u64].kind == "ident" && toks[i + 2u64].text == "Fs" {
+            if i + 4u64 < n
+                && toks[i + 3u64].kind == "ident" && toks[i + 3u64].text == "as"
+                && toks[i + 4u64].kind == "ident"
+            {
+                push_unique_str(mut fs_aliases, toks[i + 4u64].text)
+            }
+        } else if toks[i + 2u64].kind == "punct" && toks[i + 2u64].text == "{" {
+            collect_grouped_member_aliases(tv, i + 3u64, "Fs", mut fs_aliases)
+        }
+    }
+
+    // Pass 3: detect `<Fs|alias>.<member>`, `<Fs|alias>.*`, and `<Fs|alias>.{..., <member>|*, ...}`
+    let limit = n - 2u64
+    for i in 0u64..limit {
+        if toks[i].kind != "ident" || toks[i + 1u64].kind != "dot" {
+            continue
+        }
+        let name = toks[i].text
+        if !fs_aliases.contains(name) {
+            continue
+        }
+        if name != "Fs" && i > 0u64 && toks[i - 1u64].kind == "dot" {
+            continue
+        }
+        let t2 = toks[i + 2u64]
+        if t2.kind == "ident" && t2.text == member {
+            return true
+        }
+        if t2.kind == "punct" && t2.text == "*" {
+            return true
+        }
+        if t2.kind == "punct" && t2.text == "{" {
+            if has_grouped_member_or_wildcard(tv, i + 3u64, member) {
+                return true
+            }
+        }
+    }
+    false
+}
