@@ -101,10 +101,10 @@ pub fn verify_media_manifest_with_cache(repo_root: str, m: MediaManifest, list: 
         if verified_cache.lookup(cache_key) is .Some(cached_err) {
             if !cached_err.is_empty() {
                 diags.push(PreflightDiagnostic {
-                    code: "ON_DISK_VERIFY_FAIL",
+                    code: manifest_verify_error_code(cached_err),
                     asset_id: sm.shot_id.clone(),
                     message: cached_err,
-                    remediation: "Re-normalize or restore '${sm.asset_path}' with canonical sRGB chunks and matching sha256",
+                    remediation: "Re-normalize or restore '${sm.asset_path}' with canonical headers and matching sha256",
                 })
             }
         } else {
@@ -115,6 +115,8 @@ pub fn verify_media_manifest_with_cache(repo_root: str, m: MediaManifest, list: 
                     "SHA256_MISMATCH for '${sm.asset_path}': expected ${sm.sha256}, actual ${vp.sha256}"
                 } else if !is_hdri && ((sm.width > 0u64 && vp.width != sm.width) || (sm.height > 0u64 && vp.height != sm.height)) {
                     "PNG_DIMENSIONS_MISMATCH for '${sm.asset_path}': expected ${sm.width}x${sm.height}, actual ${vp.width}x${vp.height}"
+                } else if is_hdri && (vp.width != sm.width || vp.height != sm.height) {
+                    "IMAGE_DIMENSIONS_MISMATCH for '${sm.asset_path}': expected ${sm.width}x${sm.height}, actual ${vp.width}x${vp.height}"
                 } else {
                     ""
                 }
@@ -125,12 +127,11 @@ pub fn verify_media_manifest_with_cache(repo_root: str, m: MediaManifest, list: 
                         if !is_hdri {
                             verify_plate_png_on_disk(repo_root, sm.asset_path, sm.width, sm.height) ?? ""
                         } else {
-                            if (try bs.security.check_contained_path(repo_root, sm.asset_path)) is .Ok(res_p) {
-                                if (try std.sys.Fs.stat(res_p)) is .Ok(st) {
-                                    plate_cache.insert(sm.asset_path.clone(), VerifiedPlateEntry { rel_path: sm.asset_path.clone(), sha256: std.text.ascii_lower_str(sm.sha256), width: sm.width, height: sm.height, byte_size: st.len, is_hdri: true, mtime_ns: st.modified.ns })
-                                }
+                            let hinfo = verify_hdri_on_disk_capped(repo_root, sm.asset_path, sm.width, sm.height, bs.security.DEFAULT_MAX_IMAGE_BYTES)
+                            if hinfo.error.is_empty() {
+                                plate_cache.insert(sm.asset_path.clone(), VerifiedPlateEntry { rel_path: sm.asset_path.clone(), sha256: std.text.ascii_lower_str(sm.sha256), width: hinfo.width, height: hinfo.height, byte_size: hinfo.byte_size, is_hdri: true, mtime_ns: hinfo.mtime_ns })
                             }
-                            ""
+                            hinfo.error
                         }
                     }
                 }
@@ -140,20 +141,12 @@ pub fn verify_media_manifest_with_cache(repo_root: str, m: MediaManifest, list: 
             }
             verified_cache.insert(cache_key, err_msg.clone())
             if !err_msg.is_empty() {
-                let code = if err_msg.contains("SHA256_MISMATCH") {
-                    "SHA256_MISMATCH"
-                } else if err_msg.contains("PNG_C2PA_DETECTED") {
-                    "PNG_C2PA_DETECTED"
-                } else if err_msg.contains("PNG_") {
-                    "PNG_COLOR_CHUNK_FAIL"
-                } else {
-                    "ON_DISK_VERIFY_FAIL"
-                }
+                let code = manifest_verify_error_code(err_msg)
                 diags.push(PreflightDiagnostic {
                     code,
                     asset_id: sm.shot_id.clone(),
                     message: err_msg,
-                    remediation: "Re-normalize '${sm.asset_path}' to sRGB with cICP+iCCP and zero C2PA",
+                    remediation: "Re-normalize or restore '${sm.asset_path}' with valid headers, matching dimensions, and zero C2PA",
                 })
             }
         }
@@ -349,8 +342,12 @@ pub fn scan_plates_directory_verified_opts(
                 }
             }
         }
-        let raw = bs.security.read_bytes_guarded_capped(full, bs.security.DEFAULT_MAX_IMAGE_BYTES) catch {
-            bs.security.GuardedReadError { message, .. } => { diags.push(PreflightDiagnostic { code: "PLATE_READ_FAIL", asset_id: full.clone(), message: "cannot read plate PNG '$full': $message", remediation: "Restore readable PNG at '$full'" }); continue }
+        let eff_max_bytes = if max_bytes > 0u64 { max_bytes } else { bs.security.DEFAULT_MAX_IMAGE_BYTES }
+        let raw = bs.security.read_bytes_guarded_capped(full, eff_max_bytes) catch {
+            bs.security.GuardedReadError { kind, message } => {
+                let code = if kind == .TooLarge { "IMAGE_ADMISSION_FAIL" } else { "PLATE_READ_FAIL" }
+                diags.push(PreflightDiagnostic { code, asset_id: full.clone(), message: "cannot read plate PNG '$full': $message", remediation: "Keep plate PNGs readable and within max_bytes ($eff_max_bytes B)" }); continue
+            }
         }
         let info = bs.png.inspect_png_metadata(raw.view_of())
         if validate_tagged_plate_png_info(raw.view_of(), info, 0u64, 0u64) is .Some(err) {

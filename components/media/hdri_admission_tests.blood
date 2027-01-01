@@ -1,0 +1,337 @@
+/// Regression tests for unified Radiance HDRI admission, fail-closed guarded-read
+/// error diagnostics in `validate_asset_entry_secure`, and caller `max_bytes`
+/// enforcement in `scan_plates_directory_verified_opts`.
+namespace bs.media
+
+priv fn test_valid_hdr(w: u64, h: u64) -> Vec<u8> {
+    std.bytes.of_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y $h +X $w\n")
+}
+
+priv fn test_c2pa_hdr(w: u64, h: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y $h +X $w\n")
+    b.push_u32_be(33u32)
+    b.push_str("jumb")
+    b.push_u32_be(25u32)
+    b.push_str("jumd")
+    b.push_bytes([
+        0xD8u8, 0xFEu8, 0xC3u8, 0xD6u8, 0x1Bu8, 0x0Eu8, 0x48u8, 0x3Cu8,
+        0x92u8, 0x97u8, 0x58u8, 0x28u8, 0x87u8, 0x7Eu8, 0xC4u8, 0x81u8,
+        0x00u8,
+    ])
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn has_diag_code(diags: Vec<PreflightDiagnostic>, code: str) -> bool {
+    for d in diags {
+        if d.code == code { return true }
+    }
+    false
+}
+
+priv fn test_hdri_candidate() -> MediaCandidate {
+    MediaCandidate {
+        candidate_id: "poly_studio",
+        provider: "poly_haven",
+        role: "environment_hdri",
+        source_url: "https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/2k/studio_2k.hdr",
+        creator: "Poly Haven",
+        license: "CC0",
+        width: 0u64,
+        height: 0u64,
+        color_space: "Linear-sRGB",
+        pix_fmt: "rgbe",
+        color_range: "pc",
+        hdr_enabled: true,
+        sha256: "",
+        tags: ["studio"],
+        sharpness_score: 0.95,
+        byte_size: 0u64,
+        redirect_hops: [],
+    }
+}
+
+priv fn test_allowlist_json(max_bytes: u64) -> str {
+    "{\"schema_version\":\"1.0.0\",\"require_https\":true,\"allow_redirects_to_unlisted_hosts\":false,\"max_redirects\":3,\"max_megapixels\":64,\"studio_plate_max_megapixels\":120,\"max_bytes\":$max_bytes,\"allowed_hosts\":[\"upload.wikimedia.org\",\"dl.polyhaven.org\"],\"denied_hosts\":[\"localhost\"],\"denied_cidrs\":[\"127.0.0.0/8\"]}"
+}
+
+priv fn test_hdr_asset_entry(id: str, rel: str, w: u64, h: u64, sha: str) -> AssetEntry {
+    AssetEntry {
+        id: id.clone(),
+        role: "environment_hdri",
+        path: rel.clone(),
+        width: w,
+        height: h,
+        color_space: "Linear-sRGB",
+        pix_fmt: "rgbe",
+        color_range: "pc",
+        hdr_enabled: true,
+        has_default_circle: false,
+        binding: BloodshotBinding { interface_name: "Color2D.upload_env_hdr", cache_key: id.clone(), slot: "stage.env_hdri" },
+        provenance: AssetProvenance {
+            provider: "poly_haven",
+            source_url: "https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/2k/studio_2k.hdr",
+            creator: "Poly Haven",
+            license: "CC0",
+            sha256: sha.clone(),
+        },
+    }
+}
+
+priv fn test_hdri_manifest(rel: str, w: u64, sha: str, h: u64) -> MediaManifest {
+    MediaManifest {
+        schema_version: "1.0.0",
+        video_slug: "ep-hdri",
+        mappings: [
+            ShotMapping {
+                shot_id: "env_01",
+                asset_path: rel.clone(),
+                bloodshot_interface: "Color2D.upload_env_hdr",
+                provider: "poly_haven",
+                source_url: "https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/2k/studio_2k.hdr",
+                creator: "Poly Haven",
+                license: "CC0",
+                sha256: sha.clone(),
+                width: w,
+                height: h,
+                color_space: "Linear-sRGB",
+                is_8k: false,
+            },
+        ],
+        resolution_compliance_pct: 100.0,
+        provenance_coverage_pct: 100.0,
+    }
+}
+
+/// Simulates TOCTOU mutation between the initial `Fs.stat` and `read_bytes_guarded_capped`:
+/// on the first `stat(target)`, records `marker` and returns normal metadata; on subsequent
+/// `stat(target)` calls, injects `mode`: 1 = TooLarge (`grown_len`), 2 = NonRegular (`.Dir`),
+/// 3 = IoError on `read(target)`.
+priv layer ToctouGuardedReadFs(
+    target: str,
+    marker: str,
+    mode: u64,
+    grown_len: u64,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat(path)?
+        if path == target {
+            if std.sys.Fs.exists(marker) ?? false {
+                if mode == 1u64 {
+                    st.kind = .File
+                    st.len = grown_len
+                } else if mode == 2u64 {
+                    st.kind = .Dir
+                }
+            } else {
+                std.sys.write_text(marker, "1")?
+            }
+        }
+        st
+    }
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        if path == target && (std.sys.Fs.exists(marker) ?? false) {
+            if mode == 1u64 {
+                fail std.sys.IoError { kind: .Denied, path: "UNEXPECTED_READ_AFTER_GROWTH" }
+            }
+            if mode == 3u64 {
+                fail std.sys.IoError { kind: .Denied, path: "INJECTED_GUARDED_READ_IO" }
+            }
+        }
+        std.sys.Fs.read(path)?
+    }
+    ..
+}
+
+test "inspect_radiance_hdr_header validates magic, format, orientation, and bounded dimensions" {
+    let ok1 = inspect_radiance_hdr_header(test_valid_hdr(2048u64, 1024u64).view_of())
+    assert(ok1.valid && ok1.width == 2048u64 && ok1.height == 1024u64 && ok1.format == "HDR")
+
+    let ok2 = inspect_radiance_hdr_header(std.bytes.of_str("#?RGBE\n# comment\nEXPOSURE=1.0\nFORMAT=32-bit_rle_rgbe\n\n+Y 1024 -X 2048\n").view_of())
+    assert(ok2.valid && ok2.width == 2048u64 && ok2.height == 1024u64)
+
+    assert(!inspect_radiance_hdr_header(std.bytes.of_str("short").view_of()).valid)
+    assert(!inspect_radiance_hdr_header(std.bytes.of_str("NOT_RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1024 +X 2048\n").view_of()).valid)
+    assert(!inspect_radiance_hdr_header(std.bytes.of_str("#?RADIANCE\nFORMAT=32-bit_rle_xyze\n\n-Y 1024 +X 2048\n").view_of()).valid)
+    assert(!inspect_radiance_hdr_header(std.bytes.of_str("#?RADIANCE\n\n-Y 1024 +X 2048\n").view_of()).valid)
+    assert(!inspect_radiance_hdr_header(std.bytes.of_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n-Y 1024 +X 2048\n").view_of()).valid)
+    assert(!inspect_radiance_hdr_header(std.bytes.of_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n+X 1024 -Y 2048\n").view_of()).valid)
+    assert(!inspect_radiance_hdr_header(std.bytes.of_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 0 +X 2048\n").view_of()).valid)
+    assert(!inspect_radiance_hdr_header(std.bytes.of_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 20000 +X 2048\n").view_of()).valid)
+    assert(!inspect_radiance_hdr_header(std.bytes.of_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 10000 +X 10000\n").view_of()).valid)
+}
+
+test "store_cached_hdri fails closed on bad magic, disguised XML, C2PA, and low resolution; records verified dims on valid HDRI" {
+    provide { std.sys.MemFs } {
+        let repo = "ws_hdri_adm"
+        std.sys.Fs.make_dir_all("$repo/assets/hdri")?
+        std.sys.Fs.make_dir_all("$repo/tmp")?
+        let cand = test_hdri_candidate()
+
+        // 1. Malformed magic rejected before writing
+        std.sys.write_text("$repo/tmp/bad_magic.hdr", "NOT_A_RADIANCE_HDR_FILE_AT_ALL")?
+        let r_magic = try store_cached_hdri(repo, "$repo/tmp/bad_magic.hdr", cand, 4096u64)
+        assert(r_magic is .Err(e) && e.code == "IMAGE_HEADER_INVALID")
+
+        // 2. Disguised XML/SVG rejected before writing
+        std.sys.write_text("$repo/tmp/evil.hdr", "<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>")?
+        let r_xml = try store_cached_hdri(repo, "$repo/tmp/evil.hdr", cand, 4096u64)
+        assert(r_xml is .Err(e) && e.code == "SVG_SECURITY_FAIL")
+
+        // 3. Embedded C2PA JUMBF marker rejected before writing
+        std.sys.Fs.write("$repo/tmp/c2pa.hdr", test_c2pa_hdr(2048u64, 1024u64))?
+        let r_c2pa = try store_cached_hdri(repo, "$repo/tmp/c2pa.hdr", cand, 4096u64)
+        assert(r_c2pa is .Err(e) && e.code == "C2PA_JUMBF_DETECTED")
+
+        // 4. Below-minimum 1024x512 resolution rejected before writing
+        std.sys.Fs.write("$repo/tmp/small.hdr", test_valid_hdr(1024u64, 512u64))?
+        let r_small = try store_cached_hdri(repo, "$repo/tmp/small.hdr", cand, 4096u64)
+        assert(r_small is .Err(e) && e.code == "HDRI_RESOLUTION_LOW")
+
+        // No files were written to assets/hdri/ by any rejected payload
+        assert(std.sys.Fs.list("$repo/assets/hdri")?.is_empty())
+
+        // 5. Valid 2048x1024 HDRI succeeds and records verified header dimensions
+        std.sys.Fs.write("$repo/tmp/ok.hdr", test_valid_hdr(2048u64, 1024u64))?
+        let stored = store_cached_hdri(repo, "$repo/tmp/ok.hdr", cand, 4096u64)?
+        assert(stored.width == 2048u64 && stored.height == 1024u64)
+        assert(stored.sha256.len() == 64u64)
+        assert(std.sys.Fs.exists("$repo/${cache_path_for_candidate(stored)}") ?? false)
+    }
+}
+
+test "verify_media_manifest_with_cache rejects malformed, XML, C2PA, and dimension-mismatched HDRIs on disk" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("repo/assets/hdri")?
+        std.sys.write_text("repo/$DEFAULT_ALLOWLIST_PATH", test_allowlist_json(52428800u64))?
+        let list = load_media_allowlist("repo/$DEFAULT_ALLOWLIST_PATH")?
+
+        // 1. Malformed header
+        let bad_bytes = std.bytes.of_str("NOT_A_VALID_RADIANCE_HDR")
+        std.sys.Fs.write("repo/assets/hdri/bad.hdr", bad_bytes)?
+        let r_bad = verify_media_manifest("repo", test_hdri_manifest("assets/hdri/bad.hdr", 2048u64, bs.security.sha256_bytes(bad_bytes.view_of()), 1024u64), list)
+        assert(!r_bad.passed && has_diag_code(r_bad.diagnostics, "IMAGE_HEADER_INVALID"))
+
+        // 2. Disguised XML
+        let xml_bytes = std.bytes.of_str("<?xml version=\"1.0\"?><svg/>")
+        std.sys.Fs.write("repo/assets/hdri/xml.hdr", xml_bytes)?
+        let r_xml = verify_media_manifest("repo", test_hdri_manifest("assets/hdri/xml.hdr", 2048u64, bs.security.sha256_bytes(xml_bytes.view_of()), 1024u64), list)
+        assert(!r_xml.passed && has_diag_code(r_xml.diagnostics, "SVG_SECURITY_FAIL"))
+
+        // 3. Embedded C2PA
+        let c2pa_bytes = test_c2pa_hdr(2048u64, 1024u64)
+        std.sys.Fs.write("repo/assets/hdri/c2pa.hdr", c2pa_bytes)?
+        let r_c2pa = verify_media_manifest("repo", test_hdri_manifest("assets/hdri/c2pa.hdr", 2048u64, bs.security.sha256_bytes(c2pa_bytes.view_of()), 1024u64), list)
+        assert(!r_c2pa.passed && has_diag_code(r_c2pa.diagnostics, "C2PA_JUMBF_DETECTED"))
+
+        // 4. Dimension mismatch (on-disk 2048x1024 vs manifest 4096x2048)
+        let ok_bytes = test_valid_hdr(2048u64, 1024u64)
+        let ok_sha = bs.security.sha256_bytes(ok_bytes.view_of())
+        std.sys.Fs.write("repo/assets/hdri/ok.hdr", ok_bytes)?
+        let r_mis = verify_media_manifest("repo", test_hdri_manifest("assets/hdri/ok.hdr", 4096u64, ok_sha, 2048u64), list)
+        assert(!r_mis.passed && has_diag_code(r_mis.diagnostics, "IMAGE_DIMENSIONS_MISMATCH"))
+
+        // 5. Valid HDRI passes and populates plate_cache; warm cache hit catches mismatched dims
+        let pcache = Map.new<str, VerifiedPlateEntry>()
+        let r_ok = verify_media_manifest_with_cache("repo", test_hdri_manifest("assets/hdri/ok.hdr", 2048u64, ok_sha, 1024u64), list, mut pcache)
+        assert(r_ok.passed && r_ok.unique_files_verified == 1u64)
+        assert(pcache.get("assets/hdri/ok.hdr")?.width == 2048u64)
+        let r_cached_mis = verify_media_manifest_with_cache("repo", test_hdri_manifest("assets/hdri/ok.hdr", 4096u64, ok_sha, 2048u64), list, mut pcache)
+        assert(!r_cached_mis.passed && has_diag_code(r_cached_mis.diagnostics, "IMAGE_DIMENSIONS_MISMATCH"))
+    }
+}
+
+test "validate_asset_entry_secure inspects .hdr and emits fail-closed diagnostics for guarded read Err" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("repo/assets/hdri")?
+        std.sys.Fs.make_dir_all("repo/assets/icons")?
+        std.sys.write_text("repo/$DEFAULT_ALLOWLIST_PATH", test_allowlist_json(4096u64))?
+        let list = load_media_allowlist("repo/$DEFAULT_ALLOWLIST_PATH")?
+
+        // 1. .hdr content checks (valid, bad magic, disguised XML, C2PA, dimension mismatch)
+        let ok_hdr = test_valid_hdr(2048u64, 1024u64)
+        let ok_sha = bs.security.sha256_bytes(ok_hdr.view_of())
+        std.sys.Fs.write("repo/assets/hdri/ok.hdr", ok_hdr)?
+        assert(validate_asset_entry_secure("repo", test_hdr_asset_entry("ok", "assets/hdri/ok.hdr", 2048u64, 1024u64, ok_sha), list, true).is_empty())
+        assert(has_diag_code(validate_asset_entry_secure("repo", test_hdr_asset_entry("mis", "assets/hdri/ok.hdr", 4096u64, 2048u64, ok_sha), list, true), "IMAGE_DIMENSIONS_MISMATCH"))
+
+        let bad_hdr = std.bytes.of_str("CORRUPT_HDR_BYTES_123456")
+        std.sys.Fs.write("repo/assets/hdri/bad.hdr", bad_hdr)?
+        assert(has_diag_code(validate_asset_entry_secure("repo", test_hdr_asset_entry("bad", "assets/hdri/bad.hdr", 2048u64, 1024u64, bs.security.sha256_bytes(bad_hdr.view_of())), list, true), "IMAGE_HEADER_INVALID"))
+
+        let xml_hdr = std.bytes.of_str("<svg xmlns='http://www.w3.org/2000/svg'/>")
+        std.sys.Fs.write("repo/assets/hdri/xml.hdr", xml_hdr)?
+        let d_xml = validate_asset_entry_secure("repo", test_hdr_asset_entry("xml", "assets/hdri/xml.hdr", 2048u64, 1024u64, bs.security.sha256_bytes(xml_hdr.view_of())), list, true)
+        assert(has_diag_code(d_xml, "SVG_SECURITY_FAIL") && has_diag_code(d_xml, "IMAGE_HEADER_INVALID"))
+
+        let c2pa_hdr = test_c2pa_hdr(2048u64, 1024u64)
+        std.sys.Fs.write("repo/assets/hdri/c2pa.hdr", c2pa_hdr)?
+        assert(has_diag_code(validate_asset_entry_secure("repo", test_hdr_asset_entry("c2pa", "assets/hdri/c2pa.hdr", 2048u64, 1024u64, bs.security.sha256_bytes(c2pa_hdr.view_of())), list, true), "C2PA_JUMBF_DETECTED"))
+
+        // 2. Fail-closed diagnostics for read_bytes_guarded_capped Err (TooLarge, NonRegular, Io)
+        let ok_entry = test_hdr_asset_entry("ok_hdr", "assets/hdri/ok.hdr", 2048u64, 1024u64, ok_sha)
+        let d_large = provide { ToctouGuardedReadFs("repo/assets/hdri/ok.hdr", "repo/m_large", 1u64, 8192u64) } {
+            validate_asset_entry_secure("repo", ok_entry, list, true)
+        }
+        assert(has_diag_code(d_large, "IMAGE_ADMISSION_FAIL"))
+
+        let d_nonreg = provide { ToctouGuardedReadFs("repo/assets/hdri/ok.hdr", "repo/m_nonreg", 2u64, 0u64) } {
+            validate_asset_entry_secure("repo", ok_entry, list, true)
+        }
+        assert(has_diag_code(d_nonreg, "PATH_SECURITY_FAIL"))
+
+        let d_io = provide { ToctouGuardedReadFs("repo/assets/hdri/ok.hdr", "repo/m_io", 3u64, 0u64) } {
+            validate_asset_entry_secure("repo", ok_entry, list, true)
+        }
+        assert(has_diag_code(d_io, "PATH_SECURITY_FAIL"))
+
+        // SVG TooLarge emits SVG_SECURITY_FAIL
+        let svg_raw = std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"></svg>")
+        std.sys.Fs.write("repo/assets/icons/clean.svg", svg_raw)?
+        let svg_entry = AssetEntry {
+            id: "clean_svg",
+            role: "product_logo",
+            path: "assets/icons/clean.svg",
+            width: 512u64,
+            height: 512u64,
+            color_space: "sRGB",
+            pix_fmt: "rgba",
+            color_range: "pc",
+            hdr_enabled: false,
+            has_default_circle: false,
+            binding: BloodshotBinding { interface_name: "Tex2D", cache_key: "clean_svg", slot: "stage.logo" },
+            provenance: AssetProvenance {
+                provider: "wikimedia_commons",
+                source_url: "https://upload.wikimedia.org/wikipedia/commons/clean.svg",
+                creator: "Test",
+                license: "CC0",
+                sha256: bs.security.sha256_bytes(svg_raw.view_of()),
+            },
+        }
+        let d_svg_large = provide { ToctouGuardedReadFs("repo/assets/icons/clean.svg", "repo/m_svg_large", 1u64, 8192u64) } {
+            validate_asset_entry_secure("repo", svg_entry, list, true)
+        }
+        assert(has_diag_code(d_svg_large, "SVG_SECURITY_FAIL"))
+    }
+}
+
+test "scan_plates_directory_verified_opts enforces caller max_bytes during read_bytes_guarded_capped" {
+    provide { std.sys.MemFs } {
+        let plates_dir = "repo/assets/plates"
+        std.sys.Fs.make_dir_all(plates_dir)?
+        let plate_path = "$plates_dir/grown_4k.png"
+        let plate_bytes = make_test_srgb_png(3840u64, 2160u64)
+        std.sys.Fs.write(plate_path, plate_bytes)?
+        let caller_cap = plate_bytes.len() + 64u64
+        let grown_len = caller_cap + 1024u64
+        assert(grown_len < bs.security.DEFAULT_MAX_IMAGE_BYTES)
+
+        let pcache = Map.new<str, VerifiedPlateEntry>()
+        let (diags, checked) = provide { ToctouGuardedReadFs(plate_path, "repo/m_plate_grow", 1u64, grown_len) } {
+            scan_plates_directory_verified_opts(plates_dir, caller_cap, false, mut pcache)
+        }
+        assert(checked == 1u64)
+        assert(has_diag_code(diags, "IMAGE_ADMISSION_FAIL"))
+        assert(!pcache.contains(plate_path))
+    }
+}

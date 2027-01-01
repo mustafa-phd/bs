@@ -1,0 +1,153 @@
+/// Pure-Blood, bounds-checked AVIF ISOBMFF header-dimension inspector for `bs.media`.
+namespace bs.media
+
+@derive(Copy)
+priv struct IsoBoxSpan {
+    pub ok: bool = false
+    pub pay_start: u64 = 0u64
+    pub box_end: u64 = 0u64
+}
+
+priv fn avif_be_u32(v: [u8], off: u64) -> u64 {
+    (v[off].to_u64() << 24u64) | (v[off + 1u64].to_u64() << 16u64) | (v[off + 2u64].to_u64() << 8u64) | v[off + 3u64].to_u64()
+}
+
+priv fn avif_be_u64(v: [u8], off: u64) -> u64 {
+    (avif_be_u32(v, off) << 32u64) | avif_be_u32(v, off + 4u64)
+}
+
+priv fn avif_match4(v: [u8], off: u64, b0: u8, b1: u8, b2: u8, b3: u8) -> bool {
+    off + 4u64 <= v.len() && v[off] == b0 && v[off + 1u64] == b1 && v[off + 2u64] == b2 && v[off + 3u64] == b3
+}
+
+priv fn parse_isobmff_box(v: [u8], off: u64, parent_end: u64) -> IsoBoxSpan {
+    if off >= parent_end || parent_end - off < 8u64 {
+        return IsoBoxSpan {}
+    }
+    let size32 = avif_be_u32(v, off)
+    let hdr_len: u64 = 8u64
+    let box_size: u64 = size32
+    if size32 == 1u64 {
+        if parent_end - off < 16u64 {
+            return IsoBoxSpan {}
+        }
+        hdr_len = 16u64
+        box_size = avif_be_u64(v, off + 8u64)
+    } else if size32 == 0u64 {
+        box_size = parent_end - off
+    }
+    if box_size < hdr_len || box_size > parent_end - off {
+        return IsoBoxSpan {}
+    }
+    IsoBoxSpan { ok: true, pay_start: off + hdr_len, box_end: off + box_size }
+}
+
+priv fn is_avif_brand(v: [u8], off: u64) -> bool {
+    avif_match4(v, off, 0x61u8, 0x76u8, 0x69u8, 0x66u8)
+        || avif_match4(v, off, 0x61u8, 0x76u8, 0x69u8, 0x73u8)
+}
+
+priv fn scan_ipco_for_ispe(v: [u8], start: u64, end: u64) -> (bool, u64, u64) {
+    let off = start
+    let steps: u64 = 0u64
+    let found = false
+    let best_w: u64 = 0u64
+    let best_h: u64 = 0u64
+    while off < end && steps < 256u64 {
+        steps += 1u64
+        let sp = parse_isobmff_box(v, off, end)
+        if !sp.ok { return (false, 0u64, 0u64) }
+        if avif_match4(v, off + 4u64, 0x69u8, 0x73u8, 0x70u8, 0x65u8) {
+            if sp.box_end - sp.pay_start < 12u64 {
+                return (false, 0u64, 0u64)
+            }
+            let w = avif_be_u32(v, sp.pay_start + 4u64)
+            let h = avif_be_u32(v, sp.pay_start + 8u64)
+            if w == 0u64 || h == 0u64 {
+                return (false, 0u64, 0u64)
+            }
+            if !found || (w * h > best_w * best_h) {
+                found = true
+                best_w = w
+                best_h = h
+            }
+        }
+        off = sp.box_end
+    }
+    (found, best_w, best_h)
+}
+
+priv fn scan_meta_for_ispe(v: [u8], meta_pay_start: u64, meta_end: u64) -> (bool, u64, u64) {
+    if meta_end - meta_pay_start < 4u64 {
+        return (false, 0u64, 0u64)
+    }
+    let off = meta_pay_start + 4u64
+    let steps: u64 = 0u64
+    while off < meta_end && steps < 256u64 {
+        steps += 1u64
+        let sp = parse_isobmff_box(v, off, meta_end)
+        if !sp.ok { return (false, 0u64, 0u64) }
+        if avif_match4(v, off + 4u64, 0x69u8, 0x70u8, 0x72u8, 0x70u8) {
+            let ioff = sp.pay_start
+            let isteps: u64 = 0u64
+            while ioff < sp.box_end && isteps < 256u64 {
+                isteps += 1u64
+                let isp = parse_isobmff_box(v, ioff, sp.box_end)
+                if !isp.ok { return (false, 0u64, 0u64) }
+                if avif_match4(v, ioff + 4u64, 0x69u8, 0x70u8, 0x63u8, 0x6Fu8) {
+                    return scan_ipco_for_ispe(v, isp.pay_start, isp.box_end)
+                }
+                ioff = isp.box_end
+            }
+        }
+        off = sp.box_end
+    }
+    (false, 0u64, 0u64)
+}
+
+/// Inspects an AVIF ISOBMFF container (`ftyp` with `avif`/`avis` brand and `meta`/`iprp`/`ipco`/`ispe`).
+pub fn inspect_avif_header(v: [u8]) -> RasterHeaderInfo {
+    let rep = RasterHeaderInfo { format: "AVIF" }
+    let first = parse_isobmff_box(v, 0u64, v.len())
+    if !first.ok
+        || !avif_match4(v, 4u64, 0x66u8, 0x74u8, 0x79u8, 0x70u8)
+        || first.box_end - first.pay_start < 8u64
+    {
+        rep.error = "invalid or missing AVIF ftyp box"
+        return rep
+    }
+    let has_brand = is_avif_brand(v, first.pay_start)
+    let boff = first.pay_start + 8u64
+    while !has_brand && boff + 4u64 <= first.box_end {
+        if is_avif_brand(v, boff) { has_brand = true }
+        boff += 4u64
+    }
+    if !has_brand {
+        rep.error = "ISOBMFF ftyp box lacks avif/avis brand"
+        return rep
+    }
+    let off = first.box_end
+    let steps: u64 = 0u64
+    while off < v.len() && steps < 256u64 {
+        steps += 1u64
+        let sp = parse_isobmff_box(v, off, v.len())
+        if !sp.ok {
+            rep.error = "malformed ISOBMFF box structure in AVIF"
+            return rep
+        }
+        if avif_match4(v, off + 4u64, 0x6Du8, 0x65u8, 0x74u8, 0x61u8) {
+            let (found, w, h) = scan_meta_for_ispe(v, sp.pay_start, sp.box_end)
+            if found && w > 0u64 && h > 0u64 {
+                rep.valid = true
+                rep.width = w
+                rep.height = h
+                return rep
+            }
+            rep.error = "missing or invalid AVIF ispe dimensions in meta box"
+            return rep
+        }
+        off = sp.box_end
+    }
+    rep.error = "missing AVIF meta/ispe box"
+    rep
+}
