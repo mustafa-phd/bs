@@ -131,14 +131,18 @@ priv fn shade_facility_hit(
     h: SceneHit,
     rd: bs.visuals.V3,
     desc: NativeFilmDescriptor,
+    fac: bs.visuals.FacilitySpec,
+    glb_scene: bs.visuals.GlbScene,
     env_mode: u64,
     acc: bs.visuals.V3,
     has_hdri: bool,
     ev_gain: f64,
     seed: u32,
+    focal: f64,
+    img_h: u64,
 ) -> bs.visuals.V3 {
     let base_surf = if h.is_diegetic {
-        bs.visuals.eval_diegetic_mount_pbr(h.mat_idx, desc.diegetic_mounts, h.p, desc.diegetic_textures, acc)
+        bs.visuals.eval_diegetic_mount_pbr_filtered(h.mat_idx, desc.diegetic_mounts, h.p, desc.diegetic_textures, acc, h.t, focal, img_h)
     } else {
         bs.visuals.eval_arch_pbr(h.mat_idx, h.p, acc)
     }
@@ -164,17 +168,40 @@ priv fn shade_facility_hit(
         }
     }
     let v = bs.visuals.v3_scale(rd, -1.0)
-    let key_dir = bs.visuals.v3_norm(bs.visuals.v3(0.58, 0.74, 0.35))
+    let ca = std.f64.cos(desc.key_azimuth_rad)
+    let sa = std.f64.sin(desc.key_azimuth_rad)
+    let kx = 0.58 * ca - 0.35 * sa
+    let kz = 0.58 * sa + 0.35 * ca
+    let key_dir = bs.visuals.v3_norm(bs.visuals.v3(kx, 0.74, kz))
     let fill_dir = bs.visuals.v3_norm(bs.visuals.v3(-0.62, 0.38, 0.68))
     let rim_dir = bs.visuals.v3_norm(bs.visuals.v3(0.10, 0.55, -0.82))
-    let key_col = bs.visuals.v3(2.35, 2.15, 1.90)
+    let ki = if desc.key_intensity > 0.05 { desc.key_intensity } else { 1.0 }
+    let w_shift = std.num.clamp(desc.warmth, 0.0, 1.0) - 0.35
+    let key_col = bs.visuals.v3(
+        (2.35 + 0.35 * w_shift) * ki,
+        (2.15 + 0.12 * w_shift) * ki,
+        (1.90 - 0.30 * w_shift) * ki,
+    )
     let fill_col = bs.visuals.v3(0.62, 0.72, 0.92)
-    let rim_col = bs.visuals.v3_scale(acc, 1.25)
+    let rim_gain = if desc.rim_boost > 0.1 { desc.rim_boost } else { 1.0 }
+    let rim_col = bs.visuals.v3_scale(acc, 1.25 * rim_gain)
+
+    let shadow_origin = bs.visuals.v3_add(h.p, bs.visuals.v3_scale(h.n, 0.025))
+    let shadow_vis = if h.is_diegetic {
+        1.0
+    } else {
+        trace_facility_soft_shadow(fac, desc.diegetic_mounts, glb_scene, shadow_origin, key_dir, 9.0)
+    }
+    let geom_ao = if h.is_diegetic {
+        1.0
+    } else {
+        eval_facility_ao_5tap(fac, desc.diegetic_mounts, h.p, h.n)
+    }
 
     let col = bs.visuals.v3_add(
         bs.visuals.v3_add(
-            bs.visuals.eval_direct_pbr(h.n, v, key_dir, key_col, surf, 1.0),
-            bs.visuals.eval_direct_pbr(h.n, v, fill_dir, fill_col, surf, 1.0),
+            bs.visuals.eval_direct_pbr(h.n, v, key_dir, key_col, surf, shadow_vis),
+            bs.visuals.eval_direct_pbr(h.n, v, fill_dir, fill_col, surf, 0.65 + 0.35 * geom_ao),
         ),
         bs.visuals.v3_add(
             bs.visuals.eval_direct_pbr(h.n, v, rim_dir, rim_col, surf, 1.0),
@@ -193,16 +220,44 @@ priv fn shade_facility_hit(
         (env_diff, env_spec)
     }
     let fres = std.f64.pow(1.0 - std.num.max(0.0, bs.visuals.v3_dot(h.n, v)), 4.0)
-    let ibl_d_gain = 0.28 * mask.ao_factor * (1.0 - surf.metallic * 0.65)
-    let ibl_s_gain = (0.14 + 0.44 * surf.metallic + 0.24 * fres) * (1.0 - surf.roughness * 0.62)
+    let ao_comb = mask.ao_factor * geom_ao
+    let ibl_d_gain = 0.28 * ao_comb * (1.0 - surf.metallic * 0.65)
+    let ibl_s_gain = (0.14 + 0.44 * surf.metallic + 0.24 * fres) * (1.0 - surf.roughness * 0.62) * (0.45 + 0.55 * geom_ao)
     col = bs.visuals.v3_add(col, bs.visuals.v3(
         surf.albedo.x * ibl_diff.x * ibl_d_gain + ibl_spec.x * ibl_s_gain,
         surf.albedo.y * ibl_diff.y * ibl_d_gain + ibl_spec.y * ibl_s_gain,
         surf.albedo.z * ibl_diff.z * ibl_d_gain + ibl_spec.z * ibl_s_gain,
     ))
-    let fog = std.f64.exp(-h.t * 0.032)
+    let fog = std.num.max(0.55, std.f64.exp(-h.t * 0.012))
     let fog_col = bs.visuals.v3_scale(bs.visuals.eval_arch_env(rd, env_mode, acc), 0.18)
     bs.visuals.v3_add(bs.visuals.v3_scale(col, fog * ev_gain), bs.visuals.v3_scale(fog_col, 1.0 - fog))
+}
+
+priv fn add_linear_dust_motes(
+    mut lin_buf: bs.scene.LinearFrame16,
+    w: u64,
+    h: u64,
+    seed: u64,
+    t_s: f64,
+    acc: bs.visuals.V3,
+) {
+    let sim = bs.motion.DustSim { seed, particle_count: 48u64 }
+    let t_ns = std.f64.round(std.num.max(0.0, t_s) * 1_000_000_000.0).to_u64()
+    let particles = bs.motion.eval_dust_sim(sim, t_ns, 28u64)
+    for pt in particles {
+        let u = std.num.clamp(0.5 + pt.position.x * 0.25, 0.02, 0.98)
+        let v = std.num.clamp(0.5 - pt.position.y * 0.25, 0.02, 0.98)
+        let px = std.f64.round(u * (w - 1u64).to_f64()).to_u64()
+        let py = std.f64.round(v * (h - 1u64).to_f64()).to_u64()
+        let gain = std.num.clamp(pt.radius_m * 18.0, 0.02, 0.16)
+        let idx = (py * w + px) * 3u64
+        if idx + 2u64 < lin_buf.samples_u16.len() {
+            let cur_r = lin_buf.samples_u16[idx].to_f64() / 65535.0 * lin_buf.peak_linear
+            let cur_g = lin_buf.samples_u16[idx + 1u64].to_f64() / 65535.0 * lin_buf.peak_linear
+            let cur_b = lin_buf.samples_u16[idx + 2u64].to_f64() / 65535.0 * lin_buf.peak_linear
+            lin_buf.set_rgb_linear(px, py, cur_r + acc.x * gain, cur_g + acc.y * gain, cur_b + acc.z * gain)
+        }
+    }
 }
 
 /// Renders a deterministic PNG still (`width x height`) directly from `NativeFilmDescriptor`
@@ -256,47 +311,78 @@ pub fn render_native_still_png(
         .Some(f) => bs.visuals.arch_kit_env_mode(bs.visuals.facility_kit_id(f.kit))
         .None => 2u64
     }
+    let use_ssaa = w >= 1280u64 && h >= 720u64
+    let ss_ox: Vec<f64> = if use_ssaa { [0.25, 0.75, 0.125, 0.625] } else { [0.5] }
+    let ss_oy: Vec<f64> = if use_ssaa { [0.125, 0.375, 0.625, 0.875] } else { [0.5] }
+    let n_sub = ss_ox.len()
+    let inv_sub = 1.0 / n_sub.to_f64()
 
     for y in 0u64..h {
-        let v = 1.0 - 2.0 * ((y.to_f64() + 0.5) / h.to_f64())
         for x in 0u64..w {
-            let u = (2.0 * ((x.to_f64() + 0.5) / w.to_f64()) - 1.0) * aspect
-            let rd = bs.visuals.camera_ray_dir(basis, u, v)
-            let hit = match desc.facility {
-                .Some(fac) => trace_facility_descriptor_scene(fac, desc.diegetic_mounts, desc.glb_scene, basis.eye, rd)
-                .None => trace_descriptor_scene(desc.scene, bounds, basis.eye, rd, floor_mat_idx)
-            }
-            let lin_col = if hit.hit {
-                if hit.is_arch_mat {
-                    if has_plate && (hit.mat_idx == 105u64 || (!hit.is_glb && !hit.is_diegetic && hit.t > 7.5)) {
-                        plate_w[y * w + x] = if hit.mat_idx == 105u64 { 0.35 } else { 0.24 }
-                    }
-                    shade_facility_hit(hit, rd, desc, env_mode, acc, has_hdri, ev_sky, seed_u32)
+            let acc_r = 0.0
+            let acc_g = 0.0
+            let acc_b = 0.0
+            let acc_pw: f64 = 0.0
+            for si in 0u64..n_sub {
+                let u = (2.0 * ((x.to_f64() + ss_ox[si]) / w.to_f64()) - 1.0) * aspect
+                let v = 1.0 - 2.0 * ((y.to_f64() + ss_oy[si]) / h.to_f64())
+                let rd = bs.visuals.camera_ray_dir(basis, u, v)
+                let active_glb = if desc.use_glb_two_tap && (si % 2u64) == 1u64 && !desc.glb_scene_close.instances.is_empty() {
+                    desc.glb_scene_close
                 } else {
-                    shade_scene_hit_cached(hit, rd, desc.materials, cached_lights, desc.studio_hdri, has_hdri, seed_u32)
+                    desc.glb_scene
                 }
-            } else if has_plate {
-                plate_w[y * w + x] = if desc.facility.is_some() { 0.80 } else { 1.0 }
-                if desc.facility.is_some() {
-                    let env_sky = bs.visuals.eval_arch_env(rd, env_mode, acc)
-                    if has_hdri {
-                        bs.visuals.v3_scale(bs.visuals.v3_mix(env_sky, bs.visuals.sample_hdri_equirect(desc.studio_hdri, rd), 0.55), 0.65 * ev_sky)
+                let hit = match desc.facility {
+                    .Some(fac) => trace_facility_descriptor_scene(fac, desc.diegetic_mounts, active_glb, desc.scene, bounds, basis.eye, rd)
+                    .None => trace_descriptor_scene(desc.scene, bounds, basis.eye, rd, floor_mat_idx)
+                }
+                let sub_pw: f64 = 0.0
+                let lin_col = if hit.hit {
+                    if hit.is_arch_mat {
+                        if has_plate && hit.mat_idx == 105u64 {
+                            sub_pw = 0.35
+                        }
+                        match desc.facility {
+                            .Some(fac) => shade_facility_hit(hit, rd, desc, fac, active_glb, env_mode, acc, has_hdri, ev_sky, seed_u32, focal, h)
+                            .None => shade_scene_hit_cached(hit, rd, desc.materials, cached_lights, desc.studio_hdri, has_hdri, seed_u32)
+                        }
                     } else {
-                        bs.visuals.v3_scale(env_sky, 0.72 * ev_sky)
+                        shade_scene_hit_cached(hit, rd, desc.materials, cached_lights, desc.studio_hdri, has_hdri, seed_u32)
                     }
+                } else if has_plate {
+                    sub_pw = if desc.facility.is_some() { 0.80 } else { 1.0 }
+                    if desc.facility.is_some() {
+                        let env_sky = bs.visuals.eval_arch_env(rd, env_mode, acc)
+                        if has_hdri {
+                            bs.visuals.v3_scale(bs.visuals.v3_mix(env_sky, bs.visuals.sample_hdri_equirect(desc.studio_hdri, rd), 0.55), 0.65 * ev_sky)
+                        } else {
+                            bs.visuals.v3_scale(env_sky, 0.72 * ev_sky)
+                        }
+                    } else {
+                        bs.visuals.v3(0.0, 0.0, 0.0)
+                    }
+                } else if has_hdri {
+                    bs.visuals.v3_scale(bs.visuals.sample_hdri_equirect(desc.studio_hdri, rd), 0.55 * ev_sky)
                 } else {
-                    bs.visuals.v3(0.0, 0.0, 0.0)
+                    let sky_t = std.num.clamp(0.5 * (rd.y + 1.0), 0.0, 1.0)
+                    let cell = ngen.worley2(u.to_f32() * 1.6f32, v.to_f32() * 1.6f32)
+                    let glow = 0.008 + 0.018 * (1.0 - sky_t) + 0.006 * cell.f1.value.to_f64()
+                    bs.visuals.v3((0.005 + glow * 0.55) * ev_sky, (0.008 + glow * 0.72) * ev_sky, (0.022 + glow * 1.25) * ev_sky)
                 }
-            } else if has_hdri {
-                bs.visuals.v3_scale(bs.visuals.sample_hdri_equirect(desc.studio_hdri, rd), 0.55 * ev_sky)
-            } else {
-                let sky_t = std.num.clamp(0.5 * (rd.y + 1.0), 0.0, 1.0)
-                let cell = ngen.worley2(u.to_f32() * 1.6f32, v.to_f32() * 1.6f32)
-                let glow = 0.008 + 0.018 * (1.0 - sky_t) + 0.006 * cell.f1.value.to_f64()
-                bs.visuals.v3((0.005 + glow * 0.55) * ev_sky, (0.008 + glow * 0.72) * ev_sky, (0.022 + glow * 1.25) * ev_sky)
+                acc_r += lin_col.x
+                acc_g += lin_col.y
+                acc_b += lin_col.z
+                acc_pw += sub_pw
             }
-            lin_buf.set_rgb_linear(x, y, lin_col.x, lin_col.y, lin_col.z)
+            if has_plate {
+                plate_w[y * w + x] = acc_pw * inv_sub
+            }
+            lin_buf.set_rgb_linear(x, y, acc_r * inv_sub, acc_g * inv_sub, acc_b * inv_sub)
         }
+    }
+
+    if desc.enable_dust {
+        add_linear_dust_motes(mut lin_buf, w, h, desc.controls.seed, desc.dust_t_s, acc)
     }
 
     if desc.canvas.deep {
@@ -321,7 +407,7 @@ pub fn render_native_still_png(
                 }
             }
         }
-        let _ = composite_kufam_cards_rgb16(mut rgb16, w, h, desc.stage, desc.headline, desc.subtitle_text, t_ns, desc.font_ttf_bytes)
+        let _ = composite_native_overlays_rgb16(mut rgb16, w, h, desc, t_ns)
         return bs.png.encode_rgb16_png(w, h, rgb16)
     }
 
@@ -346,6 +432,6 @@ pub fn render_native_still_png(
             }
         }
     }
-    let _ = composite_kufam_cards_rgb8(mut rgb, w, h, desc.stage, desc.headline, desc.subtitle_text, t_ns, desc.font_ttf_bytes)
+    let _ = composite_native_overlays_rgb8(mut rgb, w, h, desc, t_ns)
     bs.png.encode_rgb_png(w, h, rgb)
 }

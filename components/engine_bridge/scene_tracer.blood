@@ -251,10 +251,58 @@ priv fn is_diegetic_mat_id(mat_id: u64, mounts: Vec<bs.visuals.DiegeticMount>) -
     false
 }
 
+priv fn trace_facility_soft_shadow(
+    fac: bs.visuals.FacilitySpec,
+    mounts: Vec<bs.visuals.DiegeticMount>,
+    glb_scene: bs.visuals.GlbScene,
+    ro: bs.visuals.V3,
+    ldir: bs.visuals.V3,
+    max_d: f64,
+) -> f64 {
+    let t = 0.08
+    let vis = 1.0
+    for _ in 0u64..20u64 {
+        if t >= max_d { break }
+        let p = bs.visuals.v3_add(ro, bs.visuals.v3_scale(ldir, t))
+        let h = eval_facility_and_mounts_sdf(p, fac, mounts).d
+        if h < 0.004 { return 0.14 }
+        let k = std.num.clamp(8.0 * h / t, 0.14, 1.0)
+        if k < vis { vis = k }
+        t += std.num.clamp(h, 0.06, 0.65)
+    }
+    if vis > 0.16 && !glb_scene.instances.is_empty() {
+        let gh = bs.visuals.ray_intersect_glb_scene(glb_scene, ro, ldir, max_d)
+        if gh.hit && gh.d > 0.04 {
+            vis = std.num.min(vis, 0.22)
+        }
+    }
+    std.num.clamp(vis, 0.14, 1.0)
+}
+
+priv fn eval_facility_ao_5tap(
+    fac: bs.visuals.FacilitySpec,
+    mounts: Vec<bs.visuals.DiegeticMount>,
+    p: bs.visuals.V3,
+    n: bs.visuals.V3,
+) -> f64 {
+    let occ = 0.0
+    let w = 1.0
+    for i in 1u64..6u64 {
+        let h = 0.03 + 0.11 * i.to_f64()
+        let q = bs.visuals.v3_add(p, bs.visuals.v3_scale(n, h))
+        let d = eval_facility_and_mounts_sdf(q, fac, mounts).d
+        occ += (h - d) * w
+        w *= 0.55
+    }
+    std.num.clamp(1.0 - 1.45 * occ, 0.28, 1.0)
+}
+
 priv fn trace_facility_descriptor_scene(
     fac: bs.visuals.FacilitySpec,
     mounts: Vec<bs.visuals.DiegeticMount>,
     glb_scene: bs.visuals.GlbScene,
+    scene: bs.scene.Scene3D,
+    bounds: Vec<MeshBounds>,
     ro: bs.visuals.V3,
     rd: bs.visuals.V3,
 ) -> SceneHit {
@@ -262,7 +310,7 @@ priv fn trace_facility_descriptor_scene(
     let hit = false
     let hit_mat = 0u64
     let hit_p = ro
-    for _step in 0u64..48u64 {
+    for _step in 0u64..96u64 {
         let p = bs.visuals.v3_add(ro, bs.visuals.v3_scale(rd, t))
         let res = eval_facility_and_mounts_sdf(p, fac, mounts)
         if res.d < 0.006 {
@@ -272,12 +320,13 @@ priv fn trace_facility_descriptor_scene(
             break
         }
         t += res.d
-        if t > 24.0 { break }
+        if t > 48.0 { break }
     }
     let hit_n = bs.visuals.v3(0.0, 1.0, 0.0)
     let is_glb = false
+    let is_arch_mat = true
     if !glb_scene.instances.is_empty() {
-        let max_t = if hit { t } else { 24.0 }
+        let max_t = if hit { t } else { 48.0 }
         let gh = bs.visuals.ray_intersect_glb_scene(glb_scene, ro, rd, max_t)
         if gh.hit {
             hit = true
@@ -288,7 +337,43 @@ priv fn trace_facility_descriptor_scene(
             hit_n = gh.n
         }
     }
-    if hit && !is_glb {
+    // Unify desc.scene.meshes and desc.scene.sdf_grids when no GLB replaces them or closer hit exists
+    if (!scene.meshes.is_empty() || !scene.sdf_grids.is_empty()) && glb_scene.instances.is_empty() {
+        let inv_d = bs.visuals.v3(safe_inv_dir(rd.x), safe_inv_dir(rd.y), safe_inv_dir(rd.z))
+        let best_t = if hit { t } else { 48.0 }
+        for mi in 0u64..scene.meshes.len() {
+            if mi >= bounds.len() { break }
+            let b = bounds[mi]
+            if !b.active { continue }
+            let (ok, _, _) = ray_aabb_span(ro, inv_d, b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z, best_t)
+            if !ok { continue }
+            let (mh, mt, mn) = intersect_mesh(scene.meshes[mi], ro, rd, best_t)
+            if mh && mt < best_t {
+                best_t = mt
+                hit = true
+                is_glb = false
+                is_arch_mat = false
+                t = mt
+                hit_mat = scene.meshes[mi].material_index
+                hit_p = bs.visuals.v3_add(ro, bs.visuals.v3_scale(rd, t))
+                hit_n = mn
+            }
+        }
+        for g in scene.sdf_grids {
+            let (sh, st, sn) = trace_sdf_grid(g, ro, rd, inv_d, best_t)
+            if sh && st < best_t {
+                best_t = st
+                hit = true
+                is_glb = false
+                is_arch_mat = false
+                t = st
+                hit_mat = g.material_index
+                hit_p = bs.visuals.v3_add(ro, bs.visuals.v3_scale(rd, t))
+                hit_n = sn
+            }
+        }
+    }
+    if hit && !is_glb && is_arch_mat {
         let e = 0.004
         let dx = eval_facility_and_mounts_sdf(bs.visuals.v3(hit_p.x + e, hit_p.y, hit_p.z), fac, mounts).d
             - eval_facility_and_mounts_sdf(bs.visuals.v3(hit_p.x - e, hit_p.y, hit_p.z), fac, mounts).d
@@ -299,6 +384,6 @@ priv fn trace_facility_descriptor_scene(
         let n0 = bs.visuals.v3_norm(bs.visuals.v3(dx, dy, dz))
         hit_n = bs.visuals.eval_branch_edu_normal(hit_mat, hit_p, n0)
     }
-    let is_dieg = !is_glb && is_diegetic_mat_id(hit_mat, mounts)
-    SceneHit { hit, t, p: hit_p, n: hit_n, mat_idx: hit_mat, is_floor: false, is_arch_mat: true, is_diegetic: is_dieg, is_glb }
+    let is_dieg = !is_glb && is_arch_mat && is_diegetic_mat_id(hit_mat, mounts)
+    SceneHit { hit, t, p: hit_p, n: hit_n, mat_idx: hit_mat, is_floor: false, is_arch_mat, is_diegetic: is_dieg, is_glb }
 }

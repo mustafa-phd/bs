@@ -35,7 +35,8 @@ pub struct GlbBvhNode {
     pub count: u64
 }
 
-/// Parsed, unit-height-normalized glTF 2.0 triangle mesh with flat AABB BVH.
+/// Parsed, unit-height-normalized glTF 2.0 triangle mesh with flat AABB BVH,
+/// optional per-vertex `TEXCOORD_0` UVs, and per-triangle material IDs.
 pub struct GlbMesh {
     pub name: str
     pub v_x: Vec<f64>
@@ -44,9 +45,13 @@ pub struct GlbMesh {
     pub n_x: Vec<f64>
     pub n_y: Vec<f64>
     pub n_z: Vec<f64>
+    pub uv_u: Vec<f64> = []
+    pub uv_v: Vec<f64> = []
     pub tri_i0: Vec<u64>
     pub tri_i1: Vec<u64>
     pub tri_i2: Vec<u64>
+    pub tri_mat: Vec<u64> = []
+    pub material_ids: Vec<u64> = []
     pub bvh: Vec<GlbBvhNode>
     pub min_x: f64
     pub min_y: f64
@@ -106,6 +111,7 @@ priv fn build_bvh_recursive(
     mut tri_i0: Vec<u64>,
     mut tri_i1: Vec<u64>,
     mut tri_i2: Vec<u64>,
+    mut tri_mat: Vec<u64>,
     mut bvh: Vec<GlbBvhNode>,
     start: u64,
     count: u64,
@@ -172,12 +178,15 @@ priv fn build_bvh_recursive(
             let t0 = tri_i0[mid]
             let t1 = tri_i1[mid]
             let t2 = tri_i2[mid]
+            let tm = tri_mat[mid]
             tri_i0[mid] = a
             tri_i1[mid] = b
             tri_i2[mid] = c
+            tri_mat[mid] = tri_mat[ti]
             tri_i0[ti] = t0
             tri_i1[ti] = t1
             tri_i2[ti] = t2
+            tri_mat[ti] = tm
             mid += 1u64
         }
     }
@@ -186,10 +195,26 @@ priv fn build_bvh_recursive(
         return node_idx
     }
 
-    let left_idx = build_bvh_recursive(v_x, v_y, v_z, mut tri_i0, mut tri_i1, mut tri_i2, mut bvh, start, left_cnt, depth + 1u64)
-    let right_idx = build_bvh_recursive(v_x, v_y, v_z, mut tri_i0, mut tri_i1, mut tri_i2, mut bvh, mid, count - left_cnt, depth + 1u64)
+    let left_idx = build_bvh_recursive(v_x, v_y, v_z, mut tri_i0, mut tri_i1, mut tri_i2, mut tri_mat, mut bvh, start, left_cnt, depth + 1u64)
+    let right_idx = build_bvh_recursive(v_x, v_y, v_z, mut tri_i0, mut tri_i1, mut tri_i2, mut tri_mat, mut bvh, mid, count - left_cnt, depth + 1u64)
     bvh[node_idx] = GlbBvhNode { min_x, min_y, min_z, max_x, max_y, max_z, left: left_idx, right: right_idx, count: 0u64 }
     node_idx
+}
+
+priv fn resolve_gltf_material_id(doc: GltfDoc, mat_opt: Option<u64>) -> u64 {
+    let .Some(mi) = mat_opt else { return 0u64 }
+    if mi >= doc.materials.len() { return 0u64 }
+    let mname = doc.materials[mi].name.trim()
+    if mname.starts_with("bs_mat_") && mname.len() > 7u64 {
+        let parsed = std.num.parse_u64(mname[7u64..mname.len()]) catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+        if parsed > 0u64 { return parsed }
+    }
+    if mname.starts_with("mat_") && mname.len() > 4u64 {
+        let parsed = std.num.parse_u64(mname[4u64..mname.len()]) catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+        if parsed > 0u64 { return parsed }
+    }
+    // Unrecognized external material names return 0 so GlbInstance.mat fallback applies cleanly
+    0u64
 }
 
 /// Parses a self-contained glTF 2.0 Binary (`.glb`) byte buffer into a BVH-accelerated `GlbMesh`.
@@ -233,9 +258,16 @@ pub fn parse_glb_mesh(name: str, raw: [u8]) -> GlbMesh fails { GlbParseError } {
     let n_x: Vec<f64> = []
     let n_y: Vec<f64> = []
     let n_z: Vec<f64> = []
+    let uv_u: Vec<f64> = []
+    let uv_v: Vec<f64> = []
     let tri_i0: Vec<u64> = []
     let tri_i1: Vec<u64> = []
     let tri_i2: Vec<u64> = []
+    let tri_mat: Vec<u64> = []
+    let material_ids: Vec<u64> = []
+    for mi in 0u64..doc.materials.len() {
+        material_ids.push(resolve_gltf_material_id(doc, .Some(mi)))
+    }
 
     let load_nodes: Vec<GltfNode> = []
     for nd in doc.nodes {
@@ -318,6 +350,23 @@ pub fn parse_glb_mesh(name: str, raw: [u8]) -> GlbMesh fails { GlbParseError } {
                 norm_base = norm_span.base
             }
 
+            let has_uv = false
+            let uv_stride = 8u64
+            let uv_base = 0u64
+            if prim.attributes.TEXCOORD_0 is .Some(ui) {
+                let uv_span = validate_vec2_accessor(name, "TEXCOORD_0", ui, doc, bin_start, bin_len, raw.len())?
+                if uv_span.count < pos_span.count {
+                    fail GlbParseError {
+                        code: "GLB_SHORT_UVS",
+                        message: "GLB '$name' TEXCOORD_0 count ${uv_span.count} < POSITION count ${pos_span.count}",
+                    }
+                }
+                has_uv = true
+                uv_stride = uv_span.stride
+                uv_base = uv_span.base
+            }
+            let prim_mat_id = resolve_gltf_material_id(doc, prim.material)
+
             for vi in 0..pos_span.count {
                 let po = pos_span.base + vi * pos_span.stride
                 let pv = v3(read_f32_le(raw, po, exp_tbl) * sx, read_f32_le(raw, po + 4u64, exp_tbl) * sy, read_f32_le(raw, po + 8u64, exp_tbl) * sz)
@@ -337,6 +386,14 @@ pub fn parse_glb_mesh(name: str, raw: [u8]) -> GlbMesh fails { GlbParseError } {
                     n_x.push(0.0)
                     n_y.push(1.0)
                     n_z.push(0.0)
+                }
+                if has_uv {
+                    let uo = uv_base + vi * uv_stride
+                    uv_u.push(read_f32_le(raw, uo, exp_tbl))
+                    uv_v.push(read_f32_le(raw, uo + 4u64, exp_tbl))
+                } else {
+                    uv_u.push(pr.x + tx)
+                    uv_v.push(pr.y + ty)
                 }
             }
 
@@ -371,6 +428,7 @@ pub fn parse_glb_mesh(name: str, raw: [u8]) -> GlbMesh fails { GlbParseError } {
                     tri_i0.push(v_base + i0)
                     tri_i1.push(v_base + i1)
                     tri_i2.push(v_base + i2)
+                    tri_mat.push(prim_mat_id)
                 }
             } else {
                 total_indices = checked_add_u64(
@@ -390,6 +448,7 @@ pub fn parse_glb_mesh(name: str, raw: [u8]) -> GlbMesh fails { GlbParseError } {
                     tri_i0.push(v_base + ti * 3u64)
                     tri_i1.push(v_base + ti * 3u64 + 1u64)
                     tri_i2.push(v_base + ti * 3u64 + 2u64)
+                    tri_mat.push(prim_mat_id)
                 }
             }
         }
@@ -423,7 +482,7 @@ pub fn parse_glb_mesh(name: str, raw: [u8]) -> GlbMesh fails { GlbParseError } {
         v_z[i] = (v_z[i] - cz) * inv_h
     }
     let bvh_out: Vec<GlbBvhNode> = []
-    let _ = build_bvh_recursive(v_x, v_y, v_z, mut tri_i0, mut tri_i1, mut tri_i2, mut bvh_out, 0u64, tri_i0.len(), 0u64)
+    let _ = build_bvh_recursive(v_x, v_y, v_z, mut tri_i0, mut tri_i1, mut tri_i2, mut tri_mat, mut bvh_out, 0u64, tri_i0.len(), 0u64)
 
     GlbMesh {
         name: name.clone(),
@@ -433,9 +492,13 @@ pub fn parse_glb_mesh(name: str, raw: [u8]) -> GlbMesh fails { GlbParseError } {
         n_x,
         n_y,
         n_z,
+        uv_u,
+        uv_v,
         tri_i0,
         tri_i1,
         tri_i2,
+        tri_mat,
+        material_ids,
         bvh: bvh_out,
         min_x: (bmin_x - cx) * inv_h,
         min_y: 0.0,
