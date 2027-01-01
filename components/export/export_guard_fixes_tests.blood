@@ -1,0 +1,178 @@
+/// Unit tests for export guard hardening:
+/// - `verify-probe --mp4` workspace containment, symlink escape, directory, and FIFO rejection
+/// - `ExportMp4Boxes` <-> `SharedMp4Boxes` parity for `video_sample_bytes` and `video_bitrate_bps`
+/// - `build_upload_jpeg_cmd_sized` `-flags:v +bitexact` emission
+/// - `verify_upload_jpeg_bytes` `0xFFFE` COM segment rejection (`UPLOAD_JPEG_COM`)
+namespace bs.export
+
+priv fn egf_mp4_box(fourcc: str, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8u64 + body.len())
+    out.push_u32_be((8u64 + body.len()).to_u32())
+    out.push_str(fourcc)
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn egf_synth_mp4_with_video_stsz(sample_size: u32, sample_count: u32, mdat_bytes: u64) -> Vec<u8> {
+    let mvhd = std.bytes.Bytes.new()
+    for _ in 0..12 { mvhd.push_byte(0u8) }
+    mvhd.push_u32_be(1000u32)
+    mvhd.push_u32_be(2000u32)
+
+    let hdlr_v = std.bytes.Bytes.new()
+    for _ in 0..8 { hdlr_v.push_byte(0u8) }
+    hdlr_v.push_str("vide")
+    for _ in 0..12 { hdlr_v.push_byte(0u8) }
+
+    let stsz_v = std.bytes.Bytes.new()
+    stsz_v.push_u32_be(0u32)
+    stsz_v.push_u32_be(sample_size)
+    stsz_v.push_u32_be(sample_count)
+
+    let vtrak = std.bytes.Bytes.new()
+    vtrak.push_bytes(egf_mp4_box("hdlr", hdlr_v.view_of()).view_of())
+    vtrak.push_bytes(egf_mp4_box("stsz", stsz_v.view_of()).view_of())
+
+    let moov = std.bytes.Bytes.new()
+    moov.push_bytes(egf_mp4_box("mvhd", mvhd.view_of()).view_of())
+    moov.push_bytes(egf_mp4_box("trak", vtrak.view_of()).view_of())
+
+    let mp4 = std.bytes.Bytes.new()
+    mp4.push_bytes(egf_mp4_box("ftyp", std.bytes.of_str("isom")).view_of())
+    mp4.push_bytes(egf_mp4_box("moov", moov.view_of()).view_of())
+    mp4.push_u32_be((8u64 + mdat_bytes).to_u32())
+    mp4.push_str("mdat")
+    for _ in 0u64..mdat_bytes { mp4.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move mp4)
+}
+
+test "verify-probe --mp4 rejects parent traversal, symlink escapes, directories, and FIFOs" {
+    provide { std.sys.Host } {
+        let ws = std.r#test.TempDir.with_prefix("bs_vp_ws_")?
+        defer { let _ = try std.r#test.TempDir.close(move ws) }
+        let outside = std.r#test.TempDir.with_prefix("bs_vp_out_")?
+        defer { let _ = try std.r#test.TempDir.close(move outside) }
+
+        let ws_root = ws.path()
+        let out_mp4 = outside.join("secret.mp4")?
+        std.sys.Fs.write(out_mp4, egf_synth_mp4_with_video_stsz(25000u32, 120u32, 64u64))?
+
+        std.sys.Fs.make_dir_all(ws.join("exports/dir.mp4")?)?
+        std.sys.Fs.symlink(out_mp4, ws.join("exports/escape.mp4")?)?
+
+        let fifo_path = ws.join("exports/pipe.mp4")?
+        let _ = execute_export_command(
+            ExportCommand { stage: "mkfifo", program: "mkfifo", args: [fifo_path.clone()] },
+            true,
+        )?
+
+        // Direct inspect_mp4_file also rejects FIFO without blocking
+        let fifo_scan = try bs.standards.inspect_mp4_file(fifo_path)
+        assert fifo_scan is .Err(std.sys.IoError { kind: std.sys.IoKind.Invalid, .. })
+
+        let probe_json = "{}"
+        // 1. Parent traversal rejected
+        let rc_trav = run_verify_probe_cli(
+            ws_root,
+            ["verify-probe", "youtube_8k60", probe_json.clone(), "--mp4", "../outside.mp4"],
+        )
+        assert rc_trav == 1u8
+
+        // 2. Symlink escape outside workspace rejected
+        let rc_sym = run_verify_probe_cli(
+            ws_root,
+            ["verify-probe", "youtube_8k60", probe_json.clone(), "--mp4", "exports/escape.mp4"],
+        )
+        assert rc_sym == 1u8
+
+        // 3. Directory rejected
+        let rc_dir = run_verify_probe_cli(
+            ws_root,
+            ["verify-probe", "youtube_8k60", probe_json.clone(), "--mp4", "exports/dir.mp4"],
+        )
+        assert rc_dir == 1u8
+
+        // 4. FIFO rejected without hanging
+        let rc_fifo = run_verify_probe_cli(
+            ws_root,
+            ["verify-probe", "youtube_8k60", probe_json, "--mp4", "exports/pipe.mp4"],
+        )
+        assert rc_fifo == 1u8
+    }
+}
+
+test "ExportMp4Boxes and inspect_mp4_boxes_file preserve video_sample_bytes and video_bitrate_bps" {
+    let shared_in = bs.standards.SharedMp4Boxes {
+        has_ftyp: true,
+        has_moov: true,
+        has_mdat: true,
+        moov_before_mdat: true,
+        duration_ms: 2000u64,
+        video_sample_bytes: 3000000u64,
+        avg_bitrate_bps: 14500000u64,
+        video_bitrate_bps: 12000000u64,
+    }
+    let exported = from_shared_mp4_boxes(shared_in.clone())
+    assert exported.video_sample_bytes == 3000000u64
+    assert exported.video_bitrate_bps == 12000000u64
+    let roundtrip = to_shared_mp4_boxes(exported)
+    assert roundtrip.video_sample_bytes == shared_in.video_sample_bytes
+    assert roundtrip.video_bitrate_bps == shared_in.video_bitrate_bps
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_mp4_br_parity_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let p = tmp.join("parity.mp4")?
+        std.sys.Fs.write(p, egf_synth_mp4_with_video_stsz(25000u32, 120u32, 70000u64))?
+        let (std_boxes, _) = bs.standards.inspect_mp4_file(p)?
+        let exp_boxes = inspect_mp4_boxes_file(p)?
+        assert std_boxes.video_sample_bytes == 3000000u64
+        assert std_boxes.video_bitrate_bps == 12000000u64
+        assert exp_boxes.video_sample_bytes == std_boxes.video_sample_bytes
+        assert exp_boxes.video_bitrate_bps == std_boxes.video_bitrate_bps
+    }
+}
+
+test "build_upload_jpeg_cmd_sized emits -flags:v +bitexact and verify_upload_jpeg_bytes rejects COM segments" {
+    let cmd = build_upload_jpeg_cmd_sized(
+        "ffmpeg",
+        "videos/ep01/thumbnails/thumb.png",
+        "videos/ep01/exports/upload.jpg",
+        3u64,
+        1280u64,
+        720u64,
+    )?
+    let found_flags_v_bitexact = false
+    let i: u64 = 0u64
+    while i + 1u64 < cmd.len() {
+        if cmd[i] == "-flags:v" && cmd[i + 1u64] == "+bitexact" {
+            found_flags_v_bitexact = true
+            break
+        }
+        i += 1u64
+    }
+    assert found_flags_v_bitexact
+
+    // Build a valid 1280x720 sRGB ICC JPEG with a 0xFFFE COM segment ("Lavc60.31.102")
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([0xFFu8, 0xD8u8])
+    let icc = bs.png.srgb_icc_profile_bytes()
+    out.push_bytes([0xFFu8, 0xE2u8])
+    out.push_u16_be((2u64 + 14u64 + icc.len()).to_u16())
+    out.push_str("ICC_PROFILE")
+    out.push_bytes([0u8, 1u8, 1u8])
+    out.push_bytes(icc.view_of())
+    let com = std.bytes.of_str("Lavc60.31.102")
+    out.push_bytes([0xFFu8, 0xFEu8])
+    out.push_u16_be((2u64 + com.len()).to_u16())
+    out.push_bytes(com.view_of())
+    out.push_bytes([0xFFu8, 0xC0u8, 0x00u8, 0x0Bu8, 0x08u8])
+    out.push_u16_be(720u16)
+    out.push_u16_be(1280u16)
+    out.push_bytes([0x01u8, 0x01u8, 0x11u8, 0x00u8, 0xFFu8, 0xD9u8])
+    let jpg_with_com = std.bytes.Bytes.into_vec(move out)
+
+    let res = try verify_upload_jpeg_bytes("videos/ep01/exports/upload.jpg", jpg_with_com.view_of())
+    assert res is .Err(ExportError { code: "UPLOAD_JPEG_COM", .. })
+}
