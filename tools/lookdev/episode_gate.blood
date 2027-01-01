@@ -7,6 +7,7 @@ namespace bs.lookdev
 pub struct EpisodeGateOptions {
     pub require_bloodshot_cli: bool = false
     pub allow_stills_only: bool = false
+    pub use_cache: bool = true
 }
 
 /// Inspects real rendered PNG stills and MP4 clips under `<episode_dir>/clips/`:
@@ -67,8 +68,12 @@ pub fn audit_episode_clips_for_lookdev_with_mode(
     png_names.sort()
     mp4_names.sort()
 
-    let prev_frame_opt: Option<RgbFrame> = .None
+    let prev_pixel_sha = ""
+    let prev_w: u64 = 0u64
+    let prev_h: u64 = 0u64
     let prev_name = ""
+    let strict_env = (std.sys.Env.var_non_empty("STRICT_MEDIA") ?? "0") == "1"
+    let use_cache = opts.use_cache && !strict_env && !bs.security.is_png_qc_cache_bypassed()
     let missing_layout_warned = false
     let layout_load = load_episode_layout(episode_dir)
     if layout_load is .Error(err_msg) {
@@ -97,66 +102,168 @@ pub fn audit_episode_clips_for_lookdev_with_mode(
         if info.has_cicp { cicp_tagged += 1u64 }
         if info.has_srgb || info.has_iccp { srgb_tagged += 1u64 }
 
-        let dec = bs.visuals.decode_png_rgb(bytes.view_of()) catch {
-            e => {
-                defects.push("PNG IDAT decode failed for $name: ${e.message}")
-                continue
-            }
-        }
-        clips_decoded += 1u64
-        let cur_frame = RgbFrame { width: dec.width, height: dec.height, pixels: dec.rgb }
-        match layout_load {
-            .Loaded(meta) => {
-                match resolve_clip_text_boxes(meta, name, cur_frame.width, cur_frame.height) {
-                    .Boxes(tboxes) => {
-                        let results = evaluate_all_text_boxes(cur_frame, tboxes)
-                        for r in results {
-                            if r.wcag_ratio < min_wcag { min_wcag = r.wcag_ratio }
-                            if r.apca_abs_lc < min_apca { min_apca = r.apca_abs_lc }
-                            if !r.passed {
-                                defects.push("low local text-box contrast in $name [${r.label}]: wcag=${r.wcag_ratio}, apca_lc=${r.apca_abs_lc}")
+        let sha = bs.security.sha256_bytes(bytes.view_of())
+        let blen = bytes.len()
+        let cache_opt: Option<bs.security.PngQcCacheEntry> = if use_cache { bs.security.load_png_qc_cache(sha, blen) } else { .None }
+        let cur_pixel_sha = ""
+        let cur_w = info.width
+        let cur_h = info.height
+        let handled_by_cache = false
+
+        if cache_opt is .Some(ce) && ce.idat_decoded && !ce.pixel_sha256.is_empty() && ce.width > 0u64 && ce.height > 0u64 {
+            match layout_load {
+                .Loaded(meta) => {
+                    match resolve_clip_text_boxes(meta, name, ce.width, ce.height) {
+                        .Boxes(tboxes) => {
+                            let boxes_key = bs.security.sha256_str(std.json.encode(tboxes))
+                            for lb in ce.lookdev_boxes {
+                                if lb.boxes_key == boxes_key {
+                                    for r in lb.results {
+                                        if r.wcag_ratio < min_wcag { min_wcag = r.wcag_ratio }
+                                        if r.apca_abs_lc < min_apca { min_apca = r.apca_abs_lc }
+                                        if !r.passed {
+                                            defects.push("low local text-box contrast in $name [${r.label}]: wcag=${r.wcag_ratio}, apca_lc=${r.apca_abs_lc}")
+                                        }
+                                    }
+                                    cur_pixel_sha = ce.pixel_sha256.clone()
+                                    cur_w = ce.width
+                                    cur_h = ce.height
+                                    clips_decoded += 1u64
+                                    handled_by_cache = true
+                                    break
+                                }
                             }
                         }
-                    }
-                    .Unmapped(cname) => {
-                        defects.push("clip '$cname' missing from clip_text_boxes in $episode_dir/layout.json")
-                    }
-                    .Empty => {
-                        defects.push("layout.json in $episode_dir declares 0 text boxes for '$name'")
+                        .Unmapped(cname) => {
+                            defects.push("clip '$cname' missing from clip_text_boxes in $episode_dir/layout.json")
+                            cur_pixel_sha = ce.pixel_sha256.clone()
+                            cur_w = ce.width
+                            cur_h = ce.height
+                            clips_decoded += 1u64
+                            handled_by_cache = true
+                        }
+                        .Empty => {
+                            defects.push("layout.json in $episode_dir declares 0 text boxes for '$name'")
+                            cur_pixel_sha = ce.pixel_sha256.clone()
+                            cur_w = ce.width
+                            cur_h = ce.height
+                            clips_decoded += 1u64
+                            handled_by_cache = true
+                        }
                     }
                 }
-            }
-            .Error(_) => {}
-            .Missing => {
-                if !missing_layout_warned {
-                    warnings.push("missing layout.json in $episode_dir; using frame-level contrast fallback (generate $episode_dir/layout.json for strict per-text-box QA)")
-                    missing_layout_warned = true
+                .Error(_) => {
+                    cur_pixel_sha = ce.pixel_sha256.clone()
+                    cur_w = ce.width
+                    cur_h = ce.height
+                    clips_decoded += 1u64
+                    handled_by_cache = true
                 }
-                let stats = bs.visuals.compute_png_pixel_stats(bs.visuals.DecodedPng {
-                    width: cur_frame.width,
-                    height: cur_frame.height,
-                    bit_depth: dec.bit_depth,
-                    color_type: dec.color_type,
-                    rgb: cur_frame.pixels.clone(),
-                })
-                let frame_wcag = stats.max_wcag_ratio
-                let frame_apca = stats.max_apca_abs_lc
-                if frame_wcag < min_wcag { min_wcag = frame_wcag }
-                if frame_apca < min_apca { min_apca = frame_apca }
-                if frame_wcag < 4.5 || frame_apca < 60.0 {
-                    defects.push("low decoded frame contrast in $name: wcag=$frame_wcag, apca_lc=$frame_apca")
+                .Missing => {
+                    if ce.has_pixel_stats {
+                        if !missing_layout_warned {
+                            warnings.push("missing layout.json in $episode_dir; using frame-level contrast fallback (generate $episode_dir/layout.json for strict per-text-box QA)")
+                            missing_layout_warned = true
+                        }
+                        if ce.max_wcag_ratio < min_wcag { min_wcag = ce.max_wcag_ratio }
+                        if ce.max_apca_abs_lc < min_apca { min_apca = ce.max_apca_abs_lc }
+                        if ce.max_wcag_ratio < 4.5 || ce.max_apca_abs_lc < 60.0 {
+                            defects.push("low decoded frame contrast in $name: wcag=${ce.max_wcag_ratio}, apca_lc=${ce.max_apca_abs_lc}")
+                        }
+                        cur_pixel_sha = ce.pixel_sha256.clone()
+                        cur_w = ce.width
+                        cur_h = ce.height
+                        clips_decoded += 1u64
+                        handled_by_cache = true
+                    }
                 }
             }
         }
-        if prev_frame_opt is .Some(pf) {
-            if pf.width == cur_frame.width && pf.height == cur_frame.height {
-                let delta = measure_frames(pf, cur_frame)
-                if delta.mean_delta_e <= 0.0 && delta.ssim >= 0.99999 {
-                    defects.push("duplicate identical frame pixels between $prev_name and $name")
+
+        if !handled_by_cache {
+            let dec = bs.visuals.decode_png_rgb(bytes.view_of()) catch {
+                e => {
+                    defects.push("PNG IDAT decode failed for $name: ${e.message}")
+                    continue
                 }
             }
+            clips_decoded += 1u64
+            cur_pixel_sha = bs.security.sha256_bytes(dec.rgb.view_of())
+            cur_w = dec.width
+            cur_h = dec.height
+            let cur_frame = RgbFrame { width: dec.width, height: dec.height, pixels: dec.rgb }
+            let entry = cache_opt ?? bs.security.PngQcCacheEntry { sha256: sha, byte_len: blen }
+            entry.width = cur_w
+            entry.height = cur_h
+            entry.idat_decoded = true
+            entry.pixel_sha256 = cur_pixel_sha.clone()
+            match layout_load {
+                .Loaded(meta) => {
+                    match resolve_clip_text_boxes(meta, name, cur_frame.width, cur_frame.height) {
+                        .Boxes(tboxes) => {
+                            let boxes_key = bs.security.sha256_str(std.json.encode(tboxes))
+                            let results = evaluate_all_text_boxes(cur_frame, tboxes)
+                            let cached_res: Vec<bs.security.CachedLookdevBoxResult> = []
+                            for r in results {
+                                if r.wcag_ratio < min_wcag { min_wcag = r.wcag_ratio }
+                                if r.apca_abs_lc < min_apca { min_apca = r.apca_abs_lc }
+                                if !r.passed {
+                                    defects.push("low local text-box contrast in $name [${r.label}]: wcag=${r.wcag_ratio}, apca_lc=${r.apca_abs_lc}")
+                                }
+                                cached_res.push(bs.security.CachedLookdevBoxResult {
+                                    label: r.label.clone(),
+                                    wcag_ratio: r.wcag_ratio,
+                                    apca_abs_lc: r.apca_abs_lc,
+                                    passed: r.passed,
+                                })
+                            }
+                            entry.lookdev_boxes.push(bs.security.CachedLookdevBoxes { boxes_key, results: cached_res })
+                        }
+                        .Unmapped(cname) => {
+                            defects.push("clip '$cname' missing from clip_text_boxes in $episode_dir/layout.json")
+                        }
+                        .Empty => {
+                            defects.push("layout.json in $episode_dir declares 0 text boxes for '$name'")
+                        }
+                    }
+                }
+                .Error(_) => {}
+                .Missing => {
+                    if !missing_layout_warned {
+                        warnings.push("missing layout.json in $episode_dir; using frame-level contrast fallback (generate $episode_dir/layout.json for strict per-text-box QA)")
+                        missing_layout_warned = true
+                    }
+                    let stats = bs.visuals.compute_png_pixel_stats(bs.visuals.DecodedPng {
+                        width: cur_frame.width,
+                        height: cur_frame.height,
+                        bit_depth: dec.bit_depth,
+                        color_type: dec.color_type,
+                        rgb: cur_frame.pixels.clone(),
+                    })
+                    entry.has_pixel_stats = true
+                    entry.mean_luminance_milli = std.f64.round(stats.mean_luminance * 1000.0).to_u64()
+                    entry.clipped_pixels = stats.clipped_pixels
+                    entry.max_wcag_ratio = stats.max_wcag_ratio
+                    entry.max_apca_abs_lc = stats.max_apca_abs_lc
+                    let frame_wcag = stats.max_wcag_ratio
+                    let frame_apca = stats.max_apca_abs_lc
+                    if frame_wcag < min_wcag { min_wcag = frame_wcag }
+                    if frame_apca < min_apca { min_apca = frame_apca }
+                    if frame_wcag < 4.5 || frame_apca < 60.0 {
+                        defects.push("low decoded frame contrast in $name: wcag=$frame_wcag, apca_lc=$frame_apca")
+                    }
+                }
+            }
+            if use_cache {
+                bs.security.save_png_qc_cache(entry)
+            }
         }
-        prev_frame_opt = .Some(cur_frame)
+        if !prev_pixel_sha.is_empty() && prev_w == cur_w && prev_h == cur_h && prev_pixel_sha == cur_pixel_sha {
+            defects.push("duplicate identical frame pixels between $prev_name and $name")
+        }
+        prev_pixel_sha = cur_pixel_sha
+        prev_w = cur_w
+        prev_h = cur_h
         prev_name = name.clone()
     }
     if clips_checked == 0u64 {

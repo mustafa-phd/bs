@@ -34,12 +34,11 @@ pub struct EpisodeLiveReport {
     pub warnings: Vec<str>
 }
 
-/// Audits real rendered PNG stills and Arabic editorial files in `episode_dir`.
-/// When `strict_cicp` is true, PNG stills missing `cICP` or `sRGB` chunks fail the gate;
-/// otherwise they are recorded as explicit warnings so frozen legacy stills are reported transparently.
-pub fn audit_episode_live(
+/// Audits real rendered PNG stills and Arabic editorial files in `episode_dir` with explicit cache control.
+priv fn audit_episode_live_opts(
     episode_dir: str,
     strict_cicp: bool,
+    use_cache: bool,
 ) -> EpisodeLiveReport needs { std.sys.Fs } {
     let clips: Vec<ClipPngAudit> = []
     let defects: Vec<str> = []
@@ -89,8 +88,7 @@ pub fn audit_episode_live(
         if !info.has_idat || bytes.len() < 1000u64 {
             defects.push("still $name has empty/corrupt PNG payload (${bytes.len()} B)")
         }
-        let dec = try bs.visuals.decode_png_rgb(bytes.view_of())
-        if dec.is_err() {
+        if !verify_png_idat_cached(bytes.view_of(), use_cache) {
             defects.push("still $name failed native PNG IDAT pixel decoding")
         }
         if info.has_cicp { cicp_tagged += 1u64 }
@@ -158,6 +156,14 @@ pub fn audit_episode_live(
     }
 }
 
+/// Audits real rendered PNG stills and Arabic editorial files in `episode_dir`.
+pub fn audit_episode_live(
+    episode_dir: str,
+    strict_cicp: bool,
+) -> EpisodeLiveReport needs { std.sys.Fs } {
+    audit_episode_live_opts(episode_dir, strict_cicp, !bs.security.is_png_qc_cache_bypassed())
+}
+
 /// Extracts the `entry: "..."` symbol from `<episode_dir>/package.blood` if present.
 pub fn discover_episode_entry(ep_dir: str) -> Option<str> needs { std.sys.Fs } {
     let pkg_path = std.path.join(ep_dir, "package.blood")
@@ -194,19 +200,16 @@ priv fn layout_frame_shot_label(fr: bs.rtl_qc.DumpLayoutFrame, fallback_idx: u64
     "shot $fallback_idx"
 }
 
-/// Runs `<entry> --dump-all-layouts <frame> --json` in a single batched `--frozen` subprocess.
-pub fn dump_episode_all_layouts(
-    repo_root: str,
+/// Runs `<entry> --dump-all-layouts <frame> --json`, preferring prebuilt `<qc_bin_dir>/ep_<sanitized>`.
+priv fn dump_episode_all_layouts_with_bin(
+    target: EpBinTarget,
     entry: str,
     at_frame: str,
 ) -> Vec<bs.rtl_qc.DumpLayoutFrame> needs { std.sys.Fs, std.sys.Process } fails { SubprocessError } {
-    let cmd = std.sys.command("blood")
-    cmd.args.push("--db")
-    cmd.args.push(std.path.join(repo_root, ".blood-db"))
-    if (std.sys.Fs.exists(std.path.join(repo_root, "package.lock")) ?? false) { cmd.args.push("--frozen") }
-    for a in ["run", entry.clone(), "--", "--dump-all-layouts", at_frame.clone(), "--json"] { cmd.args.push(a.clone()) }
+    let (cmd, used_bin) = build_ep_command(target.repo_root, target.qc_bin_dir, entry, ["--dump-all-layouts", at_frame.clone(), "--json"])
+    let prog = if used_bin { entry.clone() } else { "blood" }
     let res = std.sys.Process.run(cmd) catch {
-        std.sys.IoError { .. } => fail SubprocessError { program: "blood", message: "failed to spawn blood for $entry --dump-all-layouts $at_frame --json", missing_binary: true }
+        std.sys.IoError { .. } => fail SubprocessError { program: prog, message: "failed to spawn $entry --dump-all-layouts $at_frame --json", missing_binary: true }
         std.sys.Nonzero { .. } => fail SubprocessError { program: entry.clone(), message: "$entry --dump-all-layouts $at_frame --json exited non-zero", missing_binary: false }
     }
     let out = std.bytes.to_str(res.stdout) catch {
@@ -217,12 +220,22 @@ pub fn dump_episode_all_layouts(
     }
 }
 
-/// Runs the full `audit-workspace` gate across all episodes under `<repo_root>/videos`.
-/// Emits a clear stderr warning when `tesseract` is missing from `PATH`, and fails closed
-/// with exit `1u8` when `require_ocr` is true and `tesseract` is unavailable.
-pub fn run_audit_workspace_with_opts(
+/// Runs `<entry> --dump-all-layouts <frame> --json` in a single batched `--frozen` subprocess.
+pub fn dump_episode_all_layouts(
+    repo_root: str,
+    entry: str,
+    at_frame: str,
+) -> Vec<bs.rtl_qc.DumpLayoutFrame> needs { std.sys.Fs, std.sys.Process } fails { SubprocessError } {
+    dump_episode_all_layouts_with_bin(EpBinTarget { repo_root: repo_root.clone(), qc_bin_dir: "" }, entry, at_frame)?
+}
+
+/// Runs the full `audit-workspace` gate across all episodes under `<repo_root>/videos`
+/// with explicit `qc_bin_dir` and PNG cache control.
+priv fn run_audit_workspace_with_bin_opts(
     repo_root: str,
     require_ocr: bool,
+    qc_bin_dir: str,
+    use_cache: bool,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let videos_dir = std.path.join(repo_root, "videos")
     let entries = std.sys.Fs.list(videos_dir) catch {
@@ -231,7 +244,6 @@ pub fn run_audit_workspace_with_opts(
             return 1u8
         }
     }
-    let use_frozen = std.sys.Fs.exists(std.path.join(repo_root, "package.lock")) ?? false
     let all_ok = true
     let audited: u64 = 0u64
     let have_tess = is_binary_available("tesseract")
@@ -280,16 +292,11 @@ pub fn run_audit_workspace_with_opts(
             }
         }
         for se in verify_shot_gate_report_matches_clips(ep_dir) {
-            if ep_name == "iraq-digital-govt" && se.starts_with("clip 'clips/ch") && !se.starts_with("clip 'clips/ch01_") { continue }
             all_ok = false
             std.sys.Stdio.eprintln("FAIL [shot_gate_report] $se")
         }
         if discover_episode_entry(ep_dir) is .Some(entry) {
-            let lint_cmd = std.sys.command("blood")
-            lint_cmd.args.push("--db")
-            lint_cmd.args.push(std.path.join(repo_root, ".blood-db"))
-            if use_frozen { lint_cmd.args.push("--frozen") }
-            for a in ["run", entry.clone(), "--", "--lint", "--json"] { lint_cmd.args.push(a.clone()) }
+            let (lint_cmd, _) = build_ep_command(repo_root, qc_bin_dir, entry, ["--lint", "--json"])
             let lint_res = std.sys.Process.run(lint_cmd) catch {
                 _ => {
                     all_ok = false
@@ -316,7 +323,7 @@ pub fn run_audit_workspace_with_opts(
                 std.sys.Stdio.eprintln("FAIL [shot_qc] $entry lint status=${lint_rep.status} (${lint_rep.defects.len()} defects)")
             }
             let expected_shots = parse_expected_episode_shots(lint_out)
-            let frames = dump_episode_all_layouts(repo_root, entry, "f30") catch {
+            let frames = dump_episode_all_layouts_with_bin(EpBinTarget { repo_root: repo_root.clone(), qc_bin_dir: qc_bin_dir.clone() }, entry, "f30") catch {
                 SubprocessError { message, .. } => {
                     all_ok = false
                     std.sys.Stdio.eprintln("FAIL [shot_qc] $message")
@@ -361,21 +368,16 @@ pub fn run_audit_workspace_with_opts(
                         continue
                     }
                 }
-                let dec = try bs.visuals.decode_png_rgb(cb.view_of())
-                match dec {
-                    .Ok(img) => {
-                        let lc = if find_layout_for_shot(shot_id, ci, frames) is .Some(lfr) {
-                            evaluate_layout_text_box_contrast(img, lfr, bs.rtl_qc.WCAG_AA_NORMAL, bs.rtl_qc.APCA_LARGE_LC)
-                        } else {
-                            LocalTextContrastResult { worst_wcag: 1.0, worst_apca: 0.0, boxes_checked: 0u64, out_of_bounds: false, passed: false, detail: "missing layout" }
-                        }
+                let lfr_opt = find_layout_for_shot(shot_id, ci, frames)
+                match evaluate_clip_layout_contrast_cached(cb.view_of(), lfr_opt, use_cache) {
+                    .Ok(lc) => {
                         if lc.worst_apca < min_clip_apca { min_clip_apca = lc.worst_apca }
                         if lc.worst_wcag < min_clip_wcag { min_clip_wcag = lc.worst_wcag }
                         decoded_clips += 1u64
                     }
-                    .Err(err) => {
+                    .Err(msg) => {
                         all_ok = false
-                        std.sys.Stdio.eprintln("FAIL [shot_qc] failed to decode clip PNG $cp: ${err.message}")
+                        std.sys.Stdio.eprintln("FAIL [shot_qc] failed to decode clip PNG $cp: $msg")
                     }
                 }
                 if have_tess {
@@ -429,6 +431,14 @@ pub fn run_audit_workspace_with_opts(
         return 1u8
     }
     if all_ok { 0u8 } else { 1u8 }
+}
+
+/// Runs the full `audit-workspace` gate across all episodes under `<repo_root>/videos`.
+pub fn run_audit_workspace_with_opts(
+    repo_root: str,
+    require_ocr: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    run_audit_workspace_with_bin_opts(repo_root, require_ocr, "", !bs.security.is_png_qc_cache_bypassed())
 }
 
 /// Runs the full `audit-workspace` gate across all episodes under `<repo_root>/videos`.

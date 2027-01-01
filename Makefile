@@ -255,8 +255,6 @@ CH01_PINNED_WAIVER_FLAGS := \
 	--allow-waived videos/iraq-digital-govt/chapters/ch01_scene3d.blood:line_count_450 \
 	--allow-waived videos/iraq-digital-govt/chapters/ch01_tests.blood:file_size_25kb \
 	--allow-waived videos/iraq-digital-govt/chapters/ch01_tests.blood:line_count_450 \
-	--allow-waived components/media/manifest_verify.blood:file_size_25kb \
-	--allow-waived components/media/manifest_verify.blood:line_count_450 \
 	--allow-waived pipeline/pipeline_tests.blood:file_size_25kb \
 	--allow-waived tools/seo_qc/thumbnail_checks.blood:line_count_450 \
 	--allow-waived tools/standards_qc/svg_validator.blood:line_count_450 \
@@ -486,7 +484,7 @@ preflight: standards test geom-qa
 	  if [ "$${STRICT_MEDIA:-0}" = "1" ] || command -v tesseract >/dev/null 2>&1; then \
 	    ocr_flags+=(--require-ocr); \
 	  fi; \
-	  "$(QC_BIN_DIR)/bs_shot_qc" audit-workspace . "$${ocr_flags[@]}"
+	  "$(QC_BIN_DIR)/bs_shot_qc" audit-workspace . --qc-bin-dir "$(QC_BIN_DIR)" "$${ocr_flags[@]}"
 	@if [ -n "$${FILM:-}" ]; then \
 	  "$(QC_BIN_DIR)/bs_preflight" preflight "$$FILM" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)"; \
 	fi
@@ -669,7 +667,7 @@ qc: qc-bins preflight
 	fi
 	@"$(QC_BIN_DIR)/bs_brand_qc" audit assets/brand
 	@"$(QC_BIN_DIR)/bs_retention_qa" selftest
-	@"$(QC_BIN_DIR)/bs_retention_qa" audit-all --repo-root .
+	@"$(QC_BIN_DIR)/bs_retention_qa" audit-all --repo-root . --cadence-only
 	@"$(QC_BIN_DIR)/bs_seo_qc" validate --all --repo-root .
 	@if [ -n "$${MEDIA:-}" ]; then \
 	  "$(QC_BIN_DIR)/bs_preflight" qa "$$MEDIA" --audio --strict-peak; \

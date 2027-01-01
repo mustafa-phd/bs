@@ -1,0 +1,169 @@
+/// Safe prebuilt `ep_bin` resolution and content-keyed PNG QC cache helpers for `bs.shot_qc`.
+namespace bs.shot_qc
+
+/// Workspace root and optional prebuilt `qc-bin` directory for episode binary execution.
+pub struct EpBinTarget {
+    pub repo_root: str
+    pub qc_bin_dir: str = ""
+}
+
+/// Sanitizes an episode entry symbol (e.g. `bs.iraq_digital_govt.main`) using the exact
+/// `Makefile` dot-and-hyphen rule (`ep_<entry>` with `.` and `-` replaced by `_`).
+/// Returns `.None` if `entry` is empty or contains unsafe path/traversal characters.
+pub fn sanitize_ep_bin_name(entry: str) -> Option<str> {
+    if entry.is_empty() || entry.contains("..") {
+        return .None
+    }
+    for i in 0u64..entry.len() {
+        let b = entry.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 46u8
+            || b == 45u8
+            || b == 95u8
+        if !ok { return .None }
+    }
+    .Some("ep_${entry.replace(".", "_").replace("-", "_")}")
+}
+
+/// Resolves `<qc_bin_dir>/ep_<sanitized_entry>` safely, rejecting path traversal,
+/// symlink escapes, non-regular files, and non-executable files.
+pub fn resolve_prebuilt_ep_bin(qc_bin_dir: str, entry: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = qc_bin_dir.trim()
+    if dir.is_empty() { return .None }
+    let .Some(bin_name) = sanitize_ep_bin_name(entry) else { return .None }
+    let candidate = bs.security.check_contained_path(dir, bin_name) catch {
+        bs.security.SecurityError { .. } => return .None
+    }
+    if !(std.sys.Fs.exists(candidate) ?? false) { return .None }
+    if (try bs.security.check_symlink_target(dir, candidate)) is .Err(_) {
+        return .None
+    }
+    let st = std.sys.Fs.stat(candidate) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if st.kind != std.sys.FileKind.File { return .None }
+    if (st.mode & 73u16) == 0u16 { return .None }
+    .Some(candidate)
+}
+
+/// Builds a command that invokes `<qc_bin_dir>/ep_<sanitized_entry>` directly when present
+/// and executable, falling back to `blood --db <repo_root>/.blood-db [--frozen] run <entry> --`.
+/// Returns `(command, used_prebuilt_bin)`.
+pub fn build_ep_command(
+    repo_root: str,
+    qc_bin_dir: str,
+    entry: str,
+    ep_args: Vec<str>,
+) -> (std.sys.Command, bool) needs { std.sys.Fs } {
+    if resolve_prebuilt_ep_bin(qc_bin_dir, entry) is .Some(ep_bin) {
+        let cmd = std.sys.command(ep_bin)
+        for a in ep_args { cmd.args.push(a.clone()) }
+        return (cmd, true)
+    }
+    let cmd = std.sys.command("blood")
+    cmd.args.push("--db")
+    cmd.args.push(std.path.join(repo_root, ".blood-db"))
+    if (std.sys.Fs.exists(std.path.join(repo_root, "package.lock")) ?? false) {
+        cmd.args.push("--frozen")
+    }
+    cmd.args.push("run")
+    cmd.args.push(entry.clone())
+    cmd.args.push("--")
+    for a in ep_args { cmd.args.push(a.clone()) }
+    (cmd, false)
+}
+
+/// Verifies PNG `IDAT` decoding using the shared `.blood-cache/png-qc/` cache when `use_cache` is true.
+pub fn verify_png_idat_cached(data: [u8], use_cache: bool) -> bool needs { std.sys.Fs } {
+    let sha = bs.security.sha256_bytes(data)
+    let blen = data.len()
+    if use_cache {
+        if bs.security.load_png_qc_cache(sha, blen) is .Some(ce) && ce.idat_decoded {
+            return true
+        }
+    }
+    match (try bs.visuals.decode_png_rgb(data)) {
+        .Ok(img) => {
+            if use_cache {
+                let entry = bs.security.load_png_qc_cache(sha, blen) ?? bs.security.PngQcCacheEntry {
+                    sha256: sha,
+                    byte_len: blen,
+                }
+                entry.width = img.width
+                entry.height = img.height
+                entry.idat_decoded = true
+                bs.security.save_png_qc_cache(entry)
+            }
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+/// Evaluates layout text-box contrast for a clip PNG, reusing cached `(sha256, byte_len, boxes_key)`
+/// metrics under `.blood-cache/png-qc/` when `use_cache` is true.
+pub fn evaluate_clip_layout_contrast_cached(
+    data: [u8],
+    lfr_opt: Option<bs.rtl_qc.DumpLayoutFrame>,
+    use_cache: bool,
+) -> Result<LocalTextContrastResult, str> needs { std.sys.Fs } {
+    let sha = bs.security.sha256_bytes(data)
+    let blen = data.len()
+    let boxes_key = match lfr_opt {
+        .Some(lfr) => bs.security.sha256_str(std.json.encode(lfr))
+        .None => "missing_layout"
+    }
+    if use_cache {
+        if bs.security.load_png_qc_cache(sha, blen) is .Some(ce) && ce.idat_decoded {
+            for c in ce.shot_qc_contrasts {
+                if c.boxes_key == boxes_key {
+                    return .Ok(LocalTextContrastResult {
+                        worst_wcag: c.worst_wcag,
+                        worst_apca: c.worst_apca,
+                        boxes_checked: c.boxes_checked,
+                        out_of_bounds: c.out_of_bounds,
+                        passed: c.passed,
+                        detail: c.detail.clone(),
+                    })
+                }
+            }
+        }
+    }
+    let img = bs.visuals.decode_png_rgb(data) catch {
+        err => return .Err(err.message)
+    }
+    let lc = if lfr_opt is .Some(lfr) {
+        evaluate_layout_text_box_contrast(img, lfr, bs.rtl_qc.WCAG_AA_NORMAL, bs.rtl_qc.APCA_LARGE_LC)
+    } else {
+        LocalTextContrastResult {
+            worst_wcag: 1.0,
+            worst_apca: 0.0,
+            boxes_checked: 0u64,
+            out_of_bounds: false,
+            passed: false,
+            detail: "missing layout",
+        }
+    }
+    if use_cache {
+        let entry = bs.security.load_png_qc_cache(sha, blen) ?? bs.security.PngQcCacheEntry {
+            sha256: sha,
+            byte_len: blen,
+        }
+        entry.width = img.width
+        entry.height = img.height
+        entry.idat_decoded = true
+        entry.shot_qc_contrasts.push(bs.security.CachedShotQcContrast {
+            boxes_key,
+            worst_wcag: lc.worst_wcag,
+            worst_apca: lc.worst_apca,
+            boxes_checked: lc.boxes_checked,
+            out_of_bounds: lc.out_of_bounds,
+            passed: lc.passed,
+            detail: lc.detail.clone(),
+        })
+        bs.security.save_png_qc_cache(entry)
+    }
+    .Ok(lc)
+}

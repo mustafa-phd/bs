@@ -1,0 +1,170 @@
+/// Shared content-keyed PNG verification and pixel-metric cache under `.blood-cache/png-qc/`.
+/// Keyed by exact file SHA-256 digest, byte length, and `PNG_QC_CACHE_SCHEMA_VERSION`.
+/// Any single-byte mutation invalidates the cache and fails closed; `STRICT_MEDIA=1` and
+/// `--no-cache` bypass cache reads and writes.
+namespace bs.security
+
+pub const PNG_QC_CACHE_SCHEMA_VERSION: str = "png-qc-v1"
+pub const PNG_QC_CACHE_DIR: str = ".blood-cache/png-qc"
+
+@derive(std.Json)
+pub struct CachedShotQcContrast {
+    pub boxes_key: str
+    pub worst_wcag: f64
+    pub worst_apca: f64
+    pub boxes_checked: u64
+    pub out_of_bounds: bool
+    pub passed: bool
+    pub detail: str = ""
+}
+
+@derive(std.Json)
+pub struct CachedLookdevBoxResult {
+    pub label: str
+    pub wcag_ratio: f64
+    pub apca_abs_lc: f64
+    pub passed: bool
+}
+
+@derive(std.Json)
+pub struct CachedLookdevBoxes {
+    pub boxes_key: str
+    pub results: Vec<CachedLookdevBoxResult>
+}
+
+@derive(std.Json)
+pub struct CachedSeoCoverCheck {
+    pub cover_key: str
+    pub errors: Vec<str>
+}
+
+@derive(std.Json)
+pub struct PngQcCacheEntry {
+    pub schema_version: str = "png-qc-v1"
+    pub sha256: str = ""
+    pub byte_len: u64 = 0u64
+    pub width: u64 = 0u64
+    pub height: u64 = 0u64
+    pub idat_decoded: bool = false
+    pub has_pixel_stats: bool = false
+    pub mean_luminance_milli: u64 = 0u64
+    pub clipped_pixels: u64 = 0u64
+    pub max_wcag_ratio: f64 = 0.0
+    pub max_apca_abs_lc: f64 = 0.0
+    pub pixel_sha256: str = ""
+    pub grid_64x36_hex: str = ""
+    pub shot_qc_contrasts: Vec<CachedShotQcContrast> = []
+    pub lookdev_boxes: Vec<CachedLookdevBoxes> = []
+    pub seo_cover_checks: Vec<CachedSeoCoverCheck> = []
+}
+
+priv fn is_lower_hex_sha256(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    for i in 0u64..64u64 {
+        let b = s.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn proc_has_nul_token(raw: [u8], needle: str) -> bool {
+    let nb = std.bytes.of_str(needle)
+    let nlen = nb.len()
+    let start: u64 = 0u64
+    let rlen = raw.len()
+    for i in 0u64..=rlen {
+        if i == rlen || raw[i] == 0u8 {
+            if i - start == nlen {
+                let eq = for j in 0u64..nlen {
+                    if raw[start + j] != nb[j] { break false }
+                } else { true }
+                if eq { return true }
+            }
+            start = i + 1u64
+        }
+    }
+    false
+}
+
+/// Returns true when `STRICT_MEDIA=1` is present in the process environment or `--no-cache`
+/// was passed on the process command line.
+pub fn is_png_qc_cache_bypassed() -> bool needs { std.sys.Fs } {
+    if (try read_bytes_guarded_capped("/proc/self/environ", 1048576u64)) is .Ok(e)
+        && proc_has_nul_token(e.view_of(), "STRICT_MEDIA=1")
+    {
+        return true
+    }
+    (try read_bytes_guarded_capped("/proc/self/cmdline", 1048576u64)) is .Ok(a)
+        && proc_has_nul_token(a.view_of(), "--no-cache")
+}
+
+/// Resolves the cache file path `<cache_dir>/<sha256>.json` after strict hex validation.
+pub fn png_qc_cache_path_in(cache_dir: str, sha256: str) -> Option<str> {
+    if !is_lower_hex_sha256(sha256) { return .None }
+    .Some(std.path.join(cache_dir, "$sha256.json"))
+}
+
+/// Loads a validated `PngQcCacheEntry` from `cache_dir` matching `sha256`, `byte_len`,
+/// and `PNG_QC_CACHE_SCHEMA_VERSION`. Fails closed (returns `.None`) on any mismatch,
+/// symlink escape, or parse error.
+pub fn load_png_qc_cache_in(cache_dir: str, sha256: str, byte_len: u64) -> Option<PngQcCacheEntry> needs { std.sys.Fs } {
+    let .Some(path) = png_qc_cache_path_in(cache_dir, sha256) else { return .None }
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    if (try check_symlink_target(cache_dir, path)) is .Err(_) { return .None }
+    let raw = read_text_guarded(path) catch { GuardedReadError { .. } => return .None }
+    let entry = std.json.decode<PngQcCacheEntry>(raw) catch { std.json.Bad { .. } => return .None }
+    if entry.schema_version != PNG_QC_CACHE_SCHEMA_VERSION { return .None }
+    if entry.sha256 != sha256 || entry.byte_len != byte_len { return .None }
+    .Some(entry)
+}
+
+/// Loads a validated `PngQcCacheEntry` from `.blood-cache/png-qc/`.
+pub fn load_png_qc_cache(sha256: str, byte_len: u64) -> Option<PngQcCacheEntry> needs { std.sys.Fs } {
+    load_png_qc_cache_in(PNG_QC_CACHE_DIR, sha256, byte_len)
+}
+
+/// Saves a validated `PngQcCacheEntry` into `cache_dir`, enforcing symlink containment.
+pub fn save_png_qc_cache_in(cache_dir: str, entry: PngQcCacheEntry) needs { std.sys.Fs } {
+    if !is_lower_hex_sha256(entry.sha256) || entry.byte_len == 0u64 { return }
+    let .Some(path) = png_qc_cache_path_in(cache_dir, entry.sha256) else { return }
+    std.sys.Fs.make_dir_all(cache_dir) catch { std.sys.IoError { .. } => return }
+    if (std.sys.Fs.exists(path) ?? false) && (try check_symlink_target(cache_dir, path)) is .Err(_) {
+        return
+    }
+    let normalized = entry.clone()
+    normalized.schema_version = PNG_QC_CACHE_SCHEMA_VERSION
+    std.sys.write_text(path, "${std.json.encode(normalized)}\n") catch { std.sys.IoError { .. } => return }
+}
+
+/// Saves a validated `PngQcCacheEntry` into `.blood-cache/png-qc/`.
+pub fn save_png_qc_cache(entry: PngQcCacheEntry) needs { std.sys.Fs } {
+    save_png_qc_cache_in(PNG_QC_CACHE_DIR, entry)
+}
+
+/// Encodes a byte slice as lowercase hexadecimal text (used for compact 64x36 RGB grids).
+pub fn encode_hex_bytes(data: [u8]) -> str {
+    std.enc.hex_str(data)
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    .None
+}
+
+/// Decodes a hexadecimal string back into raw bytes; returns `.None` on odd length or invalid hex.
+pub fn decode_hex_bytes(hex: str) -> Option<Vec<u8>> {
+    let n = hex.len()
+    if n % 2u64 != 0u64 { return .None }
+    let out = Vec.with_capacity<u8>(n / 2u64)
+    let i: u64 = 0u64
+    while i < n {
+        let .Some(hi) = hex_nibble(hex.byte(i)) else { return .None }
+        let .Some(lo) = hex_nibble(hex.byte(i + 1u64)) else { return .None }
+        out.push((hi * 16u8) + lo)
+        i += 2u64
+    }
+    .Some(out)
+}
