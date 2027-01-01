@@ -1,0 +1,224 @@
+/// Streaming file-descriptor atomic ISO BMFF MP4/M4A `udta` stripper (`bs.standards`, Tier 3).
+/// Split from `mp4_strip.blood` to keep every module under the 450-line / 25 KB guardrail.
+/// Streams `mdat` payloads in fixed 256 KiB chunks via `read_exact_at` to a sibling temporary
+/// file and atomically renames over the target file with `defer` cleanup.
+namespace bs.standards
+
+priv fn fd_read_exact_strip(
+    fd: std.os.Fd,
+    off: u64,
+    n: u64,
+    label: str,
+) -> Vec<u8> needs { std.sys.Fs } fails { Mp4StripError } {
+    let buf = std.sys.Fs.read_exact_at(fd, off, n) catch {
+        std.sys.IoError { .. } => fail Mp4StripError {
+            code: "MP4_IO_READ",
+            message: "MP4 $label read_exact_at failed at offset $off ($n B)",
+        }
+    }
+    if buf.len() < n {
+        fail Mp4StripError {
+            code: "MP4_SHORT_READ",
+            message: "MP4 $label short read at offset $off (wanted $n B, got ${buf.len()} B)",
+        }
+    }
+    buf
+}
+
+priv fn scan_top_level_boxes_fd(
+    fd: std.os.Fd,
+    file_len: u64,
+) -> (Vec<TopLevelBox>, u64, bool) needs { std.sys.Fs } fails { Mp4StripError } {
+    let boxes: Vec<TopLevelBox> = []
+    let has_moov = false
+    let has_mdat = false
+    let moov_before_mdat = false
+    let moov_idx: u64 = 0u64
+    let off: u64 = 0u64
+    while off < file_len {
+        if file_len - off < 8u64 {
+            fail Mp4StripError {
+                code: "MP4_TRUNCATED_HEADER",
+                message: "truncated top-level MP4 box header at offset $off",
+            }
+        }
+        let hdr8 = fd_read_exact_strip(fd, off, 8u64, "top-level header")?
+        let size32 = mp4_be_u32(hdr8.view_of(), 0u64)
+        let kind = mp4_fourcc(hdr8.view_of(), 4u64)
+        let hdr_len: u64 = 8u64
+        let box_size: u64 = if size32 == 0u64 {
+            file_len - off
+        } else if size32 == 1u64 {
+            if file_len - off < 16u64 {
+                fail Mp4StripError {
+                    code: "MP4_TRUNCATED_HEADER",
+                    message: "truncated 64-bit top-level MP4 box '$kind' header at offset $off",
+                }
+            }
+            let ext8 = fd_read_exact_strip(fd, off + 8u64, 8u64, "64-bit header")?
+            hdr_len = 16u64
+            mp4_be_u64(ext8.view_of(), 0u64)
+        } else {
+            size32
+        }
+        if box_size < hdr_len || box_size > file_len - off {
+            fail Mp4StripError {
+                code: "MP4_MALFORMED_BOX",
+                message: "malformed top-level MP4 box '$kind' size $box_size at offset $off",
+            }
+        }
+        if kind == "moov" {
+            if has_moov {
+                fail Mp4StripError {
+                    code: "MP4_DUP_MOOV",
+                    message: "duplicate top-level MP4 moov box at offset $off",
+                }
+            }
+            has_moov = true
+            moov_idx = boxes.len()
+            if !has_mdat {
+                moov_before_mdat = true
+            }
+        } else if kind == "mdat" {
+            has_mdat = true
+        }
+        boxes.push(TopLevelBox { kind, off, size: box_size })
+        off += box_size
+    }
+    if !has_moov {
+        fail Mp4StripError {
+            code: "MP4_NO_MOOV",
+            message: "MP4 missing required top-level moov box",
+        }
+    }
+    (boxes, moov_idx, moov_before_mdat)
+}
+
+priv fn stream_rewritten_mp4_to_tmp(
+    in_fd: std.os.Fd,
+    tmp_path: str,
+    boxes: [TopLevelBox],
+    new_moov: [u8],
+) -> u64 needs { std.sys.Fs } fails { Mp4StripError } {
+    let out_fd = std.sys.Fs.open(tmp_path, std.sys.OpenHow.Truncate) catch {
+        std.sys.IoError { .. } => fail Mp4StripError {
+            code: "MP4_IO_WRITE",
+            message: "cannot open temp MP4 for writing: $tmp_path",
+        }
+    }
+    defer { std.sys.Fs.close_quiet(move out_fd) }
+    let written: u64 = 0u64
+    for b in boxes {
+        if b.kind == "moov" {
+            std.sys.Fs.write_all(out_fd, new_moov) catch {
+                std.sys.IoError { .. } => fail Mp4StripError {
+                    code: "MP4_IO_WRITE",
+                    message: "failed writing rewritten moov to $tmp_path",
+                }
+            }
+            written += new_moov.len()
+        } else {
+            let pos = b.off
+            let box_end = b.off + b.size
+            while pos < box_end {
+                let rem = box_end - pos
+                let to_copy = if rem > MP4_STRIP_CHUNK_BYTES { MP4_STRIP_CHUNK_BYTES } else { rem }
+                let chunk = fd_read_exact_strip(in_fd, pos, to_copy, b.kind)?
+                std.sys.Fs.write_all(out_fd, chunk.view_of()) catch {
+                    std.sys.IoError { .. } => fail Mp4StripError {
+                        code: "MP4_IO_WRITE",
+                        message: "failed streaming '${b.kind}' chunk to $tmp_path",
+                    }
+                }
+                pos += to_copy
+                written += to_copy
+            }
+        }
+    }
+    written
+}
+
+priv fn resolve_strip_target(workspace_root: str, safe_rel: str) -> str {
+    if workspace_root == "." {
+        safe_rel.clone()
+    } else {
+        std.path.join(workspace_root, safe_rel)
+    }
+}
+
+/// Validates `path` inside `workspace_root` via `bs.security.validate_safe_media_path_fs`,
+/// strips every `udta` box inside `moov` and `trak`, rewrites `stco`/`co64` chunk offsets when
+/// `moov` precedes `mdat`, streams `mdat` in fixed 256 KiB chunks to a sibling temporary file,
+/// and atomically replaces the target file via `rename` (cleaning up temp files via `defer`).
+pub fn strip_mp4_udta_atomic_in_root(
+    workspace_root: str,
+    path: str,
+) -> Mp4StripReport needs { std.sys.Fs } fails { Mp4StripError } {
+    let safe_rel = bs.security.validate_safe_media_path_fs(workspace_root, path) catch {
+        bs.security.SecurityError { code, message } => fail Mp4StripError { code, message }
+    }
+    let target_path = resolve_strip_target(workspace_root, safe_rel)
+    let lst = std.sys.Fs.lstat(target_path) catch {
+        std.sys.IoError { .. } => fail Mp4StripError {
+            code: "MP4_IO_STAT",
+            message: "cannot lstat MP4 target: $target_path",
+        }
+    }
+    if lst.kind != std.sys.FileKind.File {
+        fail Mp4StripError {
+            code: "MP4_NON_REGULAR",
+            message: "MP4 target is not a regular file: $target_path",
+        }
+    }
+    let in_fd = std.sys.Fs.open(target_path, std.sys.OpenHow.Read) catch {
+        std.sys.IoError { .. } => fail Mp4StripError {
+            code: "MP4_IO_OPEN",
+            message: "cannot open MP4 target for reading: $target_path",
+        }
+    }
+    defer { std.sys.Fs.close_quiet(move in_fd) }
+    let st = std.sys.Fs.stat_fd(in_fd) catch {
+        std.sys.IoError { .. } => fail Mp4StripError {
+            code: "MP4_IO_STAT",
+            message: "cannot stat open MP4 descriptor: $target_path",
+        }
+    }
+    if st.kind != std.sys.FileKind.File {
+        fail Mp4StripError {
+            code: "MP4_NON_REGULAR",
+            message: "open MP4 descriptor is not a regular file: $target_path",
+        }
+    }
+    let (boxes, moov_idx, moov_before_mdat) = scan_top_level_boxes_fd(in_fd, st.len)?
+    let moov_box = boxes[moov_idx]
+    if moov_box.size > MP4_STRIP_MAX_MOOV_BYTES {
+        fail Mp4StripError {
+            code: "MP4_MOOV_TOO_LARGE",
+            message: "MP4 moov box (${moov_box.size} B) exceeds ${MP4_STRIP_MAX_MOOV_BYTES}-byte cap",
+        }
+    }
+    let moov_bytes = fd_read_exact_strip(in_fd, moov_box.off, moov_box.size, "moov")?
+    let (new_moov, rep) = rewrite_moov_box(moov_bytes.view_of(), moov_before_mdat)?
+    if rep.udta_removed == 0u64 {
+        rep.output_bytes = st.len
+        return rep
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed(target_path)
+    let tmp_path = "${target_path}.${pid}.${nonce}.tmp.mp4"
+    defer { let _ = try std.sys.Fs.remove(tmp_path) }
+    let out_len = stream_rewritten_mp4_to_tmp(in_fd, tmp_path, boxes.view_of(), new_moov.view_of())?
+    std.sys.Fs.rename(tmp_path, target_path) catch {
+        std.sys.IoError { .. } => fail Mp4StripError {
+            code: "MP4_IO_RENAME",
+            message: "cannot atomically rename temp MP4 $tmp_path to $target_path",
+        }
+    }
+    rep.output_bytes = out_len
+    rep
+}
+
+/// Validates `path` inside `.` via `bs.security.validate_safe_media_path_fs` and atomically
+/// strips all `udta` boxes inside `moov`/`trak` with bounded streaming RAM.
+pub fn strip_mp4_udta_atomic(path: str) -> Mp4StripReport needs { std.sys.Fs } fails { Mp4StripError } {
+    strip_mp4_udta_atomic_in_root(".", path)?
+}

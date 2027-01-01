@@ -1,0 +1,106 @@
+/// Live FFmpeg integration tests for pure-Blood MP4/M4A `udta` stripping in `bs.audio_master`
+/// covering `build_aac_encode_cmd` and `build_audio_copy_mux_cmd` (`loudnorm_wav.blood`).
+namespace bs.audio_master
+
+priv fn verify_audio_ffmpeg_decode_ok(ffmpeg_bin: str, media_path: str) needs { std.sys.Process } fails { AudioError } {
+    let args: Vec<str> = ["-v", "error"]
+    bs.security.push_ffmpeg_input_path(mut args, media_path, false)
+    args.push("-f")
+    args.push("null")
+    args.push("-")
+    let res = execute_audio_command(
+        AudioCommand { stage: "ffmpeg_decode_verify", program: ffmpeg_bin.clone(), args },
+        true,
+    )?
+    if !res.exit_ok || !res.stderr.trim().is_empty() {
+        fail AudioError {
+            code: "DECODE_ERROR",
+            message: "ffmpeg decode verification failed for '$media_path': ${res.stderr}",
+        }
+    }
+}
+
+test "live FFmpeg AAC encode and copy-mux outputs strip to zero udta/meta/ilst and decode cleanly" {
+    provide { std.sys.Host } {
+        let bins = resolve_audio_toolchain_bins()
+        let out_dir = "target/bs_test_live_mp4_strip_audio"
+        defer { let _ = try std.sys.Fs.remove_tree(out_dir) }
+        std.sys.Fs.make_dir_all(out_dir)?
+
+        // 1. Generate 1s 48kHz 24-bit stereo WAV + 1s 320x180 H.264 video MP4
+        let master_wav = "$out_dir/master_48k.wav"
+        let gen_wav = execute_audio_command(
+            AudioCommand {
+                stage: "gen_wav",
+                program: bins.ffmpeg_bin.clone(),
+                args: [
+                    "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1",
+                    "-ac", "2", "-c:a", "pcm_s24le", master_wav.clone(),
+                ],
+            },
+            true,
+        )?
+        assert(gen_wav.exit_ok)
+
+        let video_mp4 = "$out_dir/video_only.mp4"
+        let gen_vid = execute_audio_command(
+            AudioCommand {
+                stage: "gen_vid",
+                program: bins.ffmpeg_bin.clone(),
+                args: [
+                    "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=15:duration=1",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-an",
+                    "-fflags", "+bitexact", "-movflags", "+faststart", video_mp4.clone(),
+                ],
+            },
+            true,
+        )?
+        assert(gen_vid.exit_ok)
+
+        // 2. Encode AAC-LC .m4a using build_aac_encode_cmd -> strip -> verify
+        let out_m4a = "$out_dir/audio_youtube_384k.m4a"
+        let aac_cmd = build_aac_encode_cmd(
+            bins.ffmpeg_bin,
+            AacEncodePaths { master_wav, out_m4a: out_m4a.clone(), bitrate: "384k" },
+        )?
+        let r_aac = execute_audio_command(aac_cmd, true)?
+        assert(r_aac.exit_ok)
+
+        let (m4a_before, _) = bs.standards.inspect_mp4_file(out_m4a)?
+        assert(m4a_before.udta_count > 0u64)
+
+        let m4a_rep = bs.standards.strip_mp4_udta_atomic(out_m4a)?
+        assert(m4a_rep.udta_removed > 0u64 && m4a_rep.moov_before_mdat)
+
+        let (m4a_after, _) = bs.standards.inspect_mp4_file(out_m4a)?
+        assert(!m4a_after.scan_error)
+        assert(m4a_after.udta_count == 0u64 && m4a_after.meta_count == 0u64 && m4a_after.ilst_count == 0u64)
+        assert(m4a_after.mdhd_language == "ara")
+        verify_audio_ffmpeg_decode_ok(bins.ffmpeg_bin, out_m4a)?
+
+        // 3. Copy-mux video + AAC .m4a using build_audio_copy_mux_cmd -> strip -> verify
+        let mux_mp4 = "$out_dir/muxed_out.mp4"
+        let mux_cmd = build_audio_copy_mux_cmd(
+            bins.ffmpeg_bin,
+            MuxCopyPaths { video_mp4, aac_m4a: out_m4a, out_mp4: mux_mp4.clone() },
+        )?
+        let r_mux = execute_audio_command(mux_cmd, true)?
+        assert(r_mux.exit_ok)
+
+        let (mux_before, _) = bs.standards.inspect_mp4_file(mux_mp4)?
+        assert(mux_before.udta_count > 0u64)
+
+        let mux_rep = bs.standards.strip_mp4_udta_atomic(mux_mp4)?
+        assert(mux_rep.udta_removed > 0u64 && mux_rep.moov_before_mdat)
+
+        let (mux_after, _) = bs.standards.inspect_mp4_file(mux_mp4)?
+        assert(!mux_after.scan_error)
+        assert(mux_after.udta_count == 0u64 && mux_after.meta_count == 0u64 && mux_after.ilst_count == 0u64)
+        assert(mux_after.moov_before_mdat && mux_after.elst_count == 0u64)
+        assert(mux_after.mdhd_languages.len() == 2u64)
+        for lang in mux_after.mdhd_languages {
+            assert(lang == "ara")
+        }
+        verify_audio_ffmpeg_decode_ok(bins.ffmpeg_bin, mux_mp4)?
+    }
+}
