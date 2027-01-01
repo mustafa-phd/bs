@@ -11,6 +11,7 @@ pub struct BloodshotShotMeta {
     pub chapter_id: str
     pub shot_id: str
     pub title_ar: str
+    pub copy_ar: str = ""
     pub duration_s: f64
     pub broadcast_duration_s: f64
     pub source_file: str = "chapters/episode_facts.blood"
@@ -143,6 +144,7 @@ pub fn parse_bloodshot_chapter_shots(source: str) -> Vec<BloodshotShotMeta> {
     let cur_chapter = "ch-01"
     let cur_shot_id = ""
     let cur_title = ""
+    let cur_copy = ""
     let cur_dur: f64 = 0.0
     let cur_bcast: f64 = 0.0
 
@@ -157,6 +159,7 @@ pub fn parse_bloodshot_chapter_shots(source: str) -> Vec<BloodshotShotMeta> {
             cur_chapter = "ch-01"
             cur_shot_id = ""
             cur_title = ""
+            cur_copy = ""
             cur_dur = 0.0
             cur_bcast = 0.0
             continue
@@ -173,6 +176,7 @@ pub fn parse_bloodshot_chapter_shots(source: str) -> Vec<BloodshotShotMeta> {
                         chapter_id: cur_chapter.clone(),
                         shot_id: cur_shot_id.clone(),
                         title_ar: cur_title.clone(),
+                        copy_ar: cur_copy.clone(),
                         duration_s: cur_dur,
                         broadcast_duration_s: cur_bcast,
                         source_file: cur_file.clone(),
@@ -198,6 +202,17 @@ pub fn parse_bloodshot_chapter_shots(source: str) -> Vec<BloodshotShotMeta> {
         } else if line.starts_with("duration_s:") {
             if extract_f64_field(line, "duration_s") is .Some(v) {
                 cur_dur = v
+            }
+        } else {
+            let copy_field = match_arabic_overlay_field(line)
+            if !copy_field.is_empty() && copy_field != "title_ar" {
+                let decoded_copy = decode_blood_unicode_escapes(extract_quoted_field(line, copy_field))
+                if !decoded_copy.is_empty() {
+                    if !cur_copy.is_empty() {
+                        cur_copy.push(" ")
+                    }
+                    cur_copy.push(decoded_copy)
+                }
             }
         }
     }
@@ -229,31 +244,6 @@ pub fn expected_cue_id_for_shot(chapter_id: str, shot_id: str) -> str {
     let prefix = shot_id[0..end_i].clone()
     let suffix = std.text.ascii_lower_str(prefix)
     "$ch_compact-$suffix"
-}
-
-priv fn has_topic_overlap(title_ar: str, cue_text_ar: str) -> bool {
-    let norm_cue = bs.editorial.strip_arabic_diacritics(cue_text_ar)
-    let title_words = tokenize_caption_words(bs.editorial.strip_arabic_diacritics(title_ar))
-    for w in title_words {
-        if visible_char_count(w) < 3u64 {
-            continue
-        }
-        // Skip generic stop words
-        if w == "شنو" || w == "هل" || w == "في" || w == "من" || w == "إلى" || w == "على" || w == "عن" || w == "أمام" || w == "نحو" || w == "تكون" || w == "بين" || w == "بلا" || w == "دون" {
-            continue
-        }
-        if norm_cue.contains(w) {
-            return true
-        }
-        // Also match stripping Arabic definite article `ال` prefix (e.g. `الاختبارات` vs `اختبارات`)
-        if w.starts_with("ال") && w.len() > 6u64 {
-            let bare = w[4..w.len()]
-            if norm_cue.contains(bare) {
-                return true
-            }
-        }
-    }
-    false
 }
 
 priv fn validate_chapter_overlay_bidi(
@@ -353,10 +343,12 @@ pub fn validate_bloodshot_chapter_specs(
             // Find matching chapter in episode.json
             let found_ch = false
             let ch_title_ar = ""
+            let ch_start_s: f64 = 0.0
             for ch in spec.chapters {
                 if ch.id == ch_id {
                     found_ch = true
                     ch_title_ar = ch.title_ar.clone()
+                    ch_start_s = ch.start_ns.to_f64() / 1000000000.0
                     let ep_dur_s = ch.duration_ns.to_f64() / 1000000000.0
                     let diff = bcast_total - ep_dur_s
                     let abs_diff = if diff < 0.0 { -diff } else { diff }
@@ -389,19 +381,25 @@ pub fn validate_bloodshot_chapter_specs(
                 }
             }
 
-            // Cross-check each shot ID and title topic alignment against episode.json cues
+            // Cross-check each shot ID, per-shot start/duration timing, and topic alignment against episode.json cues
+            let expected_start_s = ch_start_s
             for sh in shots {
                 if sh.chapter_id != ch_id {
                     continue
                 }
+                let shot_dur_s = if sh.broadcast_duration_s > 0.0 { sh.broadcast_duration_s } else { sh.duration_s }
                 let expected_cid = expected_cue_id_for_shot(ch_id, sh.shot_id)
                 if !expected_cid.is_empty() {
                     let matched_cue_text = ""
+                    let matched_start_s: f64 = 0.0
+                    let matched_dur_s: f64 = 0.0
                     let found_cue = false
                     for cue in spec.lip_sync_cues {
                         if cue.chapter_id == ch_id && cue.cue_id == expected_cid {
                             found_cue = true
                             matched_cue_text = cue.text_ar.clone()
+                            matched_start_s = cue.start_ns.to_f64() / 1000000000.0
+                            matched_dur_s = cue.duration_ns.to_f64() / 1000000000.0
                             break
                         }
                     }
@@ -412,16 +410,32 @@ pub fn validate_bloodshot_chapter_specs(
                             message: "Bloodshot shot '${sh.shot_id}' expects cue_id '$expected_cid' in chapter '$ch_id', but it is missing from episode.json",
                             hint: "align lip_sync_cues cue_id in episode.json with Bloodshot shot_id in ${sh.source_file}",
                         })
-                    } else if !sh.title_ar.is_empty() && !has_topic_overlap(sh.title_ar, matched_cue_text) {
-                        issues.push(SyncDriftIssue {
-                            rule_id: "SYNC_BLOODSHOT_SHOT_TOPIC_DRIFT",
-                            file: "episode.json",
-                            message: "cue '$expected_cid' narration does not align with Bloodshot shot '${sh.shot_id}' title '${sh.title_ar}'",
-                            hint: "update cue '$expected_cid' in episode.json to match the implemented Bloodshot shot topic",
-                        })
+                    } else {
+                        if found_ch && shot_dur_s > 0.0 {
+                            let start_diff = matched_start_s - expected_start_s
+                            let abs_start_diff = if start_diff < 0.0 { -start_diff } else { start_diff }
+                            let dur_diff = matched_dur_s - shot_dur_s
+                            let abs_dur_diff = if dur_diff < 0.0 { -dur_diff } else { dur_diff }
+                            if abs_start_diff > BLOODSHOT_DURATION_TOLERANCE_S || abs_dur_diff > BLOODSHOT_DURATION_TOLERANCE_S {
+                                issues.push(SyncDriftIssue {
+                                    rule_id: "SYNC_BLOODSHOT_SHOT_TIMING_DRIFT",
+                                    file: "episode.json",
+                                    message: "cue '$expected_cid' timing (start=${matched_start_s}s, dur=${matched_dur_s}s) drifts from Bloodshot shot '${sh.shot_id}' (expected start=${expected_start_s}s, dur=${shot_dur_s}s)",
+                                    hint: "align cue '$expected_cid' start_ns and duration_ns in episode.json with ${sh.source_file}",
+                                })
+                            }
+                        }
+                        if (!sh.title_ar.is_empty() || !sh.copy_ar.is_empty()) && !has_shot_topic_overlap(sh.title_ar, sh.copy_ar, matched_cue_text) {
+                            issues.push(SyncDriftIssue {
+                                rule_id: "SYNC_BLOODSHOT_SHOT_TOPIC_DRIFT",
+                                file: "episode.json",
+                                message: "cue '$expected_cid' narration does not align with Bloodshot shot '${sh.shot_id}' title '${sh.title_ar}'",
+                                hint: "update cue '$expected_cid' in episode.json to match the implemented Bloodshot shot topic",
+                            })
+                        }
                     }
-                } else if found_ch && !sh.title_ar.is_empty() && !chapter_cues_text.trim().is_empty() {
-                    if !has_topic_overlap(sh.title_ar, chapter_cues_text) {
+                } else if found_ch && (!sh.title_ar.is_empty() || !sh.copy_ar.is_empty()) && !chapter_cues_text.trim().is_empty() {
+                    if !has_shot_topic_overlap(sh.title_ar, sh.copy_ar, chapter_cues_text) {
                         issues.push(SyncDriftIssue {
                             rule_id: "SYNC_BLOODSHOT_SHOT_TOPIC_DRIFT",
                             file: sh.source_file.clone(),
@@ -430,6 +444,7 @@ pub fn validate_bloodshot_chapter_specs(
                         })
                     }
                 }
+                expected_start_s += shot_dur_s
             }
         }
     }
