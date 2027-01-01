@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Fast native Blood build & Bloodshot preview helper (zero headless Chrome).
 # Enforces verified blood 0.0.28 compiler optimization & parallelism flags:
-#   BLOOD_CPU=native, BLOOD_JOBS=$(nproc || 4), BLOOD_THREADS=$(nproc || 4),
+#   BLOOD_CPU=x86-64-v3, BLOOD_JOBS=$(nproc || 4), BLOOD_THREADS=$(nproc || 4),
 #   blood build --release --opt=3 --lto=thin (with clean fallback if LTO unavailable),
 # and Bloodshot native acceleration/caching:
 #   BLOODSHOT_TRACE=auto, BLOODSHOT_SPP=32 (preview), BLOODSHOT_CACHE_DIR=.blood-cache/bloodshot,
@@ -16,7 +16,7 @@ BLOOD_DB="${BLOOD_DB:-${PWD}/.blood-db}"
 HOST_ARCH="$(uname -m 2>/dev/null || true)"
 DEFAULT_BLOOD_CPU=""
 if [ "${HOST_ARCH}" = "x86_64" ]; then
-  DEFAULT_BLOOD_CPU="native"
+  DEFAULT_BLOOD_CPU="x86-64-v3"
 fi
 BLOOD_CPU="${BLOOD_CPU:-${DEFAULT_BLOOD_CPU}}"
 BLOOD_JOBS="${BLOOD_JOBS:-$(nproc 2>/dev/null || echo 4)}"
