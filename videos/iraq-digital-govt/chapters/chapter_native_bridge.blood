@@ -50,15 +50,51 @@ priv fn chapter_native_materials(accent_kind: str) -> Vec<bs.scene.Material3D> {
     }
 }
 
-/// Constructs a populated `bs.engine_bridge.NativeFilmDescriptor` for any `ch-02`..`ch-14` shot
-/// with executable `Mesh3D` vertex/index buffers, voxelized `SdfGrid`, 3-point lights, OpenPBR
-/// catalog materials, 16-bit linear `CinemaGrade`, RTL `TextReveal`, and `sub_shot_beats` cues.
-pub fn build_chapter_native_descriptor(
+priv fn load_png_rgb_optional(root: str, rel_path: str) -> (Vec<u8>, u64, u64) needs { std.sys.Fs } {
+    if rel_path.trim().is_empty() || !rel_path.ends_with(".png") {
+        return ([], 0u64, 0u64)
+    }
+    let full = bs.security.check_contained_path(root, rel_path) catch {
+        bs.security.SecurityError { .. } => return ([], 0u64, 0u64)
+    }
+    if !(std.sys.Fs.exists(full) ?? false) {
+        return ([], 0u64, 0u64)
+    }
+    let raw = bs.security.read_bytes_guarded_capped(full, bs.security.DEFAULT_MAX_IMAGE_BYTES) catch {
+        bs.security.GuardedReadError { .. } => return ([], 0u64, 0u64)
+    }
+    let dec = bs.png.decode_png_rgb(raw.view_of()) catch {
+        bs.png.PngDecodeError { .. } => return ([], 0u64, 0u64)
+    }
+    (dec.rgb, dec.width, dec.height)
+}
+
+priv fn product_label_from_path(path: str) -> str {
+    let parts = path.split("/")
+    let base = if parts.is_empty() { path } else { parts[parts.len() - 1u64] }
+    let no_ext = base.replace(".png", "").replace(".svg", "").replace(".jpg", "").replace(".jpeg", "")
+    no_ext.replace("_", " ").replace("-", " ")
+}
+
+/// Constructs a time-evaluated `bs.engine_bridge.NativeFilmDescriptor` at `t_s` for any
+/// `ch-02`..`ch-14` shot, wiring `fac.motion_phase`, `bundle.shading`, `eval_chapter_reengage_reset`,
+/// `DustSim`, bullets, metrics, beat progress, and `reengage_question_ar`.
+pub fn build_chapter_native_descriptor_at(
     spec: ChapterShotSpec,
+    t_s: f64,
     controls: bs.params.ShotControls,
 ) -> bs.engine_bridge.NativeFilmDescriptor {
     let desc = bs.engine_bridge.build_studio_film_descriptor(spec.shot_id, controls)
-    let (scene, fac, mounts) = lower_chapter_facility_world(spec, controls)
+    let (scene, fac, mounts) = lower_chapter_facility_world_at(spec, t_s, controls)
+    let (_, bundle) = eval_chapter_motion_at(spec, t_s, controls)
+    let (reengage_w, _) = eval_chapter_reengage_reset(spec, t_s, controls.bpm)
+    let kit_id = bs.visuals.facility_kit_id(fac.kit)
+    let cloth = eval_chapter_cloth_sample(spec, t_s, controls.seed)
+    let cloth_energy_gain = if is_cloth_drape_kit(kit_id) {
+        1.0 + std.num.clamp(cloth.fold_energy, 0.0, 0.5) * 0.14
+    } else {
+        1.0
+    }
 
     desc.scene = scene
     desc.facility = .Some(fac)
@@ -71,6 +107,39 @@ pub fn build_chapter_native_descriptor(
         desc.headline.spec.text = spec.title_ar.clone()
     }
     desc.subtitle_text = spec.subtitle_ar.clone()
+    let bullets: Vec<str> = []
+    if !spec.bullet_1_ar.trim().is_empty() { bullets.push(spec.bullet_1_ar.clone()) }
+    if !spec.bullet_2_ar.trim().is_empty() { bullets.push(spec.bullet_2_ar.clone()) }
+    if !spec.bullet_3_ar.trim().is_empty() { bullets.push(spec.bullet_3_ar.clone()) }
+    desc.bullets = bullets
+    desc.metric_primary = spec.metric_primary_ar.clone()
+    desc.metric_secondary = spec.metric_secondary_ar.clone()
+    desc.composition_kind = spec.composition_kind.clone()
+    desc.has_iraqpass_question = spec.has_iraqpass_question
+    desc.show_channel_brand = spec.show_channel_brand
+    if spec.index == 1u64 {
+        if find_chapter_spec(spec.chapter_id) is .Some(ch) {
+            desc.reengage_question_ar = ch.reengage_question_ar.clone()
+        }
+    }
+    let logo_labels: Vec<str> = []
+    for lp in spec.product_logo_paths {
+        logo_labels.push(product_label_from_path(lp))
+    }
+    desc.product_logo_labels = logo_labels
+    desc.beat_progress = if spec.duration_s > 0.01 { std.num.clamp(t_s / spec.duration_s, 0.0, 1.0) } else { 0.0 }
+    if active_sub_shot_beat(spec, t_s) is .Some((_, cue)) {
+        desc.active_beat_label = cue.focus_label_ar.clone()
+    }
+    desc.key_azimuth_rad = bundle.shading.key_azimuth_rad + reengage_w * 0.18
+    desc.key_intensity = bundle.shading.key_intensity * (1.0 + 0.18 * reengage_w) * cloth_energy_gain
+    desc.warmth = std.num.clamp(bundle.shading.warmth + reengage_w * 0.22, 0.0, 1.0)
+    desc.rim_boost = bundle.shading.rim_boost * (1.0 + 0.25 * reengage_w) * cloth_energy_gain
+    desc.reengage_w = reengage_w
+    desc.cloth_energy_gain = cloth_energy_gain
+    desc.enable_dust = true
+    desc.dust_t_s = t_s
+
     desc.choreography = build_chapter_camera_choreography(spec)
     desc.bundle = build_chapter_motion_bundle(spec)
 
@@ -94,6 +163,63 @@ pub fn build_chapter_native_descriptor(
     desc.seq = seq
     desc.cuts_ns = cuts_ns
     desc
+}
+
+/// Constructs a populated `bs.engine_bridge.NativeFilmDescriptor` at `spec.hero_t_s`.
+pub fn build_chapter_native_descriptor(
+    spec: ChapterShotSpec,
+    controls: bs.params.ShotControls,
+) -> bs.engine_bridge.NativeFilmDescriptor {
+    build_chapter_native_descriptor_at(spec, spec.hero_t_s, controls)
+}
+
+/// Loads on-disk font, animated 2-tap GLB shutter taps, portrait/watermark/logo PNGs, and
+/// diegetic textures (with pure-Blood cold-cache fallback) into `desc` with zero `.Process` calls.
+pub fn populate_chapter_native_assets(
+    mut desc: bs.engine_bridge.NativeFilmDescriptor,
+    spec: ChapterShotSpec,
+    root: str,
+    t_s: f64,
+    controls: bs.params.ShotControls,
+) needs { std.sys.Fs } {
+    let font_bytes = load_kufam_font_bytes(root)
+    desc.font_ttf_bytes = font_bytes.clone()
+    let base_glb = load_chapter_glb_scene(spec, root)
+    let (_, bundle) = eval_chapter_motion_at(spec, t_s, controls)
+    let glb_shutter = build_chapter_3d_shutter_glb_taps(spec, base_glb, t_s, bundle)
+    desc.glb_scene = glb_shutter.scene_open
+    desc.glb_scene_close = glb_shutter.scene_close
+    desc.use_glb_two_tap = glb_shutter.use_two_tap
+
+    let (p_rgb, p_w, p_h) = load_png_rgb_optional(root, spec.portrait_path)
+    desc.portrait_rgb = p_rgb
+    desc.portrait_w = p_w
+    desc.portrait_h = p_h
+
+    if spec.show_channel_brand {
+        let (w_rgb, w_w, w_h) = load_png_rgb_optional(root, "assets/brand/logo_nobg.png")
+        desc.watermark_rgb = w_rgb
+        desc.watermark_w = w_w
+        desc.watermark_h = w_h
+    }
+
+    let logo_texs: Vec<bs.visuals.Texture2D> = []
+    for lp in spec.product_logo_paths {
+        let (l_rgb, l_w, l_h) = load_png_rgb_optional(root, lp)
+        logo_texs.push(bs.visuals.Texture2D { width: l_w, height: l_h, rgb: l_rgb })
+    }
+    desc.product_logo_rgbs = logo_texs
+
+    let dieg = load_chapter_diegetic_textures(spec, root)
+    if dieg.screen.width == 0u64 {
+        let scr_title = if !spec.diegetic_screen_ar.trim().is_empty() { spec.diegetic_screen_ar.clone() } else { spec.title_ar.clone() }
+        dieg.screen = bs.engine_bridge.rasterize_diegetic_screen_tex(scr_title, spec.subtitle_ar, spec.accent_kind, font_bytes)
+    }
+    if dieg.plaque.width == 0u64 {
+        let plq_lbl = if !spec.diegetic_plaque_ar.trim().is_empty() { spec.diegetic_plaque_ar.clone() } else { spec.title_ar.clone() }
+        dieg.plaque = bs.engine_bridge.rasterize_diegetic_plaque_tex(plq_lbl, spec.metric_primary_ar, spec.accent_kind, font_bytes)
+    }
+    desc.diegetic_textures = dieg
 }
 
 /// Builds a populated episode-level `NativeFilmDescriptor` for live `--engine-audit`.
@@ -134,7 +260,7 @@ pub fn run_episode_engine_audit(
 /// Renders a `width x height` PNG still for any `ch-02`..`ch-14` shot purely in-process through
 /// `bs.engine_bridge.render_native_still_png` using an explicit `MediaResolver` (fail-closed
 /// on missing manifest entries, missing plates/HDRIs, or forbidden flag/map paths; zero `.Process`).
-priv fn render_chapter_shot_native_png_sized_with_resolver(
+pub fn render_chapter_shot_native_png_sized_with_resolver(
     resolver: bs.visuals.MediaResolver,
     root: str,
     spec: ChapterShotSpec,
@@ -149,14 +275,12 @@ priv fn render_chapter_shot_native_png_sized_with_resolver(
     let plate_rgb = load_resolved_plate_rgb_with_resolver(resolver, root, spec.shot_id, spec.plate_id, width, height)?
     let (_, studio_hdri) = load_resolved_hdri_for_shot_with_resolver(resolver, root, spec.shot_id, lighting_mood)?
     std.sys.Fs.make_dir_all(out_dir)?
-    let desc = build_chapter_native_descriptor(spec, controls)
+    let desc = build_chapter_native_descriptor_at(spec, t_s, controls)
     desc.bg_plate_rgb = plate_rgb
     desc.plate_width = width
     desc.plate_height = height
     desc.studio_hdri = studio_hdri
-    desc.glb_scene = load_chapter_glb_scene(spec, root)
-    desc.diegetic_textures = load_chapter_diegetic_textures(spec, root)
-    desc.font_ttf_bytes = load_kufam_font_bytes(root)
+    populate_chapter_native_assets(mut desc, spec, root, t_s, controls)
     let t_ns = std.f64.round(std.num.max(0.0, t_s) * 1000000000.0).to_u64()
     let png_bytes = bs.engine_bridge.render_native_still_png(desc, t_ns, width, height)
     let out_path = std.path.join(out_dir, filename)

@@ -1,0 +1,667 @@
+/// Pure-Blood native overlay compositor and cold-cache diegetic texture rasterizer (`bs.engine_bridge`).
+/// Renders bullets, right-side 2:3 portraits, product logos/pills, IraqPass `?` badge,
+/// `reengage_question_ar`, beat progress bar, `composition_kind` slot layout, and channel
+/// watermark strictly inside 10% safe margins with zero `.Process` spawning.
+namespace bs.engine_bridge
+
+priv fn accent_srgb_for_kind(kind: str) -> bs.tokens.Srgb {
+    match kind {
+        "teal" => bs.tokens.Srgb { r: 46u8, g: 212u8, b: 191u8 }
+        "coral" => bs.tokens.Srgb { r: 245u8, g: 118u8, b: 140u8 }
+        "sky" => bs.tokens.Srgb { r: 90u8, g: 194u8, b: 248u8 }
+        _ => bs.tokens.Srgb { r: 245u8, g: 196u8, b: 82u8 }
+    }
+}
+
+priv fn draw_filled_rect_u8(
+    mut rgb: Vec<u8>,
+    w: u64,
+    h: u64,
+    x0: u64,
+    y0: u64,
+    x1: u64,
+    y1: u64,
+    c: bs.tokens.Srgb,
+    alpha: f64,
+) {
+    let cx0 = std.num.min(x0, w)
+    let cy0 = std.num.min(y0, h)
+    let cx1 = std.num.min(x1, w)
+    let cy1 = std.num.min(y1, h)
+    for y in cy0..cy1 {
+        for x in cx0..cx1 {
+            blend_px_u8(mut rgb, w, h, x, y, c, alpha)
+        }
+    }
+}
+
+priv fn draw_filled_rect_u16(
+    mut rgb16: Vec<u16>,
+    w: u64,
+    h: u64,
+    x0: u64,
+    y0: u64,
+    x1: u64,
+    y1: u64,
+    c: bs.tokens.Srgb,
+    alpha: f64,
+) {
+    let cx0 = std.num.min(x0, w)
+    let cy0 = std.num.min(y0, h)
+    let cx1 = std.num.min(x1, w)
+    let cy1 = std.num.min(y1, h)
+    for y in cy0..cy1 {
+        for x in cx0..cx1 {
+            blend_px_u16(mut rgb16, w, h, x, y, c, alpha)
+        }
+    }
+}
+
+priv fn draw_circle_u8(
+    mut rgb: Vec<u8>,
+    w: u64,
+    h: u64,
+    cx: f64,
+    cy: f64,
+    r: f64,
+    fill: bs.tokens.Srgb,
+    border: bs.tokens.Srgb,
+    alpha: f64,
+) {
+    let x0 = std.f64.floor(std.num.max(0.0, cx - r - 2.0)).to_u64()
+    let y0 = std.f64.floor(std.num.max(0.0, cy - r - 2.0)).to_u64()
+    let x1 = std.num.min(w, std.f64.ceil(std.num.max(0.0, cx + r + 2.0)).to_u64())
+    let y1 = std.num.min(h, std.f64.ceil(std.num.max(0.0, cy + r + 2.0)).to_u64())
+    for y in y0..y1 {
+        let dy = y.to_f64() + 0.5 - cy
+        for x in x0..x1 {
+            let dx = x.to_f64() + 0.5 - cx
+            let d = std.f64.sqrt(dx * dx + dy * dy)
+            if d <= r + 1.0 {
+                let aa = std.num.clamp(r + 1.0 - d, 0.0, 1.0) * alpha
+                let col = if d >= r - 2.5 { border } else { fill }
+                blend_px_u8(mut rgb, w, h, x, y, col, aa)
+            }
+        }
+    }
+}
+
+priv fn draw_circle_u16(
+    mut rgb16: Vec<u16>,
+    w: u64,
+    h: u64,
+    cx: f64,
+    cy: f64,
+    r: f64,
+    fill: bs.tokens.Srgb,
+    border: bs.tokens.Srgb,
+    alpha: f64,
+) {
+    let x0 = std.f64.floor(std.num.max(0.0, cx - r - 2.0)).to_u64()
+    let y0 = std.f64.floor(std.num.max(0.0, cy - r - 2.0)).to_u64()
+    let x1 = std.num.min(w, std.f64.ceil(std.num.max(0.0, cx + r + 2.0)).to_u64())
+    let y1 = std.num.min(h, std.f64.ceil(std.num.max(0.0, cy + r + 2.0)).to_u64())
+    for y in y0..y1 {
+        let dy = y.to_f64() + 0.5 - cy
+        for x in x0..x1 {
+            let dx = x.to_f64() + 0.5 - cx
+            let d = std.f64.sqrt(dx * dx + dy * dy)
+            if d <= r + 1.0 {
+                let aa = std.num.clamp(r + 1.0 - d, 0.0, 1.0) * alpha
+                let col = if d >= r - 2.5 { border } else { fill }
+                blend_px_u16(mut rgb16, w, h, x, y, col, aa)
+            }
+        }
+    }
+}
+
+priv fn blit_rgb_box_u8(
+    mut dst: Vec<u8>,
+    dw: u64,
+    dh: u64,
+    src: Vec<u8>,
+    sw: u64,
+    sh: u64,
+    x0: u64,
+    y0: u64,
+    bw: u64,
+    bh: u64,
+    alpha: f64,
+    skip_dark_key: bool,
+) {
+    if sw == 0u64 || sh == 0u64 || bw == 0u64 || bh == 0u64 || src.len() < sw * sh * 3u64 { return }
+    let x1 = std.num.min(dw, x0 + bw)
+    let y1 = std.num.min(dh, y0 + bh)
+    for y in y0..y1 {
+        let sy = std.num.min(((y - y0) * sh) / bh, sh - 1u64)
+        for x in x0..x1 {
+            let sx = std.num.min(((x - x0) * sw) / bw, sw - 1u64)
+            let si = (sy * sw + sx) * 3u64
+            let r = src[si]
+            let g = src[si + 1u64]
+            let b = src[si + 2u64]
+            if skip_dark_key && r < 14u8 && g < 14u8 && b < 14u8 { continue }
+            blend_px_u8(mut dst, dw, dh, x, y, bs.tokens.Srgb { r, g, b }, alpha)
+        }
+    }
+}
+
+priv fn blit_rgb_box_u16(
+    mut dst: Vec<u16>,
+    dw: u64,
+    dh: u64,
+    src: Vec<u8>,
+    sw: u64,
+    sh: u64,
+    x0: u64,
+    y0: u64,
+    bw: u64,
+    bh: u64,
+    alpha: f64,
+    skip_dark_key: bool,
+) {
+    if sw == 0u64 || sh == 0u64 || bw == 0u64 || bh == 0u64 || src.len() < sw * sh * 3u64 { return }
+    let x1 = std.num.min(dw, x0 + bw)
+    let y1 = std.num.min(dh, y0 + bh)
+    for y in y0..y1 {
+        let sy = std.num.min(((y - y0) * sh) / bh, sh - 1u64)
+        for x in x0..x1 {
+            let sx = std.num.min(((x - x0) * sw) / bw, sw - 1u64)
+            let si = (sy * sw + sx) * 3u64
+            let r = src[si]
+            let g = src[si + 1u64]
+            let b = src[si + 2u64]
+            if skip_dark_key && r < 14u8 && g < 14u8 && b < 14u8 { continue }
+            blend_px_u16(mut dst, dw, dh, x, y, bs.tokens.Srgb { r, g, b }, alpha)
+        }
+    }
+}
+
+priv fn rasterize_text_in_box_u8(
+    mut rgb: Vec<u8>,
+    w: u64,
+    h: u64,
+    font: TtfFont,
+    text: str,
+    pt: f64,
+    bold: bool,
+    x0_f: f64,
+    x1_f: f64,
+    y0_f: f64,
+    y1_f: f64,
+    sy: f64,
+    ink: bs.tokens.Srgb,
+    alpha: f64,
+    center_h: bool,
+) -> u64 {
+    if text.trim().is_empty() || x1_f <= x0_f + 4.0 || y1_f <= y0_f + 4.0 { return 0u64 }
+    let px_size = std.num.max(pt, 18.0) * sy
+    let scale = px_size / font.units_per_em.to_f64()
+    let max_w = std.num.max(8.0, x1_f - x0_f)
+    let lines = wrap_text_lines(font, text, scale, max_w)
+    let line_gids: Vec<Vec<u64>> = []
+    let max_lw = 0.0
+    for ln in lines {
+        let gids = shape_text_to_visual_gids(font, ln)
+        let lw = measure_gids_width(font, gids, scale)
+        if lw > max_lw { max_lw = lw }
+        line_gids.push(gids)
+    }
+    if max_lw > max_w && max_lw > 1.0 {
+        scale *= max_w / max_lw
+    }
+    let ascent = font.ascender.to_f64() * scale
+    let descent = std.f64.abs(font.descender.to_f64()) * scale
+    let line_h = ascent + descent
+    let gap = std.num.max(2.0, line_h * 0.20)
+    let edges: Vec<EdgeSeg> = []
+    for li in 0u64..line_gids.len() {
+        let gids = line_gids[li]
+        let lw = measure_gids_width(font, gids, scale)
+        let base_y = y0_f + ascent + li.to_f64() * (line_h + gap)
+        if base_y > y1_f { break }
+        let cx = if center_h {
+            x0_f + std.num.max(0.0, (max_w - lw) * 0.5)
+        } else {
+            std.num.max(x0_f, x1_f - lw)
+        }
+        for gid in gids {
+            let outline = ttf_decode_glyph(font, gid, 0u64)
+            let ge = flatten_outline_edges(outline, cx, base_y, scale)
+            for e in ge { edges.push(e) }
+            cx += outline.advance * scale
+        }
+    }
+    let bx0 = std.num.min(w, std.f64.floor(std.num.max(0.0, x0_f)).to_u64())
+    let by0 = std.num.min(h, std.f64.floor(std.num.max(0.0, y0_f)).to_u64())
+    let bx1 = std.num.min(w, std.f64.ceil(std.num.max(x0_f, x1_f)).to_u64())
+    let by1 = std.num.min(h, std.f64.ceil(std.num.max(y0_f, y1_f)).to_u64())
+    if bx1 <= bx0 || by1 <= by0 { return 0u64 }
+    let cov = rasterize_edges_mask(edges, bx0, by0, bx1, by1, bold)
+    let bw = bx1 - bx0
+    let drawn = 0u64
+    for py in by0..by1 {
+        let ro = (py - by0) * bw
+        for px in bx0..bx1 {
+            let c = std.num.clamp(cov[ro + (px - bx0)], 0.0, 1.0)
+            if c > 0.02 {
+                blend_px_u8(mut rgb, w, h, px, py, ink, c * alpha)
+                drawn += 1u64
+            }
+        }
+    }
+    drawn
+}
+
+priv fn rasterize_text_in_box_u16(
+    mut rgb16: Vec<u16>,
+    w: u64,
+    h: u64,
+    font: TtfFont,
+    text: str,
+    pt: f64,
+    bold: bool,
+    x0_f: f64,
+    x1_f: f64,
+    y0_f: f64,
+    y1_f: f64,
+    sy: f64,
+    ink: bs.tokens.Srgb,
+    alpha: f64,
+    center_h: bool,
+) -> u64 {
+    if text.trim().is_empty() || x1_f <= x0_f + 4.0 || y1_f <= y0_f + 4.0 { return 0u64 }
+    let px_size = std.num.max(pt, 18.0) * sy
+    let scale = px_size / font.units_per_em.to_f64()
+    let max_w = std.num.max(8.0, x1_f - x0_f)
+    let lines = wrap_text_lines(font, text, scale, max_w)
+    let line_gids: Vec<Vec<u64>> = []
+    let max_lw = 0.0
+    for ln in lines {
+        let gids = shape_text_to_visual_gids(font, ln)
+        let lw = measure_gids_width(font, gids, scale)
+        if lw > max_lw { max_lw = lw }
+        line_gids.push(gids)
+    }
+    if max_lw > max_w && max_lw > 1.0 {
+        scale *= max_w / max_lw
+    }
+    let ascent = font.ascender.to_f64() * scale
+    let descent = std.f64.abs(font.descender.to_f64()) * scale
+    let line_h = ascent + descent
+    let gap = std.num.max(2.0, line_h * 0.20)
+    let edges: Vec<EdgeSeg> = []
+    for li in 0u64..line_gids.len() {
+        let gids = line_gids[li]
+        let lw = measure_gids_width(font, gids, scale)
+        let base_y = y0_f + ascent + li.to_f64() * (line_h + gap)
+        if base_y > y1_f { break }
+        let cx = if center_h {
+            x0_f + std.num.max(0.0, (max_w - lw) * 0.5)
+        } else {
+            std.num.max(x0_f, x1_f - lw)
+        }
+        for gid in gids {
+            let outline = ttf_decode_glyph(font, gid, 0u64)
+            let ge = flatten_outline_edges(outline, cx, base_y, scale)
+            for e in ge { edges.push(e) }
+            cx += outline.advance * scale
+        }
+    }
+    let bx0 = std.num.min(w, std.f64.floor(std.num.max(0.0, x0_f)).to_u64())
+    let by0 = std.num.min(h, std.f64.floor(std.num.max(0.0, y0_f)).to_u64())
+    let bx1 = std.num.min(w, std.f64.ceil(std.num.max(x0_f, x1_f)).to_u64())
+    let by1 = std.num.min(h, std.f64.ceil(std.num.max(y0_f, y1_f)).to_u64())
+    if bx1 <= bx0 || by1 <= by0 { return 0u64 }
+    let cov = rasterize_edges_mask(edges, bx0, by0, bx1, by1, bold)
+    let bw = bx1 - bx0
+    let drawn = 0u64
+    for py in by0..by1 {
+        let ro = (py - by0) * bw
+        for px in bx0..bx1 {
+            let c = std.num.clamp(cov[ro + (px - bx0)], 0.0, 1.0)
+            if c > 0.02 {
+                blend_px_u16(mut rgb16, w, h, px, py, ink, c * alpha)
+                drawn += 1u64
+            }
+        }
+    }
+    drawn
+}
+
+priv fn build_combined_secondary_text(desc: NativeFilmDescriptor) -> str {
+    let out = desc.subtitle_text.trim()
+    let max_bullets = std.num.min(desc.bullets.len(), 3u64)
+    for bi in 0u64..max_bullets {
+        let b = desc.bullets[bi].trim()
+        if b.is_empty() { continue }
+        if out.is_empty() {
+            out = "• $b"
+        } else {
+            out = "$out\n• $b"
+        }
+    }
+    out
+}
+
+/// Composites all pure-Blood native overlays (title/subtitle/bullets cards, portrait, product
+/// logos/pills, IraqPass `?` badge, `reengage_question_ar`, beat progress bar, and watermark)
+/// onto a 16-bit RGB buffer strictly inside 10% safe margins.
+pub fn composite_native_overlays_rgb16(
+    mut rgb16: Vec<u16>,
+    width: u64,
+    height: u64,
+    desc: NativeFilmDescriptor,
+    t_ns: u64,
+) -> KufamRenderMetrics {
+    let secondary = build_combined_secondary_text(desc)
+    let m = composite_kufam_cards_rgb16(mut rgb16, width, height, desc.stage, desc.headline, secondary, t_ns, desc.font_ttf_bytes)
+    if width < 64u64 || height < 48u64 { return m }
+
+    let sy = if desc.stage.frame_h > 0.0 { height.to_f64() / desc.stage.frame_h } else { height.to_f64() / 720.0 }
+    let safe_l = std.f64.round(width.to_f64() * SAFE_MARGIN_FRAC).to_u64()
+    let safe_r = std.f64.round(width.to_f64() * (1.0 - SAFE_MARGIN_FRAC)).to_u64()
+    let safe_t = std.f64.round(height.to_f64() * SAFE_MARGIN_FRAC).to_u64()
+    let safe_b = std.f64.round(height.to_f64() * (1.0 - SAFE_MARGIN_FRAC)).to_u64()
+    let acc = accent_srgb_for_kind(desc.accent_kind)
+    let panel = bs.tokens.Srgb { r: 10u8, g: 16u8, b: 30u8 }
+    let ink = bs.tokens.Srgb { r: 244u8, g: 246u8, b: 250u8 }
+    let opt_font = parse_ttf_font(desc.font_ttf_bytes)
+
+    // Channel brand watermark (top-left inside safe margin)
+    if desc.show_channel_brand && desc.watermark_w > 0u64 && desc.watermark_h > 0u64 && desc.watermark_rgb.len() >= desc.watermark_w * desc.watermark_h * 3u64 {
+        let wm_h = std.num.max(20u64, std.f64.round(height.to_f64() * 0.065).to_u64())
+        let wm_w = std.num.max(20u64, (wm_h * desc.watermark_w) / std.num.max(1u64, desc.watermark_h))
+        blit_rgb_box_u16(mut rgb16, width, height, desc.watermark_rgb, desc.watermark_w, desc.watermark_h, safe_l, safe_t, wm_w, wm_h, 0.78, true)
+    }
+
+    // Portrait frame (2:3 aspect inside safe margin, left/bottom-left to avoid RTL top-right cards)
+    if desc.portrait_w > 0u64 && desc.portrait_h > 0u64 && desc.portrait_rgb.len() >= desc.portrait_w * desc.portrait_h * 3u64 {
+        let ph = std.num.max(48u64, std.f64.round(height.to_f64() * 0.42).to_u64())
+        let pw = std.num.max(32u64, (ph * 2u64) / 3u64)
+        let px0 = safe_l
+        let py0 = if safe_b > ph + 26u64 { safe_b - ph - 26u64 } else { safe_t }
+        draw_filled_rect_u16(mut rgb16, width, height, if px0 >= 3u64 { px0 - 3u64 } else { 0u64 }, if py0 >= 3u64 { py0 - 3u64 } else { 0u64 }, px0 + pw + 3u64, py0 + ph + 3u64, acc, 0.85)
+        blit_rgb_box_u16(mut rgb16, width, height, desc.portrait_rgb, desc.portrait_w, desc.portrait_h, px0, py0, pw, ph, 0.96, false)
+    }
+
+    // Product logo strip or Kufam badge pills (bottom-left above beat bar)
+    let n_logos = std.num.min(desc.product_logo_labels.len(), 3u64)
+    if n_logos > 0u64 {
+        let pill_h = std.num.max(22u64, std.f64.round(30.0 * sy).to_u64())
+        let pill_w = std.num.max(64u64, std.f64.round(128.0 * sy).to_u64())
+        let py0 = if safe_b > pill_h + 18u64 { safe_b - pill_h - 18u64 } else { safe_t }
+        let cx = safe_l
+        for li in 0u64..n_logos {
+            if cx + pill_w > safe_r { break }
+            draw_filled_rect_u16(mut rgb16, width, height, cx, py0, cx + pill_w, py0 + pill_h, panel, 0.82)
+            draw_filled_rect_u16(mut rgb16, width, height, cx, py0, cx + 3u64, py0 + pill_h, acc, 0.92)
+            if li < desc.product_logo_rgbs.len() && desc.product_logo_rgbs[li].width > 0u64 && desc.product_logo_rgbs[li].height > 0u64 {
+                let tex = desc.product_logo_rgbs[li]
+                let icon_s = std.num.max(14u64, pill_h - 6u64)
+                blit_rgb_box_u16(mut rgb16, width, height, tex.rgb, tex.width, tex.height, cx + 6u64, py0 + 3u64, icon_s, icon_s, 0.95, true)
+            }
+            match opt_font {
+                .Some(font) => {
+                    let _ = rasterize_text_in_box_u16(
+                        mut rgb16, width, height, font, desc.product_logo_labels[li], 20.0, true,
+                        (cx + 8u64).to_f64(), (cx + pill_w - 6u64).to_f64(), (py0 + 3u64).to_f64(), (py0 + pill_h - 2u64).to_f64(),
+                        sy, ink, 0.95, false,
+                    )
+                }
+                .None => {}
+            }
+            cx += pill_w + 10u64
+        }
+    }
+
+    // IraqPass `?` circular badge
+    if desc.has_iraqpass_question {
+        let br = std.num.max(16.0, 26.0 * sy)
+        let bx = safe_l.to_f64() + br + 6.0
+        let by = (safe_t.to_f64() + safe_b.to_f64()) * 0.5
+        draw_circle_u16(mut rgb16, width, height, bx, by, br, panel, acc, 0.92)
+        match opt_font {
+            .Some(font) => {
+                let _ = rasterize_text_in_box_u16(
+                    mut rgb16, width, height, font, "?", 34.0, true,
+                    bx - br, bx + br, by - br * 0.72, by + br * 0.85,
+                    sy, acc, 0.98, true,
+                )
+            }
+            .None => {}
+        }
+    }
+
+    // Re-engagement question banner at bottom-right inside safe margin
+    if !desc.reengage_question_ar.trim().is_empty() {
+        let bh = std.num.max(28u64, std.f64.round(42.0 * sy).to_u64())
+        let bw = std.num.min(safe_r - safe_l, std.f64.round((safe_r - safe_l).to_f64() * 0.62).to_u64())
+        let bx0 = if safe_r > bw { safe_r - bw } else { safe_l }
+        let by0 = if safe_b > bh + 14u64 { safe_b - bh - 14u64 } else { safe_t }
+        draw_filled_rect_u16(mut rgb16, width, height, bx0, by0, safe_r, by0 + bh, panel, 0.84)
+        draw_filled_rect_u16(mut rgb16, width, height, if safe_r >= 4u64 { safe_r - 4u64 } else { bx0 }, by0, safe_r, by0 + bh, acc, 0.95)
+        match opt_font {
+            .Some(font) => {
+                let _ = rasterize_text_in_box_u16(
+                    mut rgb16, width, height, font, desc.reengage_question_ar, 24.0, true,
+                    (bx0 + 10u64).to_f64(), (safe_r - 12u64).to_f64(), (by0 + 5u64).to_f64(), (by0 + bh - 4u64).to_f64(),
+                    sy, ink, 0.96, false,
+                )
+            }
+            .None => {}
+        }
+    }
+
+    // Beat progress bar along bottom safe edge
+    if desc.beat_progress > 0.001 {
+        let bar_h = std.num.max(3u64, std.f64.round(4.0 * sy).to_u64())
+        let bar_y0 = if safe_b > bar_h { safe_b - bar_h } else { safe_t }
+        let bar_w = if safe_r > safe_l { safe_r - safe_l } else { 1u64 }
+        let fill_w = std.f64.round(bar_w.to_f64() * std.num.clamp(desc.beat_progress, 0.0, 1.0)).to_u64()
+        draw_filled_rect_u16(mut rgb16, width, height, safe_l, bar_y0, safe_r, bar_y0 + bar_h, panel, 0.65)
+        draw_filled_rect_u16(mut rgb16, width, height, safe_l, bar_y0, safe_l + fill_w, bar_y0 + bar_h, acc, 0.95)
+    }
+
+    m
+}
+
+/// Composites all pure-Blood native overlays onto an 8-bit RGB buffer strictly inside 10% safe margins.
+pub fn composite_native_overlays_rgb8(
+    mut rgb: Vec<u8>,
+    width: u64,
+    height: u64,
+    desc: NativeFilmDescriptor,
+    t_ns: u64,
+) -> KufamRenderMetrics {
+    let secondary = build_combined_secondary_text(desc)
+    let m = composite_kufam_cards_rgb8(mut rgb, width, height, desc.stage, desc.headline, secondary, t_ns, desc.font_ttf_bytes)
+    if width < 64u64 || height < 48u64 { return m }
+
+    let sy = if desc.stage.frame_h > 0.0 { height.to_f64() / desc.stage.frame_h } else { height.to_f64() / 720.0 }
+    let safe_l = std.f64.round(width.to_f64() * SAFE_MARGIN_FRAC).to_u64()
+    let safe_r = std.f64.round(width.to_f64() * (1.0 - SAFE_MARGIN_FRAC)).to_u64()
+    let safe_t = std.f64.round(height.to_f64() * SAFE_MARGIN_FRAC).to_u64()
+    let safe_b = std.f64.round(height.to_f64() * (1.0 - SAFE_MARGIN_FRAC)).to_u64()
+    let acc = accent_srgb_for_kind(desc.accent_kind)
+    let panel = bs.tokens.Srgb { r: 10u8, g: 16u8, b: 30u8 }
+    let ink = bs.tokens.Srgb { r: 244u8, g: 246u8, b: 250u8 }
+    let opt_font = parse_ttf_font(desc.font_ttf_bytes)
+
+    if desc.show_channel_brand && desc.watermark_w > 0u64 && desc.watermark_h > 0u64 && desc.watermark_rgb.len() >= desc.watermark_w * desc.watermark_h * 3u64 {
+        let wm_h = std.num.max(20u64, std.f64.round(height.to_f64() * 0.065).to_u64())
+        let wm_w = std.num.max(20u64, (wm_h * desc.watermark_w) / std.num.max(1u64, desc.watermark_h))
+        blit_rgb_box_u8(mut rgb, width, height, desc.watermark_rgb, desc.watermark_w, desc.watermark_h, safe_l, safe_t, wm_w, wm_h, 0.78, true)
+    }
+
+    if desc.portrait_w > 0u64 && desc.portrait_h > 0u64 && desc.portrait_rgb.len() >= desc.portrait_w * desc.portrait_h * 3u64 {
+        let ph = std.num.max(48u64, std.f64.round(height.to_f64() * 0.42).to_u64())
+        let pw = std.num.max(32u64, (ph * 2u64) / 3u64)
+        let px0 = safe_l
+        let py0 = if safe_b > ph + 26u64 { safe_b - ph - 26u64 } else { safe_t }
+        draw_filled_rect_u8(mut rgb, width, height, if px0 >= 3u64 { px0 - 3u64 } else { 0u64 }, if py0 >= 3u64 { py0 - 3u64 } else { 0u64 }, px0 + pw + 3u64, py0 + ph + 3u64, acc, 0.85)
+        blit_rgb_box_u8(mut rgb, width, height, desc.portrait_rgb, desc.portrait_w, desc.portrait_h, px0, py0, pw, ph, 0.96, false)
+    }
+
+    let n_logos = std.num.min(desc.product_logo_labels.len(), 3u64)
+    if n_logos > 0u64 {
+        let pill_h = std.num.max(22u64, std.f64.round(30.0 * sy).to_u64())
+        let pill_w = std.num.max(64u64, std.f64.round(128.0 * sy).to_u64())
+        let py0 = if safe_b > pill_h + 18u64 { safe_b - pill_h - 18u64 } else { safe_t }
+        let cx = safe_l
+        for li in 0u64..n_logos {
+            if cx + pill_w > safe_r { break }
+            draw_filled_rect_u8(mut rgb, width, height, cx, py0, cx + pill_w, py0 + pill_h, panel, 0.82)
+            draw_filled_rect_u8(mut rgb, width, height, cx, py0, cx + 3u64, py0 + pill_h, acc, 0.92)
+            if li < desc.product_logo_rgbs.len() && desc.product_logo_rgbs[li].width > 0u64 && desc.product_logo_rgbs[li].height > 0u64 {
+                let tex = desc.product_logo_rgbs[li]
+                let icon_s = std.num.max(14u64, pill_h - 6u64)
+                blit_rgb_box_u8(mut rgb, width, height, tex.rgb, tex.width, tex.height, cx + 6u64, py0 + 3u64, icon_s, icon_s, 0.95, true)
+            }
+            match opt_font {
+                .Some(font) => {
+                    let _ = rasterize_text_in_box_u8(
+                        mut rgb, width, height, font, desc.product_logo_labels[li], 20.0, true,
+                        (cx + 8u64).to_f64(), (cx + pill_w - 6u64).to_f64(), (py0 + 3u64).to_f64(), (py0 + pill_h - 2u64).to_f64(),
+                        sy, ink, 0.95, false,
+                    )
+                }
+                .None => {}
+            }
+            cx += pill_w + 10u64
+        }
+    }
+
+    if desc.has_iraqpass_question {
+        let br = std.num.max(16.0, 26.0 * sy)
+        let bx = safe_l.to_f64() + br + 6.0
+        let by = (safe_t.to_f64() + safe_b.to_f64()) * 0.5
+        draw_circle_u8(mut rgb, width, height, bx, by, br, panel, acc, 0.92)
+        match opt_font {
+            .Some(font) => {
+                let _ = rasterize_text_in_box_u8(
+                    mut rgb, width, height, font, "?", 34.0, true,
+                    bx - br, bx + br, by - br * 0.72, by + br * 0.85,
+                    sy, acc, 0.98, true,
+                )
+            }
+            .None => {}
+        }
+    }
+
+    if !desc.reengage_question_ar.trim().is_empty() {
+        let bh = std.num.max(28u64, std.f64.round(42.0 * sy).to_u64())
+        let bw = std.num.min(safe_r - safe_l, std.f64.round((safe_r - safe_l).to_f64() * 0.62).to_u64())
+        let bx0 = if safe_r > bw { safe_r - bw } else { safe_l }
+        let by0 = if safe_b > bh + 14u64 { safe_b - bh - 14u64 } else { safe_t }
+        draw_filled_rect_u8(mut rgb, width, height, bx0, by0, safe_r, by0 + bh, panel, 0.84)
+        draw_filled_rect_u8(mut rgb, width, height, if safe_r >= 4u64 { safe_r - 4u64 } else { bx0 }, by0, safe_r, by0 + bh, acc, 0.95)
+        match opt_font {
+            .Some(font) => {
+                let _ = rasterize_text_in_box_u8(
+                    mut rgb, width, height, font, desc.reengage_question_ar, 24.0, true,
+                    (bx0 + 10u64).to_f64(), (safe_r - 12u64).to_f64(), (by0 + 5u64).to_f64(), (by0 + bh - 4u64).to_f64(),
+                    sy, ink, 0.96, false,
+                )
+            }
+            .None => {}
+        }
+    }
+
+    if desc.beat_progress > 0.001 {
+        let bar_h = std.num.max(3u64, std.f64.round(4.0 * sy).to_u64())
+        let bar_y0 = if safe_b > bar_h { safe_b - bar_h } else { safe_t }
+        let bar_w = if safe_r > safe_l { safe_r - safe_l } else { 1u64 }
+        let fill_w = std.f64.round(bar_w.to_f64() * std.num.clamp(desc.beat_progress, 0.0, 1.0)).to_u64()
+        draw_filled_rect_u8(mut rgb, width, height, safe_l, bar_y0, safe_r, bar_y0 + bar_h, panel, 0.65)
+        draw_filled_rect_u8(mut rgb, width, height, safe_l, bar_y0, safe_l + fill_w, bar_y0 + bar_h, acc, 0.95)
+    }
+
+    m
+}
+
+/// Pure-Blood cold-cache diegetic `WallScreen` texture rasterizer (`960x400`, `2.40:1` aspect).
+/// Requires zero `.Process` calls and populates crisp Kufam Arabic typography directly into `Texture2D`.
+pub fn rasterize_diegetic_screen_tex(
+    title_ar: str,
+    subtitle_ar: str,
+    accent_kind: str,
+    font_bytes: Vec<u8>,
+) -> bs.visuals.Texture2D {
+    let w = 480u64
+    let h = 200u64
+    let rgb = Vec.filled(w * h * 3u64, 0u8)
+    let acc = accent_srgb_for_kind(accent_kind)
+    // Dark architectural monitor slate background with subtle grid
+    for y in 0u64..h {
+        let grid_y = (y % 40u64) == 0u64
+        for x in 0u64..w {
+            let idx = (y * w + x) * 3u64
+            let grid = grid_y || ((x % 40u64) == 0u64)
+            rgb[idx] = if grid { 22u8 } else { 12u8 }
+            rgb[idx + 1u64] = if grid { 34u8 } else { 20u8 }
+            rgb[idx + 2u64] = if grid { 56u8 } else { 36u8 }
+        }
+    }
+    draw_filled_rect_u8(mut rgb, w, h, 0u64, 0u64, w, 6u64, acc, 0.95)
+    draw_filled_rect_u8(mut rgb, w, h, w - 8u64, 0u64, w, h, acc, 0.85)
+    match parse_ttf_font(font_bytes) {
+        .Some(font) => {
+            let _ = rasterize_text_in_box_u8(
+                mut rgb, w, h, font, title_ar, 34.0, true,
+                22.0, (w - 24u64).to_f64(), 26.0, 112.0, 1.0,
+                bs.tokens.Srgb { r: 244u8, g: 246u8, b: 250u8 }, 0.98, false,
+            )
+            if !subtitle_ar.trim().is_empty() {
+                let _ = rasterize_text_in_box_u8(
+                    mut rgb, w, h, font, subtitle_ar, 22.0, false,
+                    22.0, (w - 24u64).to_f64(), 118.0, 184.0, 1.0,
+                    acc, 0.92, false,
+                )
+            }
+        }
+        .None => {}
+    }
+    bs.visuals.Texture2D { width: w, height: h, rgb }
+}
+
+/// Pure-Blood cold-cache diegetic `WallPlaque` texture rasterizer (`360x210`).
+pub fn rasterize_diegetic_plaque_tex(
+    label_ar: str,
+    metric: str,
+    accent_kind: str,
+    font_bytes: Vec<u8>,
+) -> bs.visuals.Texture2D {
+    let w = 360u64
+    let h = 210u64
+    let rgb = Vec.filled(w * h * 3u64, 0u8)
+    let acc = accent_srgb_for_kind(accent_kind)
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let idx = (y * w + x) * 3u64
+            rgb[idx] = 16u8
+            rgb[idx + 1u64] = 24u8
+            rgb[idx + 2u64] = 40u8
+        }
+    }
+    draw_filled_rect_u8(mut rgb, w, h, 0u64, 0u64, w, 5u64, acc, 0.95)
+    draw_filled_rect_u8(mut rgb, w, h, 0u64, h - 5u64, w, h, acc, 0.70)
+    match parse_ttf_font(font_bytes) {
+        .Some(font) => {
+            if !metric.trim().is_empty() {
+                let _ = rasterize_text_in_box_u8(
+                    mut rgb, w, h, font, metric, 42.0, true,
+                    18.0, (w - 18u64).to_f64(), 24.0, 108.0, 1.0,
+                    acc, 0.98, true,
+                )
+            }
+            let _ = rasterize_text_in_box_u8(
+                mut rgb, w, h, font, label_ar, 24.0, true,
+                18.0, (w - 18u64).to_f64(), 114.0, 192.0, 1.0,
+                bs.tokens.Srgb { r: 242u8, g: 244u8, b: 248u8 }, 0.96, true,
+            )
+        }
+        .None => {}
+    }
+    bs.visuals.Texture2D { width: w, height: h, rgb }
+}

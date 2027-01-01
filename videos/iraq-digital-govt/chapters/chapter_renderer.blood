@@ -70,9 +70,55 @@ pub fn eval_chapter_reengage_reset(
     (0.0, 1.0)
 }
 
+priv fn trace_chapter_soft_shadow(
+    fac: bs.visuals.FacilitySpec,
+    mounts: Vec<bs.visuals.DiegeticMount>,
+    glb_scene: bs.visuals.GlbScene,
+    ro: bs.visuals.V3,
+    ldir: bs.visuals.V3,
+    max_d: f64,
+) -> f64 {
+    let t = 0.08
+    let vis = 1.0
+    for _ in 0u64..20u64 {
+        if t >= max_d { break }
+        let p = bs.visuals.v3_add(ro, bs.visuals.v3_scale(ldir, t))
+        let h = eval_facility_hook_sdf(p, fac, mounts).d
+        if h < 0.004 { return 0.14 }
+        let k = std.num.clamp(8.0 * h / t, 0.14, 1.0)
+        if k < vis { vis = k }
+        t += std.num.clamp(h, 0.06, 0.65)
+    }
+    if vis > 0.16 && !glb_scene.instances.is_empty() {
+        let gh = bs.visuals.ray_intersect_glb_scene(glb_scene, ro, ldir, max_d)
+        if gh.hit && gh.d > 0.04 {
+            vis = std.num.min(vis, 0.22)
+        }
+    }
+    std.num.clamp(vis, 0.14, 1.0)
+}
+
+priv fn eval_chapter_ao_5tap(
+    fac: bs.visuals.FacilitySpec,
+    mounts: Vec<bs.visuals.DiegeticMount>,
+    p: bs.visuals.V3,
+    n: bs.visuals.V3,
+) -> f64 {
+    let occ = 0.0
+    let w = 1.0
+    for i in 1u64..6u64 {
+        let h = 0.03 + 0.11 * i.to_f64()
+        let q = bs.visuals.v3_add(p, bs.visuals.v3_scale(n, h))
+        let d = eval_facility_hook_sdf(q, fac, mounts).d
+        occ += (h - d) * w
+        w *= 0.55
+    }
+    std.num.clamp(1.0 - 1.45 * occ, 0.28, 1.0)
+}
+
 /// Unified 3D raymarcher for Chapters 2–14 handling `FacilitySpec` SDFs, `eval_branch_edu_normal`,
-/// `sdf_diegetic_mounts`, `eval_diegetic_mount_pbr` with SSAA `Texture2D`, BVH `.glb` props,
-/// HDRI IBL, 3-point `eval_direct_pbr`, and photographic plate blending.
+/// `sdf_diegetic_mounts`, `eval_diegetic_mount_pbr_filtered` with SSAA `Texture2D`, BVH `.glb` props,
+/// HDRI IBL, 3-point `eval_direct_pbr` with soft shadows and 5-tap AO, and photographic plate blending.
 priv fn raymarch_chapter_3d_buffer(
     spec: ChapterShotSpec,
     hook: ChapterFacilityHookSpec,
@@ -136,129 +182,152 @@ priv fn raymarch_chapter_3d_buffer(
     let fw = rw.to_f64()
     let fh = rh.to_f64()
     let aspect = fw / fh
+    let use_ssaa = rw >= 1280u64 && rh >= 720u64
+    let ss_ox: Vec<f64> = if use_ssaa { [0.25, 0.75, 0.125, 0.625] } else { [0.5] }
+    let ss_oy: Vec<f64> = if use_ssaa { [0.125, 0.375, 0.625, 0.875] } else { [0.5] }
+    let n_sub = ss_ox.len()
+    let inv_sub = 1.0 / n_sub.to_f64()
 
     for y in 0u64..rh {
-        let sy = 1.0 - 2.0 * ((y.to_f64() + 0.5) / fh)
         for x in 0u64..rw {
-            let sx = (2.0 * ((x.to_f64() + 0.5) / fw) - 1.0) * aspect
-            let rd = bs.visuals.v3_norm(bs.visuals.v3_add(
-                bs.visuals.v3_scale(fwd, focal),
-                bs.visuals.v3_add(bs.visuals.v3_scale(right, sx), bs.visuals.v3_scale(up, sy)),
-            ))
-
-            let t = 0.05
-            let hit = false
-            let hit_mat = 0u64
-            let hit_p = ro
-            for _step in 0u64..48u64 {
-                let p = bs.visuals.v3_add(ro, bs.visuals.v3_scale(rd, t))
-                let res = eval_facility_hook_sdf(p, fac, hook.mounts)
-                if res.d < 0.006 {
-                    hit = true
-                    hit_mat = res.mat
-                    hit_p = p
-                    break
-                }
-                t += res.d
-                if t > 24.0 { break }
-            }
-
-            let hit_n = bs.visuals.v3(0.0, 1.0, 0.0)
-            let hit_glb = false
-            let glb_shutter_w: f64 = 1.0
-            if has_glb {
-                let max_t = if hit { t } else { 24.0 }
-                let gh0 = bs.visuals.ray_intersect_glb_scene(glb_shutter.scene_open, ro, rd, max_t)
-                let gh1 = if glb_shutter.use_two_tap {
-                    bs.visuals.ray_intersect_glb_scene(glb_shutter.scene_close, ro, rd, max_t)
-                } else {
-                    gh0
-                }
-                if gh0.hit && gh1.hit {
-                    hit = true
-                    hit_glb = true
-                    t = 0.5 * (gh0.d + gh1.d)
-                    hit_mat = gh0.mat
-                    hit_p = bs.visuals.v3_add(ro, bs.visuals.v3_scale(rd, t))
-                    hit_n = bs.visuals.v3_norm(bs.visuals.v3_add(gh0.n, gh1.n))
-                } else if gh0.hit || gh1.hit {
-                    let g = if gh0.hit { gh0 } else { gh1 }
-                    hit = true
-                    hit_glb = true
-                    glb_shutter_w = 0.5
-                    t = g.d
-                    hit_mat = g.mat
-                    hit_p = bs.visuals.v3_add(ro, bs.visuals.v3_scale(rd, t))
-                    hit_n = g.n
-                }
-            }
-
-            let pix_i = y * rw + x
-            let off = pix_i * 3u64
-            if !hit {
-                let env_sky = bs.visuals.eval_arch_env(rd, env_mode, acc)
-                let sky_col = if has_hdri {
-                    bs.visuals.v3_scale(bs.visuals.v3_mix(env_sky, bs.visuals.sample_hdri_equirect(studio_hdri, rd), 0.55), 0.65 * ev_gain)
-                } else {
-                    bs.visuals.v3_scale(env_sky, 0.72 * ev_gain)
-                }
-                lin_rgb[off] = sky_col.x
-                lin_rgb[off + 1u64] = sky_col.y
-                lin_rgb[off + 2u64] = sky_col.z
-                plate_w[pix_i] = 0.80
-            } else {
-                let n = if hit_glb { hit_n } else { calc_unified_world_normal(hit_p, hit_mat, fac, hook.mounts) }
-                let view_d = bs.visuals.v3_scale(rd, -1.0)
-                let is_dieg = is_diegetic_mount_material(hit_mat, hook.mounts)
-                let surf = if is_dieg {
-                    bs.visuals.eval_diegetic_mount_pbr(hit_mat, hook.mounts, hit_p, hook.mount_textures, acc)
-                } else {
-                    eval_chapter_arch_material(hit_mat, hit_p, acc, pulse)
-                }
-
-                let direct_key = bs.visuals.eval_direct_pbr(n, view_d, key_dir, key_col, surf, 1.0)
-                let direct_fill = bs.visuals.eval_direct_pbr(n, view_d, fill_dir, fill_col, surf, 1.0)
-                let direct_rim = bs.visuals.eval_direct_pbr(n, view_d, rim_dir, rim_col, surf, 1.0)
-                let col = bs.visuals.v3_add(bs.visuals.v3_add(direct_key, direct_fill), bs.visuals.v3_add(direct_rim, surf.emissive))
-
-                let refl = bs.visuals.v3_sub(rd, bs.visuals.v3_scale(n, 2.0 * bs.visuals.v3_dot(rd, n)))
-                let env_diff = bs.visuals.eval_arch_env(n, env_mode, acc)
-                let env_spec = bs.visuals.eval_arch_env(refl, env_mode, acc)
-                let (ibl_diff, ibl_spec) = if has_hdri {
-                    (
-                        bs.visuals.v3_mix(env_diff, bs.visuals.sample_hdri_equirect(studio_hdri, n), 0.50),
-                        bs.visuals.v3_mix(env_spec, bs.visuals.sample_hdri_equirect(studio_hdri, refl), 0.55),
-                    )
-                } else {
-                    (env_diff, env_spec)
-                }
-                let fres = std.f64.pow(1.0 - std.num.max(0.0, bs.visuals.v3_dot(n, view_d)), 4.0)
-                let ibl_d_gain = 0.28 * (1.0 - surf.metallic * 0.65)
-                let ibl_s_gain = (0.14 + 0.44 * surf.metallic + 0.24 * fres) * (1.0 - surf.roughness * 0.62)
-                col = bs.visuals.v3_add(col, bs.visuals.v3(
-                    surf.albedo.x * ibl_diff.x * ibl_d_gain + ibl_spec.x * ibl_s_gain,
-                    surf.albedo.y * ibl_diff.y * ibl_d_gain + ibl_spec.y * ibl_s_gain,
-                    surf.albedo.z * ibl_diff.z * ibl_d_gain + ibl_spec.z * ibl_s_gain,
+            let acc_r = 0.0
+            let acc_g = 0.0
+            let acc_b = 0.0
+            let acc_pw: f64 = 0.0
+            for si in 0u64..n_sub {
+                let sx = (2.0 * ((x.to_f64() + ss_ox[si]) / fw) - 1.0) * aspect
+                let sy = 1.0 - 2.0 * ((y.to_f64() + ss_oy[si]) / fh)
+                let rd = bs.visuals.v3_norm(bs.visuals.v3_add(
+                    bs.visuals.v3_scale(fwd, focal),
+                    bs.visuals.v3_add(bs.visuals.v3_scale(right, sx), bs.visuals.v3_scale(up, sy)),
                 ))
 
-                let fog = std.f64.exp(-t * 0.032)
-                let fog_col = bs.visuals.v3_scale(bs.visuals.eval_arch_env(rd, env_mode, acc), 0.18)
-                col = bs.visuals.v3_add(bs.visuals.v3_scale(col, fog * ev_gain), bs.visuals.v3_scale(fog_col, 1.0 - fog))
-                if hit_glb && glb_shutter_w < 0.99 {
-                    let env_bg = bs.visuals.v3_scale(bs.visuals.eval_arch_env(rd, env_mode, acc), 0.72 * ev_gain)
-                    col = bs.visuals.v3_mix(env_bg, col, glb_shutter_w)
+                let t = 0.05
+                let hit = false
+                let hit_mat = 0u64
+                let hit_p = ro
+                for _step in 0u64..96u64 {
+                    let p = bs.visuals.v3_add(ro, bs.visuals.v3_scale(rd, t))
+                    let res = eval_facility_hook_sdf(p, fac, hook.mounts)
+                    if res.d < 0.006 {
+                        hit = true
+                        hit_mat = res.mat
+                        hit_p = p
+                        break
+                    }
+                    t += res.d
+                    if t > 48.0 { break }
                 }
-                lin_rgb[off] = col.x
-                lin_rgb[off + 1u64] = col.y
-                lin_rgb[off + 2u64] = col.z
-                plate_w[pix_i] = if hit_mat == 105u64 {
-                    0.35
-                } else if !hit_glb && !is_dieg && t > 7.5 {
-                    0.26
+
+                let hit_n = bs.visuals.v3(0.0, 1.0, 0.0)
+                let hit_glb = false
+                let glb_shutter_w: f64 = 1.0
+                if has_glb {
+                    let max_t = if hit { t } else { 48.0 }
+                    let gh0 = bs.visuals.ray_intersect_glb_scene(glb_shutter.scene_open, ro, rd, max_t)
+                    let gh1 = if glb_shutter.use_two_tap {
+                        bs.visuals.ray_intersect_glb_scene(glb_shutter.scene_close, ro, rd, max_t)
+                    } else {
+                        gh0
+                    }
+                    if gh0.hit && gh1.hit {
+                        hit = true
+                        hit_glb = true
+                        t = 0.5 * (gh0.d + gh1.d)
+                        hit_mat = gh0.mat
+                        hit_p = bs.visuals.v3_add(ro, bs.visuals.v3_scale(rd, t))
+                        hit_n = bs.visuals.v3_norm(bs.visuals.v3_add(gh0.n, gh1.n))
+                    } else if gh0.hit || gh1.hit {
+                        let g = if gh0.hit { gh0 } else { gh1 }
+                        hit = true
+                        hit_glb = true
+                        glb_shutter_w = 0.5
+                        t = g.d
+                        hit_mat = g.mat
+                        hit_p = bs.visuals.v3_add(ro, bs.visuals.v3_scale(rd, t))
+                        hit_n = g.n
+                    }
+                }
+
+                if !hit {
+                    let env_sky = bs.visuals.eval_arch_env(rd, env_mode, acc)
+                    let sky_col = if has_hdri {
+                        bs.visuals.v3_scale(bs.visuals.v3_mix(env_sky, bs.visuals.sample_hdri_equirect(studio_hdri, rd), 0.55), 0.65 * ev_gain)
+                    } else {
+                        bs.visuals.v3_scale(env_sky, 0.72 * ev_gain)
+                    }
+                    acc_r += sky_col.x
+                    acc_g += sky_col.y
+                    acc_b += sky_col.z
+                    acc_pw += 0.80
                 } else {
-                    0.0
+                    let n = if hit_glb { hit_n } else { calc_unified_world_normal(hit_p, hit_mat, fac, hook.mounts) }
+                    let view_d = bs.visuals.v3_scale(rd, -1.0)
+                    let is_dieg = is_diegetic_mount_material(hit_mat, hook.mounts)
+                    let surf = if is_dieg {
+                        bs.visuals.eval_diegetic_mount_pbr_filtered(hit_mat, hook.mounts, hit_p, hook.mount_textures, acc, t, focal, rh)
+                    } else {
+                        eval_chapter_arch_material(hit_mat, hit_p, acc, pulse)
+                    }
+
+                    let shadow_origin = bs.visuals.v3_add(hit_p, bs.visuals.v3_scale(n, 0.025))
+                    let shadow_vis = if is_dieg {
+                        1.0
+                    } else {
+                        trace_chapter_soft_shadow(fac, hook.mounts, glb_shutter.scene_open, shadow_origin, key_dir, 9.0)
+                    }
+                    let geom_ao = if is_dieg {
+                        1.0
+                    } else {
+                        eval_chapter_ao_5tap(fac, hook.mounts, hit_p, n)
+                    }
+
+                    let direct_key = bs.visuals.eval_direct_pbr(n, view_d, key_dir, key_col, surf, shadow_vis)
+                    let direct_fill = bs.visuals.eval_direct_pbr(n, view_d, fill_dir, fill_col, surf, 0.65 + 0.35 * geom_ao)
+                    let direct_rim = bs.visuals.eval_direct_pbr(n, view_d, rim_dir, rim_col, surf, 1.0)
+                    let col = bs.visuals.v3_add(bs.visuals.v3_add(direct_key, direct_fill), bs.visuals.v3_add(direct_rim, surf.emissive))
+
+                    let refl = bs.visuals.v3_sub(rd, bs.visuals.v3_scale(n, 2.0 * bs.visuals.v3_dot(rd, n)))
+                    let env_diff = bs.visuals.eval_arch_env(n, env_mode, acc)
+                    let env_spec = bs.visuals.eval_arch_env(refl, env_mode, acc)
+                    let (ibl_diff, ibl_spec) = if has_hdri {
+                        (
+                            bs.visuals.v3_mix(env_diff, bs.visuals.sample_hdri_equirect(studio_hdri, n), 0.50),
+                            bs.visuals.v3_mix(env_spec, bs.visuals.sample_hdri_equirect(studio_hdri, refl), 0.55),
+                        )
+                    } else {
+                        (env_diff, env_spec)
+                    }
+                    let fres = std.f64.pow(1.0 - std.num.max(0.0, bs.visuals.v3_dot(n, view_d)), 4.0)
+                    let ibl_d_gain = 0.28 * geom_ao * (1.0 - surf.metallic * 0.65)
+                    let ibl_s_gain = (0.14 + 0.44 * surf.metallic + 0.24 * fres) * (1.0 - surf.roughness * 0.62) * (0.45 + 0.55 * geom_ao)
+                    col = bs.visuals.v3_add(col, bs.visuals.v3(
+                        surf.albedo.x * ibl_diff.x * ibl_d_gain + ibl_spec.x * ibl_s_gain,
+                        surf.albedo.y * ibl_diff.y * ibl_d_gain + ibl_spec.y * ibl_s_gain,
+                        surf.albedo.z * ibl_diff.z * ibl_d_gain + ibl_spec.z * ibl_s_gain,
+                    ))
+
+                    let fog = std.num.max(0.55, std.f64.exp(-t * 0.012))
+                    let fog_col = bs.visuals.v3_scale(bs.visuals.eval_arch_env(rd, env_mode, acc), 0.18)
+                    col = bs.visuals.v3_add(bs.visuals.v3_scale(col, fog * ev_gain), bs.visuals.v3_scale(fog_col, 1.0 - fog))
+                    if hit_glb && glb_shutter_w < 0.99 {
+                        let env_bg = bs.visuals.v3_scale(bs.visuals.eval_arch_env(rd, env_mode, acc), 0.72 * ev_gain)
+                        col = bs.visuals.v3_mix(env_bg, col, glb_shutter_w)
+                    }
+                    acc_r += col.x
+                    acc_g += col.y
+                    acc_b += col.z
+                    if hit_mat == 105u64 {
+                        acc_pw += 0.35
+                    }
                 }
             }
+            let pix_i = y * rw + x
+            let off = pix_i * 3u64
+            lin_rgb[off] = acc_r * inv_sub
+            lin_rgb[off + 1u64] = acc_g * inv_sub
+            lin_rgb[off + 2u64] = acc_b * inv_sub
+            plate_w[pix_i] = acc_pw * inv_sub
         }
     }
     let _ = composite_chapter_dust_linear(mut lin_rgb, rw, rh, ro, fwd, right, up, focal, acc, t_s, controls.seed)
@@ -398,15 +467,13 @@ pub fn render_chapter_3d_plate_with_resolver(
     let plate_rgb = load_resolved_plate_rgb_with_resolver(resolver, root, spec.shot_id, spec.plate_id, width, height)?
     let (_, studio_hdri) = load_resolved_hdri_for_shot_with_resolver(resolver, root, spec.shot_id, lighting_mood)?
     if backend == .BloodshotNative {
-        let desc = build_chapter_native_descriptor(spec, controls)
+        let desc = build_chapter_native_descriptor_at(spec, t_s, controls)
         desc.canvas.deep = false
         desc.bg_plate_rgb = plate_rgb
         desc.plate_width = width
         desc.plate_height = height
         desc.studio_hdri = studio_hdri
-        desc.glb_scene = load_chapter_glb_scene(spec, root)
-        desc.diegetic_textures = load_chapter_diegetic_textures(spec, root)
-        desc.font_ttf_bytes = load_kufam_font_bytes(root)
+        populate_chapter_native_assets(mut desc, spec, root, t_s, controls)
         let t_ns = std.f64.round(std.num.max(0.0, t_s) * 1000000000.0).to_u64()
         let png_bytes = bs.engine_bridge.render_native_still_png(desc, t_ns, width, height)
         let dec = bs.png.decode_png_rgb(png_bytes.view_of()) catch {
