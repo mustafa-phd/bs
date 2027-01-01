@@ -1,0 +1,152 @@
+namespace bs.preflight
+
+priv fn make_test_var_font(os2_weight: u16, fvar_max: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(65536u32)
+    b.push_u16_be(2u16)
+    b.push_u16_be(0u16)
+    b.push_u16_be(0u16)
+    b.push_u16_be(0u16)
+    b.push_str("OS/2")
+    b.push_u32_be(0u32)
+    b.push_u32_be(44u32)
+    b.push_u32_be(8u32)
+    b.push_str("fvar")
+    b.push_u32_be(0u32)
+    b.push_u32_be(52u32)
+    b.push_u32_be(36u32)
+    b.push_u16_be(4u16)
+    b.push_u16_be(500u16)
+    b.push_u16_be(os2_weight)
+    b.push_u16_be(5u16)
+    b.push_u16_be(1u16)
+    b.push_u16_be(0u16)
+    b.push_u16_be(16u16)
+    b.push_u16_be(2u16)
+    b.push_u16_be(1u16)
+    b.push_u16_be(20u16)
+    b.push_u16_be(0u16)
+    b.push_u16_be(0u16)
+    b.push_str("wght")
+    b.push_u32_be(100u32 * 65536u32)
+    b.push_u32_be(400u32 * 65536u32)
+    b.push_u32_be(fvar_max * 65536u32)
+    b.push_u16_be(0u16)
+    b.push_u16_be(256u16)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "check-env runs all 4 stages before exiting, filters pinned waivers, and never waives hard errors" {
+    let valid_contract = provide { std.sys.Host } {
+        std.sys.Fs.read_text("standards/contract.v1.json")?
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let desc = bs.engine_bridge.build_studio_film_descriptor("preflight_test", bs.params.FilmParams.defaults().controls)
+        let good_audit = bs.engine_bridge.audit_bloodshot_capabilities(desc)
+        let bold_var_font = make_test_var_font(400u16, 900u32)
+
+        // Create workspace with valid contract, valid bundled variable fonts, and 1 pinned file warning (>450 lines)
+        std.sys.Fs.make_dir_all("ws_ce/standards")?
+        std.sys.Fs.make_dir_all("ws_ce/assets/fonts")?
+        std.sys.Fs.make_dir_all("ws_ce/videos/iraq-digital-govt/chapters")?
+        std.sys.write_text("ws_ce/standards/contract.v1.json", valid_contract)?
+        std.sys.Fs.write("ws_ce/assets/fonts/NotoKufiArabic[wght].ttf", bold_var_font)?
+        std.sys.Fs.write("ws_ce/assets/fonts/Kufam[wght].ttf", bold_var_font)?
+        let warn_buf = std.bytes.Bytes.with_capacity(4096u64)
+        for _ in 0u64..460u64 { warn_buf.push_str("// ok\n") }
+        let warn_src = warn_buf.to_str()?
+        std.sys.write_text("ws_ce/videos/iraq-digital-govt/chapters/warn_file.blood", warn_src)?
+
+        // 1. Invalid CLI flag exits 2u8
+        let bad_args = run_check_env_with_audit("ws_ce", ["check-env", "--bogus"], good_audit)
+        assert bad_args.exit_code == CHECK_ENV_EXIT_INVALID_ARGS
+
+        // 2. Strict mode without waivers runs all 4 stages and exits 3u8
+        let unwaived = run_check_env_with_audit("ws_ce", ["check-env", "--strict"], good_audit)
+        assert unwaived.stages_run == 4u64
+        assert unwaived.hard_errors == 0u64
+        assert unwaived.unwaived_warnings == 1u64
+        assert unwaived.exit_code == CHECK_ENV_EXIT_STRICT_WARNINGS
+
+        // 3. Strict mode WITH exact file+rule waiver runs all 4 stages and exits 0u8
+        let waived = run_check_env_with_audit(
+            "ws_ce",
+            ["check-env", "--strict", "--allow-waived", "ws_ce/videos/iraq-digital-govt/chapters/warn_file.blood:line_count_450"],
+            good_audit,
+        )
+        assert waived.stages_run == 4u64 && waived.hard_errors == 0u64
+        assert waived.waived_warnings == 1u64 && waived.unwaived_warnings == 0u64 && waived.unused_waivers == 0u64
+        assert waived.exit_code == CHECK_ENV_EXIT_OK
+
+        // 3a. Strict mode fails closed (exit 3u8) on unused or duplicate pinned waivers; non-strict exits 0u8
+        let stale_strict = run_check_env_with_audit(
+            "ws_ce",
+            [
+                "check-env", "--strict",
+                "--allow-waived", "ws_ce/videos/iraq-digital-govt/chapters/warn_file.blood:line_count_450",
+                "--allow-waived", "ws_ce/videos/iraq-digital-govt/chapters/warn_file.blood:line_count_450",
+                "--allow-waived", "ws_ce/videos/iraq-digital-govt/chapters/nonexistent.blood:file_size_25kb",
+            ],
+            good_audit,
+        )
+        assert stale_strict.waived_warnings == 1u64 && stale_strict.unwaived_warnings == 0u64
+        assert stale_strict.unused_waivers == 2u64 && stale_strict.exit_code == CHECK_ENV_EXIT_STRICT_WARNINGS
+        let stale_nonstrict = run_check_env_with_audit(
+            "ws_ce",
+            [
+                "check-env",
+                "--allow-waived", "ws_ce/videos/iraq-digital-govt/chapters/warn_file.blood:line_count_450",
+                "--allow-waived", "ws_ce/videos/iraq-digital-govt/chapters/nonexistent.blood:file_size_25kb",
+            ],
+            good_audit,
+        )
+        assert stale_nonstrict.unused_waivers == 1u64 && stale_nonstrict.exit_code == CHECK_ENV_EXIT_OK
+
+        // 3b. Adding a new unpinned >450-line file in the same directory fails strict mode with exit 3u8
+        std.sys.write_text("ws_ce/videos/iraq-digital-govt/chapters/new_warn_file.blood", warn_src)?
+        let unpinned_new = run_check_env_with_audit(
+            "ws_ce",
+            ["check-env", "--strict", "--allow-waived", "ws_ce/videos/iraq-digital-govt/chapters/warn_file.blood:line_count_450"],
+            good_audit,
+        )
+        assert unpinned_new.waived_warnings == 1u64
+        assert unpinned_new.unwaived_warnings == 1u64
+        assert unpinned_new.exit_code == CHECK_ENV_EXIT_STRICT_WARNINGS
+
+        // 4. Hard guardrail error inside directory is NEVER waived (exits 1u8, all 4 stages run)
+        std.sys.write_text("ws_ce/videos/iraq-digital-govt/chapters/leak.blood", "let k = std.crypto.SipKey {}\n")?
+        let hard_err = run_check_env_with_audit(
+            "ws_ce",
+            [
+                "check-env",
+                "--strict",
+                "--allow-waived",
+                "ws_ce/videos/iraq-digital-govt/chapters/warn_file.blood:line_count_450",
+                "--allow-legacy-waiver",
+            ],
+            good_audit,
+        )
+        assert hard_err.stages_run == 4u64
+        assert hard_err.hard_errors >= 1u64
+        assert hard_err.exit_code == CHECK_ENV_EXIT_HARD_ERROR
+
+        // 5. Missing contract fails Stage 2 with exit 1u8 even when guardrails are clean
+        std.sys.Fs.make_dir_all("ws_nocontract")?
+        let no_contract = run_check_env_with_audit("ws_nocontract", ["check-env", "--strict"], good_audit)
+        assert no_contract.stages_run == 4u64
+        assert no_contract.hard_errors >= 1u64
+        assert no_contract.exit_code == CHECK_ENV_EXIT_HARD_ERROR
+
+        // 6. Missing or light-only bundled NotoKufiArabic[wght].ttf is a non-waivable hard error (exit 1u8)
+        std.sys.Fs.make_dir_all("ws_badfont/standards")?
+        std.sys.Fs.make_dir_all("ws_badfont/assets/fonts")?
+        std.sys.write_text("ws_badfont/standards/contract.v1.json", valid_contract)?
+        std.sys.Fs.write("ws_badfont/assets/fonts/Kufam[wght].ttf", bold_var_font)?
+        let missing_font = run_check_env_with_audit("ws_badfont", ["check-env", "--strict", "--allow-legacy-waiver"], good_audit)
+        assert missing_font.hard_errors >= 1u64 && missing_font.exit_code == CHECK_ENV_EXIT_HARD_ERROR
+
+        std.sys.Fs.write("ws_badfont/assets/fonts/NotoKufiArabic[wght].ttf", make_test_var_font(400u16, 600u32))?
+        let light_font = run_check_env_with_audit("ws_badfont", ["check-env", "--strict", "--allow-legacy-waiver"], good_audit)
+        assert light_font.hard_errors >= 1u64 && light_font.exit_code == CHECK_ENV_EXIT_HARD_ERROR
+    }
+}
