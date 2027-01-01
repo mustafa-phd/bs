@@ -1,0 +1,151 @@
+/// Unit tests for fail-closed flash safety, 3-stage opening hook gate, and full live cadence +
+/// multi-shot layout cross-checking in `bs.retention_qa`.
+namespace bs.retention_qa
+
+priv fn make_valid_3stage_hook_timeline() -> DumpLayoutTimeline {
+    let sec = bs.timing.NS_PER_SEC
+    DumpLayoutTimeline {
+        video_slug: "ep_test",
+        duration_ns: 60u64 * sec,
+        fps: 60u64,
+        beat_grid_bpm: 120.0,
+        events: [
+            DumpLayoutEvent { id: "hook_01", source: "Seq", kind: "hook_0_20s", t_ns: 0u64, duration_ns: 20u64 * sec, causes_flash: false, mean_luminance: 0.12, red_ratio: 0.01 },
+            DumpLayoutEvent { id: "hook_thesis", source: "Seq", kind: "hook_thesis", t_ns: 0u64, duration_ns: 4u64 * sec, causes_flash: false, mean_luminance: 0.12, red_ratio: 0.01 },
+            DumpLayoutEvent { id: "hook_stake", source: "Seq", kind: "hook_stake", t_ns: 4u64 * sec, duration_ns: 8u64 * sec, causes_flash: false, mean_luminance: 0.14, red_ratio: 0.01 },
+            DumpLayoutEvent { id: "hook_roadmap", source: "Seq", kind: "hook_roadmap", t_ns: 12u64 * sec, duration_ns: 8u64 * sec, causes_flash: false, mean_luminance: 0.15, red_ratio: 0.01 },
+        ],
+    }
+}
+
+test "analyze_flash_safety fails closed when 0 events provide mean_luminance" {
+    let events: Vec<DumpLayoutEvent> = [
+        DumpLayoutEvent { id: "e1", source: "Seq", kind: "interrupt_4_8s", t_ns: 6000000000u64, duration_ns: 500000000u64, causes_flash: false },
+        DumpLayoutEvent { id: "e2", source: "Seq", kind: "interrupt_4_8s", t_ns: 12000000000u64, duration_ns: 500000000u64, causes_flash: false },
+    ]
+    let rep = analyze_flash_safety(events)
+    assert(!rep.passed)
+    assert(rep.remediation.contains("MISSING_LUMINANCE_SAMPLES"))
+}
+
+test "eval_gate_r1_hook verifies all 3 hook_intro_seq stages and fails when any stage is missing or out of window" {
+    let ok_tl = make_valid_3stage_hook_timeline()
+    let r_ok = eval_gate_r1_hook(ok_tl)
+    assert(r_ok.passed && r_ok.points == 20u64)
+
+    // Missing roadmap stage
+    let sec = bs.timing.NS_PER_SEC
+    let missing_roadmap = DumpLayoutTimeline {
+        video_slug: "ep_test",
+        duration_ns: 60u64 * sec,
+        fps: 60u64,
+        beat_grid_bpm: 120.0,
+        events: [
+            DumpLayoutEvent { id: "hook_01", source: "Seq", kind: "hook_0_20s", t_ns: 0u64, duration_ns: 20u64 * sec, causes_flash: false, mean_luminance: 0.12, red_ratio: 0.01 },
+            DumpLayoutEvent { id: "hook_thesis", source: "Seq", kind: "hook_thesis", t_ns: 0u64, duration_ns: 4u64 * sec, causes_flash: false, mean_luminance: 0.12, red_ratio: 0.01 },
+            DumpLayoutEvent { id: "hook_stake", source: "Seq", kind: "hook_stake", t_ns: 4u64 * sec, duration_ns: 8u64 * sec, causes_flash: false, mean_luminance: 0.14, red_ratio: 0.01 },
+        ],
+    }
+    let r_miss = eval_gate_r1_hook(missing_roadmap)
+    assert(!r_miss.passed && r_miss.points == 0u64 && r_miss.detail.contains("hook_roadmap"))
+
+    // Out-of-window stake stage (starts at 2s instead of >= 4s)
+    let bad_window = make_valid_3stage_hook_timeline()
+    bad_window.events[2].t_ns = 2u64 * sec
+    let r_bad = eval_gate_r1_hook(bad_window)
+    assert(!r_bad.passed && r_bad.detail.contains("hook_stake"))
+}
+
+test "cross_check_live_strings detects full cadence drift and multi-shot layout errors" {
+    let b = make_selftest_bundle()
+    b.r5_exempt_cues = [R5ExemptCueRule { segment_id: "seg_01", cta_kind: "mid_roll_subscribe" }]
+    b.timeline.r5_editorial_waivers = [R5EditorialWaiver { segment_id: "seg_99", reason: "approved waiver" }]
+
+    let cad = RetentionCadenceFile {
+        schema_version: "1.0.0",
+        video_slug: b.video_slug.clone(),
+        duration_ns: b.timeline.duration_ns,
+        fps: b.timeline.fps,
+        beat_grid_bpm: b.timeline.beat_grid_bpm,
+        timeline: .Some(b.timeline.clone()),
+        open_loops: b.open_loops.clone(),
+        motion_cues: b.motion_cues.clone(),
+        camera_lighting_shifts: b.camera_lighting_shifts.clone(),
+        ending_guard_s: b.ending_guard_s,
+        r5_exempt_cues: b.r5_exempt_cues.clone(),
+        r5_editorial_waivers: b.timeline.r5_editorial_waivers.clone(),
+    }
+    let lint_ok = std.json.encode(b.lint)
+    let ok_frames: Vec<bs.rtl_qc.DumpLayoutFrame> = [
+        bs.rtl_qc.DumpLayoutFrame {
+            frame: 0u64,
+            frame_w: 960.0,
+            frame_h: 540.0,
+            elements: [
+                bs.rtl_qc.DumpLayoutElement { id: "s1_title", role: "title", x: 100.0, y: 60.0, w: 600.0, h: 60.0 },
+            ],
+        },
+        bs.rtl_qc.DumpLayoutFrame {
+            frame: 0u64,
+            frame_w: 960.0,
+            frame_h: 540.0,
+            elements: [
+                bs.rtl_qc.DumpLayoutElement { id: "s2_title", role: "title", x: 100.0, y: 60.0, w: 600.0, h: 60.0 },
+            ],
+        },
+    ]
+    let layout_ok = std.json.encode(ok_frames)
+    let tl_ok = std.json.encode(cad)
+    assert(cross_check_live_strings(b, lint_ok, layout_ok, tl_ok).is_empty())
+
+    // Multi-shot layout with an empty shot fails closed
+    let bad_frames: Vec<bs.rtl_qc.DumpLayoutFrame> = [
+        bs.rtl_qc.DumpLayoutFrame { frame: 0u64, frame_w: 960.0, frame_h: 540.0, elements: [] },
+    ]
+    let layout_bad = std.json.encode(bad_frames)
+    assert(!cross_check_live_strings(b, lint_ok, layout_bad, tl_ok).is_empty())
+
+    // Drift in duration_ns of event[0]
+    let d_dur = cad.clone()
+    let tl_dur = b.timeline.clone()
+    tl_dur.events[0].duration_ns += 1000u64
+    d_dur.timeline = .Some(tl_dur)
+    assert(!cross_check_live_strings(b, lint_ok, layout_ok, std.json.encode(d_dur)).is_empty())
+
+    // Drift in causes_flash
+    let d_fl = cad.clone()
+    let tl_fl = b.timeline.clone()
+    tl_fl.events[0].causes_flash = true
+    d_fl.timeline = .Some(tl_fl)
+    assert(!cross_check_live_strings(b, lint_ok, layout_ok, std.json.encode(d_fl)).is_empty())
+
+    // Drift in ending_guard_s
+    let d_eg = cad.clone()
+    d_eg.ending_guard_s = 6u64
+    assert(!cross_check_live_strings(b, lint_ok, layout_ok, std.json.encode(d_eg)).is_empty())
+
+    // Drift in open_loops
+    let d_ol = cad.clone()
+    d_ol.open_loops = []
+    assert(!cross_check_live_strings(b, lint_ok, layout_ok, std.json.encode(d_ol)).is_empty())
+
+    // Drift in motion_cues
+    let d_mc = cad.clone()
+    d_mc.motion_cues = []
+    assert(!cross_check_live_strings(b, lint_ok, layout_ok, std.json.encode(d_mc)).is_empty())
+
+    // Drift in camera_lighting_shifts
+    let d_cs = cad.clone()
+    d_cs.camera_lighting_shifts = []
+    assert(!cross_check_live_strings(b, lint_ok, layout_ok, std.json.encode(d_cs)).is_empty())
+
+    // Drift in r5_exempt_cues
+    let d_ex = cad.clone()
+    d_ex.r5_exempt_cues = []
+    assert(!cross_check_live_strings(b, lint_ok, layout_ok, std.json.encode(d_ex)).is_empty())
+
+    // Drift in r5_editorial_waivers
+    let d_wv = cad.clone()
+    d_wv.r5_editorial_waivers = []
+    assert(!cross_check_live_strings(b, lint_ok, layout_ok, std.json.encode(d_wv)).is_empty())
+}

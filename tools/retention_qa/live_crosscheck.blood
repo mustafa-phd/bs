@@ -1,32 +1,184 @@
 /// Live CLI cross-check for `bs.retention_qa`: compares live episode CLI outputs
-/// (`--lint --json`, `--dump-layout f0 --json`, `--dump-retention-timeline`) against
+/// (`--lint --json`, `--dump-all-layouts f0`, `--dump-retention-timeline`) against
 /// the checked-in `retention_cadence.json` so stale artifacts fail closed.
 namespace bs.retention_qa
 
-@derive(std.Json)
-priv struct LiveLayoutElemCheck {
-    pub id: str = ""
-    pub role: str = ""
+priv fn f64_differs(a: f64, b: f64) -> bool {
+    let d = if a >= b { a - b } else { b - a }
+    d > 0.000001
 }
 
-@derive(std.Json)
-priv struct LiveLayoutFrameCheck {
-    pub frame: u64 = 0u64
-    pub frame_w: f64 = 0.0
-    pub frame_h: f64 = 0.0
-    pub elements: Vec<LiveLayoutElemCheck> = []
-}
-
-priv fn decode_live_timeline(raw: str) -> Option<DumpLayoutTimeline> {
-    if (try std.json.decode<RetentionCadenceFile>(raw)) is .Ok(cad) {
-        if cad.timeline is .Some(tl) {
-            return .Some(tl)
+priv fn compare_open_loops(disk: Vec<bs.retention.OpenLoopCue>, live: Vec<bs.retention.OpenLoopCue>, mut errs: Vec<str>) {
+    if disk.len() != live.len() {
+        errs.push("STALE_RETENTION_CADENCE: open_loops count mismatch (disk=${disk.len()}, live=${live.len()})")
+        return
+    }
+    for i in 0u64..disk.len() {
+        let a = disk[i]
+        let b = live[i]
+        if a.loop_id != b.loop_id || a.chapter_id != b.chapter_id || a.open_t_ns != b.open_t_ns || a.payoff_t_ns != b.payoff_t_ns || a.question_ar != b.question_ar || a.payoff_summary_ar != b.payoff_summary_ar {
+            errs.push("STALE_RETENTION_CADENCE: open_loops[$i] mismatch (disk=${a.loop_id}@${a.open_t_ns}, live=${b.loop_id}@${b.open_t_ns})")
+            return
         }
     }
-    if (try std.json.decode<DumpLayoutTimeline>(raw)) is .Ok(tl) {
-        return .Some(tl)
+}
+
+priv fn compare_motion_cues(disk: Vec<bs.retention.MotionCueContract>, live: Vec<bs.retention.MotionCueContract>, mut errs: Vec<str>) {
+    if disk.len() != live.len() {
+        errs.push("STALE_RETENTION_CADENCE: motion_cues count mismatch (disk=${disk.len()}, live=${live.len()})")
+        return
     }
-    .None
+    for i in 0u64..disk.len() {
+        let a = disk[i]
+        let b = live[i]
+        if a.cue_id != b.cue_id || a.chapter_id != b.chapter_id || a.pattern != b.pattern || a.start_ns != b.start_ns || a.duration_ns != b.duration_ns || f64_differs(a.beat_period_s, b.beat_period_s) || f64_differs(a.amplitude, b.amplitude) || a.causes_flash != b.causes_flash {
+            errs.push("STALE_RETENTION_CADENCE: motion_cues[$i] mismatch (disk=${a.cue_id}/${a.pattern}, live=${b.cue_id}/${b.pattern})")
+            return
+        }
+    }
+}
+
+priv fn compare_camera_shifts(disk: Vec<bs.retention.CameraLightingShiftCue>, live: Vec<bs.retention.CameraLightingShiftCue>, mut errs: Vec<str>) {
+    if disk.len() != live.len() {
+        errs.push("STALE_RETENTION_CADENCE: camera_lighting_shifts count mismatch (disk=${disk.len()}, live=${live.len()})")
+        return
+    }
+    for i in 0u64..disk.len() {
+        let a = disk[i]
+        let b = live[i]
+        if a.shift_id != b.shift_id || a.chapter_id != b.chapter_id || a.t_ns != b.t_ns || a.duration_ns != b.duration_ns || a.camera_move != b.camera_move || a.lighting_shift != b.lighting_shift || f64_differs(a.flash_rate_hz, b.flash_rate_hz) || a.causes_flash != b.causes_flash {
+            errs.push("STALE_RETENTION_CADENCE: camera_lighting_shifts[$i] mismatch (disk=${a.shift_id}, live=${b.shift_id})")
+            return
+        }
+    }
+}
+
+priv fn compare_r5_exempt_cues(disk: Vec<R5ExemptCueRule>, live: Vec<R5ExemptCueRule>, mut errs: Vec<str>) {
+    if disk.len() != live.len() {
+        errs.push("STALE_RETENTION_CADENCE: r5_exempt_cues count mismatch (disk=${disk.len()}, live=${live.len()})")
+        return
+    }
+    for i in 0u64..disk.len() {
+        let a = disk[i]
+        let b = live[i]
+        if a.segment_id != b.segment_id || a.cta_kind != b.cta_kind {
+            errs.push("STALE_RETENTION_CADENCE: r5_exempt_cues[$i] mismatch (disk=${a.segment_id}/${a.cta_kind}, live=${b.segment_id}/${b.cta_kind})")
+            return
+        }
+    }
+}
+
+priv fn compare_r5_waivers(disk: Vec<R5EditorialWaiver>, live: Vec<R5EditorialWaiver>, mut errs: Vec<str>) {
+    if disk.len() != live.len() {
+        errs.push("STALE_RETENTION_CADENCE: r5_editorial_waivers count mismatch (disk=${disk.len()}, live=${live.len()})")
+        return
+    }
+    for i in 0u64..disk.len() {
+        let a = disk[i]
+        let b = live[i]
+        if a.segment_id != b.segment_id || a.reason != b.reason {
+            errs.push("STALE_RETENTION_CADENCE: r5_editorial_waivers[$i] mismatch (disk=${a.segment_id}, live=${b.segment_id})")
+            return
+        }
+    }
+}
+
+priv fn check_live_lint_str(label: str, raw: str, mut errs: Vec<str>) {
+    if raw.trim().is_empty() {
+        errs.push("LIVE_LINT_EMPTY: $label: file is empty")
+        return
+    }
+    match (try parse_lint_json(raw)) {
+        .Err(std.json.Bad { .. }) => errs.push("LIVE_LINT_INVALID_JSON: $label")
+        .Ok(lint) => {
+            if !is_lint_clean(lint) {
+                errs.push("LIVE_LINT_NOT_CLEAN: $label status=${lint.status} defects=${lint.defects.len()}")
+            }
+        }
+    }
+}
+
+priv fn check_live_layout_str(label: str, raw: str, mut errs: Vec<str>) {
+    if raw.trim().is_empty() {
+        errs.push("LIVE_LAYOUT_EMPTY: $label: file is empty")
+        return
+    }
+    match (try std.json.decode<Vec<bs.rtl_qc.DumpLayoutFrame>>(raw)) {
+        .Err(std.json.Bad { .. }) => {
+            errs.push("LIVE_LAYOUT_INVALID_JSON: $label (expected JSON array from --dump-all-layouts f0)")
+        }
+        .Ok(frames) => {
+            if frames.is_empty() {
+                errs.push("LIVE_LAYOUT_EMPTY: $label returned 0 layout frames")
+                return
+            }
+            for i in 0u64..frames.len() {
+                let fr = frames[i]
+                if fr.frame_w <= 0.0 || fr.frame_h <= 0.0 || fr.elements.is_empty() {
+                    errs.push("LIVE_LAYOUT_INVALID_SHOT: $label shot[$i] frame=${fr.frame_w}x${fr.frame_h} elements=${fr.elements.len()}")
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn check_live_timeline_str(bundle: RetentionQaBundle, label: str, raw: str, mut errs: Vec<str>) {
+    if raw.trim().is_empty() {
+        errs.push("LIVE_TIMELINE_EMPTY: $label: file is empty")
+        return
+    }
+    let cad = std.json.decode<RetentionCadenceFile>(raw) catch {
+        std.json.Bad { .. } => {
+            errs.push("LIVE_TIMELINE_INVALID_JSON: $label")
+            return
+        }
+    }
+    let .Some(live_tl) = cad.timeline else {
+        errs.push("LIVE_TIMELINE_INVALID_JSON: $label missing timeline object")
+        return
+    }
+    let disk_tl = bundle.timeline
+    if live_tl.duration_ns != disk_tl.duration_ns {
+        errs.push("STALE_RETENTION_CADENCE: duration_ns mismatch (disk=${disk_tl.duration_ns}, live=${live_tl.duration_ns})")
+    }
+    if live_tl.fps != disk_tl.fps {
+        errs.push("STALE_RETENTION_CADENCE: fps mismatch (disk=${disk_tl.fps}, live=${live_tl.fps})")
+    }
+    if cad.ending_guard_s != bundle.ending_guard_s {
+        errs.push("STALE_RETENTION_CADENCE: ending_guard_s mismatch (disk=${bundle.ending_guard_s}, live=${cad.ending_guard_s})")
+    }
+    if live_tl.events.len() != disk_tl.events.len() {
+        errs.push("STALE_RETENTION_CADENCE: event count mismatch (disk=${disk_tl.events.len()}, live=${live_tl.events.len()})")
+    } else {
+        for i in 0u64..disk_tl.events.len() {
+            let a = disk_tl.events[i]
+            let b = live_tl.events[i]
+            if a.id != b.id || a.kind != b.kind || a.t_ns != b.t_ns || a.duration_ns != b.duration_ns || a.causes_flash != b.causes_flash || f64_differs(a.mean_luminance, b.mean_luminance) || f64_differs(a.red_ratio, b.red_ratio) {
+                errs.push("STALE_RETENTION_CADENCE: event[$i] mismatch (disk=${a.id}/${a.kind}@${a.t_ns} dur=${a.duration_ns} flash=${a.causes_flash} lum=${a.mean_luminance} red=${a.red_ratio}, live=${b.id}/${b.kind}@${b.t_ns} dur=${b.duration_ns} flash=${b.causes_flash} lum=${b.mean_luminance} red=${b.red_ratio})")
+                break
+            }
+        }
+    }
+    compare_open_loops(bundle.open_loops, cad.open_loops, mut errs)
+    compare_motion_cues(bundle.motion_cues, cad.motion_cues, mut errs)
+    compare_camera_shifts(bundle.camera_lighting_shifts, cad.camera_lighting_shifts, mut errs)
+    compare_r5_exempt_cues(bundle.r5_exempt_cues, cad.r5_exempt_cues, mut errs)
+    compare_r5_waivers(disk_tl.r5_editorial_waivers, cad.r5_editorial_waivers, mut errs)
+}
+
+/// Cross-checks in-memory live CLI stdout strings against `bundle`.
+pub fn cross_check_live_strings(
+    bundle: RetentionQaBundle,
+    live_lint_raw: str,
+    live_layout_raw: str,
+    live_timeline_raw: str,
+) -> Vec<str> {
+    let errs: Vec<str> = []
+    check_live_lint_str("live_lint", live_lint_raw, mut errs)
+    check_live_layout_str("live_layout", live_layout_raw, mut errs)
+    check_live_timeline_str(bundle, "live_timeline", live_timeline_raw, mut errs)
+    errs
 }
 
 /// Cross-checks live CLI output files against `bundle`.
@@ -38,84 +190,110 @@ pub fn cross_check_live_outputs(
     live_timeline_path: str,
 ) -> Vec<str> needs { std.sys.Fs } {
     let errs: Vec<str> = []
-
     if !live_lint_path.is_empty() {
         match (try bs.security.read_text_guarded(live_lint_path)) {
-            .Err(bs.security.GuardedReadError { message, .. }) => {
-                errs.push("LIVE_LINT_UNREADABLE: $live_lint_path: $message")
-            }
-            .Ok(raw) => {
-                if raw.trim().is_empty() {
-                    errs.push("LIVE_LINT_EMPTY: $live_lint_path: file is empty")
-                } else {
-                    match (try parse_lint_json(raw)) {
-                        .Err(std.json.Bad { .. }) => {
-                            errs.push("LIVE_LINT_INVALID_JSON: $live_lint_path")
-                        }
-                        .Ok(lint) => {
-                            if !is_lint_clean(lint) {
-                                errs.push("LIVE_LINT_NOT_CLEAN: $live_lint_path status=${lint.status} defects=${lint.defects.len()}")
-                            }
-                        }
-                    }
-                }
-            }
+            .Err(bs.security.GuardedReadError { message, .. }) => errs.push("LIVE_LINT_UNREADABLE: $live_lint_path: $message")
+            .Ok(raw) => check_live_lint_str(live_lint_path, raw, mut errs)
         }
     }
-
     if !live_layout_path.is_empty() {
         match (try bs.security.read_text_guarded(live_layout_path)) {
-            .Err(bs.security.GuardedReadError { message, .. }) => {
-                errs.push("LIVE_LAYOUT_UNREADABLE: $live_layout_path: $message")
-            }
-            .Ok(raw) => {
-                if raw.trim().is_empty() {
-                    errs.push("LIVE_LAYOUT_EMPTY: $live_layout_path: file is empty")
-                } else if (try std.json.decode<LiveLayoutFrameCheck>(raw)) is .Ok(lay) {
-                    if lay.frame_w <= 0.0 || lay.frame_h <= 0.0 || lay.elements.is_empty() {
-                        errs.push("LIVE_LAYOUT_EMPTY: $live_layout_path frame=${lay.frame_w}x${lay.frame_h} elements=${lay.elements.len()}")
-                    }
-                } else {
-                    errs.push("LIVE_LAYOUT_INVALID_JSON: $live_layout_path")
-                }
-            }
+            .Err(bs.security.GuardedReadError { message, .. }) => errs.push("LIVE_LAYOUT_UNREADABLE: $live_layout_path: $message")
+            .Ok(raw) => check_live_layout_str(live_layout_path, raw, mut errs)
         }
     }
-
     if !live_timeline_path.is_empty() {
         match (try bs.security.read_text_guarded(live_timeline_path)) {
-            .Err(bs.security.GuardedReadError { message, .. }) => {
-                errs.push("LIVE_TIMELINE_UNREADABLE: $live_timeline_path: $message")
-            }
-            .Ok(raw) => {
-                if raw.trim().is_empty() {
-                    errs.push("LIVE_TIMELINE_EMPTY: $live_timeline_path: file is empty")
-                } else if decode_live_timeline(raw) is .Some(live_tl) {
-                    let disk_tl = bundle.timeline
-                    if live_tl.duration_ns != disk_tl.duration_ns {
-                        errs.push("STALE_RETENTION_CADENCE: duration_ns mismatch (disk=${disk_tl.duration_ns}, live=${live_tl.duration_ns})")
+            .Err(bs.security.GuardedReadError { message, .. }) => errs.push("LIVE_TIMELINE_UNREADABLE: $live_timeline_path: $message")
+            .Ok(raw) => check_live_timeline_str(bundle, live_timeline_path, raw, mut errs)
+        }
+    }
+    errs
+}
+
+/// Discovers an episode's compiled `entry: "..."` symbol from `<episode_dir>/package.blood`, if present.
+pub fn discover_episode_entry_symbol(episode_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let pkg_path = std.path.join(episode_dir, "package.blood")
+    if !(std.sys.Fs.exists(pkg_path) ?? false) {
+        return .None
+    }
+    let raw = bs.security.read_text_guarded(pkg_path) catch {
+        bs.security.GuardedReadError { .. } => return .None
+    }
+    for line in raw.lines() {
+        let t = line.trim()
+        if t.starts_with("entry:") {
+            if (try t.find("\"")) is .Ok(q1) {
+                if (try t.find_from("\"", q1 + 1u64)) is .Ok(q2) {
+                    let sym = t[(q1 + 1u64)..q2].trim()
+                    if !sym.is_empty() {
+                        return .Some(sym.clone())
                     }
-                    if live_tl.fps != disk_tl.fps {
-                        errs.push("STALE_RETENTION_CADENCE: fps mismatch (disk=${disk_tl.fps}, live=${live_tl.fps})")
-                    }
-                    if live_tl.events.len() != disk_tl.events.len() {
-                        errs.push("STALE_RETENTION_CADENCE: event count mismatch (disk=${disk_tl.events.len()}, live=${live_tl.events.len()})")
-                    } else {
-                        for i in 0u64..disk_tl.events.len() {
-                            let a = disk_tl.events[i]
-                            let b = live_tl.events[i]
-                            if a.id != b.id || a.kind != b.kind || a.t_ns != b.t_ns {
-                                errs.push("STALE_RETENTION_CADENCE: event[$i] mismatch (disk=${a.id}/${a.kind}@${a.t_ns}, live=${b.id}/${b.kind}@${b.t_ns})")
-                                break
-                            }
-                        }
-                    }
-                } else {
-                    errs.push("LIVE_TIMELINE_INVALID_JSON: $live_timeline_path")
                 }
             }
         }
     }
+    .None
+}
 
-    errs
+priv fn run_ep_cli_capture(
+    ep_bin: str,
+    use_blood_run: bool,
+    repo_root: str,
+    entry: str,
+    ep_args: Vec<str>,
+) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = if use_blood_run {
+        let c = std.sys.command("blood")
+        c.args.push("--db")
+        c.args.push(std.path.join(repo_root, ".blood-db"))
+        c.args.push("--frozen")
+        c.args.push("run")
+        c.args.push(entry.clone())
+        c.args.push("--")
+        for a in ep_args { c.args.push(a.clone()) }
+        c
+    } else {
+        let c = std.sys.command(ep_bin)
+        for a in ep_args { c.args.push(a.clone()) }
+        c
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return .Err("LIVE_EXEC_FAILED: unable to execute $ep_bin")
+        std.sys.Nonzero { .. } => return .Err("LIVE_EXEC_NONZERO: $ep_bin exited non-zero for ${std.text.join(ep_args, " ")}")
+    }
+    let txt = std.bytes.to_str(out.stdout) catch {
+        std.Malformed { .. } => return .Err("LIVE_EXEC_NON_UTF8: non-UTF8 stdout from $ep_bin")
+    }
+    .Ok(txt)
+}
+
+/// Runs live CLI cross-checks (`--lint --json`, `--dump-all-layouts f0`, `--dump-retention-timeline`)
+/// for an episode directory that declares a `package.blood` entrypoint.
+pub fn verify_episode_live_crosscheck(
+    repo_root: str,
+    episode_dir: str,
+    bundle: RetentionQaBundle,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let .Some(entry) = discover_episode_entry_symbol(episode_dir) else {
+        return []
+    }
+    let bin_name = "ep_${entry.replace(".", "_").replace("-", "_")}"
+    let qc_dir = std.sys.Env.var("QC_BIN_DIR") ?? std.path.join(std.path.join(repo_root, "target"), "qc-bin")
+    let ep_bin = std.path.join(qc_dir, bin_name)
+    let use_blood_run = !(std.sys.Fs.exists(ep_bin) ?? false)
+
+    let lint_raw = match run_ep_cli_capture(ep_bin, use_blood_run, repo_root, entry, ["--lint", "--json"]) {
+        .Ok(s) => s
+        .Err(e) => return [e]
+    }
+    let layout_raw = match run_ep_cli_capture(ep_bin, use_blood_run, repo_root, entry, ["--dump-all-layouts", "f0"]) {
+        .Ok(s) => s
+        .Err(e) => return [e]
+    }
+    let tl_raw = match run_ep_cli_capture(ep_bin, use_blood_run, repo_root, entry, ["--dump-retention-timeline"]) {
+        .Ok(s) => s
+        .Err(e) => return [e]
+    }
+    cross_check_live_strings(bundle, lint_raw, layout_raw, tl_raw)
 }

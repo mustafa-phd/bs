@@ -191,7 +191,7 @@ BS_BRAND_QC_PKGS := \
 
 BS_RETENTION_QA_PKGS := \
 	components/cli_runtime components/editorial_core components/params \
-	components/retention components/security components/timing \
+	components/retention components/rtl_qc components/security components/timing \
 	components/tokens tools/retention_qa
 
 EP_BS_IRAQ_DIGITAL_GOVT_MAIN_PKGS := \
@@ -463,7 +463,7 @@ preflight: standards test geom-qa
 	        live_qa_glb=$$(mktemp); \
 	        trap 'rm -f "$$live_lint" "$$live_layout" "$$live_timeline" "$$live_qa_glb"' EXIT; \
 	        "$$ep_bin" --lint --json >"$$live_lint"; \
-	        "$$ep_bin" --dump-layout f0 --json >"$$live_layout"; \
+	        "$$ep_bin" --dump-all-layouts f0 >"$$live_layout"; \
 	        "$$ep_bin" --dump-retention-timeline >"$$live_timeline"; \
 	        "$$ep_bin" --params --json >/dev/null; \
 	        if ! "$$ep_bin" qa-glb >"$$live_qa_glb"; then \
@@ -566,26 +566,7 @@ qc: qc-bins preflight
 	    "$(QC_BIN_DIR)/bs_media" validate-themes "$$ep_dir/media_themes.json"; \
 	    "$(QC_BIN_DIR)/bs_standards_qc" check-episode-mp4s "$$ep_dir" $${mp4_qc_flags[@]+"$${mp4_qc_flags[@]}"}; \
 	    "$(QC_BIN_DIR)/bs_standards_qc" check-captions "$$ep_dir/captions"; \
-	    if [ -f "$$ep_dir/package.blood" ]; then \
-	      ep_entry=$$(sed -n 's/^[[:space:]]*entry:[[:space:]]*"\([^"]*\)".*/\1/p' "$$ep_dir/package.blood" | head -n1); \
-	      if [ -n "$$ep_entry" ]; then \
-	        ep_bin="$(QC_BIN_DIR)/ep_$$(printf '%s' "$$ep_entry" | tr '.-' '__')"; \
-	        live_lint=$$(mktemp); \
-	        live_layout=$$(mktemp); \
-	        live_timeline=$$(mktemp); \
-	        trap 'rm -f "$$digests_file" "$$live_lint" "$$live_layout" "$$live_timeline"' EXIT; \
-	        "$$ep_bin" --lint --json >"$$live_lint"; \
-	        "$$ep_bin" --dump-layout f0 --json >"$$live_layout"; \
-	        "$$ep_bin" --dump-retention-timeline >"$$live_timeline"; \
-	        for live_f in "$$live_lint" "$$live_layout" "$$live_timeline"; do \
-	          if [ ! -s "$$live_f" ]; then \
-	            echo "ERROR: empty live retention QA capture file: $$live_f" >&2; \
-	            exit 1; \
-	          fi; \
-	        done; \
-	        "$(QC_BIN_DIR)/bs_retention_qa" audit --episode "$$ep_dir" --live-lint "$$live_lint" --live-layout "$$live_layout" --live-timeline "$$live_timeline"; \
-	      fi; \
-	    fi; \
+	    "$(QC_BIN_DIR)/bs_standards_qc" check-audio-qa "$$ep_dir/audio_qa.json"; \
 	  ); \
 	done
 	@"$(QC_BIN_DIR)/bs_standards_qc" check-svg assets/brand
