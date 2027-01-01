@@ -33,6 +33,7 @@ pub struct DiskShotGateReport {
     pub model_version: str
     pub seed: u64
     pub manifest_sha256: str
+    pub inputs_sha256: str = ""
     pub min_shot_score: u64
     pub pass_rate_pct: f64
     pub passed: bool
@@ -53,6 +54,37 @@ priv fn basename_of(dir: str) -> str {
 }
 priv fn compute_manifest_sha256(episode_dir: str) -> Option<str> needs { std.sys.Fs } {
     match try bs.security.sha256_file(std.path.join(episode_dir, "asset_manifest.json")) { .Ok(h) => .Some(h), .Err(_) => .None }
+}
+
+/// Computes a deterministic composite freshness digest over `asset_manifest.json`,
+/// `media_manifest.json`, `media_themes.json`, `shot_plan.json`, and optional `shot_theme_map.json`.
+pub fn compute_episode_inputs_sha256(episode_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let asset_sha = match try bs.security.sha256_file(std.path.join(episode_dir, "asset_manifest.json")) {
+        .Ok(h) => h
+        .Err(_) => return .None
+    }
+    let acc = std.bytes.Bytes.new()
+    acc.push_str("asset_manifest.json=")
+    acc.push_str(asset_sha)
+    acc.push_str("\n")
+    let extra_files: Vec<str> = [
+        "media_manifest.json",
+        "media_themes.json",
+        "shot_plan.json",
+        "shot_theme_map.json",
+    ]
+    for fname in extra_files {
+        let fpath = std.path.join(episode_dir, fname)
+        let fsha = match try bs.security.sha256_file(fpath) {
+            .Ok(h) => h
+            .Err(_) => "missing"
+        }
+        acc.push_str(fname)
+        acc.push_str("=")
+        acc.push_str(fsha)
+        acc.push_str("\n")
+    }
+    .Some(bs.security.sha256_bytes(acc.view_of()))
 }
 priv fn png_bytes_have_c2pa(data: [u8]) -> bool { bs.security.has_c2pa_jumbf_marker(data) || bs.png.inspect_png_metadata(data).has_c2pa }
 priv fn sha256_hex_bytes(data: [u8]) -> str { bs.security.sha256_bytes(data) }
@@ -96,6 +128,7 @@ pub fn generate_episode_shot_gate_report_with_root(
     let sha_opt = compute_manifest_sha256(episode_dir)
     let manifest_valid = sha_opt is .Some(h) && h.len() == 64u64
     let sha = sha_opt ?? "missing_asset_manifest"
+    let inputs_sha = compute_episode_inputs_sha256(episode_dir) ?? "missing_episode_inputs"
     let themes = load_episode_media_themes(episode_dir)
     let theme_map = load_shot_theme_map(episode_dir)
     let mp_ctx = load_episode_manifest_plan_context(episode_dir)
@@ -219,7 +252,7 @@ pub fn generate_episode_shot_gate_report_with_root(
                 max_points: 30u64,
                 passed: sem_ok,
                 measured: sem.detail,
-                target: "local semantic similarity>=0.78 against media_themes.json with zero negative exclusions",
+                target: "clip_vlm>=${LOCAL_CLIP_SEMANTIC_FLOOR} and plate_vlm>=${LOCAL_SEMANTIC_THRESHOLD} against media_themes.json with zero negative exclusions",
                 remediation: if sem_ok { "" } else { "Align rendered still with media_themes.json prompt and eliminate negative exclusions" },
             },
             DiskShotCategoryScore {
@@ -299,6 +332,7 @@ pub fn generate_episode_shot_gate_report_with_root(
         model_version: report_model_ver,
         seed: LOCAL_SEMANTIC_SEED,
         manifest_sha256: sha,
+        inputs_sha256: inputs_sha,
         min_shot_score: min_score,
         pass_rate_pct: rate,
         passed: ep_ok,
@@ -382,6 +416,14 @@ pub fn verify_shot_gate_report_matches_clips(episode_dir: str) -> Vec<str> needs
         .Some(actual_manifest_sha) => {
             if rep.manifest_sha256 != actual_manifest_sha {
                 errs.push("stale manifest_sha256 in $rep_path: report=${rep.manifest_sha256}, disk=$actual_manifest_sha")
+            }
+        }
+    }
+    match compute_episode_inputs_sha256(episode_dir) {
+        .None => errs.push("unable to compute composite inputs_sha256 in $episode_dir")
+        .Some(actual_inputs_sha) => {
+            if !rep.inputs_sha256.is_empty() && rep.inputs_sha256 != actual_inputs_sha {
+                errs.push("stale inputs_sha256 in $rep_path: report=${rep.inputs_sha256}, disk=$actual_inputs_sha")
             }
         }
     }

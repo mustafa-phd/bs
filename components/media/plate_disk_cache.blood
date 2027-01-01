@@ -82,6 +82,59 @@ pub fn run_check_plates_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.St
     if diags.is_empty() { 0u8 } else { 1u8 }
 }
 
+priv fn is_allowed_manifest_root_key(k: str) -> bool {
+    k == "schema_version" || k == "video_slug" || k == "mappings"
+        || k == "resolution_compliance_pct" || k == "provenance_coverage_pct"
+}
+
+priv fn is_allowed_mapping_key(k: str) -> bool {
+    k == "shot_id" || k == "asset_path" || k == "bloodshot_interface"
+        || k == "provider" || k == "source_url" || k == "creator"
+        || k == "license" || k == "sha256" || k == "width"
+        || k == "height" || k == "color_space" || k == "is_8k"
+}
+
+/// Validates that raw `media_manifest.json` contains no unknown or conflicting keys (e.g. `attribution`).
+pub fn validate_media_manifest_json_keys(raw: str) -> Vec<PreflightDiagnostic> {
+    let diags: Vec<PreflightDiagnostic> = []
+    let bytes = std.bytes.of_str(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    while (try cur.next_field()) is .Ok(.Some(f)) {
+        let key = std.text.from_utf8_slice(f.key_raw) catch { std.Malformed { .. } => "<invalid-utf8>" }
+        if !is_allowed_manifest_root_key(key) {
+            diags.push(PreflightDiagnostic {
+                code: "UNKNOWN_MANIFEST_KEY",
+                asset_id: "media_manifest.json",
+                message: "unexpected top-level key '$key' in media_manifest.json",
+                remediation: "Remove undeclared schema key '$key' from media_manifest.json",
+            })
+            continue
+        }
+        if key == "mappings" {
+            let arr = f.value
+            let idx: u64 = 0u64
+            while (try arr.next_elem()) is .Ok(.Some(elem)) {
+                let obj = elem
+                let sid = elem.opt_str("shot_id") catch { std.json.Bad { .. } => .None }
+                let asset_id = sid ?? "mappings[$idx]"
+                while (try obj.next_field()) is .Ok(.Some(mf)) {
+                    let mkey = std.text.from_utf8_slice(mf.key_raw) catch { std.Malformed { .. } => "<invalid-utf8>" }
+                    if !is_allowed_mapping_key(mkey) {
+                        diags.push(PreflightDiagnostic {
+                            code: "UNKNOWN_MANIFEST_KEY",
+                            asset_id: asset_id.clone(),
+                            message: "unexpected/conflicting key '$mkey' in shot mapping '$asset_id'",
+                            remediation: "Remove undeclared key '$mkey' and regenerate via bs.media fetch-media",
+                        })
+                    }
+                }
+                idx += 1u64
+            }
+        }
+    }
+    diags
+}
+
 /// CLI handler for `bs.media verify-media-manifest <manifest_path> [--repo-root <dir>] [--allowlist <path>] [--json]`.
 pub fn run_verify_media_manifest_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
     if args.len() < 2u64 {
@@ -102,6 +155,10 @@ pub fn run_verify_media_manifest_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, s
         e => { std.sys.Stdio.eprintln("FAIL: [${e.code}] ${e.message}"); return 1u8 }
     }
     let rep = verify_media_manifest(repo_root, manifest, list)
+    for kd in validate_media_manifest_json_keys(raw) {
+        rep.diagnostics.push(kd.clone())
+        rep.passed = false
+    }
     if args.contains("--json") {
         bs.cli_runtime.write_line(std.json.encode(rep))
     } else {

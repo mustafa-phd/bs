@@ -21,7 +21,7 @@ from pathlib import Path
 
 from PIL import Image
 
-ONNX_MODEL_VERSION = "bs-vlm-siglip-base-patch16-224-int8-v3"
+ONNX_MODEL_VERSION = "bs-vlm-siglip-base-patch16-224-int8-v4"
 MODEL_SUBDIR = "siglip-base-patch16-224-int8"
 HF_COMMIT = "4649052661e53c7000355844105f8a1792088239"
 HF_BASE_URL = (
@@ -63,6 +63,53 @@ ADVERSARIAL_DISTRACTORS: tuple[str, ...] = (
     "a trade show exhibition booth table with banners and demo monitors",
     "a group of tourists standing with a guide inside a museum hallway",
     "a cartoon illustration or comic strip drawing",
+    (
+        "a brick commercial medical building exterior with large corporate roof "
+        "signage and parking lot"
+    ),
+    (
+        "a courtroom interior displaying foreign national flags behind a Taiwanese "
+        "or American judge"
+    ),
+    (
+        "a branded corporate logo sign printed on a white enclosure or prison "
+        "security monitor"
+    ),
+    "an open double wooden barn door seen from inside a dark rustic stone shed",
+    "a vintage 1950s black-and-white monochrome archival physics laboratory scan",
+    (
+        "a person outdoors holding a smartphone testing an acoustic military "
+        "sensor on a tripod"
+    ),
+    (
+        "daytime high-rise building construction site with yellow tower cranes "
+        "and concrete scaffolding"
+    ),
+)
+
+HARD_EXCLUSION_PROMPTS: tuple[str, ...] = (
+    (
+        "a Metrans railway freight container gantry crane with branded "
+        "shipping containers"
+    ),
+    (
+        "two foreign officials in dark suits signing a paper treaty at a "
+        "banquet table with flags"
+    ),
+    "a German Bundestag Reichstag parliament hall with blue tiered seating",
+    (
+        "the United States Supreme Court marble neoclassical pediment with Equal "
+        "Justice Under Law"
+    ),
+    "a 1970s East German Stasimuseum Berlin retro wood-paneled office exhibit",
+    "a faded vintage 1950s Fortepan archival film photograph of a desert town",
+    "a close-up of a German rapid COVID-19 antigen test kit with printed text",
+    (
+        "an empty Japanese Ritsumeikan university classroom mock courtroom with "
+        "light wood desks"
+    ),
+    "a flat scanned vintage Central Bank one dinar paper currency bill",
+    "military troops standing in formation on a dirt field in front of a palace",
 )
 
 _SCRIPT_REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -292,9 +339,9 @@ def _sigmoid(x: float) -> float:
 def calibrate_siglip_score(pos_cos: float, max_distractor_cos: float) -> float:
     """Monotonic sigmoid calibration with raw cosine floor and distractor margin."""
     margin = pos_cos - max_distractor_cos
-    pos_cal = _sigmoid(24.0 * (pos_cos - 0.018))
-    margin_cal = _sigmoid(22.0 * (margin - 0.020))
-    sim = 0.58 * pos_cal + 0.42 * margin_cal
+    pos_cal = _sigmoid(24.0 * (pos_cos - 0.016))
+    margin_cal = _sigmoid(28.0 * (margin - 0.014))
+    sim = 0.42 * pos_cal + 0.58 * margin_cal
     if pos_cos < 0.058:
         sim = min(sim, 0.45 + max(0.0, pos_cos) * 4.5)
     if margin <= 0.0:
@@ -336,11 +383,16 @@ def score_embedding_against_prompt(
     neg_embs = all_embs[len(pos_prompts) :]
     pos_cos = max(_dot(image_embedding, emb) for emb in pos_embs)
 
-    # Check visual semantic match against explicit negative prompts
+    # Check visual semantic match against explicit negative prompts & hard exclusions
     for neg, neg_emb in zip(filtered_negs, neg_embs, strict=True):
         neg_cos = _dot(image_embedding, neg_emb)
-        if neg_cos > 0.088 or (neg_cos > 0.082 and neg_cos >= pos_cos):
+        if neg_cos > 0.086 or (neg_cos > 0.078 and neg_cos >= pos_cos - 0.008):
             return 0.22, neg
+    hard_embs = rt.encode_texts(list(HARD_EXCLUSION_PROMPTS))
+    for excl, excl_emb in zip(HARD_EXCLUSION_PROMPTS, hard_embs, strict=True):
+        excl_cos = _dot(image_embedding, excl_emb)
+        if excl_cos > 0.086 or (excl_cos > 0.082 and excl_cos >= pos_cos):
+            return 0.22, excl
 
     # Adversarial distractor margin check
     distractor_sims = [_dot(image_embedding, d) for d in rt.distractor_embeddings()]

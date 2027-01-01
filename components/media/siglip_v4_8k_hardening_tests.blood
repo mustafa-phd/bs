@@ -1,0 +1,97 @@
+/// Unit tests for SigLIP v4 manifest verification hardening (non-direct URLs, foreign-landmark
+/// exclusions, unknown JSON keys, PLATE_IS_8K_MISMATCH) and 8K-targeted sourcing helpers.
+namespace bs.media
+
+test "verify_media_manifest rejects non-direct /wiki/File: URLs, foreign-landmark URLs, and PLATE_IS_8K_MISMATCH" {
+    provide { std.sys.Host } {
+        let list = load_media_allowlist(DEFAULT_ALLOWLIST_PATH)?
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("repo/assets/plates")?
+            let png = bs.png.encode_rgb_png(4u64, 4u64, Vec.filled(4u64 * 4u64 * 3u64, 128u8))
+            std.sys.Fs.write("repo/assets/plates/p.png", png)?
+            let sha = bs.security.sha256_bytes(png.view_of())
+            let m = MediaManifest {
+                schema_version: "1.0.0",
+                video_slug: "test-ep",
+                mappings: [
+                    ShotMapping {
+                        shot_id: "s42_reichstag",
+                        asset_path: "assets/plates/p.png",
+                        bloodshot_interface: "Tex2D",
+                        provider: "wikimedia_commons",
+                        source_url: "https://commons.wikimedia.org/wiki/File:Plenarsaal_des_Reichstagsgeb%C3%A4udes_rechts.jpg",
+                        creator: "Test",
+                        license: "CC-BY-SA-4.0",
+                        sha256: sha.clone(),
+                        width: 3840u64,
+                        height: 2160u64,
+                        color_space: "ITU-R BT.709",
+                        is_8k: true,
+                    },
+                ],
+                resolution_compliance_pct: 100.0,
+                provenance_coverage_pct: 100.0,
+            }
+            let rep = verify_media_manifest("repo", m, list)
+            assert !rep.passed
+            let has_non_direct = false
+            let has_foreign = false
+            let has_is_8k_mismatch = false
+            for d in rep.diagnostics {
+                if d.code == "NON_DIRECT_MEDIA_URL" { has_non_direct = true }
+                if d.code == "FOREIGN_LANDMARK_URL" { has_foreign = true }
+                if d.code == "PLATE_IS_8K_MISMATCH" { has_is_8k_mismatch = true }
+            }
+            assert has_non_direct
+            assert has_foreign
+            assert has_is_8k_mismatch
+        }
+    }
+}
+
+test "has_foreign_landmark_exclusion blocks all audited foreign institutional tokens" {
+    assert has_foreign_landmark_exclusion("building of tvtc headquarters")
+    assert has_foreign_landmark_exclusion("acoustic sensor tested at ramstein ab")
+    assert has_foreign_landmark_exclusion("taiwan constitutional court")
+    assert has_foreign_landmark_exclusion("2012-06-stasimuseum berlin")
+    assert has_foreign_landmark_exclusion("1 sound shore drive")
+    assert has_foreign_landmark_exclusion("us supreme court building")
+    assert has_foreign_landmark_exclusion("ritsumeikan university kyoto")
+    assert !has_foreign_landmark_exclusion("baghdad tigris river skyline iraq")
+}
+
+test "validate_media_manifest_json_keys rejects unknown attribution key and passes clean schema" {
+    let bad_json = "{\"schema_version\":\"1.0.0\",\"video_slug\":\"ep\",\"mappings\":[{\"shot_id\":\"s42\",\"asset_path\":\"assets/plates/a.png\",\"bloodshot_interface\":\"Tex2D\",\"provider\":\"wikimedia_commons\",\"source_url\":\"https://upload.wikimedia.org/a.jpg\",\"creator\":\"C\",\"license\":\"CC0\",\"attribution\":\"Conflict\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"width\":3840,\"height\":2160,\"color_space\":\"ITU-R BT.709\",\"is_8k\":false}],\"resolution_compliance_pct\":100.0,\"provenance_coverage_pct\":100.0}"
+    let bad_diags = validate_media_manifest_json_keys(bad_json)
+    assert !bad_diags.is_empty()
+    assert bad_diags[0].code == "UNKNOWN_MANIFEST_KEY"
+    assert bad_diags[0].message.contains("attribution")
+
+    let clean_json = "{\"schema_version\":\"1.0.0\",\"video_slug\":\"ep\",\"mappings\":[{\"shot_id\":\"s42\",\"asset_path\":\"assets/plates/a.png\",\"bloodshot_interface\":\"Tex2D\",\"provider\":\"wikimedia_commons\",\"source_url\":\"https://upload.wikimedia.org/a.jpg\",\"creator\":\"C\",\"license\":\"CC0\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"width\":3840,\"height\":2160,\"color_space\":\"ITU-R BT.709\",\"is_8k\":false}],\"resolution_compliance_pct\":100.0,\"provenance_coverage_pct\":100.0}"
+    assert validate_media_manifest_json_keys(clean_json).is_empty()
+}
+
+test "build_wikimedia_8k_search_url and LOC full-res IIIF prioritization" {
+    provide { std.sys.Host } {
+        let u0 = build_wikimedia_8k_search_url("Baghdad skyline", 0u64)
+        assert u0.contains("filewidth%3A%3E7679%20fileheight%3A%3E4319")
+        assert u0.contains("gsrlimit=50")
+        assert u0.contains("gsroffset=0")
+        let u50 = build_wikimedia_8k_search_url("Baghdad skyline", 50u64)
+        assert u50.contains("gsroffset=50")
+
+        let list = load_media_allowlist(DEFAULT_ALLOWLIST_PATH)?
+        let cluster = MotifQueryCluster {
+            cluster_id: "government_archives",
+            search_query: "archive library shelves",
+            tags: ["archive", "library"],
+            role: "background_8k",
+            prefer_8k: true,
+            shot_count: 5u64,
+        }
+        let body = "{\"results\":[{\"id\":\"1\",\"title\":\"Archive shelves\",\"description\":[\"Library archive\"],\"contributor\":[\"LOC\"],\"subject\":[\"Archives\"],\"image_url\":[\"https://tile.loc.gov/image-services/iiif/service:pnp:highsm:12345/full/pct:100/0/default.jpg\",\"https://tile.loc.gov/image-services/iiif/service:pnp:highsm:12345/full/pct:25/0/default.jpg#very-long-fragment-that-should-not-win\"]}]}"
+        let cands = pick_top_k_loc_candidates_from_body(body, cluster, list, 3u64)
+        assert cands.len() == 1u64
+        assert cands[0].source_url.contains("pct:100")
+    }
+}

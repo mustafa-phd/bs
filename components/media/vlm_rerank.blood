@@ -68,7 +68,6 @@ priv fn default_rerank_negatives(extra: Vec<str>) -> Vec<str> {
         "hong kong",
         "watermarked",
         "stock watermark",
-        "blank screen",
         "solid color",
         "litter",
         "garbage",
@@ -83,6 +82,16 @@ priv fn default_rerank_negatives(extra: Vec<str>) -> Vec<str> {
         "monastery figurines",
         "european palace",
         "pipeline map",
+        "foreign national flags",
+        "corporate brand logo",
+        "institutional building with large Arabic and English roof signage",
+        "rural wooden barn",
+        "monochrome archival scan",
+        "military sensor test",
+        "construction tower cranes",
+        "german reichstag",
+        "military formation parade",
+        "prison security monitor",
     ]
     for e in extra {
         let trimmed = e.trim()
@@ -113,17 +122,25 @@ pub fn score_candidate_pool_vlm(
 
     for req in plan.shots {
         if req.role == "environment_hdri" { continue }
+        let (shot_cid, _) = classify_shot_motif(req)
         let negs = default_rerank_negatives(req.negative_tags)
         for c in pool {
             if c.role == "environment_hdri" { continue }
+            if !c.cluster_id.is_empty() && c.cluster_id != shot_cid { continue }
             if filter_candidate(c) is .Some(_) || check_candidate_policy(c) is .Some(_) { continue }
             let rel_path = cache_path_for_candidate(c)
+            let img_abs = std.path.join(repo_root, rel_path)
+            let st_opt: Option<std.sys.Stat> = try std.sys.Fs.stat(img_abs)
+            if st_opt is .Some(st) {
+                // vlm_scorer.py enforces MAX_IMAGE_FILE_BYTES (50 MiB) when reading image files.
+                if st.len > bs.security.DEFAULT_MAX_IMAGE_BYTES { continue }
+            }
             let pair_key = vlm_pair_key(req.shot_id, rel_path)
             if seen_pairs.contains(pair_key) { continue }
             seen_pairs.insert(pair_key.clone())
             items.push(RerankBatchItem {
                 shot_id: pair_key,
-                image: std.path.join(repo_root, rel_path),
+                image: img_abs,
                 sha256: c.sha256.clone(),
                 prompt: req.prompt.clone(),
                 negatives: negs.clone(),
@@ -139,47 +156,61 @@ pub fn score_candidate_pool_vlm(
     let tmp_parent = std.path.join(repo_root, ".blood-cache")
     let tmp_dir = bs.security.create_private_temp_dir_in(tmp_parent, "bs_media_vlm")?
     defer { let _ = bs.security.remove_private_temp_dir_in(tmp_parent, tmp_dir) }
-    let req_path = std.path.join(tmp_dir, "rerank_batch.json")
     let cache_dir = std.path.join(repo_root, ".blood-cache/vlm-embeddings")
-    let payload = std.json.encode(RerankBatchRequest {
-        seed: 20260418u64,
-        cache_dir,
-        items,
-    })
-    std.sys.write_text(req_path, payload) catch {
-        std.sys.IoError { .. } => fail bs.security.SecurityError {
-            code: "VLM_BATCH_IO",
-            message: "unable to write VLM rerank batch file at $req_path",
-        }
-    }
 
-    let cmd = std.sys.command(bin)
-    cmd.args.push("--manifest-batch")
-    cmd.args.push(req_path)
-    cmd.args.push("--repo-root")
-    cmd.args.push(repo_root.clone())
-    cmd.args.push("--json")
-    let res = std.sys.Process.run(cmd) catch {
-        std.sys.IoError { .. } => fail bs.security.SecurityError {
-            code: "VLM_UNAVAILABLE",
-            message: "failed to spawn VLM scorer '$bin'",
+    // Chunk batch requests to stay safely under vlm_scorer.py's 10 MiB manifest-batch cap.
+    let chunk_size: u64 = 2000u64
+    let offset: u64 = 0u64
+    let chunk_idx: u64 = 0u64
+    while offset < items.len() {
+        let end = if offset + chunk_size < items.len() { offset + chunk_size } else { items.len() }
+        let chunk_items: Vec<RerankBatchItem> = []
+        for idx in offset..end {
+            chunk_items.push(items[idx].clone())
         }
-        std.sys.Nonzero { .. } => fail bs.security.SecurityError {
-            code: "VLM_UNAVAILABLE",
-            message: "VLM scorer '$bin' exited with non-zero status",
-        }
-    }
-    let decoded = std.json.decode<RerankBatchResponse>(res.stdout) catch {
-        std.json.Bad { .. } => fail bs.security.SecurityError {
-            code: "VLM_BAD_JSON",
-            message: "VLM scorer '$bin' returned invalid JSON",
-        }
-    }
-    for r in decoded.results {
-        scores.insert(r.shot_id.clone(), VlmCandidateScore {
-            similarity: r.similarity,
-            negative_hit: r.negative_hit.clone(),
+        let req_path = std.path.join(tmp_dir, "rerank_batch_${chunk_idx}.json")
+        let payload = std.json.encode(RerankBatchRequest {
+            seed: 20260418u64,
+            cache_dir: cache_dir.clone(),
+            items: chunk_items,
         })
+        std.sys.write_text(req_path, payload) catch {
+            std.sys.IoError { .. } => fail bs.security.SecurityError {
+                code: "VLM_BATCH_IO",
+                message: "unable to write VLM rerank batch file at $req_path",
+            }
+        }
+
+        let cmd = std.sys.command(bin)
+        cmd.args.push("--manifest-batch")
+        cmd.args.push(req_path)
+        cmd.args.push("--repo-root")
+        cmd.args.push(repo_root.clone())
+        cmd.args.push("--json")
+        let res = std.sys.Process.run(cmd) catch {
+            std.sys.IoError { .. } => fail bs.security.SecurityError {
+                code: "VLM_UNAVAILABLE",
+                message: "failed to spawn VLM scorer '$bin'",
+            }
+            std.sys.Nonzero { .. } => fail bs.security.SecurityError {
+                code: "VLM_UNAVAILABLE",
+                message: "VLM scorer '$bin' exited with non-zero status",
+            }
+        }
+        let decoded = std.json.decode<RerankBatchResponse>(res.stdout) catch {
+            std.json.Bad { .. } => fail bs.security.SecurityError {
+                code: "VLM_BAD_JSON",
+                message: "VLM scorer '$bin' returned invalid JSON",
+            }
+        }
+        for r in decoded.results {
+            scores.insert(r.shot_id.clone(), VlmCandidateScore {
+                similarity: r.similarity,
+                negative_hit: r.negative_hit.clone(),
+            })
+        }
+        offset = end
+        chunk_idx = chunk_idx + 1u64
     }
     scores
 }
@@ -242,13 +273,14 @@ pub fn select_best_candidate_with_opts(
         } else {
             -0.35
         }
-        let res_bonus = if req.prefer_8k && c.width == 7680u64 && c.height == 4320u64 { 0.25 } else { 0.0 }
+        let res_bonus = if req.prefer_8k && c.width == 7680u64 && c.height == 4320u64 { 0.35 } else { 0.0 }
+        let provider_bonus = if c.provider == "library_of_congress" || c.provider == "nasa_images" { 0.22 } else { 0.0 }
         let diversity_penalty = if opts.max_reuse > 0u64 && c.role != "environment_hdri" {
             (used.to_f64() / opts.max_reuse.to_f64()) * 0.12
         } else {
             0.0
         }
-        let score = tag_ratio * 0.45 + vlm_bonus + cluster_bonus + c.sharpness_score * 0.15 + res_bonus - diversity_penalty
+        let score = tag_ratio * 0.45 + vlm_bonus + cluster_bonus + c.sharpness_score * 0.15 + res_bonus + provider_bonus - diversity_penalty
         if score > best_score {
             best_score = score
             best_idx = .Some(i)
@@ -301,7 +333,7 @@ pub fn build_media_manifest_with_vlm(
     let max_reuse = compute_plate_reuse_cap(plate_shots, unique_plate_paths.len())
 
     for req in plan.shots {
-        let final_opt = select_best_candidate_with_opts(
+        let pass1 = select_best_candidate_with_opts(
             req,
             pool,
             usage_counts,
@@ -313,6 +345,38 @@ pub fn build_media_manifest_with_vlm(
                 min_vlm_similarity,
             },
         )
+        let pass2 = if pass1 is .Some(_) {
+            pass1
+        } else {
+            select_best_candidate_with_opts(
+                req,
+                pool,
+                usage_counts,
+                vlm_scores,
+                CandidateSelectOpts {
+                    max_reuse: 0u64,
+                    require_tag_match: true,
+                    require_cluster_match: true,
+                    min_vlm_similarity,
+                },
+            )
+        }
+        let final_opt = if pass2 is .Some(_) {
+            pass2
+        } else {
+            select_best_candidate_with_opts(
+                req,
+                pool,
+                usage_counts,
+                vlm_scores,
+                CandidateSelectOpts {
+                    max_reuse: 0u64,
+                    require_tag_match: false,
+                    require_cluster_match: true,
+                    min_vlm_similarity,
+                },
+            )
+        }
         if final_opt is .Some(m) {
             let prev = usage_counts.lookup(m.asset_path) ?? 0u64
             usage_counts.insert(m.asset_path.clone(), prev + 1u64)

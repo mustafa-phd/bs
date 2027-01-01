@@ -17,11 +17,40 @@ priv struct LocSearchResp {
     pub results: Vec<LocResultItem> = []
 }
 
+priv fn loc_url_resolution_rank(lo: str) -> u64 {
+    if lo.contains("pct:100") { 7u64 }
+    else if lo.contains("/full/full/") || lo.contains("/full/max/") { 6u64 }
+    else if lo.contains("/full/pct:50/") { 5u64 }
+    else if lo.contains("/image-services/iiif/") && lo.contains("/full/") { 4u64 }
+    else if lo.contains("/full/") { 3u64 }
+    else if lo.ends_with("v.jpg") || lo.ends_with("v.jpeg") { 2u64 }
+    else if lo.ends_with("r.jpg") || lo.ends_with("r.jpeg") { 1u64 }
+    else { 0u64 }
+}
+
+priv fn upgrade_loc_iiif_url(url: str) -> str {
+    let lo = std.text.ascii_lower_str(url)
+    if !lo.contains("/image-services/iiif/") {
+        return url.clone()
+    }
+    if lo.contains("/full/pct:6.25/") {
+        url.replace("/full/pct:6.25/", "/full/pct:50/")
+    } else if lo.contains("/full/pct:12.5/") {
+        url.replace("/full/pct:12.5/", "/full/pct:50/")
+    } else if lo.contains("/full/pct:25/") {
+        url.replace("/full/pct:25/", "/full/pct:50/")
+    } else {
+        url.clone()
+    }
+}
+
 priv fn pick_best_loc_image_url(
     urls: Vec<str>,
     list: bs.security.HostAllowlist,
 ) -> Option<str> {
     let best = ""
+    let best_rank = 0u64
+    let has_best = false
     for raw in urls {
         let trimmed = raw.trim()
         if trimmed.is_empty() { continue }
@@ -33,12 +62,14 @@ priv fn pick_best_loc_image_url(
         if !lo.starts_with("https://") { continue }
         if !lo.ends_with(".jpg") && !lo.ends_with(".jpeg") && !lo.ends_with(".png") { continue }
         if (try list.validate_url(clean)) is .Err(_) { continue }
-        // Prefer highest-resolution LOC tile/full URLs (usually last or containing `pct:100` / `full`)
-        if best.is_empty() || lo.contains("pct:100") || lo.contains("/full/") || clean.len() > best.len() {
+        let rank = loc_url_resolution_rank(lo)
+        if !has_best || rank > best_rank || (rank == best_rank && clean.len() < best.len()) {
             best = clean
+            best_rank = rank
+            has_best = true
         }
     }
-    if best.is_empty() { .None } else { .Some(best) }
+    if !has_best { .None } else { .Some(upgrade_loc_iiif_url(best)) }
 }
 
 /// Parses a Library of Congress `/photos/?fo=json` response body into ranked `MediaCandidate`s.
@@ -68,7 +99,9 @@ pub fn pick_top_k_loc_candidates_from_body(
         if check_candidate_metadata_policy(item.title, "$desc $subj", img_url, cand_tags) is .Some(_) {
             continue
         }
-        if is_foreign_landmark_mismatch(item.title, desc, subj, cluster) {
+        if is_foreign_landmark_mismatch(item.title, desc, subj, cluster)
+            || has_foreign_landmark_exclusion(normalize_url_for_landmark_check(img_url))
+        {
             continue
         }
         let creator = if item.contributor.is_empty() {
@@ -103,20 +136,53 @@ pub fn pick_top_k_loc_candidates_from_body(
     out
 }
 
-/// Keyless Library of Congress HTTPS photo search (`https://www.loc.gov/photos/?q=...&fo=json`).
+priv fn loc_search_query_for_cluster(cluster: MotifQueryCluster) -> str {
+    match cluster.cluster_id {
+        "oil_energy" => "highsmith oil refinery",
+        "oil_pumpjack" => "highsmith oil well pumpjack",
+        "ports_logistics" => "highsmith container port cranes",
+        "courthouse_facade" => "highsmith courthouse columns",
+        "courtroom_law" => "highsmith courtroom",
+        "ministry_office" => "highsmith modern office building",
+        "government_archives" => "highsmith library archive shelves",
+        _ => cluster.search_query.clone(),
+    }
+}
+
+/// Keyless Library of Congress HTTPS photo search (`https://www.loc.gov/photos/?q=...&fo=json&c=30`)
+/// with page-2 fallback when page 1 yields fewer than `max_k` candidates.
 pub fn fetch_loc_search_candidates(
     cluster: MotifQueryCluster,
     list: bs.security.HostAllowlist,
     max_k: u64,
 ) -> Vec<MediaCandidate> needs { std.sys.Process, std.sys.Stdio } {
     if max_k == 0u64 { return [] }
-    let enc_q = url_encode_query(cluster.search_query)
-    let url = "https://www.loc.gov/photos/?q=${enc_q}&fo=json&c=15"
-    let fetched = guarded_http_get_text(url, list, []) catch {
-        bs.security.SecurityError { code, message } => {
-            std.sys.Stdio.eprintln("WARN: Library of Congress search skipped (${cluster.cluster_id}): [$code] $message")
-            return []
+    let enc_q = url_encode_query(loc_search_query_for_cluster(cluster))
+    let out: Vec<MediaCandidate> = []
+    let seen = Set.new<str>()
+    let pages: Vec<u64> = [1u64, 2u64]
+    for page in pages {
+        if out.len() >= max_k { break }
+        let url = if page == 1u64 {
+            "https://www.loc.gov/photos/?q=${enc_q}&fo=json&c=30"
+        } else {
+            "https://www.loc.gov/photos/?q=${enc_q}&fo=json&c=30&sp=${page}"
+        }
+        let fetched = guarded_http_get_text(url, list, ["Accept: application/json"]) catch {
+            bs.security.SecurityError { code, message } => {
+                std.sys.Stdio.eprintln("WARN: Library of Congress search skipped (${cluster.cluster_id} p=$page): [$code] $message")
+                break
+            }
+        }
+        let page_cands = pick_top_k_loc_candidates_from_body(fetched.body, cluster, list, max_k)
+        if page_cands.is_empty() { break }
+        for c in page_cands {
+            if out.len() >= max_k { break }
+            if !seen.contains(c.source_url) {
+                seen.insert(c.source_url.clone())
+                out.push(c.clone())
+            }
         }
     }
-    pick_top_k_loc_candidates_from_body(fetched.body, cluster, list, max_k)
+    out
 }

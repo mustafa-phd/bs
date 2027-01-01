@@ -105,3 +105,90 @@ test "discover_episode_entry parses entry from package.blood" {
         assert discover_episode_entry("videos/missing").is_none()
     }
 }
+
+test "composite inputs_sha256 detects drift and verify_manifest_plan_coverage detects swapped overlapping plate" {
+    provide { std.sys.MemFs } {
+        let ep = "videos/ep_fresh"
+        std.sys.Fs.make_dir_all("$ep/clips")?
+        std.sys.Fs.make_dir_all("assets/plates")?
+        std.sys.write_text("workspace.blood", "Workspace { name: \"bs\" }\n")?
+        std.sys.write_text("$ep/asset_manifest.json", "{\"schema_version\":\"1.0.0\"}")?
+        std.sys.write_text("$ep/media_themes.json", "{\"s01\":{\"query\":\"Baghdad skyline\",\"context_ar\":\"\",\"motif\":\"skyline\",\"accent\":\"SKY\"}}")?
+        std.sys.write_text("$ep/shot_plan.json", "{\"schema_version\":\"1.0.0\",\"video_slug\":\"ep_fresh\",\"shots\":[{\"shot_id\":\"s01\"}]}")?
+
+        let plate_bytes = bs.png.encode_rgb_png(4u64, 4u64, Vec.filled(4u64 * 4u64 * 3u64, 64u8))
+        let plate_sha = bs.security.sha256_bytes(plate_bytes.view_of())
+        std.sys.Fs.write("assets/plates/p1.png", plate_bytes)?
+        std.sys.Fs.write("$ep/clips/s01.png", plate_bytes)?
+        std.sys.write_text(
+            "$ep/media_manifest.json",
+            "{\"schema_version\":\"1.0.0\",\"video_slug\":\"ep_fresh\",\"mappings\":[{\"shot_id\":\"s01\",\"asset_path\":\"assets/plates/p1.png\",\"provider\":\"wikimedia_commons\",\"license\":\"CC0\",\"sha256\":\"$plate_sha\",\"width\":3840,\"height\":2160,\"is_8k\":false}]}",
+        )?
+
+        let h1 = compute_episode_inputs_sha256(ep) ?? ""
+        assert h1.len() == 64u64
+
+        // Editing media_themes.json changes inputs_sha256 even when asset_manifest.json is untouched
+        std.sys.write_text("$ep/media_themes.json", "{\"s01\":{\"query\":\"Tigris bridge\",\"context_ar\":\"\",\"motif\":\"bridge\",\"accent\":\"SKY\"}}")?
+        let h2 = compute_episode_inputs_sha256(ep) ?? ""
+        assert h2.len() == 64u64 && h2 != h1
+
+        // Overlapping shot_id ("s01" in both disk_clip_ids and media_manifest.json): swapping plate on disk must fail
+        let ctx = load_episode_manifest_plan_context(ep)
+        let rep = DiskShotGateReport {
+            schema_version: "1.0.0",
+            video_slug: "ep_fresh",
+            model_version: "bs-vlm-siglip-base-patch16-224-int8-v4",
+            seed: LOCAL_SEMANTIC_SEED,
+            manifest_sha256: bs.security.sha256_file("$ep/asset_manifest.json")?,
+            inputs_sha256: h2.clone(),
+            min_shot_score: 100u64,
+            pass_rate_pct: 100.0,
+            passed: true,
+            shots: [
+                DiskShotScoreResult {
+                    shot_id: "s01",
+                    total_score: 100u64,
+                    max_score: 100u64,
+                    passed: true,
+                    byte_size: plate_bytes.len(),
+                    sha256: plate_sha.clone(),
+                    categories: [],
+                },
+            ],
+        }
+        assert verify_manifest_plan_coverage_in_report(ep, rep, ["s01"], ctx).is_empty()
+
+        // Swap plate bytes on disk without updating media_manifest.json
+        let swapped = bs.png.encode_rgb_png(4u64, 4u64, Vec.filled(4u64 * 4u64 * 3u64, 200u8))
+        std.sys.Fs.write("assets/plates/p1.png", swapped)?
+        let swap_errs = verify_manifest_plan_coverage_in_report(ep, rep, ["s01"], ctx)
+        assert !swap_errs.is_empty()
+        assert swap_errs[0].contains("stale on-disk plate sha256")
+    }
+}
+
+test "disk_gate_manifest flags PLATE_IS_8K_MISMATCH when is_8k is true on 3840x2160 plate" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let ep = "videos/ep_8k_chk"
+            std.sys.Fs.make_dir_all("$ep/clips")?
+            std.sys.Fs.make_dir_all("assets/plates")?
+            std.sys.write_text("workspace.blood", "Workspace { name: \"bs\" }\n")?
+            std.sys.write_text("$ep/asset_manifest.json", "{\"schema_version\":\"1.0.0\"}")?
+            std.sys.write_text("$ep/media_themes.json", "{\"paper_stack\":{\"query\":\"paper stack\",\"context_ar\":\"\",\"motif\":\"archive\",\"accent\":\"GOLD\"}}")?
+            let pbytes = bs.png.encode_rgb_png(4u64, 4u64, Vec.filled(4u64 * 4u64 * 3u64, 100u8))
+            let psha = bs.security.sha256_bytes(pbytes.view_of())
+            std.sys.Fs.write("assets/plates/p4k.png", pbytes)?
+            std.sys.write_text(
+                "$ep/media_manifest.json",
+                "{\"schema_version\":\"1.0.0\",\"video_slug\":\"ep_8k_chk\",\"mappings\":[{\"shot_id\":\"paper_stack\",\"asset_path\":\"assets/plates/p4k.png\",\"provider\":\"wikimedia_commons\",\"license\":\"CC0\",\"sha256\":\"$psha\",\"width\":3840,\"height\":2160,\"is_8k\":true}]}",
+            )?
+            let rep = generate_episode_shot_gate_report_with_root(ep, [], .None, false, ".")
+            assert !rep.passed
+            assert rep.shots.len() == 1u64
+            assert !rep.shots[0].categories[1].passed
+            assert rep.shots[0].categories[1].measured.contains("PLATE_IS_8K_MISMATCH")
+        }
+    }
+}
