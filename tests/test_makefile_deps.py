@@ -280,3 +280,48 @@ def test_makefile_audio_telemetry_fails_closed_on_null_platform(
     r_flat = _run_telemetry_extractor(script, flat_file, "facebook")
     assert r_flat.returncode == 0
     assert r_flat.stdout.strip().split("\t")[-1] == "256"
+
+
+def _extract_target_recipe(makefile_text: str, target: str) -> tuple[str, str]:
+    lines = makefile_text.splitlines()
+    header_re = re.compile(rf"^{re.escape(target)}:(.*)$")
+    for idx, line in enumerate(lines):
+        match = header_re.match(line)
+        if not match:
+            continue
+        prereqs = match.group(1).strip()
+        recipe_lines: list[str] = []
+        for next_line in lines[idx + 1 :]:
+            if next_line.startswith("\t"):
+                recipe_lines.append(next_line)
+            elif next_line.strip() == "" or next_line.startswith("#"):
+                continue
+            else:
+                break
+        return prereqs, "\n".join(recipe_lines)
+    raise AssertionError(f"Makefile target '{target}:' not found")
+
+
+def test_makefile_preflight_wires_audio_master_beat_grid() -> None:
+    makefile_text = MAKEFILE_PATH.read_text(encoding="utf-8")
+
+    preflight_prereqs, preflight_recipe = _extract_target_recipe(
+        makefile_text, "preflight"
+    )
+    assert "standards" in preflight_prereqs.split()
+    assert "--dump-beat-grid-manifest" in preflight_recipe
+    assert (
+        '"$(QC_BIN_DIR)/bs_audio_master" beat-grid --manifest "$$live_beat_grid"'
+        in preflight_recipe
+    )
+    assert 'trap \'rm -f ' in preflight_recipe
+    assert '"$$live_beat_grid"\' EXIT' in preflight_recipe
+
+    qc_prereqs, qc_recipe = _extract_target_recipe(makefile_text, "qc")
+    assert "preflight" in qc_prereqs.split(), (
+        "qc must depend on preflight to inherit beat-grid verification"
+    )
+    assert "bs_audio_master" not in qc_recipe, (
+        "qc must not duplicate bs_audio_master beat-grid already executed by preflight"
+    )
+

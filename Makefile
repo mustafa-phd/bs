@@ -446,7 +446,8 @@ preflight: standards test geom-qa
 	        live_layout=$$(mktemp); \
 	        live_timeline=$$(mktemp); \
 	        live_qa_glb=$$(mktemp); \
-	        trap 'rm -f "$$live_lint" "$$live_layout" "$$live_timeline" "$$live_qa_glb"' EXIT; \
+	        live_beat_grid=$$(mktemp); \
+	        trap 'rm -f "$$live_lint" "$$live_layout" "$$live_timeline" "$$live_qa_glb" "$$live_beat_grid"' EXIT; \
 	        "$$ep_bin" --lint --json >"$$live_lint"; \
 	        "$$ep_bin" --dump-all-layouts f0 >"$$live_layout"; \
 	        "$$ep_bin" --dump-retention-timeline >"$$live_timeline"; \
@@ -456,6 +457,18 @@ preflight: standards test geom-qa
 	          exit 1; \
 	        fi; \
 	        echo "CLEAN: $$ep_entry qa-glb passed"; \
+	        ep_usage=$$("$$ep_bin" 2>&1 || true); \
+	        case "$$ep_usage" in \
+	          *--dump-beat-grid-manifest*) \
+	            "$$ep_bin" --dump-beat-grid-manifest >"$$live_beat_grid"; \
+	            if [ ! -s "$$live_beat_grid" ]; then \
+	              echo "ERROR: empty live beat-grid manifest capture file: $$live_beat_grid" >&2; \
+	              exit 1; \
+	            fi; \
+	            "$(QC_BIN_DIR)/bs_audio_master" beat-grid --manifest "$$live_beat_grid" >/dev/null; \
+	            echo "CLEAN: $$ep_entry beat-grid passed"; \
+	            ;; \
+	        esac; \
 	        for live_f in "$$live_lint" "$$live_layout" "$$live_timeline"; do \
 	          if [ ! -s "$$live_f" ]; then \
 	            echo "ERROR: empty live retention QA capture file: $$live_f" >&2; \
