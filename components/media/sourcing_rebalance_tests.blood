@@ -1,0 +1,111 @@
+/// Regression tests for fail-closed VLM reranking, deterministic tie-breaking,
+/// balanced multi-provider quotas, and expanded negative exclusion lists.
+namespace bs.media
+
+priv fn make_rebalance_candidate(
+    cid: str,
+    url: str,
+    cluster_id: str,
+    tags: Vec<str>,
+) -> MediaCandidate {
+    MediaCandidate {
+        candidate_id: cid.clone(),
+        provider: "wikimedia_commons",
+        role: "background_8k",
+        source_url: url.clone(),
+        creator: "Unit Test",
+        license: "CC0",
+        width: 3840u64,
+        height: 2160u64,
+        color_space: "ITU-R BT.709",
+        pix_fmt: "yuv420p",
+        color_range: "tv",
+        hdr_enabled: false,
+        sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        tags: tags.clone(),
+        sharpness_score: 0.90,
+        byte_size: 1200000u64,
+        redirect_hops: [],
+        cluster_id: cluster_id.clone(),
+    }
+}
+
+test "build_media_manifest_with_vlm fails closed without cross-cluster or tagless fallback" {
+    let plan = ShotPlan {
+        schema_version: "1.0.0",
+        video_slug: "test-fail-closed",
+        shots: [
+            ShotRequest {
+                shot_id: "s01_servers",
+                prompt: "modern datacenter server racks aisle",
+                required_tags: ["datacenter", "servers"],
+                negative_tags: [],
+                role: "background_8k",
+                prefer_8k: false,
+            },
+        ],
+    }
+    // Candidate has wrong cluster_id and lacks required tags: must fail closed even with high VLM score.
+    let mismatched = make_rebalance_candidate(
+        "wiki_wrong_cluster",
+        "https://upload.wikimedia.org/wikipedia/commons/a/aa/wrong.jpg",
+        "baghdad_skyline",
+        ["baghdad", "bridge"],
+    )
+    let vlm_scores: Map<str, VlmCandidateScore> = Map.new()
+    vlm_scores.insert(
+        vlm_pair_key("s01_servers", cache_path_for_candidate(mismatched)),
+        VlmCandidateScore { similarity: 0.95, negative_hit: "" },
+    )
+    let manifest = build_media_manifest_with_vlm(plan, [mismatched], vlm_scores, 0.78)
+    assert manifest.mappings.is_empty()
+}
+
+test "sort_and_take_top_k breaks score ties deterministically by source_url then candidate_id" {
+    let c_b = make_rebalance_candidate(
+        "cand_2",
+        "https://upload.wikimedia.org/wikipedia/commons/b/b2/second.jpg",
+        "datacenter_servers",
+        ["servers"],
+    )
+    let c_a = make_rebalance_candidate(
+        "cand_1",
+        "https://upload.wikimedia.org/wikipedia/commons/a/a1/first.jpg",
+        "datacenter_servers",
+        ["servers"],
+    )
+    let scored: Vec<ScoredCandidate> = [
+        ScoredCandidate { score: 0.85, candidate: c_b.clone() },
+        ScoredCandidate { score: 0.85, candidate: c_a.clone() },
+    ]
+    let ordered = sort_and_take_top_k(mut scored, 2u64)
+    assert ordered.len() == 2u64
+    assert ordered[0].source_url == c_a.source_url
+    assert ordered[1].source_url == c_b.source_url
+}
+
+test "compute_provider_quotas reserves quotas for LOC, NASA orbital, and keyed providers" {
+    let q_orbital = compute_provider_quotas("earth_night_orbital", 6u64, 2u64)
+    assert q_orbital.fetch_cap == 12u64
+    assert q_orbital.nasa == 6u64
+    assert q_orbital.loc == 3u64
+    assert q_orbital.keyed == 3u64
+
+    let q_city = compute_provider_quotas("baghdad_skyline", 6u64, 0u64)
+    assert q_city.fetch_cap == 12u64
+    assert q_city.nasa == 0u64
+    assert q_city.loc == 3u64
+    assert q_city.keyed == 0u64
+}
+
+test "default_rerank_negatives preserves Iraq flag and map bans plus hard distractors" {
+    let negs = default_rerank_negatives(["custom_term"])
+    assert negs.contains("iraqi flag")
+    assert negs.contains("flag of iraq")
+    assert negs.contains("iraq map")
+    assert negs.contains("map of iraq")
+    assert negs.contains("litter")
+    assert negs.contains("supermarket shelf")
+    assert negs.contains("circuit pinout diagram")
+    assert negs.contains("custom_term")
+}
