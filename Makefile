@@ -8,7 +8,7 @@ BLOOD_VER ?= 0.0.28
 BLOOD_DB ?= $(CURDIR)/.blood-db
 QC_BIN_DIR ?= $(CURDIR)/target/qc-bin
 HOST_ARCH := $(shell uname -m 2>/dev/null)
-BLOOD_CPU ?= $(if $(filter x86_64,$(HOST_ARCH)),native,)
+BLOOD_CPU ?= $(if $(filter x86_64,$(HOST_ARCH)),x86-64-v3,)
 RUFF ?= ruff
 PYTEST ?= pytest
 PYTHON ?= python3
@@ -135,14 +135,100 @@ build-release:
 	    $(BLOOD) $(DB_FLAGS) build --release --opt=$(BLOOD_BUILD_OPT) "$$entry" -o "$$out"; \
 	  fi
 
-BLOOD_SHARED_SRCS := $(shell find components pipeline standards -name '*.blood' ! -name '*_tests.blood' 2>/dev/null) workspace.blood $(wildcard package.lock)
-TOOL_PREFLIGHT_SRCS := $(shell find tools/preflight -name '*.blood' ! -name '*_tests.blood' 2>/dev/null)
-TOOL_STANDARDS_QC_SRCS := $(shell find tools/standards_qc -name '*.blood' ! -name '*_tests.blood' 2>/dev/null)
-TOOL_LOOKDEV_SRCS := $(shell find tools/lookdev -name '*.blood' ! -name '*_tests.blood' 2>/dev/null)
-TOOL_SHOT_QC_SRCS := $(shell find tools/shot_qc -name '*.blood' ! -name '*_tests.blood' 2>/dev/null)
-TOOL_SEO_QC_SRCS := $(shell find tools/seo_qc -name '*.blood' ! -name '*_tests.blood' 2>/dev/null)
-TOOL_BRAND_QC_SRCS := $(shell find tools/brand_qc -name '*.blood' ! -name '*_tests.blood' 2>/dev/null)
-TOOL_RETENTION_QA_SRCS := $(shell find tools/retention_qa -name '*.blood' ! -name '*_tests.blood' 2>/dev/null)
+BLOOD_MANIFEST_SRCS := workspace.blood $(wildcard package.lock)
+pkg_blood_srcs = $(filter-out %_tests.blood,$(wildcard $(addsuffix /*.blood,$(1)) $(addsuffix /*/*.blood,$(1)) $(addsuffix /*/*/*.blood,$(1))))
+
+BS_PREFLIGHT_PKGS := \
+	components/audio_qc_core components/cli_guard components/cli_runtime \
+	components/editorial_core components/engine_bridge components/layout \
+	components/motion components/params components/png components/rtl_qc \
+	components/scene components/security components/timing components/tokens \
+	components/typography components/visuals pipeline standards tools/preflight
+
+BS_STANDARDS_QC_PKGS := \
+	components/audio_qc_core components/cli_guard components/cli_runtime \
+	components/editorial components/editorial_core components/layout \
+	components/motion components/params components/png components/rtl_qc \
+	components/scene components/security components/seo components/timing \
+	components/tokens components/typography components/visuals standards \
+	tools/standards_qc
+
+BS_LOOKDEV_PKGS := \
+	components/cli_guard components/cli_runtime components/editorial_core \
+	components/engine_bridge components/layout components/motion \
+	components/params components/png components/scene components/security \
+	components/timing components/tokens components/typography \
+	components/visuals tools/lookdev
+
+BS_SHOT_QC_PKGS := \
+	components/audio_qc_core components/cli_guard components/cli_runtime \
+	components/editorial_core components/layout components/motion \
+	components/params components/png components/rtl_qc components/scene \
+	components/security components/timing components/tokens \
+	components/typography components/visuals standards tools/shot_qc
+
+BS_EXPORT_PKGS := \
+	components/audio_qc_core components/cli_guard components/cli_runtime \
+	components/export components/params components/png components/scene \
+	components/security components/timing components/tokens standards
+
+BS_AUDIO_MASTER_PKGS := \
+	components/audio_master components/audio_qc_core \
+	components/cli_runtime components/security
+
+BS_MEDIA_PKGS := \
+	components/cli_runtime components/editorial_core components/media \
+	components/png components/security components/tokens
+
+BS_SEO_QC_PKGS := \
+	components/cli_runtime components/editorial components/editorial_core \
+	components/params components/png components/rtl_qc components/security \
+	components/seo components/timing components/tokens tools/seo_qc
+
+BS_BRAND_QC_PKGS := \
+	components/cli_runtime components/editorial_core components/png \
+	components/security components/tokens tools/brand_qc
+
+BS_RETENTION_QA_PKGS := \
+	components/cli_runtime components/editorial_core components/params \
+	components/retention components/security components/timing \
+	components/tokens tools/retention_qa
+
+EP_BS_IRAQ_DIGITAL_GOVT_MAIN_PKGS := \
+	components/cli_guard components/cli_runtime components/editorial \
+	components/editorial_core components/engine_bridge components/layout \
+	components/motion components/params components/png components/retention \
+	components/rtl_qc components/scene components/security components/seo \
+	components/timing components/tokens components/typography \
+	components/visuals videos/iraq-digital-govt
+
+MAKE_IS_PARALLEL := $(filter -j% --jobserver%,$(MAKEFLAGS))
+ifeq ($(origin BLOOD_JOBS),command line)
+BLOOD_BIN_JOBS := $(BLOOD_JOBS)
+else ifeq ($(strip $(MAKE_IS_PARALLEL)),)
+BLOOD_BIN_JOBS := $(BLOOD_JOBS)
+else
+BLOOD_BIN_JOBS := $(shell j=$(BLOOD_JOBS); if [ "$$j" -gt 2 ]; then echo $$(( (j + 1) / 2 )); else echo 1; fi)
+endif
+
+define build_qc_bin
+set -euo pipefail; \
+tmp="$(2).tmp.$$$$"; \
+err_log=$$(mktemp); \
+trap 'rm -f "$$tmp" "$$err_log"' EXIT; \
+if ! BLOOD_JOBS="$(BLOOD_BIN_JOBS)" BLOOD_THREADS="$(BLOOD_BIN_JOBS)" $(BLOOD) $(DB_FLAGS) build --release "$(1)" -o "$$tmp" 2>"$$err_log"; then \
+  if command -v flock >/dev/null 2>&1 && grep -qiE 'lock|busy|sqlite|corrupt|contention' "$$err_log"; then \
+    flock "$(BLOOD_DB)/.build.lock" env BLOOD_JOBS="$(BLOOD_BIN_JOBS)" BLOOD_THREADS="$(BLOOD_BIN_JOBS)" $(BLOOD) $(DB_FLAGS) build --release "$(1)" -o "$$tmp"; \
+  else \
+    cat "$$err_log" >&2; \
+    exit 1; \
+  fi; \
+elif [ -s "$$err_log" ]; then \
+  cat "$$err_log" >&2; \
+fi; \
+mv -f "$$tmp" "$(2)"; \
+touch "$(2)"
+endef
 
 CH01_PINNED_WAIVER_FLAGS := \
 	--allow-waived videos/iraq-digital-govt/chapters/ch01_ishtar_reliefs_tex.blood:file_size_25kb \
@@ -185,78 +271,53 @@ QC_BIN_FILES := \
 	$(QC_BIN_DIR)/bs_seo_qc \
 	$(QC_BIN_DIR)/bs_brand_qc
 
-$(QC_BIN_DIR)/bs_preflight: $(BLOOD_SHARED_SRCS) $(TOOL_PREFLIGHT_SRCS)
-	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
-	@$(BLOOD) $(DB_FLAGS) build --release bs.preflight.main -o "$@"
-	@touch "$@"
+EPISODE_BIN_FILES := \
+	$(QC_BIN_DIR)/ep_bs_iraq_digital_govt_main
 
-$(QC_BIN_DIR)/bs_standards_qc: $(BLOOD_SHARED_SRCS) $(TOOL_STANDARDS_QC_SRCS)
-	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
-	@$(BLOOD) $(DB_FLAGS) build --release bs.standards_qc.main -o "$@"
-	@touch "$@"
+$(sort $(BLOOD_DB) $(QC_BIN_DIR) target):
+	@mkdir -p "$@"
 
-$(QC_BIN_DIR)/bs_lookdev: $(BLOOD_SHARED_SRCS) $(TOOL_LOOKDEV_SRCS)
-	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
-	@$(BLOOD) $(DB_FLAGS) build --release bs.lookdev.main -o "$@"
-	@touch "$@"
+$(QC_BIN_DIR)/bs_preflight: $(BLOOD_MANIFEST_SRCS) $(call pkg_blood_srcs,$(BS_PREFLIGHT_PKGS)) | $(BLOOD_DB) $(QC_BIN_DIR)
+	@$(call build_qc_bin,bs.preflight.main,$@)
 
-$(QC_BIN_DIR)/bs_shot_qc: $(BLOOD_SHARED_SRCS) $(TOOL_SHOT_QC_SRCS)
-	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
-	@$(BLOOD) $(DB_FLAGS) build --release bs.shot_qc.main -o "$@"
-	@touch "$@"
+$(QC_BIN_DIR)/bs_standards_qc: $(BLOOD_MANIFEST_SRCS) $(call pkg_blood_srcs,$(BS_STANDARDS_QC_PKGS)) | $(BLOOD_DB) $(QC_BIN_DIR)
+	@$(call build_qc_bin,bs.standards_qc.main,$@)
 
-$(QC_BIN_DIR)/bs_export: $(BLOOD_SHARED_SRCS)
-	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
-	@$(BLOOD) $(DB_FLAGS) build --release bs.export.main -o "$@"
-	@touch "$@"
+$(QC_BIN_DIR)/bs_lookdev: $(BLOOD_MANIFEST_SRCS) $(call pkg_blood_srcs,$(BS_LOOKDEV_PKGS)) | $(BLOOD_DB) $(QC_BIN_DIR)
+	@$(call build_qc_bin,bs.lookdev.main,$@)
 
-$(QC_BIN_DIR)/bs_audio_master: $(BLOOD_SHARED_SRCS)
-	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
-	@$(BLOOD) $(DB_FLAGS) build --release bs.audio_master.main -o "$@"
-	@touch "$@"
+$(QC_BIN_DIR)/bs_shot_qc: $(BLOOD_MANIFEST_SRCS) $(call pkg_blood_srcs,$(BS_SHOT_QC_PKGS)) | $(BLOOD_DB) $(QC_BIN_DIR)
+	@$(call build_qc_bin,bs.shot_qc.main,$@)
 
-$(QC_BIN_DIR)/bs_media: $(BLOOD_SHARED_SRCS)
-	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
-	@$(BLOOD) $(DB_FLAGS) build --release bs.media.main -o "$@"
-	@touch "$@"
+$(QC_BIN_DIR)/bs_export: $(BLOOD_MANIFEST_SRCS) $(call pkg_blood_srcs,$(BS_EXPORT_PKGS)) | $(BLOOD_DB) $(QC_BIN_DIR)
+	@$(call build_qc_bin,bs.export.main,$@)
 
-$(QC_BIN_DIR)/bs_seo_qc: $(BLOOD_SHARED_SRCS) $(TOOL_SEO_QC_SRCS)
-	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
-	@$(BLOOD) $(DB_FLAGS) build --release bs.seo_qc.main -o "$@"
-	@touch "$@"
+$(QC_BIN_DIR)/bs_audio_master: $(BLOOD_MANIFEST_SRCS) $(call pkg_blood_srcs,$(BS_AUDIO_MASTER_PKGS)) | $(BLOOD_DB) $(QC_BIN_DIR)
+	@$(call build_qc_bin,bs.audio_master.main,$@)
 
-$(QC_BIN_DIR)/bs_brand_qc: $(BLOOD_SHARED_SRCS) $(TOOL_BRAND_QC_SRCS)
-	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
-	@$(BLOOD) $(DB_FLAGS) build --release bs.brand_qc.main -o "$@"
-	@touch "$@"
+$(QC_BIN_DIR)/bs_media: $(BLOOD_MANIFEST_SRCS) $(call pkg_blood_srcs,$(BS_MEDIA_PKGS)) | $(BLOOD_DB) $(QC_BIN_DIR)
+	@$(call build_qc_bin,bs.media.main,$@)
 
-$(QC_BIN_DIR)/bs_retention_qa: $(BLOOD_SHARED_SRCS) $(TOOL_RETENTION_QA_SRCS)
-	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
-	@$(BLOOD) $(DB_FLAGS) build --release bs.retention_qa.main -o "$@"
-	@touch "$@"
+$(QC_BIN_DIR)/bs_seo_qc: $(BLOOD_MANIFEST_SRCS) $(call pkg_blood_srcs,$(BS_SEO_QC_PKGS)) | $(BLOOD_DB) $(QC_BIN_DIR)
+	@$(call build_qc_bin,bs.seo_qc.main,$@)
 
-preflight-bins: $(PREFLIGHT_BIN_FILES)
-	@mkdir -p "$(BLOOD_DB)" "$(QC_BIN_DIR)"
-	@for pkg in videos/*/package.blood; do \
-	  [ -f "$$pkg" ] || continue; \
-	  ep_dir=$$(dirname "$$pkg"); \
-	  ep_entry=$$(sed -n 's/^[[:space:]]*entry:[[:space:]]*"\([^"]*\)".*/\1/p' "$$pkg" | head -n1); \
-	  if [ -n "$$ep_entry" ]; then \
-	    ep_bin="$(QC_BIN_DIR)/ep_$$(printf '%s' "$$ep_entry" | tr '.-' '__')"; \
-	    if [ ! -f "$$ep_bin" ] \
-	      || [ workspace.blood -nt "$$ep_bin" ] \
-	      || { [ -f package.lock ] && [ package.lock -nt "$$ep_bin" ]; } \
-	      || [ -n "$$(find "$$ep_dir" components pipeline standards -name '*.blood' ! -name '*_tests.blood' -newer "$$ep_bin" 2>/dev/null)" ]; then \
-	      $(BLOOD) $(DB_FLAGS) build --release "$$ep_entry" -o "$$ep_bin"; \
-	      touch "$$ep_bin"; \
-	    fi; \
-	  fi; \
-	done
+$(QC_BIN_DIR)/bs_brand_qc: $(BLOOD_MANIFEST_SRCS) $(call pkg_blood_srcs,$(BS_BRAND_QC_PKGS)) | $(BLOOD_DB) $(QC_BIN_DIR)
+	@$(call build_qc_bin,bs.brand_qc.main,$@)
+
+$(QC_BIN_DIR)/bs_retention_qa: $(BLOOD_MANIFEST_SRCS) $(call pkg_blood_srcs,$(BS_RETENTION_QA_PKGS)) | $(BLOOD_DB) $(QC_BIN_DIR)
+	@$(call build_qc_bin,bs.retention_qa.main,$@)
+
+$(QC_BIN_DIR)/ep_bs_iraq_digital_govt_main: $(BLOOD_MANIFEST_SRCS) $(call pkg_blood_srcs,$(EP_BS_IRAQ_DIGITAL_GOVT_MAIN_PKGS)) | $(BLOOD_DB) $(QC_BIN_DIR)
+	@$(call build_qc_bin,bs.iraq_digital_govt.main,$@)
+
+preflight-bins: $(PREFLIGHT_BIN_FILES) $(EPISODE_BIN_FILES)
 
 qc-bins: preflight-bins $(QC_BIN_FILES)
 
-standards: preflight-bins
-	@mkdir -p "$(BLOOD_DB)"
+CONTRACT_SCHEMA_STAMP := target/contract.schema.stamp
+
+$(CONTRACT_SCHEMA_STAMP): standards/contract.schema.json standards/contract.v1.json | target
+	@rm -f "$@"
 	@if command -v check-jsonschema >/dev/null 2>&1; then \
 	  check-jsonschema --schemafile standards/contract.schema.json standards/contract.v1.json; \
 	elif [ -x /opt/pipx/bin/check-jsonschema ]; then \
@@ -264,6 +325,10 @@ standards: preflight-bins
 	else \
 	  echo "ERROR: check-jsonschema not found"; exit 1; \
 	fi
+	@touch "$@"
+
+standards: preflight-bins $(CONTRACT_SCHEMA_STAMP)
+	@mkdir -p "$(BLOOD_DB)"
 	@"$(QC_BIN_DIR)/bs_preflight" standards-check .
 	@for ep in videos/*/episode.json; do \
 	  [ -f "$$ep" ] || continue; \

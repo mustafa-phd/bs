@@ -1,0 +1,181 @@
+"""Verify Makefile per-binary package closures match workspace.blood / package.blood."""
+
+from __future__ import annotations
+
+import pathlib
+import re
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+WORKSPACE_PATH = REPO_ROOT / "workspace.blood"
+MAKEFILE_PATH = REPO_ROOT / "Makefile"
+
+TOOL_BIN_PKGS_VARS: dict[str, str] = {
+    "tools/preflight": "BS_PREFLIGHT_PKGS",
+    "tools/standards_qc": "BS_STANDARDS_QC_PKGS",
+    "tools/lookdev": "BS_LOOKDEV_PKGS",
+    "tools/shot_qc": "BS_SHOT_QC_PKGS",
+    "components/export": "BS_EXPORT_PKGS",
+    "components/audio_master": "BS_AUDIO_MASTER_PKGS",
+    "components/media": "BS_MEDIA_PKGS",
+    "tools/seo_qc": "BS_SEO_QC_PKGS",
+    "tools/brand_qc": "BS_BRAND_QC_PKGS",
+    "tools/retention_qa": "BS_RETENTION_QA_PKGS",
+}
+
+
+def _strip_line_comments(text: str) -> str:
+    return "\n".join(line.split("//", 1)[0] for line in text.splitlines())
+
+
+def _extract_bracket_block(text: str, key: str) -> str:
+    match = re.search(rf"\b{re.escape(key)}\s*:\s*\[", text)
+    if not match:
+        return ""
+    idx = match.end()
+    depth = 1
+    while idx < len(text) and depth > 0:
+        ch = text[idx]
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+        idx += 1
+    return text[match.end() : idx - 1]
+
+
+def _load_workspace_packages() -> tuple[dict[str, dict[str, object]], dict[str, str]]:
+    ws_text = _strip_line_comments(WORKSPACE_PATH.read_text(encoding="utf-8"))
+    members_block = _extract_bracket_block(ws_text, "members")
+    members = re.findall(r'"([^"]+)"', members_block)
+    assert members, "workspace.blood must declare members"
+
+    pkg_info: dict[str, dict[str, object]] = {}
+    name_to_dir: dict[str, str] = {}
+    for member in members:
+        manifest = REPO_ROOT / member / "package.blood"
+        assert manifest.is_file(), f"Missing package.blood for {member}"
+        text = _strip_line_comments(manifest.read_text(encoding="utf-8"))
+        name_match = re.search(r'\bname\s*:\s*"([^"]+)"', text)
+        assert name_match, f"Missing package name in {manifest}"
+        pkg_name = name_match.group(1)
+
+        entry_match = re.search(r'\bentry\s*:\s*"([^"]+)"', text)
+        entry = entry_match.group(1) if entry_match else None
+
+        deps_block = _extract_bracket_block(text, "deps")
+        dep_names = re.findall(r'Dep\s*\{[^}]*\bname\s*:\s*"([^"]+)"', deps_block)
+
+        pkg_info[member] = {"name": pkg_name, "entry": entry, "dep_names": dep_names}
+        name_to_dir[pkg_name] = member
+
+    return pkg_info, name_to_dir
+
+
+def _transitive_closure(
+    root_dir: str,
+    pkg_info: dict[str, dict[str, object]],
+    name_to_dir: dict[str, str],
+) -> list[str]:
+    visited: set[str] = set()
+    stack = [root_dir]
+    while stack:
+        current = stack.pop()
+        if current in visited:
+            continue
+        visited.add(current)
+        dep_names = pkg_info[current]["dep_names"]
+        assert isinstance(dep_names, list)
+        for dep_name in dep_names:
+            dep_dir = name_to_dir.get(dep_name)
+            if dep_dir and dep_dir not in visited:
+                stack.append(dep_dir)
+    return sorted(visited)
+
+
+def _parse_makefile_list_vars(makefile_text: str) -> dict[str, list[str]]:
+    # Join backslash-continued lines
+    logical_lines: list[str] = []
+    buf = ""
+    for raw_line in makefile_text.splitlines():
+        if raw_line.rstrip().endswith("\\"):
+            buf += raw_line.rstrip()[:-1] + " "
+        else:
+            buf += raw_line
+            logical_lines.append(buf)
+            buf = ""
+    if buf:
+        logical_lines.append(buf)
+
+    result: dict[str, list[str]] = {}
+    for line in logical_lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        match = re.match(r"^([A-Z0-9_]+)\s*:?=\s*(.*)$", stripped)
+        if match:
+            var_name = match.group(1)
+            tokens = match.group(2).split()
+            result[var_name] = tokens
+    return result
+
+
+def _episode_var_name(entry: str) -> str:
+    slug = re.sub(r"[.-]", "_", entry).upper()
+    return f"EP_{slug}_PKGS"
+
+
+def test_makefile_per_binary_package_closures_match_manifests() -> None:
+    pkg_info, name_to_dir = _load_workspace_packages()
+    makefile_text = MAKEFILE_PATH.read_text(encoding="utf-8")
+    mk_vars = _parse_makefile_list_vars(makefile_text)
+
+    for pkg_dir, var_name in TOOL_BIN_PKGS_VARS.items():
+        assert var_name in mk_vars, f"Makefile is missing {var_name} for {pkg_dir}"
+        expected = _transitive_closure(pkg_dir, pkg_info, name_to_dir)
+        actual = sorted(mk_vars[var_name])
+        assert actual == expected, (
+            f"{var_name} drifted from package.blood transitive closure for {pkg_dir}:\n"
+            f"  missing: {sorted(set(expected) - set(actual))}\n"
+            f"  extra:   {sorted(set(actual) - set(expected))}"
+        )
+
+    episode_pkgs = [
+        (member, info["entry"])
+        for member, info in pkg_info.items()
+        if member.startswith("videos/") and info["entry"]
+    ]
+    assert episode_pkgs, "Expected at least one episode binary package under videos/"
+
+    for member, entry in episode_pkgs:
+        assert isinstance(entry, str)
+        var_name = _episode_var_name(entry)
+        assert var_name in mk_vars, (
+            f"Makefile is missing {var_name} for episode {member}"
+        )
+        expected = _transitive_closure(member, pkg_info, name_to_dir)
+        actual = sorted(mk_vars[var_name])
+        assert actual == expected, (
+            f"{var_name} drifted from package.blood transitive closure for {member}:\n"
+            f"  missing: {sorted(set(expected) - set(actual))}\n"
+            f"  extra:   {sorted(set(actual) - set(expected))}"
+        )
+
+
+def test_makefile_hygiene_scoped_deps_cpu_and_schema_stamp() -> None:
+    makefile_text = MAKEFILE_PATH.read_text(encoding="utf-8")
+
+    assert "BLOOD_SHARED_SRCS" not in makefile_text, "BLOOD_SHARED_SRCS must be removed"
+    assert "find \"$$ep_dir\" components pipeline standards" not in makefile_text, (
+        "preflight-bins must use Make targets instead of broad shell find -newer loops"
+    )
+    assert re.search(
+        r"^BLOOD_CPU\s*\?=\s*\$\(if \$\(filter x86_64,\$\(HOST_ARCH\)\),x86-64-v3,\)",
+        makefile_text,
+        re.MULTILINE,
+    ), "BLOOD_CPU default must be x86-64-v3 on x86_64"
+    assert "CONTRACT_SCHEMA_STAMP := target/contract.schema.stamp" in makefile_text
+    stamp_rule = (
+        "$(CONTRACT_SCHEMA_STAMP): "
+        "standards/contract.schema.json standards/contract.v1.json"
+    )
+    assert stamp_rule in makefile_text
