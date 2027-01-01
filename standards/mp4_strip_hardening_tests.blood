@@ -251,3 +251,57 @@ test "rejects fragmented MP4 boxes (moof, mfra, sidx, mvex) with MP4_FRAGMENTED_
     assert(!after_sz0.scan_error && after_sz0.udta_count == 0u64 && after_sz0.has_mdat)
     assert(stripped_sz0[stripped_sz0.len() - 3u64] == 0x42u8)
 }
+
+test "strip_mp4_udta_atomic_in_root rejects symlink targets via ReadNonBlockNoFollow and CreateNew blocks pre-existing tmp_path symlinks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "bs_mp4_sym_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let ws = tmp.join("ws")?
+        std.sys.Fs.make_dir_all("$ws/videos/ep02/exports")?
+
+        let ftyp = mk_box32("ftyp", std.bytes.of_str("isom").view_of())
+        let udta = mk_ffmpeg_empty_udta()
+        let moov = mk_box32("moov", udta.view_of())
+        let mdat = mk_box32("mdat", [0x11u8, 0x22u8, 0x33u8, 0x44u8])
+        let raw = std.bytes.Bytes.new()
+        raw.push_bytes(ftyp.view_of())
+        raw.push_bytes(moov.view_of())
+        raw.push_bytes(mdat.view_of())
+        let raw_vec = std.bytes.Bytes.into_vec(move raw)
+
+        let real_path = "$ws/videos/ep02/exports/real.mp4"
+        std.sys.Fs.write(real_path, raw_vec)?
+
+        // 1. In-workspace symlink target must fail closed with MP4_NON_REGULAR (O_NOFOLLOW)
+        let sym_target = "$ws/videos/ep02/exports/link_target.mp4"
+        std.sys.Fs.symlink(real_path, sym_target)?
+        assert (try strip_mp4_udta_atomic_in_root(ws, "videos/ep02/exports/link_target.mp4"))
+            is .Err(Mp4StripError { code: "MP4_NON_REGULAR", .. })
+        // Underlying real file was not modified
+        assert std.sys.Fs.read(real_path)? == raw_vec
+
+        // 2. Directory target must fail closed with MP4_NON_REGULAR
+        assert (try strip_mp4_udta_atomic_in_root(ws, "videos/ep02/exports"))
+            is .Err(Mp4StripError { code: "MP4_NON_REGULAR", .. })
+
+        // 3. Pre-existing symlink at tmp_path must fail closed with MP4_IO_WRITE (OpenHow.CreateNew)
+        let victim = "$ws/videos/ep02/exports/victim.txt"
+        std.sys.write_text(victim, "untouched")?
+        let pre_tmp = "$ws/videos/ep02/exports/preexisting.tmp.mp4"
+        std.sys.Fs.symlink(victim, pre_tmp)?
+
+        let in_fd = std.sys.Fs.open(real_path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+        defer { std.sys.Fs.close_quiet(move in_fd) }
+        let boxes: Vec<TopLevelBox> = [
+            TopLevelBox { kind: "ftyp", off: 0u64, size: ftyp.len() },
+            TopLevelBox { kind: "moov", off: ftyp.len(), size: moov.len() },
+            TopLevelBox { kind: "mdat", off: ftyp.len() + moov.len(), size: mdat.len() },
+        ]
+        let empty_moov = mk_box32("moov", [])
+        assert (try stream_rewritten_mp4_to_tmp(in_fd, pre_tmp, boxes.view_of(), empty_moov.view_of()))
+            is .Err(Mp4StripError { code: "MP4_IO_WRITE", .. })
+        // Victim file and symlink remain intact
+        assert std.sys.Fs.read_text(victim)? == "untouched"
+        assert (try std.sys.Fs.lstat(pre_tmp)).is_ok()
+    }
+}
