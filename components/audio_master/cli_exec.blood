@@ -88,6 +88,97 @@ priv fn check_output_file_not_symlink(path: str) needs { std.sys.Fs } fails { Au
     }
 }
 
+/// Captures an RFC 3339 UTC timestamp via `date_bin -u +%Y-%m-%dT%H:%M:%SZ`, failing closed on error.
+pub fn capture_utc_timestamp_rfc3339(date_bin: str) -> str needs { std.sys.Process } fails { AudioError } {
+    let date_cmd = std.sys.command(date_bin)
+    date_cmd.args.push("-u")
+    date_cmd.args.push("+%Y-%m-%dT%H:%M:%SZ")
+    let date_res = std.sys.Process.run(date_cmd) catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => fail AudioError {
+            code: "TIMESTAMP_FAILED",
+            message: "failed to obtain UTC timestamp from '$date_bin -u +%Y-%m-%dT%H:%M:%SZ'",
+        }
+    }
+    if date_res.status != (std.sys.Exit.Code { code: 0u8 }) {
+        fail AudioError {
+            code: "TIMESTAMP_FAILED",
+            message: "'$date_bin -u' exited non-zero",
+        }
+    }
+    let s = date_res.stdout.trim()
+    if (try std.time.parse_rfc3339(s)).is_err() {
+        fail AudioError {
+            code: "TIMESTAMP_INVALID",
+            message: "invalid RFC 3339 UTC timestamp '$s' returned by '$date_bin -u'",
+        }
+    }
+    s.clone()
+}
+
+/// Probes an encoded `.m4a` audio stream with `ffprobe` and parses it fail-closed via `parse_ffprobe_audio_json`.
+pub fn probe_encoded_m4a_stream(
+    ffprobe_bin: str,
+    m4a_path: str,
+) -> bs.audio_qc_core.FfprobeAudioStream needs { std.sys.Process } fails { AudioError } {
+    let safe_m4a = bs.security.validate_safe_media_path(m4a_path) catch {
+        bs.security.SecurityError { code, message } => fail AudioError { code, message }
+    }
+    let args: Vec<str> = ["-v", "error"]
+    bs.security.push_ffmpeg_protocol_whitelist(mut args, false)
+    args.push("-show_streams")
+    args.push("-print_format")
+    args.push("json")
+    bs.security.push_ffmpeg_output_path(mut args, safe_m4a)
+    let cmd = AudioCommand {
+        stage: "ffprobe_encoded_m4a",
+        program: ffprobe_bin.clone(),
+        args,
+    }
+    let r = execute_audio_command(cmd, true)?
+    bs.audio_qc_core.parse_ffprobe_audio_json(r.stdout) catch {
+        e => fail AudioError { code: e.code, message: e.message }
+    }
+}
+
+priv fn select_platform_post_aac(
+    qa_plat: str,
+    yt_post: Option<PlatformPostAacMetrics>,
+    fb_post: Option<PlatformPostAacMetrics>,
+    mla_post: Option<PlatformPostAacMetrics>,
+    mob_post: Option<PlatformPostAacMetrics>,
+    prev_post: Option<PlatformPostAacMetrics>,
+) -> PlatformPostAacMetrics fails { AudioError } {
+    let chosen: Option<PlatformPostAacMetrics> = match qa_plat {
+        "youtube" => yt_post
+        "facebook" => fb_post
+        "mla" => mla_post
+        "mobile" => mob_post
+        "preview" => prev_post
+        _ => .None
+    }
+    let .Some(pm) = chosen else {
+        fail AudioError {
+            code: "POST_AAC_METRICS_MISSING",
+            message: "missing measured post-AAC metrics for platform '$qa_plat'",
+        }
+    }
+    pm
+}
+
+priv fn platform_m4a_paths(ep: str, qa_plat: str) -> (str, str) fails { AudioError } {
+    match qa_plat {
+        "youtube" => ("videos/$ep/stems/audio_youtube_384k.m4a", "stems/audio_youtube_384k.m4a")
+        "facebook" => ("videos/$ep/stems/audio_facebook_256k.m4a", "stems/audio_facebook_256k.m4a")
+        "mla" => ("videos/$ep/stems/audio_mla_256k.m4a", "stems/audio_mla_256k.m4a")
+        "mobile" => ("videos/$ep/stems/audio_mobile_192k.m4a", "stems/audio_mobile_192k.m4a")
+        "preview" => ("videos/$ep/stems/audio_preview_128k.m4a", "stems/audio_preview_128k.m4a")
+        _ => fail AudioError {
+            code: "PLATFORM",
+            message: "unrecognized platform '$qa_plat' for encoded .m4a lookup",
+        }
+    }
+}
+
 /// Runs the live `bs.audio_master execute --execute` pipeline, allocating a private `0700`
 /// temporary directory for the ducked background tap and cleaning it up on all exit paths.
 pub fn run_audio_master_live_exec(
@@ -285,38 +376,25 @@ pub fn run_audio_master_live_exec(
     std.sys.write_text(telem_path, std.json.encode(telem)) catch {
         std.sys.IoError { .. } => { std.sys.Stdio.eprintln("FAIL [TELEMETRY_WRITE]: unable to write $telem_path"); return 1u8 }
     }
-    let master_sha = bs.security.sha256_file(master_wav) catch {
+    let qa_plat = if norm_plat == "all" { "youtube" } else { norm_plat.clone() }
+    let qa_target_kbps = bs.audio_qc_core.audio_nominal_bitrate_kbps(qa_plat) ?? 384u64
+    let qa_post = select_platform_post_aac(qa_plat, yt_post, fb_post, mla_post, mob_post, prev_post) catch {
+        e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
+    }
+    let (qa_m4a, qa_m4a_rel) = platform_m4a_paths(ep, qa_plat) catch {
+        e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
+    }
+    let probed = probe_encoded_m4a_stream(bins.ffprobe_bin, qa_m4a) catch {
+        e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
+    }
+    let m4a_sha = bs.security.sha256_file(qa_m4a) catch {
         bs.security.SecurityError { message, .. } => {
-            std.sys.Stdio.eprintln("FAIL [AUDIO_QA_SHA256]: unable to hash $master_wav: $message")
+            std.sys.Stdio.eprintln("FAIL [AUDIO_QA_SHA256]: unable to hash $qa_m4a: $message")
             return 1u8
         }
     }
-    let date_cmd = std.sys.command("date")
-    date_cmd.args.push("-u")
-    date_cmd.args.push("+%Y-%m-%dT%H:%M:%SZ")
-    let measured_at = "2026-01-01T00:00:00Z"
-    let date_res = std.sys.Process.run(date_cmd) catch {
-        std.sys.IoError { .. } | std.sys.Nonzero { .. } => std.sys.Output {
-            status: std.sys.Exit.Code { code: 1u8 },
-            stdout: "",
-            stderr: "",
-        }
-    }
-    if date_res.status == (std.sys.Exit.Code { code: 0u8 }) {
-        let s = date_res.stdout.trim()
-        if (try std.time.parse_rfc3339(s)).is_ok() {
-            measured_at = s.clone()
-        }
-    }
-    let qa_plat = if norm_plat == "all" { "youtube" } else { norm_plat.clone() }
-    let qa_target_kbps = bs.audio_qc_core.audio_nominal_bitrate_kbps(qa_plat) ?? 384u64
-    let qa_lufs = match yt_post {
-        .Some(pm) => pm.integrated_lufs
-        .None => m_master.integrated_lufs
-    }
-    let qa_tp = match yt_post {
-        .Some(pm) => pm.true_peak_dbtp
-        .None => m_master.true_peak_dbtp
+    let measured_at = capture_utc_timestamp_rfc3339("date") catch {
+        e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
     }
     let audio_qa_path = "videos/$ep/audio_qa.json"
     check_output_file_not_symlink(audio_qa_path) catch {
@@ -328,25 +406,25 @@ pub fn run_audio_master_live_exec(
         resampler: spec.resampler.clone(),
         resampler_precision: spec.resampler_precision,
         target_platform: qa_plat,
-        integrated_lufs: qa_lufs,
-        true_peak_dbtp: qa_tp,
+        integrated_lufs: qa_post.integrated_lufs,
+        true_peak_dbtp: qa_post.true_peak_dbtp,
         aac_headroom_dbtp: m_master.true_peak_dbtp,
         pre_aac_headroom_measured: true,
-        codec: "AAC-LC",
-        profile: "LC",
-        sample_rate_hz: 48000u64,
-        channels: 2u64,
-        bitrate_kbps: qa_target_kbps,
+        codec: probed.codec,
+        profile: probed.profile,
+        sample_rate_hz: probed.sample_rate_hz,
+        channels: probed.channels,
+        bitrate_kbps: probed.bitrate_kbps,
         target_bitrate_kbps: qa_target_kbps,
-        language: "ara",
+        language: probed.language,
         speech_separation_db: sep_rep.speech_separation_db,
         stem_codec: "pcm_s24le",
         stem_sample_rate_hz: 48000u64,
         stem_bit_depth: 24u64,
         stem_channels: 2u64,
         has_adm_metadata: false,
-        source_media_path: "stems/master_bs1770_6.wav",
-        source_sha256: master_sha,
+        source_media_path: qa_m4a_rel,
+        source_sha256: m4a_sha,
         measured_at,
         measurement_tool: "bs.audio_master",
     }

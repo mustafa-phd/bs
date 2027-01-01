@@ -1,0 +1,122 @@
+/// Wave 1A unit tests for `bs.audio_master` 5-platform post-AAC sidecar probing,
+/// fail-closed `date -u` timestamp capture, and `.m4a` provenance binding.
+namespace bs.audio_master
+
+priv fn w1a_make_valid_wav_48k() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le(42u32)
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    b.push_u32_le(16u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(2u16)
+    b.push_u32_le(48000u32)
+    b.push_u32_le(288000u32)
+    b.push_u16_le(6u16)
+    b.push_u16_le(24u16)
+    b.push_str("data")
+    b.push_u32_le(6u32)
+    b.push_bytes([0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "Wave 1A audio_master: all 5 platforms emit measured post-AAC LUFS, probed bitrate, .m4a provenance, and fail closed on bad ffprobe/date" {
+    let valid_wav = w1a_make_valid_wav_48k()
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_audio_w1a_")?
+        let ff_path = "${td.path()}/fake_ffmpeg.sh"
+        let fp_path = "${td.path()}/fake_ffprobe.sh"
+        let bs_path = "${td.path()}/fake_bloodshot.sh"
+        let ff_script = "#!/bin/sh\nfor a in \"$$@\"; do\n  case \"$$a\" in\n    *ebur128*)\n      case \"$$*\" in\n        *dialogue_ar_iq.wav*) printf '[Parsed_ebur128_0 @ 0x1] t: 0.4 M: -14.0 S: -14.0 I: -14.0 LUFS\\n' >&2 ;;\n        *) printf '[Parsed_ebur128_0 @ 0x1] t: 0.4 M: -38.0 S: -38.0 I: -38.0 LUFS\\n' >&2 ;;\n      esac\n      exit 0 ;;\n    *linear=true*)\n      printf '{\"input_i\":\"-18.0\",\"input_tp\":\"-3.0\",\"input_lra\":\"6.0\",\"input_thresh\":\"-28.0\",\"target_offset\":\"0.0\",\"output_i\":\"-14.0\",\"output_tp\":\"-1.6\",\"normalization_type\":\"linear\"}\\n' >&2\n      exit 0 ;;\n    *loudnorm=*)\n      case \"$$*\" in\n        *audio_facebook_256k.m4a*) printf '{\"input_i\":\"-14.2\",\"input_tp\":\"-1.3\",\"input_lra\":\"5.8\",\"input_thresh\":\"-24.2\",\"target_offset\":\"0.0\"}\\n' >&2 ;;\n        *audio_mla_256k.m4a*) printf '{\"input_i\":\"-14.3\",\"input_tp\":\"-1.2\",\"input_lra\":\"5.8\",\"input_thresh\":\"-24.3\",\"target_offset\":\"0.0\"}\\n' >&2 ;;\n        *audio_mobile_192k.m4a*) printf '{\"input_i\":\"-14.4\",\"input_tp\":\"-1.1\",\"input_lra\":\"5.8\",\"input_thresh\":\"-24.4\",\"target_offset\":\"0.0\"}\\n' >&2 ;;\n        *audio_preview_128k.m4a*) printf '{\"input_i\":\"-14.5\",\"input_tp\":\"-1.4\",\"input_lra\":\"5.8\",\"input_thresh\":\"-24.5\",\"target_offset\":\"0.0\"}\\n' >&2 ;;\n        *) printf '{\"input_i\":\"-14.1\",\"input_tp\":\"-1.5\",\"input_lra\":\"6.0\",\"input_thresh\":\"-24.0\",\"target_offset\":\"0.0\"}\\n' >&2 ;;\n      esac\n      exit 0 ;;\n  esac\ndone\nexit 0\n"
+        let fp_script = "#!/bin/sh\ncase \"$$*\" in\n  *audio_facebook_256k.m4a*) br=254000 ;;\n  *audio_mla_256k.m4a*) br=253000 ;;\n  *audio_mobile_192k.m4a*) br=191000 ;;\n  *audio_preview_128k.m4a*) br=127000 ;;\n  *) br=382000 ;;\nesac\nprintf '{\"streams\":[{\"codec_type\":\"audio\",\"codec_name\":\"aac\",\"profile\":\"LC\",\"sample_rate\":\"48000\",\"channels\":2,\"bit_rate\":\"%s\",\"tags\":{\"language\":\"ara\"}}]}\\n' \"$$br\"\nexit 0\n"
+        let bs_script = "#!/bin/sh\nexit 0\n"
+        let write_ok = try {
+            std.sys.write_text(ff_path, ff_script)?
+            std.sys.write_text(fp_path, fp_script)?
+            std.sys.write_text(bs_path, bs_script)?
+            let ch = std.sys.command("chmod")
+            ch.args = ["+x", ff_path.clone(), fp_path.clone(), bs_path.clone()]
+            let _ = std.sys.Process.run(ch)?
+            true
+        } catch {
+            std.sys.IoError { .. } | std.sys.Nonzero { .. } => false
+        }
+        if !write_ok {
+            std.r#test.TempDir.close(move td)?
+            assert(false)
+        }
+        let fake_bins = AudioToolchainBins {
+            ffmpeg_bin: ff_path,
+            ffprobe_bin: fp_path,
+            bloodshot_bin: bs_path,
+        }
+        let exec_ok = try {
+            provide { std.sys.MemFs } {
+                std.sys.Fs.make_dir_all("videos/ep_w1a/stems")?
+                std.sys.Fs.write("videos/ep_w1a/stems/me_stem_48khz.wav", valid_wav)?
+                std.sys.Fs.write("videos/ep_w1a/stems/master_bs1770_6.wav", valid_wav)?
+                let min_m4a = std.bytes.Bytes.new()
+                min_m4a.push_u32_be(12u32); min_m4a.push_str("ftyp"); min_m4a.push_str("M4A ")
+                min_m4a.push_u32_be(8u32); min_m4a.push_str("moov")
+                min_m4a.push_u32_be(8u32); min_m4a.push_str("mdat")
+                let m4a_bytes = std.bytes.Bytes.into_vec(move min_m4a)
+                std.sys.Fs.write("videos/ep_w1a/stems/audio_youtube_384k.m4a", m4a_bytes)?
+                std.sys.Fs.write("videos/ep_w1a/stems/audio_facebook_256k.m4a", m4a_bytes)?
+                std.sys.Fs.write("videos/ep_w1a/stems/audio_mla_256k.m4a", m4a_bytes)?
+                std.sys.Fs.write("videos/ep_w1a/stems/audio_mobile_192k.m4a", m4a_bytes)?
+                std.sys.Fs.write("videos/ep_w1a/stems/audio_preview_128k.m4a", m4a_bytes)?
+
+                let plat_checks: Vec<(str, str, str, str)> = [
+                    ("youtube", "\"bitrate_kbps\":382", "\"integrated_lufs\":-14.1", "stems/audio_youtube_384k.m4a"),
+                    ("facebook", "\"bitrate_kbps\":254", "\"integrated_lufs\":-14.2", "stems/audio_facebook_256k.m4a"),
+                    ("mla", "\"bitrate_kbps\":253", "\"integrated_lufs\":-14.3", "stems/audio_mla_256k.m4a"),
+                    ("mobile", "\"bitrate_kbps\":191", "\"integrated_lufs\":-14.4", "stems/audio_mobile_192k.m4a"),
+                    ("preview", "\"bitrate_kbps\":127", "\"integrated_lufs\":-14.5", "stems/audio_preview_128k.m4a"),
+                ]
+                for (plat, br_needle, lufs_needle, m4a_needle) in plat_checks {
+                    let rc_p = run_audio_master_cli(
+                        ["execute", "ep_w1a", "--execute", "--use-me-stem", "--platform", plat.clone()],
+                        fake_bins,
+                    )
+                    assert(rc_p == 0u8)
+                    let qa_txt = bs.security.read_text_guarded("videos/ep_w1a/audio_qa.json") catch {
+                        bs.security.GuardedReadError { message, .. } => "READ_ERR:$message"
+                    }
+                    assert(qa_txt.contains(br_needle))
+                    assert(qa_txt.contains(lufs_needle))
+                    assert(qa_txt.contains("\"source_media_path\":\"$m4a_needle\""))
+                }
+
+                // Malformed ffprobe output fails closed
+                let bad_fp_bins = AudioToolchainBins {
+                    ffmpeg_bin: fake_bins.ffmpeg_bin.clone(),
+                    ffprobe_bin: fake_bins.bloodshot_bin.clone(),
+                    bloodshot_bin: fake_bins.bloodshot_bin.clone(),
+                }
+                let rc_bad_fp = run_audio_master_cli(
+                    ["execute", "ep_w1a", "--execute", "--use-me-stem", "--platform", "facebook"],
+                    bad_fp_bins,
+                )
+                assert(rc_bad_fp == 1u8)
+            }
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        std.r#test.TempDir.close(move td)?
+        assert(exec_ok)
+        assert((try capture_utc_timestamp_rfc3339("/usr/bin/false")).is_err())
+        assert((try capture_utc_timestamp_rfc3339("/nonexistent/date_bin_xyz")).is_err())
+        let ts = capture_utc_timestamp_rfc3339("date")?
+        assert(ts.ends_with("Z"))
+    }
+
+    let m_ok = PlatformPostAacMetrics { integrated_lufs: -14.1, true_peak_dbtp: -1.5 }
+    assert((try select_platform_post_aac("facebook", .Some(m_ok), .None, .None, .None, .None)).is_err())
+    assert((try select_platform_post_aac("mla", .Some(m_ok), .None, .None, .None, .None)).is_err())
+    assert((try select_platform_post_aac("mobile", .Some(m_ok), .None, .None, .None, .None)).is_err())
+    assert((try select_platform_post_aac("preview", .Some(m_ok), .None, .None, .None, .None)).is_err())
+    let fb_sel = select_platform_post_aac("facebook", .None, .Some(m_ok), .None, .None, .None)?
+    assert(fb_sel.integrated_lufs == -14.1)
+}
