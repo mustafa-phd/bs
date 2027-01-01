@@ -1,0 +1,204 @@
+/// Exclusive temp-file creation (`OpenHow.CreateNew` + `temp_seed`) and filesystem
+/// symlink / containment guards for `bs.export` output directories and files.
+namespace bs.export
+
+priv const MAX_TEMP_CREATE_ATTEMPTS: u64 = 16u64
+
+priv fn resolve_export_path_in_root(workspace_root: str, safe_rel: str) -> str {
+    let norm_root = std.path.normalize(workspace_root)
+    if norm_root == "." {
+        safe_rel.clone()
+    } else {
+        std.path.join(norm_root, safe_rel)
+    }
+}
+
+priv fn write_and_rename_open_temp(
+    move out_fd: std.os.Fd,
+    tmp_path: str,
+    target_path: str,
+    bytes: [u8],
+    err_code: str,
+) needs { std.sys.Fs } fails { ExportError } {
+    errdefer { let _ = try std.sys.Fs.remove(tmp_path) }
+    {
+        defer { std.sys.Fs.close_quiet(move out_fd) }
+        std.sys.Fs.write_all(out_fd, bytes) catch {
+            std.sys.IoError { .. } => fail ExportError {
+                code: err_code.clone(),
+                message: "cannot write temp file: $tmp_path",
+            }
+        }
+    }
+    std.sys.Fs.rename(tmp_path, target_path) catch {
+        std.sys.IoError { .. } => fail ExportError {
+            code: err_code.clone(),
+            message: "cannot atomically rename temp file $tmp_path to $target_path",
+        }
+    }
+}
+
+/// Exclusively creates `tmp_path` via `OpenHow.CreateNew` (failing closed if `tmp_path`
+/// already exists or is a symlink), writes all `bytes`, closes the descriptor, and atomically
+/// renames `tmp_path` onto `target_path`, removing `tmp_path` on any error.
+priv fn write_file_atomic_exclusive_at(
+    tmp_path: str,
+    target_path: str,
+    bytes: [u8],
+    err_code: str,
+) needs { std.sys.Fs } fails { ExportError } {
+    let out_fd = std.sys.Fs.open(tmp_path, std.sys.OpenHow.CreateNew) catch {
+        std.sys.IoError { .. } => fail ExportError {
+            code: err_code.clone(),
+            message: "cannot exclusively create temp file: $tmp_path",
+        }
+    }
+    write_and_rename_open_temp(move out_fd, tmp_path, target_path, bytes, err_code)?
+}
+
+/// Writes `bytes` to a unique sibling temporary file created exclusively via
+/// `std.sys.Fs.temp_seed` + `OpenHow.CreateNew`, then atomically renames it onto `target_path`.
+pub fn write_file_atomic_unique(
+    target_path: str,
+    ext: str,
+    bytes: [u8],
+    err_code: str,
+) needs { std.sys.Fs } fails { ExportError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(target_path)
+    for attempt in 0u64..MAX_TEMP_CREATE_ATTEMPTS {
+        let tmp_path = "${target_path}.${pid}.${nonce}.${attempt}.tmp.${ext}"
+        let fd_res = try std.sys.Fs.open(tmp_path, std.sys.OpenHow.CreateNew)
+        match fd_res {
+            .Ok(out_fd) => {
+                write_and_rename_open_temp(move out_fd, tmp_path, target_path, bytes, err_code)?
+                return
+            }
+            .Err(std.sys.IoError { kind: std.sys.IoKind.Exists, .. }) => continue
+            .Err(std.sys.IoError { .. }) => fail ExportError {
+                code: err_code.clone(),
+                message: "cannot exclusively create temp file: $tmp_path",
+            }
+        }
+    }
+    fail ExportError {
+        code: err_code.clone(),
+        message: "exhausted exclusive temp file attempts for: $target_path",
+    }
+}
+
+/// Reserves a unique sibling temporary path via `std.sys.Fs.temp_seed` + `OpenHow.CreateNew`,
+/// ensuring no pre-existing file or symlink occupies the staging path before an external writer runs.
+pub fn reserve_unique_temp_path(
+    target_path: str,
+    suffix: str,
+    err_code: str,
+) -> str needs { std.sys.Fs } fails { ExportError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(target_path)
+    for attempt in 0u64..MAX_TEMP_CREATE_ATTEMPTS {
+        let tmp_path = "${target_path}.${pid}.${nonce}.${attempt}.${suffix}"
+        let fd_res = try std.sys.Fs.open(tmp_path, std.sys.OpenHow.CreateNew)
+        match fd_res {
+            .Ok(out_fd) => {
+                std.sys.Fs.close_quiet(move out_fd)
+                return tmp_path
+            }
+            .Err(std.sys.IoError { kind: std.sys.IoKind.Exists, .. }) => continue
+            .Err(std.sys.IoError { .. }) => fail ExportError {
+                code: err_code.clone(),
+                message: "cannot exclusively reserve temp file: $tmp_path",
+            }
+        }
+    }
+    fail ExportError {
+        code: err_code.clone(),
+        message: "exhausted exclusive temp file reservation attempts for: $target_path",
+    }
+}
+
+/// Validates that `path` is safely contained inside `workspace_root` via
+/// `bs.security.check_contained_path`, `validate_safe_media_path_fs` (`check_symlink_target`),
+/// and component-wise `lstat` verification rejecting any symlink along parent directories or
+/// the target file itself (whether escaping or in-workspace), as well as non-regular targets.
+pub fn validate_export_output_path_fs(
+    workspace_root: str,
+    path: str,
+) -> str needs { std.sys.Fs } fails { ExportError } {
+    let safe_rel = validate_safe_media_path_fs(workspace_root, path)?
+    let norm_root = std.path.normalize(workspace_root)
+    let _ = bs.security.check_contained_path(norm_root, safe_rel) catch {
+        bs.security.SecurityError { code, message } => fail ExportError { code, message }
+    }
+    let segments = safe_rel.split("/")
+    let rel_prefix = ""
+    for i in 0u64..segments.len() {
+        let seg = segments[i]
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        rel_prefix = if rel_prefix.is_empty() { seg.clone() } else { "$rel_prefix/$seg" }
+        let full = resolve_export_path_in_root(norm_root, rel_prefix)
+        let st_res = try std.sys.Fs.lstat(full)
+        match st_res {
+            .Ok(st) => {
+                if st.kind is .Symlink {
+                    fail ExportError {
+                        code: "SYMLINK_ESCAPE",
+                        message: "refusing symlink in export output path: '$full'",
+                    }
+                }
+                bs.security.check_symlink_target(norm_root, full) catch {
+                    bs.security.SecurityError { code, message } => fail ExportError { code, message }
+                }
+                let is_last = i + 1u64 == segments.len()
+                if !is_last && !(st.kind is .Dir) {
+                    fail ExportError {
+                        code: "EXEC_MKDIR",
+                        message: "export output parent '$full' is not a directory",
+                    }
+                }
+                if is_last && !(st.kind is .File) {
+                    fail ExportError {
+                        code: "OUTPUT_NON_REGULAR",
+                        message: "export output target '$full' is not a regular file",
+                    }
+                }
+            }
+            .Err(std.sys.IoError { kind: std.sys.IoKind.NotFound, .. }) => break
+            .Err(std.sys.IoError { .. }) => fail ExportError {
+                code: "SYMLINK_ESCAPE",
+                message: "unable to inspect export output path component: '$full'",
+            }
+        }
+    }
+    safe_rel
+}
+
+/// Validates symlink safety and containment of `path` inside `workspace_root`, creates missing
+/// parent directories via `make_dir_all`, and re-verifies `check_symlink_target` on the parent.
+pub fn ensure_parent_dir_in_root(
+    workspace_root: str,
+    path: str,
+) -> str needs { std.sys.Fs } fails { ExportError } {
+    if path.is_empty() {
+        return ""
+    }
+    let safe_rel = validate_export_output_path_fs(workspace_root, path)?
+    let norm_root = std.path.normalize(workspace_root)
+    let full_target = resolve_export_path_in_root(norm_root, safe_rel)
+    let parent = std.path.parent(full_target) catch {
+        NotFound => return safe_rel
+    }
+    if parent.is_empty() || parent == "." || parent == norm_root {
+        return safe_rel
+    }
+    std.sys.Fs.make_dir_all(parent) catch {
+        std.sys.IoError { .. } => fail ExportError {
+            code: "EXEC_MKDIR",
+            message: "failed to create output parent directory '$parent' for '$path'",
+        }
+    }
+    bs.security.check_symlink_target(norm_root, parent) catch {
+        bs.security.SecurityError { code, message } => fail ExportError { code, message }
+    }
+    safe_rel
+}

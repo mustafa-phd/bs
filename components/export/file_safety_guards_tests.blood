@@ -1,0 +1,219 @@
+/// Unit tests for export file safety guards (`b82a6265`):
+/// - Exclusive temp file creation (`OpenHow.CreateNew` + unique sibling paths) for PNG and upload-JPEG writers
+/// - Symlink rejection on generated episode output directories and output files before FFmpeg runs
+namespace bs.export
+
+priv fn fs_guard_minimal_untagged_png() -> Vec<u8> {
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8])
+    let ihdr: Vec<u8> = [0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 8u8, 2u8, 0u8, 0u8, 0u8]
+    raw.push_u32_be(13u32)
+    raw.push_str("IHDR")
+    raw.push_bytes(ihdr.view_of())
+    raw.push_u32_be(bs.png.png_crc32_parts(std.bytes.of_str("IHDR").view_of(), ihdr.view_of()))
+    let idat: Vec<u8> = [0x78u8, 0x9Cu8, 0x63u8, 0x60u8, 0x60u8, 0x60u8, 0x00u8, 0x00u8, 0x00u8, 0x04u8, 0x00u8, 0x01u8]
+    raw.push_u32_be(idat.len().to_u32())
+    raw.push_str("IDAT")
+    raw.push_bytes(idat.view_of())
+    raw.push_u32_be(bs.png.png_crc32_parts(std.bytes.of_str("IDAT").view_of(), idat.view_of()))
+    raw.push_u32_be(0u32)
+    raw.push_str("IEND")
+    raw.push_u32_be(bs.png.png_crc32_parts(std.bytes.of_str("IEND").view_of(), []))
+    std.bytes.Bytes.into_vec(move raw)
+}
+
+priv fn fs_guard_raw_jfif_jpeg() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([0xFFu8, 0xD8u8])
+    b.push_bytes([
+        0xFFu8, 0xE0u8, 0x00u8, 0x10u8,
+        0x4Au8, 0x46u8, 0x49u8, 0x46u8, 0x00u8,
+        0x01u8, 0x01u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8,
+    ])
+    b.push_bytes([
+        0xFFu8, 0xC0u8, 0x00u8, 0x0Bu8, 0x08u8,
+        0x08u8, 0x70u8,
+        0x0Fu8, 0x00u8,
+        0x01u8, 0x01u8, 0x11u8, 0x00u8,
+    ])
+    b.push_bytes([0xFFu8, 0xD9u8])
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "export file safety: OpenHow.CreateNew rejects pre-existing file and symlink without clobbering target" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_excl_tmp_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let target = tmp.join("target.png")?
+        std.sys.write_text(target, "original")?
+
+        // 1. Pre-existing regular file at tmp_path fails closed
+        let existing_tmp = tmp.join("existing.tmp")?
+        std.sys.write_text(existing_tmp, "keep_me")?
+        let r_file = try write_file_atomic_exclusive_at(existing_tmp, target, std.bytes.of_str("new").view_of(), "PNG_WRITE")
+        assert(r_file is .Err(e) && e.code == "PNG_WRITE")
+        assert(std.sys.Fs.read_text(existing_tmp)? == "keep_me")
+        assert(std.sys.Fs.read_text(target)? == "original")
+
+        // 2. Pre-existing symlink at tmp_path fails closed without overwriting symlink target
+        let victim = tmp.join("victim.txt")?
+        std.sys.write_text(victim, "untouched")?
+        let sym_tmp = tmp.join("sym.tmp")?
+        std.sys.Fs.symlink(victim, sym_tmp)?
+        let r_sym = try write_file_atomic_exclusive_at(sym_tmp, target, std.bytes.of_str("pwned").view_of(), "PNG_WRITE")
+        assert(r_sym is .Err(e) && e.code == "PNG_WRITE")
+        assert(std.sys.Fs.read_text(victim)? == "untouched")
+        assert(std.sys.Fs.read_text(target)? == "original")
+
+        // 3. Unique temp path writer succeeds and atomically replaces target
+        write_file_atomic_unique(target, "png", std.bytes.of_str("replaced").view_of(), "PNG_WRITE")?
+        assert(std.sys.Fs.read_text(target)? == "replaced")
+
+        // 4. Two reserved unique staging paths are distinct regular files
+        let p1 = reserve_unique_temp_path(target, "staging.jpg", "WRITE")?
+        defer { let _ = try std.sys.Fs.remove(p1) }
+        let p2 = reserve_unique_temp_path(target, "staging.jpg", "WRITE")?
+        defer { let _ = try std.sys.Fs.remove(p2) }
+        assert(p1 != p2)
+        assert(std.sys.Fs.exists(p1) ?? false)
+        assert(std.sys.Fs.exists(p2) ?? false)
+    }
+}
+
+test "export file safety: PNG and upload-JPEG writers ignore legacy predictable tmp/staging symlinks" {
+    provide { std.sys.Host } {
+        let outside = std.r#test.TempDir.with_prefix("bs_pred_out_")?
+        defer { let _ = try std.r#test.TempDir.close(move outside) }
+        let victim_png = outside.join("victim_png.txt")?
+        let victim_stg = outside.join("victim_stg.txt")?
+        let victim_tmp = outside.join("victim_tmp.txt")?
+        std.sys.write_text(victim_png, "SAFE_PNG")?
+        std.sys.write_text(victim_stg, "SAFE_STG")?
+        std.sys.write_text(victim_tmp, "SAFE_TMP")?
+
+        // 1. PNG tagging ignores pre-planted symlink at legacy `<target>.tmp.png`
+        let ws = std.r#test.TempDir.with_prefix("bs_pred_ws_")?
+        defer { let _ = try std.r#test.TempDir.close(move ws) }
+        std.sys.Fs.make_dir_all(ws.join("videos/ep_safe/clips")?)?
+        let png_rel = "videos/ep_safe/clips/shot.png"
+        let png_full = ws.join(png_rel)?
+        std.sys.Fs.write(png_full, fs_guard_minimal_untagged_png())?
+        std.sys.Fs.symlink(victim_png, "${png_full}.tmp.png")?
+
+        let tagged_len = tag_preview_png_atomic_in_root(ws.path(), png_rel, bs.security.DEFAULT_MAX_IMAGE_BYTES)?
+        assert(tagged_len > 0u64)
+        assert(std.sys.Fs.read_text(victim_png)? == "SAFE_PNG")
+
+        let in_place_len = tag_png_file_in_place_in_root(ws.path(), png_rel, true, bs.security.DEFAULT_MAX_IMAGE_BYTES)?
+        assert(in_place_len > 0u64)
+        assert(std.sys.Fs.read_text(victim_png)? == "SAFE_PNG")
+
+        // 2. Upload JPEG writer ignores pre-planted symlinks at `<out>.staging.jpg` and `<out>.tmp.jpg`
+        let raw_fixture = outside.join("raw_ffmpeg.jpg")?
+        std.sys.Fs.write(raw_fixture, fs_guard_raw_jfif_jpeg())?
+        let mock_ffmpeg = outside.join("mock_ffmpeg.sh")?
+        std.sys.write_text(mock_ffmpeg, "#!/bin/sh\nset -e\nout=\"\"\nfor a in \"$$@\"; do out=\"$$a\"; done\ncp '${raw_fixture}' \"$$out\"\n")?
+        let _ = execute_export_command(
+            ExportCommand { stage: "chmod", program: "chmod", args: ["+x", mock_ffmpeg.clone()] },
+            true,
+        )?
+
+        let out_dir = "target/bs_test_file_safety_jpeg"
+        std.sys.Fs.make_dir_all(out_dir)?
+        defer { cleanup_rel_dir(out_dir) }
+        let src_png = "$out_dir/thumb_4k.png"
+        let out_jpg = "$out_dir/youtube_upload.jpg"
+        std.sys.Fs.symlink(victim_stg, "${out_jpg}.staging.jpg")?
+        std.sys.Fs.symlink(victim_tmp, "${out_jpg}.tmp.jpg")?
+
+        let res = execute_make_upload_jpeg(mock_ffmpeg, src_png, out_jpg, 3u64)?
+        assert(res.executed && res.exit_ok)
+        assert(std.sys.Fs.read_text(victim_stg)? == "SAFE_STG")
+        assert(std.sys.Fs.read_text(victim_tmp)? == "SAFE_TMP")
+    }
+}
+
+test "export file safety: episode output directory and output file symlinks are rejected before FFmpeg runs" {
+    provide { std.sys.Host } {
+        let ws = std.r#test.TempDir.with_prefix("bs_ep_sym_ws_")?
+        defer { let _ = try std.r#test.TempDir.close(move ws) }
+        let outside = std.r#test.TempDir.with_prefix("bs_ep_sym_out_")?
+        defer { let _ = try std.r#test.TempDir.close(move outside) }
+
+        let sentinel = outside.join("ffmpeg_ran.txt")?
+        let mock_ffmpeg = outside.join("mock_ffmpeg_sentinel.sh")?
+        std.sys.write_text(mock_ffmpeg, "#!/bin/sh\necho RAN > '${sentinel}'\nexit 0\n")?
+        let _ = execute_export_command(
+            ExportCommand { stage: "chmod", program: "chmod", args: ["+x", mock_ffmpeg.clone()] },
+            true,
+        )?
+
+        let ws_root = ws.path()
+        std.sys.Fs.make_dir_all(ws.join("videos/ep_escape")?)?
+        std.sys.Fs.make_dir_all(ws.join("videos/ep_inws")?)?
+        std.sys.Fs.make_dir_all(ws.join("videos/ep_other/exports")?)?
+        std.sys.Fs.make_dir_all(ws.join("videos/ep_file_sym/exports")?)?
+
+        // Case 1: videos/ep_escape/exports is a symlink escaping workspace
+        std.sys.Fs.symlink(outside.path(), ws.join("videos/ep_escape/exports")?)?
+        let plan_escape = ExportPlan {
+            episode: "ep_escape",
+            commands: [
+                ExportCommand {
+                    stage: "ffmpeg_encode_youtube_8k60",
+                    program: mock_ffmpeg.clone(),
+                    args: ["videos/ep_escape/exports/ep_escape_youtube_8k60.mp4"],
+                },
+            ],
+        }
+        let r_esc = try execute_export_plan_in_root(ws_root, plan_escape, true)
+        assert(r_esc is .Err(e) && e.code == "SYMLINK_ESCAPE")
+        assert(!(std.sys.Fs.exists(sentinel) ?? true))
+
+        // Case 2: videos/ep_inws/exports is an in-workspace symlink to another episode
+        std.sys.Fs.symlink(ws.join("videos/ep_other/exports")?, ws.join("videos/ep_inws/exports")?)?
+        let plan_inws = ExportPlan {
+            episode: "ep_inws",
+            commands: [
+                ExportCommand {
+                    stage: "ffmpeg_encode_facebook_1080p60",
+                    program: mock_ffmpeg.clone(),
+                    args: ["videos/ep_inws/exports/ep_inws_facebook_1080p60.mp4"],
+                },
+            ],
+        }
+        let r_inws = try execute_export_plan_in_root(ws_root, plan_inws, true)
+        assert(r_inws is .Err(e) && e.code == "SYMLINK_ESCAPE")
+        assert(!(std.sys.Fs.exists(sentinel) ?? true))
+
+        // Case 3: videos/ep_dir_sym itself is a symlink
+        std.sys.Fs.symlink(outside.path(), ws.join("videos/ep_dir_sym")?)?
+        let r_dir = try ensure_parent_dir_in_root(ws_root, "videos/ep_dir_sym/exports/ep_dir_sym_youtube_8k60.mp4")
+        assert(r_dir is .Err(e) && e.code == "SYMLINK_ESCAPE")
+
+        // Case 4: output file itself is a symlink (pointing outside or inside)
+        let outside_mp4 = outside.join("victim.mp4")?
+        std.sys.write_text(outside_mp4, "VICTIM")?
+        std.sys.Fs.symlink(outside_mp4, ws.join("videos/ep_file_sym/exports/ep_file_sym_youtube_8k60.mp4")?)?
+        let plan_file = ExportPlan {
+            episode: "ep_file_sym",
+            commands: [
+                ExportCommand {
+                    stage: "ffmpeg_encode_youtube_8k60",
+                    program: mock_ffmpeg,
+                    args: ["videos/ep_file_sym/exports/ep_file_sym_youtube_8k60.mp4"],
+                },
+            ],
+        }
+        let r_file = try execute_export_plan_in_root(ws_root, plan_file, true)
+        assert(r_file is .Err(e) && e.code == "SYMLINK_ESCAPE")
+        assert(!(std.sys.Fs.exists(sentinel) ?? true))
+        assert(std.sys.Fs.read_text(outside_mp4)? == "VICTIM")
+
+        // Case 5: Valid non-symlink episode output directory succeeds
+        let ok_rel = ensure_parent_dir_in_root(ws_root, "videos/ep_clean/exports/ep_clean_youtube_8k60.mp4")?
+        assert(ok_rel == "videos/ep_clean/exports/ep_clean_youtube_8k60.mp4")
+        assert(std.sys.Fs.exists(ws.join("videos/ep_clean/exports")?) ?? false)
+    }
+}
