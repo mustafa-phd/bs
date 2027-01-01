@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import shutil
 import subprocess
 import sys
@@ -328,3 +329,136 @@ def test_invalid_max_sweep_prs_warns_and_falls_back_to_default_ten(
     merged_calls = [call for call in calls if call[:2] == ["pr", "merge"]]
     assert len(merged_calls) == 1
     assert "remaining=0" in proc.stdout
+
+
+def test_triage_job_deduplicates_matching_success_commit_status(
+    tmp_path: Path,
+) -> None:
+    desc = "PR is mergeable with main."
+    desc_b64 = base64.b64encode(desc.encode("utf-8")).decode("ascii")
+    stub_config = {
+        "status_get_error": {
+            "stdout": f"success\t{desc_b64}",
+            "rc": 0,
+        },
+        "prs": {
+            "115": {
+                "state": "OPEN",
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "headRefOid": "clean115sha",
+            },
+        },
+    }
+    proc, calls, outputs = run_job_script(
+        tmp_path,
+        "triage",
+        stub_config=stub_config,
+        env_overrides={
+            "EVENT_NAME": "pull_request",
+            "TARGET_PR_NUMBER": "115",
+            "TARGET_PR_URL": "https://github.com/mustafa-phd/bs/pull/115",
+            "TARGET_HEAD_SHA": "clean115sha",
+        },
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert outputs["should_merge"] == "true"
+    assert "already up to date; skipping duplicate POST." in proc.stdout
+    assert any(
+        call[0] == "api"
+        and any("/commits/clean115sha/status" in arg for arg in call)
+        for call in calls
+    )
+    assert not any(
+        call[0] == "api"
+        and "-X" in call
+        and "POST" in call
+        and any("/statuses/clean115sha" in arg for arg in call)
+        for call in calls
+    )
+
+
+def test_triage_job_success_status_falls_back_to_post_on_non_auth_get_error(
+    tmp_path: Path,
+) -> None:
+    stub_config = {
+        "status_get_error": {
+            "stderr": "gh: Not Found (HTTP 404)",
+            "rc": 1,
+        },
+        "prs": {
+            "115": {
+                "state": "OPEN",
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "headRefOid": "clean115sha",
+            },
+        },
+    }
+    proc, calls, outputs = run_job_script(
+        tmp_path,
+        "triage",
+        stub_config=stub_config,
+        env_overrides={
+            "EVENT_NAME": "pull_request",
+            "TARGET_PR_NUMBER": "115",
+            "TARGET_PR_URL": "https://github.com/mustafa-phd/bs/pull/115",
+            "TARGET_HEAD_SHA": "clean115sha",
+        },
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert outputs["should_merge"] == "true"
+    assert "falling back to posting status." in proc.stderr
+    assert any(
+        call[0] == "api"
+        and "-X" in call
+        and "POST" in call
+        and any("/statuses/clean115sha" in arg for arg in call)
+        for call in calls
+    )
+
+
+@pytest.mark.parametrize("error_key", ["status_get_error", "status_post_error"])
+def test_triage_job_fine_grained_pat_403_fails_fast(
+    tmp_path: Path,
+    error_key: str,
+) -> None:
+    stub_config: dict[str, Any] = {
+        error_key: {
+            "stderr": (
+                "gh: Resource not accessible by personal access token (HTTP 403)"
+            ),
+            "rc": 1,
+        },
+        "prs": {
+            "115": {
+                "state": "OPEN",
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "headRefOid": "pat403sha115",
+            },
+        },
+    }
+    proc, calls, outputs = run_job_script(
+        tmp_path,
+        "triage",
+        stub_config=stub_config,
+        env_overrides={
+            "EVENT_NAME": "pull_request",
+            "TARGET_PR_NUMBER": "115",
+            "TARGET_PR_URL": "https://github.com/mustafa-phd/bs/pull/115",
+            "TARGET_HEAD_SHA": "pat403sha115",
+        },
+    )
+    assert proc.returncode == 1
+    assert outputs.get("should_merge") == "false"
+    assert "::error title=GitHub API authentication/permission failure::" in proc.stderr
+    if error_key == "status_get_error":
+        assert not any(
+            call[0] == "api"
+            and "-X" in call
+            and "POST" in call
+            and any("/statuses/" in arg for arg in call)
+            for call in calls
+        )
+
