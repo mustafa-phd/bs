@@ -184,13 +184,16 @@ def test_makefile_hygiene_scoped_deps_cpu_and_schema_stamp() -> None:
     assert stamp_rule in makefile_text
 
 
-def _extract_audio_telemetry_script(makefile_text: str) -> str:
+def _extract_audio_telemetry_script(makefile_text: str) -> pathlib.Path:
     match = re.search(
-        r"telem_line=\$\$\(\$\(PYTHON\) -c '([^']+)' \"\$\$AUDIO_TELEMETRY_JSON\"",
+        r"telem_line=\$\$\(\$\(PYTHON\) (scripts/parse_audio_telemetry\.py)"
+        r' "\$\$AUDIO_TELEMETRY_JSON"',
         makefile_text,
     )
-    assert match, "Makefile must contain AUDIO_TELEMETRY_JSON python extractor"
-    return match.group(1)
+    assert match, "Makefile must invoke scripts/parse_audio_telemetry.py"
+    script_path = REPO_ROOT / match.group(1)
+    assert script_path.is_file(), f"Missing telemetry parser script: {script_path}"
+    return script_path
 
 
 def test_makefile_qc_hooks_require_mp4_and_stem_wav() -> None:
@@ -204,10 +207,10 @@ def test_makefile_qc_hooks_require_mp4_and_stem_wav() -> None:
 
 
 def _run_telemetry_extractor(
-    script: str, json_path: pathlib.Path, platform: str
+    script_path: pathlib.Path, json_path: pathlib.Path, platform: str
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(  # noqa: S603
-        [sys.executable, "-c", script, str(json_path), platform],
+        [sys.executable, str(script_path), str(json_path), platform],
         capture_output=True,
         text=True,
         check=False,

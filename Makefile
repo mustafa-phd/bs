@@ -213,14 +213,23 @@ else
 BLOOD_BIN_JOBS := $(shell j=$(BLOOD_JOBS); if [ "$$j" -gt 2 ]; then echo $$(( (j + 1) / 2 )); else echo 1; fi)
 endif
 
-define build_qc_bin
+define _BUILD_QC_BIN_CMD
 set -euo pipefail; \
 tmp="$(2).tmp.$$$$"; \
 err_log=$$(mktemp); \
 trap 'rm -f "$$tmp" "$$err_log"' EXIT; \
-if ! BLOOD_JOBS="$(BLOOD_BIN_JOBS)" BLOOD_THREADS="$(BLOOD_BIN_JOBS)" $(BLOOD) $(DB_FLAGS) build --release "$(1)" -o "$$tmp" 2>"$$err_log"; then \
+run_blood_build() { \
+  if ! BLOOD_JOBS="$(BLOOD_BIN_JOBS)" BLOOD_THREADS="$(BLOOD_BIN_JOBS)" $(BLOOD) $(DB_FLAGS) build $(BLOOD_BUILD_FLAGS) "$(1)" -o "$$tmp" 2>"$$err_log"; then \
+    if grep -qiE 'lock|busy|sqlite|corrupt|contention' "$$err_log"; then \
+      return 1; \
+    fi; \
+    echo "WARN: --lto=$(BLOOD_BUILD_LTO) unsupported on host; falling back to --release --opt=$(BLOOD_BUILD_OPT)" >&2; \
+    BLOOD_JOBS="$(BLOOD_BIN_JOBS)" BLOOD_THREADS="$(BLOOD_BIN_JOBS)" $(BLOOD) $(DB_FLAGS) build --release --opt=$(BLOOD_BUILD_OPT) "$(1)" -o "$$tmp" 2>"$$err_log"; \
+  fi; \
+}; \
+if ! run_blood_build; then \
   if command -v flock >/dev/null 2>&1 && grep -qiE 'lock|busy|sqlite|corrupt|contention' "$$err_log"; then \
-    flock "$(BLOOD_DB)/.build.lock" env BLOOD_JOBS="$(BLOOD_BIN_JOBS)" BLOOD_THREADS="$(BLOOD_BIN_JOBS)" $(BLOOD) $(DB_FLAGS) build --release "$(1)" -o "$$tmp"; \
+    flock "$(BLOOD_DB)/.build.lock" bash -euo pipefail -c 'if ! BLOOD_JOBS="$$1" BLOOD_THREADS="$$1" "$$2" $$3 build $$4 "$$5" -o "$$6"; then BLOOD_JOBS="$$1" BLOOD_THREADS="$$1" "$$2" $$3 build --release --opt="$$7" "$$5" -o "$$6"; fi' _ "$(BLOOD_BIN_JOBS)" "$(BLOOD)" "$(DB_FLAGS)" "$(BLOOD_BUILD_FLAGS)" "$(1)" "$$tmp" "$(BLOOD_BUILD_OPT)"; \
   else \
     cat "$$err_log" >&2; \
     exit 1; \
@@ -232,6 +241,11 @@ mv -f "$$tmp" "$(2)"; \
 touch "$(2)"
 endef
 
+define BUILD_QC_BIN
+$(QC_BIN_DIR)/$(1): $(BLOOD_MANIFEST_SRCS) $(call pkg_blood_srcs,$($(3))) | $(BLOOD_DB) $(QC_BIN_DIR)
+	@$$(call _BUILD_QC_BIN_CMD,$(2),$$@)
+endef
+
 CH01_PINNED_WAIVER_FLAGS := \
 	--allow-waived videos/iraq-digital-govt/chapters/ch01_ishtar_reliefs_tex.blood:file_size_25kb \
 	--allow-waived videos/iraq-digital-govt/chapters/ch01_ishtar_reliefs_tex.blood:line_count_450 \
@@ -241,22 +255,12 @@ CH01_PINNED_WAIVER_FLAGS := \
 	--allow-waived videos/iraq-digital-govt/chapters/ch01_scene3d.blood:line_count_450 \
 	--allow-waived videos/iraq-digital-govt/chapters/ch01_tests.blood:file_size_25kb \
 	--allow-waived videos/iraq-digital-govt/chapters/ch01_tests.blood:line_count_450 \
-	--allow-waived videos/iraq-digital-govt/chapters/chapter_overlays.blood:line_count_450 \
-	--allow-waived videos/iraq-digital-govt/chapters/main.blood:line_count_450 \
-	--allow-waived components/audio_master/main.blood:file_size_25kb \
-	--allow-waived components/audio_master/main.blood:line_count_450 \
-	--allow-waived components/export/export_tests.blood:line_count_450 \
-	--allow-waived components/export/main.blood:file_size_25kb \
-	--allow-waived components/export/main.blood:line_count_450 \
 	--allow-waived components/media/manifest_verify.blood:file_size_25kb \
 	--allow-waived components/media/manifest_verify.blood:line_count_450 \
 	--allow-waived pipeline/pipeline_tests.blood:file_size_25kb \
-	--allow-waived standards/perceptual_parse.blood:line_count_450 \
 	--allow-waived tools/seo_qc/thumbnail_checks.blood:line_count_450 \
-	--allow-waived tools/standards_qc/main.blood:line_count_450 \
 	--allow-waived tools/standards_qc/svg_validator.blood:line_count_450 \
 	--allow-waived scripts/vlm_scorer.py:line_count_450 \
-	--allow-waived tests/instant_merge_helpers.py:line_count_450 \
 	--allow-waived tests/test_vlm_scorer_core.py:line_count_450 \
 	--allow-waived tests/test_vlm_scorer_security.py:line_count_450
 
@@ -279,38 +283,17 @@ EPISODE_BIN_FILES := \
 $(sort $(BLOOD_DB) $(QC_BIN_DIR) target):
 	@mkdir -p "$@"
 
-$(QC_BIN_DIR)/bs_preflight: $(BLOOD_MANIFEST_SRCS) $(call pkg_blood_srcs,$(BS_PREFLIGHT_PKGS)) | $(BLOOD_DB) $(QC_BIN_DIR)
-	@$(call build_qc_bin,bs.preflight.main,$@)
-
-$(QC_BIN_DIR)/bs_standards_qc: $(BLOOD_MANIFEST_SRCS) $(call pkg_blood_srcs,$(BS_STANDARDS_QC_PKGS)) | $(BLOOD_DB) $(QC_BIN_DIR)
-	@$(call build_qc_bin,bs.standards_qc.main,$@)
-
-$(QC_BIN_DIR)/bs_lookdev: $(BLOOD_MANIFEST_SRCS) $(call pkg_blood_srcs,$(BS_LOOKDEV_PKGS)) | $(BLOOD_DB) $(QC_BIN_DIR)
-	@$(call build_qc_bin,bs.lookdev.main,$@)
-
-$(QC_BIN_DIR)/bs_shot_qc: $(BLOOD_MANIFEST_SRCS) $(call pkg_blood_srcs,$(BS_SHOT_QC_PKGS)) | $(BLOOD_DB) $(QC_BIN_DIR)
-	@$(call build_qc_bin,bs.shot_qc.main,$@)
-
-$(QC_BIN_DIR)/bs_export: $(BLOOD_MANIFEST_SRCS) $(call pkg_blood_srcs,$(BS_EXPORT_PKGS)) | $(BLOOD_DB) $(QC_BIN_DIR)
-	@$(call build_qc_bin,bs.export.main,$@)
-
-$(QC_BIN_DIR)/bs_audio_master: $(BLOOD_MANIFEST_SRCS) $(call pkg_blood_srcs,$(BS_AUDIO_MASTER_PKGS)) | $(BLOOD_DB) $(QC_BIN_DIR)
-	@$(call build_qc_bin,bs.audio_master.main,$@)
-
-$(QC_BIN_DIR)/bs_media: $(BLOOD_MANIFEST_SRCS) $(call pkg_blood_srcs,$(BS_MEDIA_PKGS)) | $(BLOOD_DB) $(QC_BIN_DIR)
-	@$(call build_qc_bin,bs.media.main,$@)
-
-$(QC_BIN_DIR)/bs_seo_qc: $(BLOOD_MANIFEST_SRCS) $(call pkg_blood_srcs,$(BS_SEO_QC_PKGS)) | $(BLOOD_DB) $(QC_BIN_DIR)
-	@$(call build_qc_bin,bs.seo_qc.main,$@)
-
-$(QC_BIN_DIR)/bs_brand_qc: $(BLOOD_MANIFEST_SRCS) $(call pkg_blood_srcs,$(BS_BRAND_QC_PKGS)) | $(BLOOD_DB) $(QC_BIN_DIR)
-	@$(call build_qc_bin,bs.brand_qc.main,$@)
-
-$(QC_BIN_DIR)/bs_retention_qa: $(BLOOD_MANIFEST_SRCS) $(call pkg_blood_srcs,$(BS_RETENTION_QA_PKGS)) | $(BLOOD_DB) $(QC_BIN_DIR)
-	@$(call build_qc_bin,bs.retention_qa.main,$@)
-
-$(QC_BIN_DIR)/ep_bs_iraq_digital_govt_main: $(BLOOD_MANIFEST_SRCS) $(call pkg_blood_srcs,$(EP_BS_IRAQ_DIGITAL_GOVT_MAIN_PKGS)) | $(BLOOD_DB) $(QC_BIN_DIR)
-	@$(call build_qc_bin,bs.iraq_digital_govt.main,$@)
+$(eval $(call BUILD_QC_BIN,bs_preflight,bs.preflight.main,BS_PREFLIGHT_PKGS))
+$(eval $(call BUILD_QC_BIN,bs_standards_qc,bs.standards_qc.main,BS_STANDARDS_QC_PKGS))
+$(eval $(call BUILD_QC_BIN,bs_lookdev,bs.lookdev.main,BS_LOOKDEV_PKGS))
+$(eval $(call BUILD_QC_BIN,bs_shot_qc,bs.shot_qc.main,BS_SHOT_QC_PKGS))
+$(eval $(call BUILD_QC_BIN,bs_export,bs.export.main,BS_EXPORT_PKGS))
+$(eval $(call BUILD_QC_BIN,bs_audio_master,bs.audio_master.main,BS_AUDIO_MASTER_PKGS))
+$(eval $(call BUILD_QC_BIN,bs_media,bs.media.main,BS_MEDIA_PKGS))
+$(eval $(call BUILD_QC_BIN,bs_seo_qc,bs.seo_qc.main,BS_SEO_QC_PKGS))
+$(eval $(call BUILD_QC_BIN,bs_brand_qc,bs.brand_qc.main,BS_BRAND_QC_PKGS))
+$(eval $(call BUILD_QC_BIN,bs_retention_qa,bs.retention_qa.main,BS_RETENTION_QA_PKGS))
+$(eval $(call BUILD_QC_BIN,ep_bs_iraq_digital_govt_main,bs.iraq_digital_govt.main,EP_BS_IRAQ_DIGITAL_GOVT_MAIN_PKGS))
 
 preflight-bins: $(PREFLIGHT_BIN_FILES) $(EPISODE_BIN_FILES)
 
@@ -604,7 +587,7 @@ qc: qc-bins preflight
 	      echo "ERROR [AUDIO_TELEMETRY_MISSING]: AUDIO_TELEMETRY_JSON not found: $$AUDIO_TELEMETRY_JSON" >&2; \
 	      exit 2; \
 	    fi; \
-	    telem_line=$$($(PYTHON) -c 'import json, sys; d = json.load(open(sys.argv[1], encoding="utf-8")); plat = sys.argv[2]; req = ("standard", "ebu_r128_compliant", "resampler", "resampler_precision", "pre_aac_true_peak_dbtp", "speech_separation_db"); missing = [k for k in req if k not in d or d[k] is None or d[k] == ""]; sys.exit("ERROR [AUDIO_TELEMETRY_FIELDS]: missing " + ",".join(missing)) if missing else None; ebu = "true" if d["ebu_r128_compliant"] is True else ("false" if d["ebu_r128_compliant"] is False else sys.exit("ERROR [AUDIO_TELEMETRY_FIELDS]: ebu_r128_compliant must be boolean")); pmap = {"youtube": "youtube_post_aac", "facebook": "facebook_post_aac", "mla": "mla_post_aac", "mobile": "mobile_post_aac", "mobile_preview": "mobile_post_aac", "mobile_preview_720p": "mobile_post_aac", "preview": "preview_post_aac", "preview_360p15": "preview_post_aac"}; pkey = pmap.get(plat, plat + "_post_aac"); has_pblks = any(k.endswith("_post_aac") for k in d); pblk = d.get(pkey); (print("ERROR [AUDIO_TELEMETRY_PLATFORM]: platform block " + pkey + " is null or missing for platform " + plat, file=sys.stderr), sys.exit(2)) if (has_pblks and not isinstance(pblk, dict)) else None; tbr = pblk.get("target_bitrate_kbps") if has_pblks else d.get("target_bitrate_kbps"); tbr_s = "-" if (tbr is None or tbr == "") else str(tbr); print("\t".join([str(d["standard"]), ebu, str(d["resampler"]), str(d["resampler_precision"]), str(d["pre_aac_true_peak_dbtp"]), str(d["speech_separation_db"]), tbr_s]))' "$$AUDIO_TELEMETRY_JSON" "$$audio_platform"); \
+	    telem_line=$$($(PYTHON) scripts/parse_audio_telemetry.py "$$AUDIO_TELEMETRY_JSON" "$$audio_platform"); \
 	    IFS=$$'\t' read -r t_std t_ebu t_resamp t_prec t_pre_tp t_sep t_target_br <<< "$$telem_line"; \
 	    audio_std="$${audio_std:-$$t_std}"; \
 	    audio_ebu="$${audio_ebu:-$$t_ebu}"; \
