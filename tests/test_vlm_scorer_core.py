@@ -3,58 +3,34 @@
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import subprocess
 import sys
-import types
 from pathlib import Path
 
 import pytest
 from PIL import Image
+from vlm_test_helpers import (
+    REPO_ROOT,
+    load_vlm_scorer,
+    make_single_args,
+    make_solid_image as _make_solid_image,
+    make_textured_image as _make_textured_image,
+    write_batch_json,
+)
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-
-
-def _load_vlm_scorer() -> types.ModuleType:
-    module_path = REPO_ROOT / "scripts" / "vlm_scorer.py"
-    spec = importlib.util.spec_from_file_location("vlm_scorer", module_path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["vlm_scorer"] = module
-    spec.loader.exec_module(module)
-    return module
+vlm_scorer = load_vlm_scorer()
 
 
-vlm_scorer = _load_vlm_scorer()
-
-
-def _make_textured_image(path: Path, width: int = 128, height: int = 72) -> Path:
-    im = Image.new("RGB", (width, height))
-    px = im.load()
-    assert px is not None
-    for y in range(height):
-        for x in range(width):
-            r = (x * 7 + y * 3) % 256
-            g = (x * 3 + y * 11) % 256
-            b = (x * 5 + y * 5 + ((x ^ y) & 63)) % 256
-            px[x, y] = (r, g, b)
-    im.save(path, format="PNG")
-    return path
-
-
-def _make_solid_image(
-    path: Path, rgb: tuple[int, int, int], width: int = 64, height: int = 36
-) -> Path:
-    im = Image.new("RGB", (width, height), color=rgb)
-    im.save(path, format="PNG")
-    return path
-
-
-def test_pixel_cap_bounded() -> None:
+def test_pixel_cap_bounded(tmp_path: Path) -> None:
     assert Image.MAX_IMAGE_PIXELS == 120_000_000
-    assert vlm_scorer.DEFAULT_MAX_IMAGE_BYTES == 52_428_800
-    assert vlm_scorer.MAX_IMAGE_FILE_BYTES == 52_428_800
+    assert vlm_scorer.DEFAULT_MAX_PLATE_BYTES == 104_857_600
+    assert vlm_scorer.DEFAULT_MAX_IMAGE_BYTES == 104_857_600
+    assert vlm_scorer.MAX_IMAGE_FILE_BYTES == 104_857_600
+    sparse_75mib = tmp_path / "synthetic_8k_75mib.png"
+    with open(sparse_75mib, "wb") as f:
+        f.truncate(75 * 1024 * 1024)
+    vlm_scorer._check_image_file_size(str(sparse_75mib))
 
 
 def test_deterministic_scoring(tmp_path: Path) -> None:
@@ -201,9 +177,8 @@ def test_missing_or_corrupted_onnx_weights_fail_closed(
     img = _make_textured_image(tmp_path / "plate.png")
     cache_dir = str(tmp_path / "cache")
 
-    args_single = argparse.Namespace(
-        image=str(img), prompt="Baghdad daylight", negatives="", seed=20261230,
-        cache_dir=cache_dir, repo_root=str(tmp_path), json=True,
+    args_single = make_single_args(
+        img, cache_dir, tmp_path, prompt="Baghdad daylight"
     )
     assert vlm_scorer.run_single(args_single) == 1
     assert "vlm_unavailable" in capsys.readouterr().err
@@ -216,16 +191,15 @@ def test_missing_or_corrupted_onnx_weights_fail_closed(
     vlm_onnx_backend.reset_runtime_cache()
     monkeypatch.setenv("BS_VLM_MODEL_DIR", str(corrupt_dir))
 
-    batch_path = tmp_path / "batch.json"
-    batch_path.write_text(
-        json.dumps({
+    batch_path = write_batch_json(
+        tmp_path / "batch.json",
+        {
             "seed": 20261230,
             "cache_dir": cache_dir,
             "items": [
                 {"shot_id": "s1", "image": str(img), "prompt": "Baghdad daylight"}
             ],
-        }),
-        encoding="utf-8",
+        },
     )
     args_batch = argparse.Namespace(
         manifest_batch=str(batch_path), cache_dir="", repo_root=str(tmp_path),

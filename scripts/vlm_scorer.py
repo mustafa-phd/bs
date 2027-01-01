@@ -18,16 +18,16 @@ if _SCRIPT_DIR not in sys.path:
 
 from vlm_onnx_backend import ONNX_MODEL_VERSION, VlmUnavailableError, get_runtime  # noqa: E402
 from vlm_scorer_features import (  # noqa: E402
-    DEFAULT_MAX_IMAGE_BYTES, GRID_H, GRID_W, MAX_IMAGE_FILE_BYTES,
-    _check_image_file_size, _check_negative_exclusions, _compute_basic_pixel_stats,
-    _extract_png_text_meta, _l2_normalize, compute_file_sha256,
-    encode_image_visual_features, score_features_against_prompt,
+    DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_PLATE_BYTES, GRID_H, GRID_W,
+    MAX_IMAGE_FILE_BYTES, _check_image_file_size, _check_negative_exclusions,
+    _compute_basic_pixel_stats, _extract_png_text_meta, _l2_normalize,
+    compute_file_sha256, encode_image_visual_features, score_features_against_prompt,
 )
 
 __all__ = [
-    "DEFAULT_CACHE_DIR", "DEFAULT_MAX_IMAGE_BYTES", "DEFAULT_SEED",
-    "GRID_H", "GRID_W", "MAX_CACHE_RECORD_BYTES", "MAX_IMAGE_FILE_BYTES",
-    "MAX_MANIFEST_JSON_BYTES", "OFFLINE_MODEL_VERSION",
+    "DEFAULT_CACHE_DIR", "DEFAULT_MAX_IMAGE_BYTES", "DEFAULT_MAX_PLATE_BYTES",
+    "DEFAULT_SEED", "GRID_H", "GRID_W", "MAX_CACHE_RECORD_BYTES",
+    "MAX_IMAGE_FILE_BYTES", "MAX_MANIFEST_JSON_BYTES", "OFFLINE_MODEL_VERSION",
     "_check_image_file_size", "_check_negative_exclusions",
     "_extract_png_text_meta", "_l2_normalize", "compute_file_sha256",
     "encode_image_visual_features", "get_or_encode", "main",

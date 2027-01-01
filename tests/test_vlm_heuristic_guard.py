@@ -2,15 +2,10 @@
 
 from __future__ import annotations
 
-import pathlib
-import sys
-
 import pytest
+from vlm_test_helpers import load_vlm_scorer_features
 
-REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(REPO_ROOT / "scripts"))
-
-import vlm_scorer_features as vsf  # noqa: E402
+vsf = load_vlm_scorer_features()
 
 
 def test_is_real_vlm_record_rejects_heuristic_and_zero_embeddings() -> None:
