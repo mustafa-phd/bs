@@ -1,0 +1,118 @@
+/// Regression tests for `components/export/exec.blood` and `components/export/main.blood`:
+/// - `execute_export_plan` prefers positional `ffprobe_verify` target over stale `active_mp4_path`
+/// - `run_preview_png_cli --execute` tags preview PNG relative to `workspace_root`
+namespace bs.export
+
+priv fn emt_box32(kind: str, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be((8u64 + body.len()).to_u32())
+    b.push_str(kind)
+    b.push_bytes(body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn emt_synth_mp4(include_meta: bool) -> Vec<u8> {
+    let ftyp = emt_box32("ftyp", std.bytes.of_str("isom").view_of())
+    let mdat = emt_box32("mdat", [0x11u8, 0x22u8, 0x33u8, 0x44u8])
+    let moov_b = std.bytes.Bytes.new()
+    if include_meta {
+        let meta_b = std.bytes.Bytes.new()
+        meta_b.push_u32_be(0u32)
+        meta_b.push_bytes(emt_box32("ilst", std.bytes.of_str("tag").view_of()).view_of())
+        moov_b.push_bytes(emt_box32("meta", meta_b.view_of()).view_of())
+    }
+    let moov = emt_box32("moov", moov_b.view_of())
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes(ftyp.view_of())
+    raw.push_bytes(moov.view_of())
+    raw.push_bytes(mdat.view_of())
+    std.bytes.Bytes.into_vec(move raw)
+}
+
+priv layer MockPreviewProcess: std.sys.Process needs { std.sys.Process } {
+    fn run_status(_cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        std.sys.Output {
+            status: std.sys.Exit.Code { code: 0u8 },
+            stdout: "",
+            stderr: "",
+        }
+    }
+    ..
+}
+
+test "execute_export_plan prefers ffprobe_verify positional target over stale active_mp4_path" {
+    provide { std.sys.Host } {
+        let out_dir = "target/bs_test_exec_probe_precedence"
+        defer { let _ = try std.sys.Fs.remove_tree(out_dir) }
+        std.sys.Fs.make_dir_all(out_dir)?
+
+        let encoded_mp4 = "$out_dir/encoded_clean.mp4"
+        let remuxed_mp4 = "$out_dir/remuxed_corrupt.mp4"
+        std.sys.Fs.write(encoded_mp4, emt_synth_mp4(false))?
+        // Malformed MP4 box triggers PROBE_MP4_SCAN when remuxed_mp4 is inspected.
+        std.sys.Fs.write(remuxed_mp4, [0u8, 0u8, 0u8, 99u8, 109u8, 111u8, 111u8, 118u8])?
+
+        let probe_json = "{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"h264\",\"codec_tag_string\":\"avc1\",\"profile\":\"High\",\"level\":31,\"width\":640,\"height\":360,\"r_frame_rate\":\"15/1\",\"pix_fmt\":\"yuv420p\",\"color_range\":\"tv\",\"color_primaries\":\"bt709\",\"color_transfer\":\"bt709\",\"color_space\":\"bt709\",\"bit_rate\":\"1200000\",\"gop_frames\":30,\"closed_gop\":true,\"cabac_enabled\":true,\"moov_before_mdat\":true,\"elst_count\":0}]}"
+
+        // Stage 1 sets active_mp4_path = encoded_clean.mp4 (valid MP4 boxes).
+        // Stage 2 is ffprobe_verify targeting remuxed_corrupt.mp4 as its positional arg.
+        // Because ffprobe_verify must inspect its own positional target rather than stale active_mp4_path,
+        // inspect_mp4_boxes_file + parse_ffprobe_video_json_with_mp4 must fail with PROBE_MP4_SCAN.
+        let plan = ExportPlan {
+            episode: "ep_probe_prec",
+            clean_rebuild: true,
+            mezzanine_path: "",
+            commands: [
+                ExportCommand {
+                    stage: "ffmpeg_encode_preview_360p15",
+                    program: "true",
+                    args: [encoded_mp4.clone()],
+                },
+                ExportCommand {
+                    stage: "ffprobe_verify",
+                    program: "sh",
+                    args: ["-c", "printf '%s' \"$1\"", "sh", probe_json, remuxed_mp4.clone()],
+                },
+            ],
+        }
+        let res = try execute_export_plan(plan, true)
+        assert(res is .Err(ExportError { code: "PROBE_MP4_SCAN", .. }))
+    }
+}
+
+test "run_preview_png_cli --execute tags preview PNG relative to workspace_root" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_preview_png_ws_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let ws = tmp.join("ws")?
+        std.sys.Fs.make_dir_all("$ws/videos/ep01/previews")?
+        std.sys.write_text("$ws/videos/ep01/film.blood", "// film\n")?
+        let rel_png = "videos/ep01/previews/frame.png"
+        let full_png = "$ws/$rel_png"
+        std.sys.Fs.write(full_png, make_minimal_untagged_png_bytes())?
+
+        provide { MockPreviewProcess } {
+            let rc = run_preview_png_cli(
+                ws,
+                ["preview-png", "preview_360p15", "videos/ep01/film.blood", rel_png.clone(), "--execute"],
+            )
+            assert(rc == 0u8)
+        }
+
+        let tagged = std.sys.Fs.read(full_png)?
+        let has_cicp = false
+        let has_iccp = false
+        let i: u64 = 0u64
+        while i + 4u64 <= tagged.len() {
+            if tagged[i] == 99u8 && tagged[i + 1u64] == 73u8 && tagged[i + 2u64] == 67u8 && tagged[i + 3u64] == 80u8 {
+                has_cicp = true
+            }
+            if tagged[i] == 105u8 && tagged[i + 1u64] == 67u8 && tagged[i + 2u64] == 67u8 && tagged[i + 3u64] == 80u8 {
+                has_iccp = true
+            }
+            i += 1u64
+        }
+        assert(has_cicp && has_iccp)
+    }
+}
