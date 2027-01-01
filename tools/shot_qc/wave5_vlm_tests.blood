@@ -17,28 +17,6 @@ priv fn make_ihdr_png(w: u64, h: u64) -> Vec<u8> {
     out.into_vec()
 }
 
-priv layer VlmSymlinkEscapeFs(link_path: str, outside_target: str): std.sys.Fs needs { std.sys.Fs } {
-    fn resolve(path: str) -> str fails { std.sys.IoError } {
-        if path == link_path {
-            return outside_target.clone()
-        }
-        std.sys.Fs.resolve(path)?
-    }
-    ..
-}
-
-priv layer VlmOversizedStatFs(big_path: str, fake_size: u64): std.sys.Fs needs { std.sys.Fs } {
-    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
-        let st = std.sys.Fs.stat(path)?
-        if path == big_path {
-            st.kind = .File
-            st.len = fake_size
-        }
-        st
-    }
-    ..
-}
-
 test "wave5 parse_verify_manifest_args parses --require-vlm in any position" {
     let a1 = parse_verify_manifest_args(["verify-manifest", "videos/ep1", "--repo-root", ".", "--require-vlm"])?
     assert(a1.episode_dir == "videos/ep1")
@@ -62,7 +40,7 @@ test "wave5 verify_episode_media_manifest_with_opts fails closed on unset or mis
         std.sys.Fs.make_dir_all("repo/assets/hdri")?
 
         let hdri_rel = "assets/hdri/studio_2k.hdr"
-        let hdri_payload = "HDRI_2K_TEST_PAYLOAD"
+        let hdri_payload = "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1024 +X 2048\n"
         std.sys.write_text("repo/$hdri_rel", hdri_payload)?
         let hsha = bs.security.sha256_str(hdri_payload)
 
@@ -138,14 +116,24 @@ test "wave6 manifest_vlm_gate rejects traversal, absolute path, symlink escape, 
             "$ep_dir/media_manifest.json",
             "{\"schema_version\":\"1.0.0\",\"video_slug\":\"ep_sec\",\"mappings\":[{\"shot_id\":\"s1\",\"asset_path\":\"assets/plates/link.png\",\"provider\":\"wikimedia_commons\",\"license\":\"CC0\",\"sha256\":\"$ok_sha\",\"width\":1280,\"height\":720}]}"
         )?
-        provide { VlmSymlinkEscapeFs("repo/assets/plates/link.png", "/etc/passwd") } {
+        let sym_rule = bs.security.FdMockRule {
+            target_path: "repo/assets/plates/link.png",
+            fake_resolve_target: .Some("/etc/passwd"),
+        }
+        provide { bs.security.FdTrackingMockFs(sym_rule, bs.security.new_fd_mock_state()) } {
             let sym_rep = verify_episode_media_manifest_with_opts(ep_dir, repo, .None, false)
             assert(!sym_rep.passed)
             assert(sym_rep.errors[0].contains("SYMLINK_ESCAPE"))
         }
 
-        // 5. Oversized file (> DEFAULT_MAX_PLATE_BYTES) rejected via Fs.stat() before Fs.read()
-        provide { VlmOversizedStatFs("repo/assets/plates/link.png", bs.security.DEFAULT_MAX_PLATE_BYTES + 1u64) } {
+        // 5. Oversized file (> DEFAULT_MAX_PLATE_BYTES) rejected via Fs.stat() / stat_fd() before read/read_some_max
+        let big_rule = bs.security.FdMockRule {
+            target_path: "repo/assets/plates/link.png",
+            fake_len: .Some(bs.security.DEFAULT_MAX_PLATE_BYTES + 1u64),
+            forbid_reads: true,
+            trap_assert_on_forbid: true,
+        }
+        provide { bs.security.FdTrackingMockFs(big_rule, bs.security.new_fd_mock_state()) } {
             let big_rep = verify_episode_media_manifest_with_opts(ep_dir, repo, .None, false)
             assert(!big_rep.passed)
             assert(big_rep.errors[0].contains("byte cap"))

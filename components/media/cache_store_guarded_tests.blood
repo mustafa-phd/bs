@@ -43,30 +43,6 @@ priv layer Mock8kTo4kNormalizeProcess(png_path: str): std.sys.Process needs { st
     ..
 }
 
-/// Intercepts `stat` and `read` on `png_path`: whenever the 4-byte 8K marker is on disk,
-/// `stat` reports `fake_8k_len` (`> max_bytes`) and `read` traps via `assert(false)` to
-/// prove that `store_normalized_plate_with_policy` falls back to 4K before allocating bytes.
-priv layer Guard8kTooLargeNoReadFs(png_path: str, fake_8k_len: u64): std.sys.Fs needs { std.sys.Fs } {
-    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
-        let st = std.sys.Fs.stat(path)?
-        if path == png_path && st.len == 4u64 {
-            st.kind = .File
-            st.len = fake_8k_len
-        }
-        st
-    }
-    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
-        if path == png_path {
-            let st = std.sys.Fs.stat(path)?
-            if st.len == 4u64 {
-                assert(false)
-            }
-        }
-        std.sys.Fs.read(path)?
-    }
-    ..
-}
-
 test "cache_store falls back from 8K to 4K on pre-read TooLarge without allocating oversized 8K PNG" {
     provide { std.sys.MemFs, std.sys.Process.Test } {
         let repo = "ws_cache_8k"
@@ -101,7 +77,14 @@ test "cache_store falls back from 8K to 4K on pre-read TooLarge without allocati
             max_dimension: 16384u64,
         }
 
-        provide { Mock8kTo4kNormalizeProcess(png_path), Guard8kTooLargeNoReadFs(png_path, 99999u64) } {
+        let rule_8k = bs.security.FdMockRule {
+            target_path: png_path.clone(),
+            fake_len: .Some(99999u64),
+            only_when_actual_len: .Some(4u64),
+            forbid_reads: true,
+            trap_assert_on_forbid: true,
+        }
+        provide { Mock8kTo4kNormalizeProcess(png_path), bs.security.FdTrackingMockFs(rule_8k, bs.security.new_fd_mock_state()) } {
             let stored = store_normalized_plate_with_policy(repo, raw_path, png_path, cand, policy)?
             assert(stored.width == 3840u64 && stored.height == 2160u64)
             assert(stored.sha256.len() == 64u64)
@@ -142,7 +125,14 @@ test "cache_store store_cached_hdri rejects oversized and non-regular files befo
         // Oversized HDRI fails closed with CACHE_SIZE_FAIL before Fs.read
         let big_hdr = "$repo/tmp/big.hdr"
         std.sys.Fs.write(big_hdr, [0x4Fu8, 0x56u8, 0x45u8, 0x52u8])?
-        provide { Guard8kTooLargeNoReadFs(big_hdr, 8192u64) } {
+        let rule_hdr = bs.security.FdMockRule {
+            target_path: big_hdr.clone(),
+            fake_len: .Some(8192u64),
+            only_when_actual_len: .Some(4u64),
+            forbid_reads: true,
+            trap_assert_on_forbid: true,
+        }
+        provide { bs.security.FdTrackingMockFs(rule_hdr, bs.security.new_fd_mock_state()) } {
             let r_big = try store_cached_hdri(repo, big_hdr, cand, 4096u64)
             assert(r_big is .Err(e) && e.code == "CACHE_SIZE_FAIL")
         }

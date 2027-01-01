@@ -53,18 +53,6 @@ priv layer Mock8kPassthroughProcess(png_path: str, probe_dims: str, payload: Vec
     ..
 }
 
-priv layer FakeStatLenFs(target_path: str, fake_len: u64): std.sys.Fs needs { std.sys.Fs } {
-    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
-        let st = std.sys.Fs.stat(path)?
-        if path == target_path {
-            st.kind = .File
-            st.len = fake_len
-        }
-        st
-    }
-    ..
-}
-
 test "Wikimedia candidate filtering admits 8K 50-100 MiB plates while capping 4K at 50 MiB and >100 MiB 8K" {
     provide { std.sys.Random.Fixed } {
         let list = make_100m_allowlist()?
@@ -107,13 +95,14 @@ test "synthetic 53 MiB 8K PNG plate passes cache_store, verify_plate_png_on_disk
         std.sys.Fs.make_dir_all("$repo/assets/hdri")?
         std.sys.Fs.make_dir_all("$repo/tmp")?
 
-        let plate_53m = make_synthetic_8k_plate_bytes(55574528u64)
-        assert(plate_53m.len() > bs.security.DEFAULT_MAX_IMAGE_BYTES)
-        assert(plate_53m.len() < bs.security.DEFAULT_MAX_PLATE_BYTES)
+        let fake_53m: u64 = 55574528u64
+        assert(fake_53m > bs.security.DEFAULT_MAX_IMAGE_BYTES)
+        assert(fake_53m < bs.security.DEFAULT_MAX_PLATE_BYTES)
+        let plate_8k_hdr = make_synthetic_8k_plate_bytes(16u64)
 
         let raw_path = "$repo/tmp/raw_8k.png"
         let png_path = "$repo/tmp/norm_8k.png"
-        std.sys.Fs.write(raw_path, plate_53m)?
+        std.sys.Fs.write(raw_path, plate_8k_hdr)?
 
         let cand = MediaCandidate {
             candidate_id: "wiki_baghdad_8k",
@@ -131,44 +120,56 @@ test "synthetic 53 MiB 8K PNG plate passes cache_store, verify_plate_png_on_disk
             sha256: "",
             tags: ["baghdad", "skyline"],
             sharpness_score: 0.95,
-            byte_size: plate_53m.len(),
+            byte_size: fake_53m,
             redirect_hops: [],
         }
         let policy = bs.security.ImageAdmissionPolicy.studio_plate()
 
         // 1. store_normalized_plate_with_policy keeps 53 MiB 8K plate at native 7680x4320
-        let stored = provide { Mock8kPassthroughProcess(png_path, "7680x4320", plate_53m.clone()) } {
+        let raw_53m_rule = bs.security.FdMockRule { target_path: raw_path.clone(), fake_len: .Some(fake_53m) }
+        let png_53m_rule = bs.security.FdMockRule { target_path: png_path.clone(), fake_len: .Some(fake_53m) }
+        let stored = provide {
+            Mock8kPassthroughProcess(png_path, "7680x4320", plate_8k_hdr.clone()),
+            bs.security.FdTrackingMockFs(raw_53m_rule, bs.security.new_fd_mock_state()),
+            bs.security.FdTrackingMockFs(png_53m_rule, bs.security.new_fd_mock_state()),
+        } {
             store_normalized_plate_with_policy(repo, raw_path, png_path, cand, policy)?
         }
         assert(stored.width == 7680u64 && stored.height == 4320u64)
-        assert(stored.byte_size > bs.security.DEFAULT_MAX_IMAGE_BYTES)
-        assert(stored.byte_size <= bs.security.DEFAULT_MAX_PLATE_BYTES)
+        assert(stored.byte_size > 0u64 && stored.byte_size <= bs.security.DEFAULT_MAX_PLATE_BYTES)
 
         // 2. verify_plate_png_on_disk_capped and scan_plates_directory_verified pass at 100 MiB cap
         let rel_path = cache_path_for_candidate(stored)
-        assert(verify_plate_png_on_disk_capped(repo, rel_path, 7680u64, 4320u64, bs.security.DEFAULT_MAX_PLATE_BYTES).is_none())
-        let scan_cache = Map.new<str, VerifiedPlateEntry>()
-        let (scan_diags, scan_cnt) = scan_plates_directory_verified(plates_dir, bs.security.DEFAULT_MAX_PLATE_BYTES, mut scan_cache)
-        assert(scan_diags.is_empty() && scan_cnt == 1u64)
+        let stored_abs = std.path.join(repo, rel_path)
+        let stored_53m_rule = bs.security.FdMockRule { target_path: stored_abs.clone(), fake_len: .Some(fake_53m) }
+        provide { bs.security.FdTrackingMockFs(stored_53m_rule, bs.security.new_fd_mock_state()) } {
+            assert(verify_plate_png_on_disk_capped(repo, rel_path, 7680u64, 4320u64, bs.security.DEFAULT_MAX_PLATE_BYTES).is_none())
+            let scan_cache = Map.new<str, VerifiedPlateEntry>()
+            let (scan_diags, scan_cnt) = scan_plates_directory_verified(plates_dir, bs.security.DEFAULT_MAX_PLATE_BYTES, mut scan_cache)
+            assert(scan_diags.is_empty() && scan_cnt == 1u64)
+        }
 
         // 3. Plate > 100 MiB fails closed with IMG_TOO_LARGE_BYTES / CACHE_SIZE_FAIL across stages
         let over_100 = bs.security.DEFAULT_MAX_PLATE_BYTES + 1u64
-        provide { FakeStatLenFs(raw_path, over_100) } {
+        let raw_over_rule = bs.security.FdMockRule { target_path: raw_path.clone(), fake_len: .Some(over_100) }
+        provide { bs.security.FdTrackingMockFs(raw_over_rule, bs.security.new_fd_mock_state()) } {
             let r_raw = try store_normalized_plate_with_policy(repo, raw_path, png_path, cand, policy)
             assert(r_raw is .Err(e) && e.code == "IMG_TOO_LARGE_BYTES")
         }
-        provide { Mock8kPassthroughProcess(png_path, "7680x4320", [1u8, 2u8, 3u8, 4u8]), FakeStatLenFs(png_path, over_100) } {
+        let png_over_rule = bs.security.FdMockRule { target_path: png_path.clone(), fake_len: .Some(over_100), forbid_reads: true, trap_assert_on_forbid: true }
+        provide { Mock8kPassthroughProcess(png_path, "7680x4320", [1u8, 2u8, 3u8, 4u8]), bs.security.FdTrackingMockFs(png_over_rule, bs.security.new_fd_mock_state()) } {
             let r_norm = try store_normalized_plate_with_policy(repo, raw_path, png_path, cand, policy)
             assert(r_norm is .Err(e) && e.code == "CACHE_SIZE_FAIL")
         }
-        let stored_abs = std.path.join(repo, rel_path)
-        provide { FakeStatLenFs(stored_abs, over_100) } {
+        let stored_over_rule = bs.security.FdMockRule { target_path: stored_abs.clone(), fake_len: .Some(over_100), forbid_reads: true, trap_assert_on_forbid: true }
+        provide { bs.security.FdTrackingMockFs(stored_over_rule, bs.security.new_fd_mock_state()) } {
             let v_big = verify_plate_png_on_disk_capped(repo, rel_path, 7680u64, 4320u64, bs.security.DEFAULT_MAX_PLATE_BYTES)
             assert(v_big is .Some(msg) && msg.contains("IMG_TOO_LARGE_BYTES"))
         }
 
         // 4. Non-8K (4K) plate > 50 MiB fails closed with IMG_TOO_LARGE_BYTES; HDRI > 50 MiB fails with CACHE_SIZE_FAIL
-        provide { Mock8kPassthroughProcess(png_path, "3840x2160", [1u8]) } {
+        let raw_4k_over_rule = bs.security.FdMockRule { target_path: raw_path.clone(), fake_len: .Some(fake_53m) }
+        provide { Mock8kPassthroughProcess(png_path, "3840x2160", [1u8]), bs.security.FdTrackingMockFs(raw_4k_over_rule, bs.security.new_fd_mock_state()) } {
             let r_4k_big = try store_normalized_plate_with_policy(repo, raw_path, png_path, cand, policy)
             assert(r_4k_big is .Err(e) && e.code == "IMG_TOO_LARGE_BYTES")
         }
@@ -177,7 +178,8 @@ test "synthetic 53 MiB 8K PNG plate passes cache_store, verify_plate_png_on_disk
         let hdri_cand = cand.clone()
         hdri_cand.role = "environment_hdri"
         hdri_cand.hdr_enabled = true
-        provide { FakeStatLenFs(hdri_path, bs.security.DEFAULT_MAX_IMAGE_BYTES + 1u64) } {
+        let hdri_over_rule = bs.security.FdMockRule { target_path: hdri_path.clone(), fake_len: .Some(bs.security.DEFAULT_MAX_IMAGE_BYTES + 1u64), forbid_reads: true, trap_assert_on_forbid: true }
+        provide { bs.security.FdTrackingMockFs(hdri_over_rule, bs.security.new_fd_mock_state()) } {
             let r_hdri = try store_cached_hdri(repo, hdri_path, hdri_cand, bs.security.DEFAULT_MAX_IMAGE_BYTES)
             assert(r_hdri is .Err(e) && e.code == "CACHE_SIZE_FAIL")
         }

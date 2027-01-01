@@ -117,9 +117,11 @@ pub fn evaluate_dual_clip_plate_semantic(
             }
         }
     }
-    let plate_ok = plate_ext.negative_hit.is_empty() && plate_ext.similarity >= LOCAL_SEMANTIC_THRESHOLD
+    let plate_ok = plate_ext.negative_hit.is_empty()
+        && !is_invalid_vlm_model_version(plate_ext.model_version)
+        && plate_ext.similarity >= LOCAL_SEMANTIC_THRESHOLD
     let clip_ok = clip_sem.negative_hit.is_empty()
-        && clip_sem.model_version != LOCAL_SEMANTIC_MODEL_VERSION
+        && !is_invalid_vlm_model_version(clip_sem.model_version)
         && clip_sem.visual_score >= LOCAL_CLIP_SEMANTIC_FLOOR
     let combined_neg = if !clip_sem.negative_hit.is_empty() { clip_sem.negative_hit.clone() } else { plate_ext.negative_hit.clone() }
     LocalSemanticResult {
@@ -128,28 +130,6 @@ pub fn evaluate_dual_clip_plate_semantic(
         similarity: clip_sem.similarity, visual_score: clip_sem.visual_score,
         prompt_score: clip_sem.prompt_score, negative_hit: combined_neg, passed: clip_ok && plate_ok,
         detail: "theme=${theme.theme_id} clip_vlm=${clip_sem.visual_score} clip_neg='${clip_sem.negative_hit}' plate_vlm=${plate_ext.similarity} plate_neg='${plate_ext.negative_hit}' prompt=${clip_sem.prompt_score}",
-    }
-}
-
-priv fn build_failed_manifest_shot(shot_id: str, reason: str) -> DiskShotScoreResult {
-    DiskShotScoreResult {
-        shot_id: shot_id.clone(),
-        total_score: 0u64,
-        max_score: 100u64,
-        passed: false,
-        byte_size: 0u64,
-        sha256: "",
-        categories: [
-            DiskShotCategoryScore {
-                category: "semantic_relevance",
-                points: 0u64,
-                max_points: 30u64,
-                passed: false,
-                measured: reason.clone(),
-                target: "local semantic similarity>=0.78 against media_themes.json with zero negative exclusions",
-                remediation: "Populate shot_plan.json / media_manifest.json with a VLM-verified plate",
-            },
-        ],
     }
 }
 
@@ -227,7 +207,7 @@ priv fn evaluate_manifest_mapped_shots_for_report(
         } else {
             let sym_ok = (try bs.security.check_symlink_target(root, full_path)).is_ok()
             let max_cap = if is_hdri {
-                bs.security.DEFAULT_MAX_IMAGE_BYTES
+                bs.security.HDRI_MAX_INPUT_BYTES
             } else {
                 bs.security.DEFAULT_MAX_PLATE_BYTES
             }
@@ -236,11 +216,20 @@ priv fn evaluate_manifest_mapped_shots_for_report(
                 fsize = raw_bytes.len()
                 fsha = bs.security.sha256_bytes(raw_bytes.view_of())
                 if is_hdri {
-                    actual_w = m.width
-                    actual_h = m.height
-                    tok = m.width >= 2048u64 && m.height >= 1024u64
-                    tmeas = "hdri ${m.width}x${m.height} bytes=$fsize"
-                    has_c2pa = false
+                    match try bs.security.admit_hdri_bytes(raw_bytes.view_of(), bs.security.HDRI_MAX_INPUT_BYTES, 2048u64, 1024u64) {
+                        .Ok(hinfo) => {
+                            actual_w = hinfo.width
+                            actual_h = hinfo.height
+                            tok = true
+                            tmeas = "hdri ${hinfo.width}x${hinfo.height} bytes=$fsize"
+                            has_c2pa = false
+                        }
+                        .Err(bs.security.SecurityError { code, message }) => {
+                            tok = false
+                            tmeas = "hdri_admission_failed($code): $message"
+                            has_c2pa = true
+                        }
+                    }
                 } else {
                     has_c2pa = png_bytes_have_c2pa(raw_bytes.view_of())
                     let info = bs.png.inspect_png_color_chunks(raw_bytes.view_of())
@@ -307,13 +296,18 @@ priv fn evaluate_manifest_mapped_shots_for_report(
         }
         match try run_vlm_manifest_batch(vlm_bin_str, req, root) {
             .Ok(resp) => {
-                if !resp.model_version.is_empty() { model_ver = resp.model_version.clone() }
-                if resp.results.len() != batch_items.len() {
-                    vlm_batch_err = "vlm_unavailable: batch returned ${resp.results.len()} results for ${batch_items.len()} shots"
-                } else {
-                    for r in resp.results {
-                        vlm_sim_by_id.insert(r.shot_id.clone(), r.similarity)
-                        vlm_neg_by_id.insert(r.shot_id.clone(), r.negative_hit.clone())
+                let expected_ids: Vec<str> = []
+                for bi in batch_items { expected_ids.push(bi.shot_id.clone()) }
+                match validate_vlm_batch_response(expected_ids, resp.clone()) {
+                    .Err(msg) => { vlm_batch_err = msg }
+                    .Ok(by_id) => {
+                        model_ver = resp.model_version.clone()
+                        for bi in batch_items {
+                            if by_id.lookup(bi.shot_id) is .Some(r) {
+                                vlm_sim_by_id.insert(r.shot_id.clone(), r.similarity)
+                                vlm_neg_by_id.insert(r.shot_id.clone(), r.negative_hit.clone())
+                            }
+                        }
                     }
                 }
             }
@@ -463,7 +457,7 @@ pub fn verify_manifest_plan_coverage_in_report(
             cs
         } else {
             let max_cap = if is_vlm_hdri_mapping(m) {
-                bs.security.DEFAULT_MAX_IMAGE_BYTES
+                bs.security.HDRI_MAX_INPUT_BYTES
             } else {
                 bs.security.DEFAULT_MAX_PLATE_BYTES
             }

@@ -4,30 +4,6 @@
 /// - Pre-read `Fs.stat()` byte caps & symlink containment in `verify_plate_png_on_disk` and `check_plates_directory`
 namespace bs.media
 
-priv layer Wave6ForbidReadFs(blocked_path: str): std.sys.Fs needs { std.sys.Fs } {
-    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
-        if path == blocked_path {
-            fail std.sys.IoError { kind: .Denied, path: "FORBIDDEN_UNBOUNDED_READ" }
-        }
-        std.sys.Fs.read(path)?
-    }
-    ..
-}
-
-priv layer Wave6SymlinkEscapeNoReadFs(link_path: str, outside_target: str): std.sys.Fs needs { std.sys.Fs } {
-    fn resolve(path: str) -> str fails { std.sys.IoError } {
-        if path == link_path { return outside_target.clone() }
-        std.sys.Fs.resolve(path)?
-    }
-    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
-        if path == link_path {
-            fail std.sys.IoError { kind: .Denied, path: "FORBIDDEN_SYMLINK_READ" }
-        }
-        std.sys.Fs.read(path)?
-    }
-    ..
-}
-
 priv fn w6_make_c2pa_jumbf() -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(33u64)
     b.push_u32_be(33u32)
@@ -189,25 +165,39 @@ test "Wave 6: verify_plate_png_on_disk and check_plates_directory enforce Fs.sta
         let full = std.path.join(troot, rel)
         std.sys.Fs.write(full, Vec.filled(256u64, 0u8))?
 
-        // 1. Oversized plate PNG fails verify_plate_png_on_disk_capped before Fs.read
-        let err_single = provide { Wave6ForbidReadFs(full) } {
+        // 1. Oversized plate PNG fails verify_plate_png_on_disk_capped before read/read_some_max
+        let r_forbid = bs.security.FdMockRule { target_path: full.clone(), forbid_reads: true }
+        let err_single = provide { bs.security.FdTrackingMockFs(r_forbid, bs.security.new_fd_mock_state()) } {
             verify_plate_png_on_disk_capped(troot, rel, 3840u64, 2160u64, 64u64)
         }
         assert(err_single is .Some(msg) && msg.contains("IMG_TOO_LARGE_BYTES"))
 
-        // 2. Oversized plate PNG fails check_plates_directory_with_cap before Fs.read
-        let diags_over = provide { Wave6ForbidReadFs(full) } {
+        // 2. Oversized plate PNG fails check_plates_directory_with_cap before read/read_some_max
+        let r_forbid2 = bs.security.FdMockRule { target_path: full.clone(), forbid_reads: true }
+        let diags_over = provide { bs.security.FdTrackingMockFs(r_forbid2, bs.security.new_fd_mock_state()) } {
             check_plates_directory_with_cap(plates_dir, 64u64)
         }
         assert(w6_has_diag(diags_over, "IMAGE_ADMISSION_FAIL"))
 
-        // 3. Symlink escape in verify_plate_png_on_disk and check_plates_directory fails before Fs.read
-        let err_sym = provide { Wave6SymlinkEscapeNoReadFs(full, "/etc/passwd") } {
+        // 3. Symlink escape in verify_plate_png_on_disk and check_plates_directory fails before read/read_some_max
+        let r_sym = bs.security.FdMockRule {
+            target_path: full.clone(),
+            forbid_reads: true,
+            forbid_error_tag: "FORBIDDEN_SYMLINK_READ",
+            fake_resolve_target: .Some("/etc/passwd"),
+        }
+        let err_sym = provide { bs.security.FdTrackingMockFs(r_sym, bs.security.new_fd_mock_state()) } {
             verify_plate_png_on_disk(troot, rel, 3840u64, 2160u64)
         }
         assert(err_sym is .Some(msg) && msg.contains("SYMLINK_ESCAPE"))
 
-        let diags_sym = provide { Wave6SymlinkEscapeNoReadFs(full, "/etc/passwd") } {
+        let r_sym2 = bs.security.FdMockRule {
+            target_path: full.clone(),
+            forbid_reads: true,
+            forbid_error_tag: "FORBIDDEN_SYMLINK_READ",
+            fake_resolve_target: .Some("/etc/passwd"),
+        }
+        let diags_sym = provide { bs.security.FdTrackingMockFs(r_sym2, bs.security.new_fd_mock_state()) } {
             check_plates_directory(plates_dir)
         }
         assert(w6_has_diag(diags_sym, "PATH_SECURITY_FAIL"))
@@ -233,9 +223,10 @@ test "plate verification cache hits on unchanged file without Fs.read, invalidat
         assert(d1.is_empty() && n1 == 1u64)
         assert(c1.get(plate_path)?.sha256 == expected_sha)
 
-        // 2. Warm scan hits disk cache without calling Fs.read on the unchanged plate
+        // 2. Warm scan hits disk cache without calling read/read_some_max on the unchanged plate
         let c2: Map<str, VerifiedPlateEntry> = Map.new()
-        let (d2, n2) = provide { Wave6ForbidReadFs(plate_path) } {
+        let r_warm = bs.security.FdMockRule { target_path: plate_path.clone(), forbid_reads: true }
+        let (d2, n2) = provide { bs.security.FdTrackingMockFs(r_warm, bs.security.new_fd_mock_state()) } {
             scan_plates_directory_verified_opts(plates_dir, bs.security.DEFAULT_MAX_IMAGE_BYTES, true, mut c2)
         }
         assert(d2.is_empty() && n2 == 1u64)
@@ -243,7 +234,13 @@ test "plate verification cache hits on unchanged file without Fs.read, invalidat
 
         // 3. Symlink escape is still rejected even when warm cache exists
         let c_sym: Map<str, VerifiedPlateEntry> = Map.new()
-        let (d_sym, _) = provide { Wave6SymlinkEscapeNoReadFs(plate_path, "/etc/passwd") } {
+        let r_warm_sym = bs.security.FdMockRule {
+            target_path: plate_path.clone(),
+            forbid_reads: true,
+            forbid_error_tag: "FORBIDDEN_SYMLINK_READ",
+            fake_resolve_target: .Some("/etc/passwd"),
+        }
+        let (d_sym, _) = provide { bs.security.FdTrackingMockFs(r_warm_sym, bs.security.new_fd_mock_state()) } {
             scan_plates_directory_verified_opts(plates_dir, bs.security.DEFAULT_MAX_IMAGE_BYTES, true, mut c_sym)
         }
         assert(w6_has_diag(d_sym, "PATH_SECURITY_FAIL"))
