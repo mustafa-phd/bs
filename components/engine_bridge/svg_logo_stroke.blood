@@ -1,0 +1,243 @@
+/// SVG elliptical arc (`A`/`a`), `<polygon>` point parsing, anti-aliased stroke coverage,
+/// `<g transform="translate(...)">`, and `<mask>` knockout helpers (`bs.engine_bridge`).
+namespace bs.engine_bridge
+
+priv const SVG_PI: f64 = 3.141592653589793
+
+/// Parses `translate(tx, ty)` or `translate(tx ty)` from an SVG `transform` attribute.
+priv fn parse_svg_translate(tf: str) -> (f64, f64) {
+    let .Ok(pos) = (try tf.find("translate(")) else { return (0.0, 0.0) }
+    let start = pos + 10u64
+    let .Ok(end) = (try tf.find_from(")", start)) else { return (0.0, 0.0) }
+    let inner = tf[start..end]
+    let (tx, p1, ok1) = read_svg_f64(inner, 0u64)
+    if !ok1 { return (0.0, 0.0) }
+    let (ty, _, ok2) = read_svg_f64(inner, p1)
+    (tx, if ok2 { ty } else { 0.0 })
+}
+
+/// Extracts `id` from `url(#id)`.
+priv fn parse_svg_mask_url(attr: str) -> str {
+    let .Ok(pos) = (try attr.find("url(#")) else { return "" }
+    let start = pos + 5u64
+    let .Ok(end) = (try attr.find_from(")", start)) else { return "" }
+    attr[start..end].trim().clone()
+}
+
+/// Parses an SVG `<polygon points="...">` coordinate list into `(x, y)` pairs.
+priv fn parse_svg_points(pts: str) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    let pos = 0u64
+    while pos < pts.len() {
+        let (x, p1, ok1) = read_svg_f64(pts, pos)
+        if !ok1 { break }
+        let (y, p2, ok2) = read_svg_f64(pts, p1)
+        if !ok2 { break }
+        out.push((x, y))
+        pos = p2
+    }
+    out
+}
+
+priv fn svg_vec_angle(ux: f64, uy: f64, vx: f64, vy: f64) -> f64 {
+    let dot = ux * vx + uy * vy
+    let len = std.f64.sqrt((ux * ux + uy * uy) * (vx * vx + vy * vy))
+    if len <= 1e-12 { return 0.0 }
+    let c = std.num.clamp(dot / len, -1.0, 1.0)
+    let ang = std.f64.acos(c)
+    if ux * vy - uy * vx < 0.0 { -ang } else { ang }
+}
+
+/// Converts an SVG 1.1 elliptical arc `(x0, y0) -> (x1, y1)` into polyline points in SVG space.
+priv fn flatten_svg_arc_points(
+    x0: f64,
+    y0: f64,
+    rx_in: f64,
+    ry_in: f64,
+    x_rot_deg: f64,
+    large_arc: bool,
+    sweep: bool,
+    x1: f64,
+    y1: f64,
+    steps: u64,
+) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = [(x0, y0)]
+    let rx = std.f64.abs(rx_in)
+    let ry = std.f64.abs(ry_in)
+    if rx < 1e-6 || ry < 1e-6 || (std.f64.abs(x1 - x0) < 1e-6 && std.f64.abs(y1 - y0) < 1e-6) {
+        out.push((x1, y1))
+        return out
+    }
+    let phi = x_rot_deg * SVG_PI / 180.0
+    let cos_p = std.f64.cos(phi)
+    let sin_p = std.f64.sin(phi)
+    let dx2 = (x0 - x1) * 0.5
+    let dy2 = (y0 - y1) * 0.5
+    let x1p = cos_p * dx2 + sin_p * dy2
+    let y1p = -sin_p * dx2 + cos_p * dy2
+
+    let rx2 = rx * rx
+    let ry2 = ry * ry
+    let x1p2 = x1p * x1p
+    let y1p2 = y1p * y1p
+    let lam = x1p2 / rx2 + y1p2 / ry2
+    if lam > 1.0 {
+        let s = std.f64.sqrt(lam)
+        rx *= s
+        ry *= s
+        rx2 = rx * rx
+        ry2 = ry * ry
+    }
+    let num = std.num.max(0.0, rx2 * ry2 - rx2 * y1p2 - ry2 * x1p2)
+    let den = rx2 * y1p2 + ry2 * x1p2
+    let coef = if den > 1e-12 { std.f64.sqrt(num / den) } else { 0.0 }
+    if large_arc == sweep { coef = -coef }
+    let cxp = coef * (rx * y1p / ry)
+    let cyp = coef * (-(ry * x1p / rx))
+    let cx = cos_p * cxp - sin_p * cyp + (x0 + x1) * 0.5
+    let cy = sin_p * cxp + cos_p * cyp + (y0 + y1) * 0.5
+
+    let ux = (x1p - cxp) / rx
+    let uy = (y1p - cyp) / ry
+    let vx = (-x1p - cxp) / rx
+    let vy = (-y1p - cyp) / ry
+    let theta1 = svg_vec_angle(1.0, 0.0, ux, uy)
+    let dtheta = svg_vec_angle(ux, uy, vx, vy)
+    if !sweep && dtheta > 0.0 { dtheta -= 2.0 * SVG_PI }
+    if sweep && dtheta < 0.0 { dtheta += 2.0 * SVG_PI }
+
+    let n = std.num.max(8u64, steps)
+    for k in 1u64..=n {
+        let t = k.to_f64() / n.to_f64()
+        let ang = theta1 + dtheta * t
+        let ca = std.f64.cos(ang)
+        let sa = std.f64.sin(ang)
+        let px = cos_p * (rx * ca) - sin_p * (ry * sa) + cx
+        let py = sin_p * (rx * ca) + cos_p * (ry * sa) + cy
+        out.push((px, py))
+    }
+    out
+}
+
+priv fn dist_point_to_seg(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let dx = bx - ax
+    let dy = by - ay
+    let len2 = dx * dx + dy * dy
+    if len2 <= 1e-12 {
+        return std.f64.sqrt((px - ax) * (px - ax) + (py - ay) * (py - ay))
+    }
+    let t = std.num.clamp(((px - ax) * dx + (py - ay) * dy) / len2, 0.0, 1.0)
+    let qx = ax + t * dx
+    let qy = ay + t * dy
+    std.f64.sqrt((px - qx) * (px - qx) + (py - qy) * (py - qy))
+}
+
+/// Computes an anti-aliased stroke coverage mask (`w * h`) for a polyline in pixel space.
+priv fn rasterize_stroke_polyline(
+    pts: Vec<(f64, f64)>,
+    closed: bool,
+    half_w: f64,
+    w: u64,
+    h: u64,
+) -> Vec<f64> {
+    let cov = Vec.filled(w * h, 0.0)
+    let n = pts.len()
+    if n < 2u64 || half_w <= 0.0 { return cov }
+    let seg_count = if closed { n } else { n - 1u64 }
+    let pad = half_w + 1.5
+    for si in 0u64..seg_count {
+        let (ax, ay) = pts[si]
+        let (bx, by) = pts[(si + 1u64) % n]
+        let min_x = std.f64.floor(std.num.max(0.0, std.num.min(ax, bx) - pad)).to_u64()
+        let max_x = std.num.min(w, std.f64.ceil(std.num.max(0.0, std.num.max(ax, bx) + pad)).to_u64())
+        let min_y = std.f64.floor(std.num.max(0.0, std.num.min(ay, by) - pad)).to_u64()
+        let max_y = std.num.min(h, std.f64.ceil(std.num.max(0.0, std.num.max(ay, by) + pad)).to_u64())
+        for py in min_y..max_y {
+            let cy = py.to_f64() + 0.5
+            let row = py * w
+            for px in min_x..max_x {
+                let cx = px.to_f64() + 0.5
+                let d = dist_point_to_seg(cx, cy, ax, ay, bx, by)
+                let a = std.num.clamp(half_w + 0.6 - d, 0.0, 1.0)
+                if a > cov[row + px] { cov[row + px] = a }
+            }
+        }
+    }
+    cov
+}
+
+/// Flattens an SVG path `d` attribute into one or more polylines in pixel space (supporting `M`/`L`/`H`/`V`/`A`/`Z`).
+priv fn flatten_svg_path_polylines(
+    d: str,
+    tx: f64,
+    ty: f64,
+    vx: f64,
+    vy: f64,
+    scale: f64,
+    off_x: f64,
+    off_y: f64,
+) -> Vec<(Vec<(f64, f64)>, bool)> {
+    let polys: Vec<(Vec<(f64, f64)>, bool)> = []
+    let cur: Vec<(f64, f64)> = []
+    let i = 0u64
+    let n = d.len()
+    let cx = 0.0
+    let cy = 0.0
+    let cmd = 0u8
+    while i < n {
+        i = skip_svg_sep(d, i)
+        if i >= n { break }
+        let b = d.byte(i)
+        if (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) {
+            cmd = b
+            i += 1u64
+        } else if cmd == 0u8 {
+            i += 1u64
+            continue
+        }
+        if cmd == 90u8 || cmd == 122u8 {
+            if cur.len() >= 2u64 { polys.push((cur, true)); cur = [] }
+            cmd = 0u8
+        } else if cmd == 77u8 || cmd == 109u8 {
+            let (x, p1, ok1) = read_svg_f64(d, i)
+            let (y, p2, ok2) = read_svg_f64(d, p1)
+            if !ok1 || !ok2 { break }
+            i = p2
+            if cur.len() >= 2u64 { polys.push((cur, false)); cur = [] }
+            if cmd == 109u8 { cx += x; cy += y } else { cx = x; cy = y }
+            cur.push((off_x + (cx + tx - vx) * scale, off_y + (cy + ty - vy) * scale))
+            cmd = if cmd == 109u8 { 108u8 } else { 76u8 }
+        } else if cmd == 76u8 || cmd == 108u8 {
+            let (x, p1, ok1) = read_svg_f64(d, i)
+            let (y, p2, ok2) = read_svg_f64(d, p1)
+            if !ok1 || !ok2 { break }
+            i = p2
+            if cmd == 108u8 { cx += x; cy += y } else { cx = x; cy = y }
+            cur.push((off_x + (cx + tx - vx) * scale, off_y + (cy + ty - vy) * scale))
+        } else if cmd == 65u8 || cmd == 97u8 {
+            let (rx, p1, ok1) = read_svg_f64(d, i)
+            let (ry, p2, ok2) = read_svg_f64(d, p1)
+            let (rot, p3, ok3) = read_svg_f64(d, p2)
+            let (la, p4, ok4) = read_svg_f64(d, p3)
+            let (sw, p5, ok5) = read_svg_f64(d, p4)
+            let (ex, p6, ok6) = read_svg_f64(d, p5)
+            let (ey, p7, ok7) = read_svg_f64(d, p6)
+            if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 || !ok7 { break }
+            i = p7
+            let nx = if cmd == 97u8 { cx + ex } else { ex }
+            let ny = if cmd == 97u8 { cy + ey } else { ey }
+            let arc_pts = flatten_svg_arc_points(cx, cy, rx, ry, rot, la > 0.5, sw > 0.5, nx, ny, 48u64)
+            for k in 1u64..arc_pts.len() {
+                let (ax, ay) = arc_pts[k]
+                cur.push((off_x + (ax + tx - vx) * scale, off_y + (ay + ty - vy) * scale))
+            }
+            cx = nx; cy = ny
+        } else {
+            let (_, p1, ok1) = read_svg_f64(d, i)
+            if !ok1 { break }
+            i = p1
+        }
+    }
+    if cur.len() >= 2u64 { polys.push((cur, false)) }
+    polys
+}
