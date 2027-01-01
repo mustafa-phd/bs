@@ -1,0 +1,218 @@
+/// Shared pure-Blood Radiance `.hdr` header inspection, SVG/XML byte sniffing,
+/// and unified `admit_hdri_bytes` admission guard (`bs.security`).
+/// Single source of truth used by both `bs.media` and episode renderers (`videos/*`)
+/// without requiring `.Process` capabilities.
+namespace bs.security
+
+/// Radiance `.hdr` admission limits.
+pub const HDRI_MAX_DIM: u64 = 16384u64
+pub const HDRI_MAX_PIXELS: u64 = 64000000u64
+pub const HDRI_MAX_INPUT_BYTES: u64 = 52428800u64
+pub const HDRI_MIN_WIDTH: u64 = 2048u64
+pub const HDRI_MIN_HEIGHT: u64 = 1024u64
+priv const HDRI_MAX_LINE_BYTES: u64 = 4096u64
+
+/// Verified Radiance `.hdr` binary header inspection result.
+@derive(Eq)
+pub struct HdriHeaderInfo {
+    pub valid: bool = false
+    pub width: u64 = 0u64
+    pub height: u64 = 0u64
+    pub error: str = ""
+}
+
+priv fn hdri_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn hdri_matches_ascii_prefix_ci(v: [u8], off: u64, pat: str) -> bool {
+    let plen = pat.len()
+    if off > v.len() || v.len() - off < plen { return false }
+    for i in 0u64..plen {
+        if hdri_ascii_lower_byte(v[off + i]) != pat.byte(i) { return false }
+    }
+    true
+}
+
+/// Sniffs leading file bytes (skipping an optional UTF-8 BOM and ASCII whitespace)
+/// for `<svg`, `<?xml`, or `<!doctype` regardless of file extension.
+pub fn looks_like_svg_or_xml(v: [u8]) -> bool {
+    let off: u64 = if v.len() >= 3u64 && v[0] == 0xEFu8 && v[1] == 0xBBu8 && v[2] == 0xBFu8 { 3u64 } else { 0u64 }
+    while off < v.len() {
+        let b = v[off]
+        if b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8 || b == 0x0Cu8 || b == 0x0Bu8 {
+            off += 1u64
+        } else {
+            break
+        }
+    }
+    hdri_matches_ascii_prefix_ci(v, off, "<svg")
+        || hdri_matches_ascii_prefix_ci(v, off, "<?xml")
+        || hdri_matches_ascii_prefix_ci(v, off, "<!doctype")
+}
+
+priv fn read_hdr_ascii_line(v: [u8], start: u64) -> Option<(str, u64)> {
+    let n = v.len()
+    if start >= n { return .None }
+    let pos = start
+    while pos < n && v[pos] != 10u8 {
+        if pos - start >= HDRI_MAX_LINE_BYTES { return .None }
+        pos += 1u64
+    }
+    let end = if pos > start && v[pos - 1u64] == 13u8 { pos - 1u64 } else { pos }
+    let line_bytes: Vec<u8> = []
+    for i in start..end { line_bytes.push(v[i]) }
+    let line = std.text.from_utf8(line_bytes) catch {
+        std.Malformed { .. } => return .None
+    }
+    let next_pos = if pos < n { pos + 1u64 } else { n }
+    .Some((line, next_pos))
+}
+
+/// Inspects a Radiance `.hdr` header (`#?RADIANCE` or `#?RGBE`, `FORMAT=32-bit_rle_rgbe`,
+/// blank line terminator, `-Y/+Y` & `+X/-X` orientation tokens, and bounded non-zero dimensions).
+pub fn inspect_radiance_hdr_header(v: [u8]) -> HdriHeaderInfo {
+    let rep = HdriHeaderInfo {}
+    if v.len() < 16u64 {
+        rep.error = "Radiance .hdr buffer is too short"
+        return rep
+    }
+    if v.len() > HDRI_MAX_INPUT_BYTES {
+        rep.error = "Radiance .hdr buffer ${v.len()} bytes exceeds ${HDRI_MAX_INPUT_BYTES}-byte cap"
+        return rep
+    }
+    let .Some((magic, pos)) = read_hdr_ascii_line(v, 0u64) else {
+        rep.error = "truncated or non-UTF-8 Radiance .hdr magic line"
+        return rep
+    }
+    if !magic.starts_with("#?RADIANCE") && !magic.starts_with("#?RGBE") {
+        rep.error = "invalid Radiance .hdr magic header"
+        return rep
+    }
+    let has_format = false
+    let format_ok = true
+    let found_blank = false
+    let header_lines = 0u64
+    while header_lines < 256u64 {
+        let .Some((line, next_pos)) = read_hdr_ascii_line(v, pos) else {
+            rep.error = "unexpected EOF or invalid UTF-8 in Radiance .hdr header"
+            return rep
+        }
+        pos = next_pos
+        header_lines += 1u64
+        let trimmed = line.trim()
+        if trimmed.is_empty() { found_blank = true; break }
+        if trimmed.starts_with("FORMAT=") {
+            has_format = true
+            if trimmed[7..trimmed.len()].trim() != "32-bit_rle_rgbe" { format_ok = false }
+        }
+    }
+    if !found_blank {
+        rep.error = "missing blank line in Radiance .hdr header"
+        return rep
+    }
+    if !has_format || !format_ok {
+        rep.error = "only FORMAT=32-bit_rle_rgbe is supported"
+        return rep
+    }
+    let .Some((res_line, _)) = read_hdr_ascii_line(v, pos) else {
+        rep.error = "missing Radiance .hdr resolution line"
+        return rep
+    }
+    let toks: Vec<str> = []
+    for t in res_line.trim().split(" ") {
+        let clean = t.trim()
+        if !clean.is_empty() { toks.push(clean) }
+    }
+    if toks.len() != 4u64 {
+        rep.error = "expected 4-token Radiance .hdr resolution line"
+        return rep
+    }
+    let y_axis = toks[0]
+    let x_axis = toks[2]
+    if (y_axis != "-Y" && y_axis != "+Y") || (x_axis != "+X" && x_axis != "-X") {
+        rep.error = "unsupported Radiance .hdr orientation '$y_axis $x_axis'"
+        return rep
+    }
+    let height = std.num.parse_u64(toks[1]) catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            rep.error = "invalid Radiance .hdr height '${toks[1]}'"
+            return rep
+        }
+    }
+    let width = std.num.parse_u64(toks[3]) catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            rep.error = "invalid Radiance .hdr width '${toks[3]}'"
+            return rep
+        }
+    }
+    if width == 0u64 || height == 0u64 || width > HDRI_MAX_DIM || height > HDRI_MAX_DIM {
+        rep.error = "Radiance .hdr dimensions ${width}x${height} out of bounds"
+        return rep
+    }
+    if width > HDRI_MAX_PIXELS / height || width * height > HDRI_MAX_PIXELS {
+        rep.error = "Radiance .hdr dimensions ${width}x${height} exceed ${HDRI_MAX_PIXELS} pixel cap"
+        return rep
+    }
+    rep.valid = true
+    rep.width = width
+    rep.height = height
+    rep
+}
+
+/// Validates raw Radiance `.hdr` bytes before caching, manifest admission, or rendering:
+/// rejects empty/oversized buffers, disguised SVG/XML, embedded C2PA JUMBF markers,
+/// invalid Radiance headers, out-of-bounds dimensions/byte sizes (`check_image_admission`),
+/// and below-minimum resolution (`min_w x min_h`).
+pub fn admit_hdri_bytes(
+    raw_bytes: [u8],
+    max_bytes: u64,
+    min_w: u64,
+    min_h: u64,
+) -> HdriHeaderInfo fails { SecurityError } {
+    let eff_max = if max_bytes > 0u64 { max_bytes } else { DEFAULT_MAX_IMAGE_BYTES }
+    if raw_bytes.is_empty() {
+        fail SecurityError {
+            code: "IMG_EMPTY",
+            message: "HDRI payload is empty",
+        }
+    }
+    if raw_bytes.len() > eff_max {
+        fail SecurityError {
+            code: "IMG_TOO_LARGE_BYTES",
+            message: "HDRI payload size ${raw_bytes.len()} exceeds cap $eff_max",
+        }
+    }
+    if looks_like_svg_or_xml(raw_bytes) {
+        fail SecurityError {
+            code: "SVG_SECURITY_FAIL",
+            message: "disguised SVG/XML payload rejected in HDRI",
+        }
+    }
+    if has_c2pa_jumbf_marker(raw_bytes) {
+        fail SecurityError {
+            code: "C2PA_JUMBF_DETECTED",
+            message: "HDRI payload contains embedded C2PA JUMBF provenance marker",
+        }
+    }
+    let info = inspect_radiance_hdr_header(raw_bytes)
+    if !info.valid || info.width == 0u64 || info.height == 0u64 {
+        fail SecurityError {
+            code: "IMAGE_HEADER_INVALID",
+            message: "invalid Radiance HDR header: ${info.error}",
+        }
+    }
+    let policy = ImageAdmissionPolicy {
+        max_pixels: MAX_UNTRUSTED_PIXELS,
+        max_bytes: eff_max,
+        max_dimension: HDRI_MAX_DIM,
+    }
+    let _ = check_image_admission(info.width, info.height, raw_bytes.len(), policy)?
+    if (min_w > 0u64 && info.width < min_w) || (min_h > 0u64 && info.height < min_h) {
+        fail SecurityError {
+            code: "HDRI_RESOLUTION_LOW",
+            message: "HDRI ${info.width}x${info.height} is below minimum ${min_w}x${min_h}",
+        }
+    }
+    info
+}

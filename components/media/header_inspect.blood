@@ -48,34 +48,10 @@ priv fn hdr_match4(v: [u8], off: u64, b0: u8, b1: u8, b2: u8, b3: u8) -> bool {
     off + 4u64 <= v.len() && v[off] == b0 && v[off + 1u64] == b1 && v[off + 2u64] == b2 && v[off + 3u64] == b3
 }
 
-priv fn ascii_lower_byte(b: u8) -> u8 {
-    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
-}
-
-priv fn matches_ascii_prefix_ci(v: [u8], off: u64, pat: str) -> bool {
-    let plen = pat.len()
-    if off > v.len() || v.len() - off < plen { return false }
-    for i in 0u64..plen {
-        if ascii_lower_byte(v[off + i]) != pat.byte(i) { return false }
-    }
-    true
-}
-
 /// Sniffs leading file bytes (skipping an optional UTF-8 BOM and ASCII whitespace)
 /// for `<svg`, `<?xml`, or `<!doctype` regardless of file extension.
 pub fn looks_like_svg_or_xml(v: [u8]) -> bool {
-    let off: u64 = if v.len() >= 3u64 && v[0] == 0xEFu8 && v[1] == 0xBBu8 && v[2] == 0xBFu8 { 3u64 } else { 0u64 }
-    while off < v.len() {
-        let b = v[off]
-        if b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8 || b == 0x0Cu8 || b == 0x0Bu8 {
-            off += 1u64
-        } else {
-            break
-        }
-    }
-    matches_ascii_prefix_ci(v, off, "<svg")
-        || matches_ascii_prefix_ci(v, off, "<?xml")
-        || matches_ascii_prefix_ci(v, off, "<!doctype")
+    bs.security.looks_like_svg_or_xml(v)
 }
 
 /// Returns true when `lower_path` has a raster image extension requiring binary header inspection.
@@ -90,13 +66,12 @@ pub fn is_hdri_ext(lower_path: str) -> bool {
     lower_path.ends_with(".hdr")
 }
 
-/// Radiance `.hdr` admission limits mirroring `bs.visuals` without depending on `bs.visuals`.
-pub const HDRI_MAX_DIM: u64 = 16384u64
-pub const HDRI_MAX_PIXELS: u64 = 64000000u64
-pub const HDRI_MAX_INPUT_BYTES: u64 = 52428800u64
-pub const HDRI_MIN_WIDTH: u64 = 2048u64
-pub const HDRI_MIN_HEIGHT: u64 = 1024u64
-priv const HDRI_MAX_LINE_BYTES: u64 = 4096u64
+/// Radiance `.hdr` admission limits mirroring `bs.security`.
+pub const HDRI_MAX_DIM: u64 = bs.security.HDRI_MAX_DIM
+pub const HDRI_MAX_PIXELS: u64 = bs.security.HDRI_MAX_PIXELS
+pub const HDRI_MAX_INPUT_BYTES: u64 = bs.security.HDRI_MAX_INPUT_BYTES
+pub const HDRI_MIN_WIDTH: u64 = bs.security.HDRI_MIN_WIDTH
+pub const HDRI_MIN_HEIGHT: u64 = bs.security.HDRI_MIN_HEIGHT
 
 /// Inspects a WebP (RIFF `VP8 `, `VP8L`, or `VP8X`) header for verified dimensions.
 pub fn inspect_webp_header(v: [u8]) -> RasterHeaderInfo {
@@ -275,113 +250,17 @@ pub fn inspect_tiff_header(v: [u8]) -> RasterHeaderInfo {
     rep
 }
 
-priv fn read_hdr_ascii_line(v: [u8], start: u64) -> Option<(str, u64)> {
-    let n = v.len()
-    if start >= n { return .None }
-    let pos = start
-    while pos < n && v[pos] != 10u8 {
-        if pos - start >= HDRI_MAX_LINE_BYTES { return .None }
-        pos += 1u64
-    }
-    let end = if pos > start && v[pos - 1u64] == 13u8 { pos - 1u64 } else { pos }
-    let line_bytes: Vec<u8> = []
-    for i in start..end { line_bytes.push(v[i]) }
-    let line = std.text.from_utf8(line_bytes) catch {
-        std.Malformed { .. } => return .None
-    }
-    let next_pos = if pos < n { pos + 1u64 } else { n }
-    .Some((line, next_pos))
-}
-
 /// Inspects a Radiance `.hdr` header (`#?RADIANCE` or `#?RGBE`, `FORMAT=32-bit_rle_rgbe`,
 /// blank line terminator, `-Y/+Y` & `+X/-X` orientation tokens, and bounded non-zero dimensions).
 pub fn inspect_radiance_hdr_header(v: [u8]) -> RasterHeaderInfo {
-    let rep = RasterHeaderInfo { format: "HDR" }
-    if v.len() < 16u64 {
-        rep.error = "Radiance .hdr buffer is too short"
-        return rep
+    let h = bs.security.inspect_radiance_hdr_header(v)
+    RasterHeaderInfo {
+        valid: h.valid,
+        width: h.width,
+        height: h.height,
+        format: "HDR",
+        error: h.error,
     }
-    if v.len() > HDRI_MAX_INPUT_BYTES {
-        rep.error = "Radiance .hdr buffer ${v.len()} bytes exceeds ${HDRI_MAX_INPUT_BYTES}-byte cap"
-        return rep
-    }
-    let .Some((magic, pos)) = read_hdr_ascii_line(v, 0u64) else {
-        rep.error = "truncated or non-UTF-8 Radiance .hdr magic line"
-        return rep
-    }
-    if !magic.starts_with("#?RADIANCE") && !magic.starts_with("#?RGBE") {
-        rep.error = "invalid Radiance .hdr magic header"
-        return rep
-    }
-    let has_format = false
-    let format_ok = true
-    let found_blank = false
-    let header_lines = 0u64
-    while header_lines < 256u64 {
-        let .Some((line, next_pos)) = read_hdr_ascii_line(v, pos) else {
-            rep.error = "unexpected EOF or invalid UTF-8 in Radiance .hdr header"
-            return rep
-        }
-        pos = next_pos
-        header_lines += 1u64
-        let trimmed = line.trim()
-        if trimmed.is_empty() { found_blank = true; break }
-        if trimmed.starts_with("FORMAT=") {
-            has_format = true
-            if trimmed[7..trimmed.len()].trim() != "32-bit_rle_rgbe" { format_ok = false }
-        }
-    }
-    if !found_blank {
-        rep.error = "missing blank line in Radiance .hdr header"
-        return rep
-    }
-    if !has_format || !format_ok {
-        rep.error = "only FORMAT=32-bit_rle_rgbe is supported"
-        return rep
-    }
-    let .Some((res_line, _)) = read_hdr_ascii_line(v, pos) else {
-        rep.error = "missing Radiance .hdr resolution line"
-        return rep
-    }
-    let toks: Vec<str> = []
-    for t in res_line.trim().split(" ") {
-        let clean = t.trim()
-        if !clean.is_empty() { toks.push(clean) }
-    }
-    if toks.len() != 4u64 {
-        rep.error = "expected 4-token Radiance .hdr resolution line"
-        return rep
-    }
-    let y_axis = toks[0]
-    let x_axis = toks[2]
-    if (y_axis != "-Y" && y_axis != "+Y") || (x_axis != "+X" && x_axis != "-X") {
-        rep.error = "unsupported Radiance .hdr orientation '$y_axis $x_axis'"
-        return rep
-    }
-    let height = std.num.parse_u64(toks[1]) catch {
-        std.Malformed { .. } | std.Overflow { .. } => {
-            rep.error = "invalid Radiance .hdr height '${toks[1]}'"
-            return rep
-        }
-    }
-    let width = std.num.parse_u64(toks[3]) catch {
-        std.Malformed { .. } | std.Overflow { .. } => {
-            rep.error = "invalid Radiance .hdr width '${toks[3]}'"
-            return rep
-        }
-    }
-    if width == 0u64 || height == 0u64 || width > HDRI_MAX_DIM || height > HDRI_MAX_DIM {
-        rep.error = "Radiance .hdr dimensions ${width}x${height} out of bounds"
-        return rep
-    }
-    if width > HDRI_MAX_PIXELS / height || width * height > HDRI_MAX_PIXELS {
-        rep.error = "Radiance .hdr dimensions ${width}x${height} exceed ${HDRI_MAX_PIXELS} pixel cap"
-        return rep
-    }
-    rep.valid = true
-    rep.width = width
-    rep.height = height
-    rep
 }
 
 /// Dispatches fail-closed raster/HDRI header inspection strictly by file extension, requiring

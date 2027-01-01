@@ -1,0 +1,192 @@
+/// Unit tests for unified HDRI admission across `validate_asset_entry_secure`,
+/// `validate_asset_manifest_cached`, `scan_hdri_directory_verified`, and
+/// cross-manifest ownership / unmapped disk asset rejection.
+namespace bs.media
+
+test "validate_asset_entry_secure rejects undersized, XML-disguised, and C2PA .hdr via admit_hdri_bytes" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("repo/assets/hdri")?
+        std.sys.write_text("repo/$DEFAULT_ALLOWLIST_PATH", test_allowlist_json(52428800u64))?
+        let list = load_media_allowlist("repo/$DEFAULT_ALLOWLIST_PATH")?
+
+        // 1. Undersized 1024x512 HDRI rejected with HDRI_RESOLUTION_LOW even when manifest dims match
+        let small_hdr = test_valid_hdr(1024u64, 512u64)
+        let small_sha = bs.security.sha256_bytes(small_hdr.view_of())
+        std.sys.Fs.write("repo/assets/hdri/small.hdr", small_hdr)?
+        let d_small = validate_asset_entry_secure("repo", test_hdr_asset_entry("small", "assets/hdri/small.hdr", 1024u64, 512u64, small_sha), list, true)
+        assert(has_diag_code(d_small, "HDRI_RESOLUTION_LOW"))
+
+        // 2. Disguised XML .hdr rejected with SVG_SECURITY_FAIL
+        let xml_hdr = std.bytes.of_str("<?xml version=\"1.0\"?><svg><script>alert(1)</script></svg>")
+        let xml_sha = bs.security.sha256_bytes(xml_hdr.view_of())
+        std.sys.Fs.write("repo/assets/hdri/xml.hdr", xml_hdr)?
+        let d_xml = validate_asset_entry_secure("repo", test_hdr_asset_entry("xml", "assets/hdri/xml.hdr", 2048u64, 1024u64, xml_sha), list, true)
+        assert(has_diag_code(d_xml, "SVG_SECURITY_FAIL"))
+
+        // 3. C2PA-bearing .hdr rejected with C2PA_JUMBF_DETECTED
+        let c2pa_hdr = test_c2pa_hdr(2048u64, 1024u64)
+        let c2pa_sha = bs.security.sha256_bytes(c2pa_hdr.view_of())
+        std.sys.Fs.write("repo/assets/hdri/c2pa.hdr", c2pa_hdr)?
+        let d_c2pa = validate_asset_entry_secure("repo", test_hdr_asset_entry("c2pa", "assets/hdri/c2pa.hdr", 2048u64, 1024u64, c2pa_sha), list, true)
+        assert(has_diag_code(d_c2pa, "C2PA_JUMBF_DETECTED"))
+
+        // 4. Valid 2048x1024 HDRI passes with exact dims and fails on dim mismatch
+        let ok_hdr = test_valid_hdr(2048u64, 1024u64)
+        let ok_sha = bs.security.sha256_bytes(ok_hdr.view_of())
+        std.sys.Fs.write("repo/assets/hdri/ok.hdr", ok_hdr)?
+        assert(validate_asset_entry_secure("repo", test_hdr_asset_entry("ok", "assets/hdri/ok.hdr", 2048u64, 1024u64, ok_sha), list, true).is_empty())
+        let d_mis = validate_asset_entry_secure("repo", test_hdr_asset_entry("mis", "assets/hdri/ok.hdr", 4096u64, 2048u64, ok_sha), list, true)
+        assert(has_diag_code(d_mis, "IMAGE_DIMENSIONS_MISMATCH"))
+    }
+}
+
+test "validate_asset_manifest_cached enforces HDRI_MIN_WIDTH and HDRI_MIN_HEIGHT on cached HDRIs" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("repo/assets/hdri")?
+        std.sys.write_text("repo/$DEFAULT_ALLOWLIST_PATH", test_allowlist_json(52428800u64))?
+        let list = load_media_allowlist("repo/$DEFAULT_ALLOWLIST_PATH")?
+        let small_hdr = test_valid_hdr(1024u64, 512u64)
+        let small_sha = bs.security.sha256_bytes(small_hdr.view_of())
+        std.sys.Fs.write("repo/assets/hdri/small.hdr", small_hdr)?
+
+        let cache = Map.new<str, VerifiedPlateEntry>()
+        cache.insert("assets/hdri/small.hdr", VerifiedPlateEntry {
+            rel_path: "assets/hdri/small.hdr",
+            sha256: small_sha.clone(),
+            width: 1024u64,
+            height: 512u64,
+            byte_size: small_hdr.len(),
+            is_hdri: true,
+            mtime_ns: 1i64,
+        })
+        let manifest = AssetManifest {
+            schema_version: "1.0.0",
+            video_slug: "ep-cached-hdri",
+            assets: [test_hdr_asset_entry("small", "assets/hdri/small.hdr", 1024u64, 512u64, small_sha)],
+        }
+        let rep = validate_asset_manifest_cached("repo", manifest, list, true, cache)
+        assert(!rep.passed && has_diag_code(rep.diagnostics, "HDRI_RESOLUTION_LOW"))
+    }
+}
+
+test "scan_hdri_directory_verified populates plate_cache with is_hdri=true and rejects noncompliant .hdr files" {
+    provide { std.sys.MemFs } {
+        let dir = "repo/assets/hdri"
+        std.sys.Fs.make_dir_all(dir)?
+        let ok_hdr = test_valid_hdr(2048u64, 1024u64)
+        std.sys.Fs.write("$dir/ok_studio.hdr", ok_hdr)?
+
+        let pcache = Map.new<str, VerifiedPlateEntry>()
+        let (ok_diags, ok_cnt) = scan_hdri_directory_verified(dir, bs.security.DEFAULT_MAX_IMAGE_BYTES, "repo", mut pcache)
+        assert(ok_diags.is_empty() && ok_cnt == 1u64)
+        let cached = pcache.get("assets/hdri/ok_studio.hdr")?
+        assert(cached.is_hdri && cached.width == 2048u64 && cached.height == 1024u64)
+        assert(cached.sha256 == bs.security.sha256_bytes(ok_hdr.view_of()))
+
+        // Inject undersized, XML-disguised, and C2PA .hdr files
+        std.sys.Fs.write("$dir/low_res.hdr", test_valid_hdr(1024u64, 512u64))?
+        std.sys.Fs.write("$dir/xml_disguised.hdr", std.bytes.of_str("<svg xmlns='http://www.w3.org/2000/svg'/>"))?
+        std.sys.Fs.write("$dir/c2pa_tagged.hdr", test_c2pa_hdr(2048u64, 1024u64))?
+        let pcache2 = Map.new<str, VerifiedPlateEntry>()
+        let (bad_diags, bad_cnt) = scan_hdri_directory_verified(dir, bs.security.DEFAULT_MAX_IMAGE_BYTES, "repo", mut pcache2)
+        assert(bad_cnt == 4u64)
+        assert(has_diag_code(bad_diags, "HDRI_RESOLUTION_LOW"))
+        assert(has_diag_code(bad_diags, "SVG_SECURITY_FAIL"))
+        assert(has_diag_code(bad_diags, "C2PA_JUMBF_DETECTED"))
+        assert(pcache2.len() == 1u64 && pcache2.contains("assets/hdri/ok_studio.hdr"))
+    }
+}
+
+test "cross-manifest ownership and provenance scan reject duplicate ownership and unmapped plates/HDRIs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("repo/assets/plates")?
+        std.sys.Fs.make_dir_all("repo/assets/hdri")?
+        std.sys.Fs.make_dir_all("repo/assets/products")?
+        std.sys.write_text("repo/assets/products/logo.png", "PNG")?
+        std.sys.write_text("repo/assets/plates/active_plate.png", "PNG")?
+        std.sys.write_text("repo/assets/hdri/active_env.hdr", "HDR")?
+
+        let logo_entry = AssetEntry {
+            id: "logo",
+            role: "product_logo",
+            path: "assets/products/logo.png",
+            width: 512u64,
+            height: 512u64,
+            color_space: "sRGB",
+            pix_fmt: "rgba",
+            color_range: "pc",
+            hdr_enabled: false,
+            has_default_circle: false,
+            binding: BloodshotBinding { interface_name: "Tex2D", cache_key: "logo", slot: "s" },
+            provenance: AssetProvenance {
+                provider: "official_gov",
+                source_url: "https://ur.gov.iq/",
+                creator: "Official",
+                license: "Official-Brand-Asset",
+                sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            },
+        }
+        let clean_am = AssetManifest { schema_version: "1.0.0", video_slug: "ep", assets: [logo_entry.clone()] }
+        let mm = MediaManifest {
+            schema_version: "1.0.0",
+            video_slug: "ep",
+            mappings: [
+                ShotMapping {
+                    shot_id: "s1",
+                    asset_path: "assets/plates/active_plate.png",
+                    bloodshot_interface: "Tex2D",
+                    provider: "wikimedia_commons",
+                    source_url: "https://upload.wikimedia.org/a.png",
+                    creator: "Author",
+                    license: "CC0",
+                    sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    width: 3840u64,
+                    height: 2160u64,
+                    color_space: "ITU-R BT.709",
+                    is_8k: false,
+                },
+                ShotMapping {
+                    shot_id: "h1",
+                    asset_path: "assets/hdri/active_env.hdr",
+                    bloodshot_interface: "Color2D.upload_env_hdr",
+                    provider: "poly_haven",
+                    source_url: "https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/2k/studio_2k.hdr",
+                    creator: "Poly Haven",
+                    license: "CC0",
+                    sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    width: 2048u64,
+                    height: 1024u64,
+                    color_space: "Linear-sRGB",
+                    is_8k: false,
+                },
+            ],
+            resolution_compliance_pct: 100.0,
+            provenance_coverage_pct: 100.0,
+        }
+
+        // Clean split passes
+        assert(validate_manifest_ownership_split(clean_am, mm).is_empty())
+        assert(scan_disk_assets_for_provenance("repo", clean_am, .Some(mm.clone())).is_empty())
+        assert(scan_unmapped_plates_and_hdris("repo", "repo/assets/plates", "repo/assets/hdri", mm).is_empty())
+
+        // Duplicate HDRI in asset_manifest.json fails closed with MANIFEST_OWNERSHIP_DUPLICATE
+        let dup_am = AssetManifest {
+            schema_version: "1.0.0",
+            video_slug: "ep",
+            assets: [
+                logo_entry,
+                test_hdr_asset_entry("dup_hdri", "assets/hdri/active_env.hdr", 2048u64, 1024u64, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+            ],
+        }
+        let d_dup = scan_disk_assets_for_provenance("repo", dup_am, .Some(mm.clone()))
+        assert(has_diag_code(d_dup, "MANIFEST_OWNERSHIP_DUPLICATE"))
+
+        // Unmapped plate and unmapped HDRI on disk fail closed with UNTRACKED_DISK_ASSET
+        std.sys.write_text("repo/assets/plates/orphan_plate.png", "PNG")?
+        std.sys.write_text("repo/assets/hdri/orphan_env.hdr", "HDR")?
+        let d_unmapped = scan_unmapped_plates_and_hdris("repo", "repo/assets/plates", "repo/assets/hdri", mm.clone())
+        assert(d_unmapped.len() == 2u64 && has_diag_code(d_unmapped, "UNTRACKED_DISK_ASSET"))
+        let d_prov = scan_disk_assets_for_provenance("repo", clean_am, .Some(mm))
+        assert(d_prov.len() == 2u64 && has_diag_code(d_prov, "UNTRACKED_DISK_ASSET"))
+    }
+}

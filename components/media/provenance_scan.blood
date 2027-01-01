@@ -1,9 +1,78 @@
 /// Reverse disk-to-manifest provenance and forbidden-asset scanner (`bs.media`).
 namespace bs.media
 
+/// Rejects duplicate asset ownership across `asset_manifest.json` and `media_manifest.json`,
+/// and rejects shot-owned `assets/plates/` or `assets/hdri/` paths in `asset_manifest.json`.
+pub fn validate_manifest_ownership_split(
+    asset_manifest: AssetManifest,
+    media_manifest: MediaManifest,
+) -> Vec<PreflightDiagnostic> {
+    let diags: Vec<PreflightDiagnostic> = []
+    let mm_paths = Set.new<str>()
+    for sm in media_manifest.mappings {
+        mm_paths.insert(sm.asset_path.clone())
+    }
+    for a in asset_manifest.assets {
+        if mm_paths.contains(a.path) {
+            diags.push(PreflightDiagnostic {
+                code: "MANIFEST_OWNERSHIP_DUPLICATE",
+                asset_id: a.path.clone(),
+                message: "asset '${a.path}' is declared in both asset_manifest.json and media_manifest.json",
+                remediation: "Keep shot-mapped plates and HDRIs exclusively in media_manifest.json and non-shot assets exclusively in asset_manifest.json",
+            })
+        } else if a.path.starts_with("assets/plates/") || a.path.starts_with("assets/hdri/") {
+            diags.push(PreflightDiagnostic {
+                code: "MANIFEST_OWNERSHIP_DUPLICATE",
+                asset_id: a.path.clone(),
+                message: "shot asset '${a.path}' must be owned by media_manifest.json, not asset_manifest.json",
+                remediation: "Remove '${a.path}' from asset_manifest.json and register active shot plates/HDRIs in media_manifest.json",
+            })
+        }
+    }
+    diags
+}
+
+/// Checks that every non-hidden file under `plates_dir` and `hdri_dir` is mapped in `media_manifest`.
+pub fn scan_unmapped_plates_and_hdris(
+    repo_root: str,
+    plates_dir: str,
+    hdri_dir: str,
+    media_manifest: MediaManifest,
+) -> Vec<PreflightDiagnostic> needs { std.sys.Fs } {
+    let diags: Vec<PreflightDiagnostic> = []
+    let mm_paths = Set.new<str>()
+    for sm in media_manifest.mappings {
+        mm_paths.insert(sm.asset_path.clone())
+    }
+    let dirs: Vec<str> = [plates_dir.clone(), hdri_dir.clone()]
+    for d in dirs {
+        let entries = std.sys.Fs.list(d) catch { std.sys.IoError { .. } => continue }
+        let names: Vec<str> = []
+        for e in entries {
+            if !e.name.starts_with(".") && !(e.kind is .Dir) && !std.text.ascii_lower_str(e.name).ends_with(".json") {
+                names.push(e.name.clone())
+            }
+        }
+        names.sort()
+        for fname in names {
+            let rel = normalize_hdri_rel_path(d, repo_root, fname)
+            if !mm_paths.contains(rel) {
+                diags.push(PreflightDiagnostic {
+                    code: "UNTRACKED_DISK_ASSET",
+                    asset_id: rel.clone(),
+                    message: "on-disk plate/HDRI '$rel' is unmapped in media_manifest.json",
+                    remediation: "Map '$rel' in media_manifest.json or delete the stale unmapped file from disk",
+                })
+            }
+        }
+    }
+    diags
+}
+
 /// Recursively walks `assets/` under `repo_root` (skipping `assets/icons/`, `assets/fonts/`,
 /// and `.json` metadata files), emitting `UNTRACKED_DISK_ASSET` for any media file absent from
 /// `asset_manifest.json`, `assets/brand_manifest.json`, and optional `media_manifest.json`,
+/// `MANIFEST_OWNERSHIP_DUPLICATE` for paths duplicated across manifests,
 /// and `FORBIDDEN_DISK_ASSET` for any forbidden Iraq map (anywhere) or non-brand Iraqi flag asset.
 pub fn scan_disk_assets_for_provenance(
     repo_root: str,
@@ -12,6 +81,7 @@ pub fn scan_disk_assets_for_provenance(
 ) -> Vec<PreflightDiagnostic> needs { std.sys.Fs } {
     let diags: Vec<PreflightDiagnostic> = []
     let tracked = Set.new<str>()
+    let mm_tracked = Set.new<str>()
     for a in asset_manifest.assets {
         tracked.insert(a.path.clone())
     }
@@ -26,9 +96,15 @@ pub fn scan_disk_assets_for_provenance(
             }
         }
     }
+    let has_media_manifest = false
     if media_manifest_opt is .Some(mm) {
+        has_media_manifest = true
+        for d in validate_manifest_ownership_split(asset_manifest, mm) {
+            diags.push(d.clone())
+        }
         for sm in mm.mappings {
             tracked.insert(sm.asset_path.clone())
+            mm_tracked.insert(sm.asset_path.clone())
         }
     }
 
@@ -72,7 +148,17 @@ pub fn scan_disk_assets_for_provenance(
                         remediation: "Delete forbidden asset '$rel_child' (Iraq maps are forbidden everywhere; Iraqi flags are forbidden outside assets/brand/)",
                     })
                 }
-                if !tracked.contains(rel_child) {
+                let is_shot_dir = rel_child.starts_with("assets/plates/") || rel_child.starts_with("assets/hdri/")
+                if has_media_manifest && is_shot_dir {
+                    if !mm_tracked.contains(rel_child) {
+                        diags.push(PreflightDiagnostic {
+                            code: "UNTRACKED_DISK_ASSET",
+                            asset_id: rel_child.clone(),
+                            message: "on-disk plate/HDRI '$rel_child' is unmapped in media_manifest.json",
+                            remediation: "Map '$rel_child' in media_manifest.json or remove the stale unmapped file",
+                        })
+                    }
+                } else if !tracked.contains(rel_child) {
                     diags.push(PreflightDiagnostic {
                         code: "UNTRACKED_DISK_ASSET",
                         asset_id: rel_child.clone(),
