@@ -43,6 +43,38 @@ pub struct MediaManifestVerifyReport {
     pub diagnostics: Vec<PreflightDiagnostic>
 }
 
+/// Returns true when `raw_url` points to a direct media asset rather than an HTML page (e.g. `/wiki/File:`).
+pub fn is_direct_media_url(raw_url: str, is_hdri: bool) -> bool {
+    let clean = match (try raw_url.find("?")) {
+        .Ok(idx) => raw_url[0..idx].clone()
+        .Err(_) => raw_url.clone()
+    }
+    let clean2 = match (try clean.find("#")) {
+        .Ok(idx) => clean[0..idx].clone()
+        .Err(_) => clean
+    }
+    let lo = std.text.ascii_lower_str(clean2.trim())
+    if !lo.starts_with("https://") { return false }
+    if lo.contains("/wiki/file:") || lo.contains("/wiki/") || lo.ends_with(".html") || lo.ends_with(".htm") {
+        return false
+    }
+    if lo.contains("commons.wikimedia.org/") { return false }
+    if is_hdri {
+        lo.ends_with(".hdr") || lo.ends_with(".exr")
+    } else {
+        lo.ends_with(".jpg") || lo.ends_with(".jpeg") || lo.ends_with(".png") || lo.ends_with(".webp")
+    }
+}
+
+priv fn normalize_url_for_landmark_check(raw_url: str) -> str {
+    std.text.ascii_lower_str(raw_url)
+        .replace("%20", " ")
+        .replace("_", " ")
+        .replace("-", " ")
+        .replace("+", " ")
+        .replace("/", " ")
+}
+
 /// Offline verification of a `MediaManifest` against disk under `repo_root` and `HostAllowlist`.
 pub fn verify_media_manifest(repo_root: str, m: MediaManifest, list: bs.security.HostAllowlist) -> MediaManifestVerifyReport needs { std.sys.Fs } {
     let empty_cache = Map.new<str, VerifiedPlateEntry>()
@@ -78,12 +110,14 @@ pub fn verify_media_manifest_with_cache(repo_root: str, m: MediaManifest, list: 
         if !is_supported_provider(sm.provider) { diags.push(PreflightDiagnostic { code: "UNSUPPORTED_PROVIDER", asset_id: sm.shot_id.clone(), message: "unsupported provider '${sm.provider}'", remediation: "Use an allowlisted open-license provider" }) }
         if !is_allowed_open_license(sm.license) { diags.push(PreflightDiagnostic { code: "UNVERIFIED_OPEN_LICENSE", asset_id: sm.shot_id.clone(), message: "license '${sm.license}' is not on the open-license allowlist", remediation: "Use CC0, CC-BY, CC-BY-SA, Public-Domain, Pexels, Pixabay, or Unsplash" }) }
         if sm.creator.is_empty() { diags.push(PreflightDiagnostic { code: "MISSING_CREATOR", asset_id: sm.shot_id.clone(), message: "shot mapping '${sm.shot_id}' is missing creator attribution", remediation: "Populate creator attribution in media_manifest.json" }) }
+        let is_hdri = sm.bloodshot_interface == "Color2D.upload_env_hdr"
         if (try list.validate_url(sm.source_url)) is .Err(e) { diags.push(PreflightDiagnostic { code: "URL_ALLOWLIST_FAIL", asset_id: sm.shot_id.clone(), message: "[${e.code}] ${e.message}", remediation: "Use an HTTPS URL from assets/image-source-domains.json" }) }
+        if !is_direct_media_url(sm.source_url, is_hdri) { diags.push(PreflightDiagnostic { code: "NON_DIRECT_MEDIA_URL", asset_id: sm.shot_id.clone(), message: "source_url '${sm.source_url}' is not a direct media asset URL", remediation: "Use a direct HTTPS media file URL (e.g. upload.wikimedia.org) instead of an HTML /wiki/File: page" }) }
+        if has_foreign_landmark_exclusion(normalize_url_for_landmark_check(sm.source_url)) { diags.push(PreflightDiagnostic { code: "FOREIGN_LANDMARK_URL", asset_id: sm.shot_id.clone(), message: "source_url '${sm.source_url}' violates foreign-landmark exclusion list", remediation: "Replace with an on-topic Iraqi or neutral institutional background plate" }) }
         if is_forbidden_background_text(sm.shot_id) || is_forbidden_background_text(sm.asset_path) || is_forbidden_background_text(sm.source_url) { diags.push(PreflightDiagnostic { code: "POLICY_FORBIDDEN_BACKGROUND", asset_id: sm.shot_id.clone(), message: "shot mapping '${sm.shot_id}' references forbidden Iraq flag or map", remediation: "Replace with a neutral architectural or institutional background" }) }
         if !is_valid_sha256_hex(sm.sha256) { diags.push(PreflightDiagnostic { code: "INVALID_SHA256", asset_id: sm.shot_id.clone(), message: "invalid sha256 digest '${sm.sha256}'", remediation: "Recompute 64-char hex SHA-256 of the cached media file" }) }
 
         // Geometry & SDR/HDRI rules
-        let is_hdri = sm.bloodshot_interface == "Color2D.upload_env_hdr"
         if is_hdri {
             if !sm.asset_path.starts_with("assets/hdri/") { diags.push(PreflightDiagnostic { code: "HDRI_PATH_INVALID", asset_id: sm.shot_id.clone(), message: "HDRI asset_path '${sm.asset_path}' must live under assets/hdri/", remediation: "Store cached HDRIs under assets/hdri/" }) }
             if sm.width < 2048u64 || sm.height < 1024u64 { diags.push(PreflightDiagnostic { code: "HDRI_RESOLUTION_LOW", asset_id: sm.shot_id.clone(), message: "HDRI ${sm.width}x${sm.height} is below 2048x1024 minimum", remediation: "Use a >= 2K CC0 HDRI from Poly Haven" }) }
@@ -93,6 +127,8 @@ pub fn verify_media_manifest_with_cache(repo_root: str, m: MediaManifest, list: 
             plate_usage.insert(sm.asset_path.clone(), prev_u + 1u64)
             if !sm.asset_path.starts_with("assets/plates/") { diags.push(PreflightDiagnostic { code: "PLATE_PATH_INVALID", asset_id: sm.shot_id.clone(), message: "plate asset_path '${sm.asset_path}' must live under assets/plates/", remediation: "Store cached plates under assets/plates/" }) }
             if !is_aspect_16_9(sm.width, sm.height) || sm.width < 3840u64 || sm.height < 2160u64 { diags.push(PreflightDiagnostic { code: "PLATE_RESOLUTION_INVALID", asset_id: sm.shot_id.clone(), message: "plate ${sm.width}x${sm.height} must be 16:9 and >= 3840x2160", remediation: "Normalize plate to 3840x2160 or 7680x4320 16:9" }) }
+            let expected_is_8k = sm.width >= 7680u64 && sm.height >= 4320u64
+            if sm.is_8k != expected_is_8k { diags.push(PreflightDiagnostic { code: "PLATE_IS_8K_MISMATCH", asset_id: sm.shot_id.clone(), message: "plate is_8k=${sm.is_8k} disagrees with ${sm.width}x${sm.height} (expected $expected_is_8k)", remediation: "Set is_8k to (width >= 7680 && height >= 4320) or regenerate via bs.media fetch-media" }) }
             if sm.color_space != "ITU-R BT.709" { diags.push(PreflightDiagnostic { code: "PLATE_COLORSPACE_INVALID", asset_id: sm.shot_id.clone(), message: "plate color_space '${sm.color_space}' must be 'ITU-R BT.709'", remediation: "Normalize plate to SDR ITU-R BT.709" }) }
         }
 

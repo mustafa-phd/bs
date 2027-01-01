@@ -1,4 +1,4 @@
-"""Offline ONNX SigLIP v3 calibration and audited off-topic plate regression tests."""
+"""Offline ONNX SigLIP v4 calibration and audited off-topic plate regression tests."""
 
 from __future__ import annotations
 
@@ -38,9 +38,10 @@ def _load_default_vlm_negatives() -> list[str]:
     return re.findall(r'"([^"]+)"', match.group(0))
 
 
-def test_siglip_v3_model_version_and_hard_distractors() -> None:
-    assert vlm_onnx.ONNX_MODEL_VERSION == "bs-vlm-siglip-base-patch16-224-int8-v3"
-    assert len(vlm_onnx.ADVERSARIAL_DISTRACTORS) == 12
+def test_siglip_v4_model_version_and_hard_distractors() -> None:
+    assert vlm_onnx.ONNX_MODEL_VERSION == "bs-vlm-siglip-base-patch16-224-int8-v4"
+    assert len(vlm_onnx.ADVERSARIAL_DISTRACTORS) >= 19
+    assert len(vlm_onnx.HARD_EXCLUSION_PROMPTS) >= 10
     joined = " ".join(vlm_onnx.ADVERSARIAL_DISTRACTORS).lower()
     for expected in (
         "supermarket",
@@ -51,6 +52,13 @@ def test_siglip_v3_model_version_and_hard_distractors() -> None:
         "monastery",
         "napkin",
         "pipeline",
+        "roof signage",
+        "foreign national flags",
+        "corporate logo",
+        "wooden barn",
+        "monochrome archival",
+        "acoustic military sensor",
+        "tower cranes",
     ):
         assert expected in joined, f"missing domain-plausible distractor: {expected}"
 
@@ -63,9 +71,9 @@ def test_calibrate_siglip_score_rejects_weak_cosines_and_negative_margin() -> No
     assert vlm_onnx.calibrate_siglip_score(0.110, 0.020) >= 0.78
 
 
-def test_all_14_audited_off_topic_plates_rejected_under_v3() -> None:
+def test_all_34_audited_off_topic_plates_rejected_under_v4() -> None:
     rows = json.loads(AUDIT_FIXTURE_PATH.read_text(encoding="utf-8"))
-    assert len(rows) == 14
+    assert len(rows) == 34
     negatives = _load_default_vlm_negatives()
 
     subway_checked = False
@@ -85,7 +93,7 @@ def test_all_14_audited_off_topic_plates_rejected_under_v3() -> None:
     assert subway_checked, "NY subway plate missing from audit fixture"
 
 
-def test_verified_on_topic_episode_plates_pass_under_v3() -> None:
+def test_verified_on_topic_episode_plates_pass_under_v4() -> None:
     manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
     themes = json.loads(THEMES_PATH.read_text(encoding="utf-8"))
     by_id = {m["shot_id"]: m for m in manifest["mappings"]}
@@ -95,7 +103,7 @@ def test_verified_on_topic_episode_plates_pass_under_v3() -> None:
     sample_shots = (
         "baghdad_skyline",
         "servers_cern",
-        "s45_boycott_blocs_chamber",
+        "cuneiform",
         "gavel",
     )
     for shot_id in sample_shots:

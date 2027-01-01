@@ -241,6 +241,111 @@ priv fn fetch_cluster_candidates(
     out
 }
 
+@derive(std.Json)
+priv struct FetchUrlCacheEntry {
+    pub url: str
+    pub candidate: MediaCandidate
+}
+
+@derive(std.Json)
+priv struct FetchUrlCacheFile {
+    pub entries: Vec<FetchUrlCacheEntry>
+}
+
+priv fn load_fetch_url_cache(repo_root: str) -> Map<str, MediaCandidate> needs { std.sys.Fs } {
+    let out = Map.new<str, MediaCandidate>()
+    let cache_path = std.path.join(repo_root, ".blood-cache/fetch_url_cache.json")
+    if !(std.sys.Fs.exists(cache_path) ?? false) {
+        return out
+    }
+    let raw = std.sys.Fs.read_text(cache_path) catch {
+        std.sys.IoError { .. } => return out
+        std.Malformed { .. } => return out
+    }
+    let parsed = std.json.decode<FetchUrlCacheFile>(raw) catch { std.json.Bad { .. } => return out }
+    for e in parsed.entries {
+        out.insert(e.url.clone(), e.candidate.clone())
+    }
+    out
+}
+
+priv fn save_fetch_url_cache(repo_root: str, cache: Map<str, MediaCandidate>) needs { std.sys.Fs, std.sys.Stdio } {
+    let cache_dir = std.path.join(repo_root, ".blood-cache")
+    if (try std.sys.Fs.make_dir_all(cache_dir)) is .Err(std.sys.IoError { .. }) {
+        std.sys.Stdio.eprintln("WARN: unable to create fetch URL cache dir $cache_dir")
+        return
+    }
+    let entries: Vec<FetchUrlCacheEntry> = []
+    for k in cache.keys_view() {
+        if cache.lookup(k) is .Some(v) {
+            entries.push(FetchUrlCacheEntry { url: k.clone(), candidate: v })
+        }
+    }
+    let cache_path = std.path.join(cache_dir, "fetch_url_cache.json")
+    if (try std.sys.write_text(cache_path, std.json.encode(FetchUrlCacheFile { entries }))) is .Err(std.sys.IoError { .. }) {
+        std.sys.Stdio.eprintln("WARN: unable to write fetch URL cache at $cache_path")
+    }
+}
+
+priv fn seed_verified_existing_plates(
+    repo_root: str,
+    manifest_path: str,
+    plan: ShotPlan,
+    list: bs.security.HostAllowlist,
+    mut plate_pool: Vec<MediaCandidate>,
+    mut seen_urls: Set<str>,
+) needs { std.sys.Fs } {
+    if manifest_path.is_empty() || !(std.sys.Fs.exists(manifest_path) ?? false) {
+        return
+    }
+    let raw = std.sys.Fs.read_text(manifest_path) catch {
+        std.sys.IoError { .. } => return
+        std.Malformed { .. } => return
+    }
+    let existing = std.json.decode<MediaManifest>(raw) catch { std.json.Bad { .. } => return }
+    let shot_by_id = Map.new<str, ShotRequest>()
+    for req in plan.shots {
+        shot_by_id.insert(req.shot_id.clone(), req.clone())
+    }
+    for sm in existing.mappings {
+        if sm.bloodshot_interface == "Color2D.upload_env_hdr" { continue }
+        let .Some(req) = shot_by_id.lookup(sm.shot_id) else { continue }
+        let (cid, _) = classify_shot_motif(req)
+        let seed_key = "$cid|${sm.source_url}"
+        if seen_urls.contains(seed_key) { continue }
+        if (try list.validate_url(sm.source_url)) is .Err(_) { continue }
+        if !is_direct_media_url(sm.source_url, false) { continue }
+        if has_foreign_landmark_exclusion(normalize_url_for_landmark_check(sm.source_url)) { continue }
+        if is_forbidden_background_text(sm.asset_path) || is_forbidden_background_text(sm.source_url) { continue }
+        if !is_allowed_open_license(sm.license) || !is_valid_sha256_hex(sm.sha256) { continue }
+        if !is_aspect_16_9(sm.width, sm.height) || sm.width < 3840u64 || sm.height < 2160u64 { continue }
+        let abs_p = std.path.join(repo_root, sm.asset_path)
+        let st = std.sys.Fs.stat(abs_p) catch { std.sys.IoError { .. } => continue }
+        if st.len == 0u64 || st.len > bs.security.DEFAULT_MAX_PLATE_BYTES { continue }
+        seen_urls.insert(seed_key)
+        plate_pool.push(MediaCandidate {
+            candidate_id: "seed_${sm.shot_id}",
+            provider: sm.provider.clone(),
+            role: "background_plate",
+            source_url: sm.source_url.clone(),
+            creator: sm.creator.clone(),
+            license: sm.license.clone(),
+            width: sm.width,
+            height: sm.height,
+            color_space: sm.color_space.clone(),
+            pix_fmt: "yuv420p",
+            color_range: "tv",
+            hdr_enabled: false,
+            sha256: sm.sha256.clone(),
+            tags: req.required_tags.clone(),
+            sharpness_score: 0.85,
+            byte_size: st.len,
+            redirect_hops: [sm.source_url.clone()],
+            cluster_id: cid,
+        })
+    }
+}
+
 /// CLI handler for `bs.media fetch-media <shot_plan.json> [--out <media_manifest.json>] [--repo-root <dir>] [--allowlist <path>]`.
 pub fn run_fetch_media_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Process } {
     if args.len() < 2u64 {
@@ -298,9 +403,14 @@ pub fn run_fetch_media_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env
         std.sys.Stdio.eprintln("INFO: optional keyed providers enabled via env: ${std.text.join(keyed_providers, ", ")}")
     }
 
+    let vlm_bin_env = std.sys.Env.var("BS_VLM_SCORER_BIN") ?? ""
+    let vlm_bin = vlm_bin_env.trim()
+    let require_vlm = args.contains("--require-vlm") || !vlm_bin.is_empty()
+
     let clusters = cluster_shot_plan_queries(plan)
     let plate_pool: Vec<MediaCandidate> = []
-    let seen_urls = Set.new<str>()
+    let cached_by_url = load_fetch_url_cache(repo_root)
+    let seen_cluster_urls = Set.new<str>()
     let idx: u64 = 0u64
 
     for cluster in clusters {
@@ -308,16 +418,34 @@ pub fn run_fetch_media_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env
             continue
         }
         let target_k = target_candidates_for_cluster(cluster.shot_count)
-        let candidates = fetch_cluster_candidates(cluster, list, target_k)
+        let fetch_k = if require_vlm { target_k + 6u64 } else { target_k }
+        let cache_cap = fetch_k * 2u64
+        let candidates = fetch_cluster_candidates(cluster, list, fetch_k)
         let cached_for_cluster: u64 = 0u64
         for cand in candidates {
-            if cached_for_cluster >= target_k {
+            if cached_for_cluster >= cache_cap {
                 break
             }
-            if seen_urls.contains(cand.source_url) {
+            let ckey = "${cluster.cluster_id}|${cand.source_url}"
+            if seen_cluster_urls.contains(ckey) {
                 continue
             }
-            seen_urls.insert(cand.source_url.clone())
+            seen_cluster_urls.insert(ckey)
+            if cached_by_url.lookup(cand.source_url) is .Some(prev_cached) {
+                let rel_p = cache_path_for_candidate(prev_cached)
+                let abs_p = std.path.join(repo_root, rel_p)
+                if (std.sys.Fs.exists(abs_p) ?? false)
+                    && is_direct_media_url(prev_cached.source_url, false)
+                    && !has_foreign_landmark_exclusion(normalize_url_for_landmark_check(prev_cached.source_url))
+                    && filter_candidate_with_allowlist(prev_cached, list, prev_cached.redirect_hops, prev_cached.byte_size) is .None
+                {
+                    let cloned = prev_cached.clone()
+                    cloned.cluster_id = cluster.cluster_id.clone()
+                    plate_pool.push(cloned)
+                    cached_for_cluster += 1u64
+                    continue
+                }
+            }
             let raw_tmp = "$tmp_dir/raw_${idx}.img"
             let png_tmp = "$tmp_dir/norm_${idx}.png"
             let plate_dl_cap = if admission_policy.max_plate_bytes > 0u64 { admission_policy.max_plate_bytes } else { list.max_bytes }
@@ -336,12 +464,34 @@ pub fn run_fetch_media_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env
                 }
             }
             if filter_candidate_with_allowlist(cached, list, cached.redirect_hops, cached.byte_size) is .None {
+                cached_by_url.insert(cand.source_url.clone(), cached.clone())
                 plate_pool.push(cached)
                 cached_for_cluster += 1u64
                 idx += 1u64
             }
         }
+        for k_url in cached_by_url.keys_view() {
+            let .Some(prev_c) = cached_by_url.lookup(k_url) else { continue }
+            if prev_c.cluster_id != cluster.cluster_id { continue }
+            let ckey = "${cluster.cluster_id}|$k_url"
+            if seen_cluster_urls.contains(ckey) { continue }
+            let rel_p = cache_path_for_candidate(prev_c)
+            let abs_p = std.path.join(repo_root, rel_p)
+            if !(std.sys.Fs.exists(abs_p) ?? false) { continue }
+            if !is_direct_media_url(prev_c.source_url, false) { continue }
+            if has_foreign_landmark_exclusion(normalize_url_for_landmark_check(prev_c.source_url)) { continue }
+            if filter_candidate_with_allowlist(prev_c, list, prev_c.redirect_hops, prev_c.byte_size) is .None {
+                seen_cluster_urls.insert(ckey)
+                plate_pool.push(prev_c.clone())
+            }
+        }
     }
+    save_fetch_url_cache(repo_root, cached_by_url)
+    let seeded_urls = Set.new<str>()
+    for p in plate_pool {
+        seeded_urls.insert("${p.cluster_id}|${p.source_url}")
+    }
+    seed_verified_existing_plates(repo_root, validated_out, plan, list, mut plate_pool, mut seeded_urls)
 
     // Fetch and cache thematic CC0 Poly Haven HDRIs under assets/hdri/ and push into plate_pool
     let hdri_idx: u64 = 0u64
@@ -376,9 +526,6 @@ pub fn run_fetch_media_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env
         return 1u8
     }
 
-    let vlm_bin_env = std.sys.Env.var("BS_VLM_SCORER_BIN") ?? ""
-    let vlm_bin = vlm_bin_env.trim()
-    let require_vlm = args.contains("--require-vlm") || !vlm_bin.is_empty()
     let manifest = if require_vlm {
         let vlm_scores = score_candidate_pool_vlm(plan, plate_pool, repo_root, vlm_bin) catch {
             bs.security.SecurityError { code, message } => {

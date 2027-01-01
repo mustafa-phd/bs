@@ -118,7 +118,9 @@ pub fn evaluate_dual_clip_plate_semantic(
         }
     }
     let plate_ok = plate_ext.negative_hit.is_empty() && plate_ext.similarity >= LOCAL_SEMANTIC_THRESHOLD
-    let clip_ok = clip_sem.negative_hit.is_empty() && clip_sem.model_version != LOCAL_SEMANTIC_MODEL_VERSION
+    let clip_ok = clip_sem.negative_hit.is_empty()
+        && clip_sem.model_version != LOCAL_SEMANTIC_MODEL_VERSION
+        && clip_sem.visual_score >= LOCAL_CLIP_SEMANTIC_FLOOR
     let combined_neg = if !clip_sem.negative_hit.is_empty() { clip_sem.negative_hit.clone() } else { plate_ext.negative_hit.clone() }
     LocalSemanticResult {
         shot_id: clip_sem.shot_id, matched_theme: clip_sem.matched_theme,
@@ -192,6 +194,8 @@ priv fn evaluate_manifest_mapped_shots_for_report(
     let path_tech_cache: Map<str, bool> = Map.new()
     let path_tmeas_cache: Map<str, str> = Map.new()
     let path_c2pa_cache: Map<str, bool> = Map.new()
+    let path_w_cache: Map<str, u64> = Map.new()
+    let path_h_cache: Map<str, u64> = Map.new()
 
     for m in ctx.mappings {
         if existing_ids.contains(m.shot_id) { continue }
@@ -210,28 +214,40 @@ priv fn evaluate_manifest_mapped_shots_for_report(
         let tok = false
         let tmeas = ""
         let has_c2pa = false
+        let actual_w = 0u64
+        let actual_h = 0u64
         if path_sha_cache.lookup(m.asset_path) is .Some(cached_sha) {
             fsha = cached_sha
             fsize = path_size_cache.lookup(m.asset_path) ?? 0u64
             tok = path_tech_cache.lookup(m.asset_path) ?? false
             tmeas = path_tmeas_cache.lookup(m.asset_path) ?? ""
             has_c2pa = path_c2pa_cache.lookup(m.asset_path) ?? false
+            actual_w = path_w_cache.lookup(m.asset_path) ?? 0u64
+            actual_h = path_h_cache.lookup(m.asset_path) ?? 0u64
         } else {
             let sym_ok = (try bs.security.check_symlink_target(root, full_path)).is_ok()
-            let raw_res = try bs.security.read_bytes_guarded_capped(full_path, bs.security.DEFAULT_MAX_IMAGE_BYTES)
+            let max_cap = if is_hdri {
+                bs.security.DEFAULT_MAX_IMAGE_BYTES
+            } else {
+                bs.security.DEFAULT_MAX_PLATE_BYTES
+            }
+            let raw_res = try bs.security.read_bytes_guarded_capped(full_path, max_cap)
             if sym_ok && raw_res is .Ok(raw_bytes) && !raw_bytes.is_empty() {
                 fsize = raw_bytes.len()
                 fsha = bs.security.sha256_bytes(raw_bytes.view_of())
                 if is_hdri {
+                    actual_w = m.width
+                    actual_h = m.height
                     tok = m.width >= 2048u64 && m.height >= 1024u64
                     tmeas = "hdri ${m.width}x${m.height} bytes=$fsize"
                     has_c2pa = false
                 } else {
                     has_c2pa = png_bytes_have_c2pa(raw_bytes.view_of())
                     let info = bs.png.inspect_png_color_chunks(raw_bytes.view_of())
+                    actual_w = info.width
+                    actual_h = info.height
                     tok = info.valid_signature && info.has_idat && info.width >= 3840u64
                         && info.height >= 2160u64 && info.has_cicp && info.has_iccp
-                        && info.width == m.width && info.height == m.height
                     tmeas = "${info.width}x${info.height} cicp=${info.has_cicp} iccp=${info.has_iccp} idat=${info.has_idat}"
                 }
             } else {
@@ -243,11 +259,26 @@ priv fn evaluate_manifest_mapped_shots_for_report(
             path_tech_cache.insert(m.asset_path.clone(), tok)
             path_tmeas_cache.insert(m.asset_path.clone(), tmeas.clone())
             path_c2pa_cache.insert(m.asset_path.clone(), has_c2pa)
+            path_w_cache.insert(m.asset_path.clone(), actual_w)
+            path_h_cache.insert(m.asset_path.clone(), actual_h)
+        }
+        let map_tech_ok = tok && fsha == m.sha256
+        let map_tmeas = tmeas.clone()
+        if !is_hdri {
+            if actual_w != m.width || actual_h != m.height {
+                map_tech_ok = false
+                map_tmeas = "$map_tmeas dim_mismatch=${m.width}x${m.height}"
+            }
+            let expected_is_8k = actual_w >= 7680u64 && actual_h >= 4320u64
+            if m.is_8k != expected_is_8k {
+                map_tech_ok = false
+                map_tmeas = "$map_tmeas PLATE_IS_8K_MISMATCH(is_8k=${m.is_8k},expected=$expected_is_8k)"
+            }
         }
         disk_size_by_id.insert(m.shot_id.clone(), fsize)
         disk_sha_by_id.insert(m.shot_id.clone(), fsha.clone())
-        tech_ok_by_id.insert(m.shot_id.clone(), tok && fsha == m.sha256)
-        tech_meas_by_id.insert(m.shot_id.clone(), tmeas)
+        tech_ok_by_id.insert(m.shot_id.clone(), map_tech_ok)
+        tech_meas_by_id.insert(m.shot_id.clone(), map_tmeas)
         c2pa_by_id.insert(m.shot_id.clone(), has_c2pa)
 
         if !is_hdri && !fsha.is_empty() {
@@ -391,13 +422,14 @@ priv fn evaluate_manifest_mapped_shots_for_report(
     (out, model_ver)
 }
 
-/// Verifies full `media_manifest.json` + `shot_plan.json` coverage for `verify_shot_gate_report_matches_clips`.
+/// Verifies full `media_manifest.json` + `shot_plan.json` coverage for `verify_shot_gate_report_matches_clips`,
+/// including hashing each mapped plate file on disk even when `shot_id` overlaps `disk_clip_ids`.
 pub fn verify_manifest_plan_coverage_in_report(
     episode_dir: str,
     rep: DiskShotGateReport,
     disk_clip_ids: Vec<str>,
     ctx: EpisodeManifestPlanContext,
-) -> Vec<str> {
+) -> Vec<str> needs { std.sys.Fs } {
     let errs: Vec<str> = []
     if !ctx.has_manifest && !ctx.has_plan {
         return errs
@@ -411,6 +443,8 @@ pub fn verify_manifest_plan_coverage_in_report(
             errs.push("planned shot '$pid' from shot_plan.json is missing from shot_gate_report.json")
         }
     }
+    let repo_root = resolve_repo_root_for_episode("", episode_dir)
+    let plate_sha_cache: Map<str, str> = Map.new()
     for m in ctx.mappings {
         let .Some(rs) = rep_by_id.lookup(m.shot_id) else {
             errs.push("mapped shot '${m.shot_id}' from media_manifest.json is missing from shot_gate_report.json")
@@ -424,7 +458,40 @@ pub fn verify_manifest_plan_coverage_in_report(
                 errs.push("missing byte_size for manifest shot '${m.shot_id}' in shot_gate_report.json")
             }
         }
+        // Always hash mapped plate/HDRI file on disk (even when shot_id overlaps disk_clip_ids)
+        let disk_sha = if plate_sha_cache.lookup(m.asset_path) is .Some(cs) {
+            cs
+        } else {
+            let max_cap = if is_vlm_hdri_mapping(m) {
+                bs.security.DEFAULT_MAX_IMAGE_BYTES
+            } else {
+                bs.security.DEFAULT_MAX_PLATE_BYTES
+            }
+            let resolved_opt: Option<str> = match try bs.security.check_contained_path(repo_root, m.asset_path) {
+                .Ok(p) => if (std.sys.Fs.exists(p) ?? false) { .Some(p) } else {
+                    match try bs.security.check_contained_path(episode_dir, m.asset_path) {
+                        .Ok(p2) => if (std.sys.Fs.exists(p2) ?? false) { .Some(p2) } else { .None }
+                        .Err(_) => .None
+                    }
+                }
+                .Err(_) => match try bs.security.check_contained_path(episode_dir, m.asset_path) {
+                    .Ok(p2) => if (std.sys.Fs.exists(p2) ?? false) { .Some(p2) } else { .None }
+                    .Err(_) => .None
+                }
+            }
+            let computed = match resolved_opt {
+                .Some(fp) => match try bs.security.read_bytes_guarded_capped(fp, max_cap) {
+                    .Ok(raw_bytes) => if raw_bytes.is_empty() { "" } else { bs.security.sha256_bytes(raw_bytes.view_of()) }
+                    .Err(_) => ""
+                }
+                .None => ""
+            }
+            plate_sha_cache.insert(m.asset_path.clone(), computed.clone())
+            computed
+        }
+        if disk_sha.len() != 64u64 || disk_sha != m.sha256 {
+            errs.push("stale on-disk plate sha256 for '${m.shot_id}' ('${m.asset_path}'): disk=$disk_sha, manifest=${m.sha256}")
+        }
     }
-    let _ = episode_dir
     errs
 }
