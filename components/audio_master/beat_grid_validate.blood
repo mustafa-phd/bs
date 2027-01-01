@@ -1,0 +1,155 @@
+/// Strict beat-grid cue timing, bus allowlist, finite gain, WCAG 2.2 SC 1.4.7 ducking,
+/// and `speech_windows` validator for `bs.audio_master beat-grid`.
+namespace bs.audio_master
+
+/// Deterministic sidechain ducking config decoded from episode `BeatGridManifest` JSON.
+@derive(std.Json)
+pub struct BeatGridDuckingSpec {
+    pub standard: str = "WCAG 2.2 SC 1.4.7"
+    pub speech_bus_db: f64 = 0.0
+    pub music_idle_db: f64 = -12.0
+    pub sfx_idle_db: f64 = -12.0
+    pub music_ducked_db: f64 = -22.0
+    pub dialogue_threshold_db: f64 = -36.0
+    pub attack_ms: f64 = 25.0
+    pub release_ms: f64 = 250.0
+    pub ratio: f64 = 8.0
+    pub speech_separation_db: f64 = 0.0
+}
+
+/// Speech-active ducking window derived from episode captions (`WCAG 2.2 SC 1.4.7`).
+@derive(Copy, std.Json)
+pub struct SpeechDuckingWindowSpec {
+    pub cue_index: u64
+    pub start_ns: u64
+    pub end_ns: u64
+    pub start_sample: u64
+    pub end_sample: u64
+    pub music_gain_db: f64
+}
+
+priv fn ns_to_sample_at_rate(t_ns: u64, sample_rate_hz: u64) -> u64 {
+    let scaled = std.f64.round((t_ns.to_f64() / 1000000000.0) * sample_rate_hz.to_f64())
+    if !std.f64.is_finite(scaled) || scaled <= 0.0 {
+        0u64
+    } else if scaled >= 18446744073709549568.0 {
+        std.u64.MAX
+    } else {
+        scaled.to_u64()
+    }
+}
+
+/// Validates every cue's `bus` allowlist (`dialogue`, `music`, `sfx`), finite `gain_db`,
+/// optional `start_ns`/`start_sample` lock against `BeatClock`, optional `ducking`
+/// (`>= 20.0 dB` separation), and `speech_windows` ordering and sample conversion.
+pub fn validate_beat_grid_cues_and_ducking(
+    manifest: BeatGridManifest,
+    clock: BeatClock,
+) fails { AudioError } {
+    for c in manifest.cues {
+        if c.bus != "dialogue" && c.bus != "music" && c.bus != "sfx" {
+            fail AudioError {
+                code: "BEAT_GRID_BUS",
+                message: "cue '${c.name}' has invalid bus '${c.bus}' (expected dialogue, music, or sfx)",
+            }
+        }
+        if !std.f64.is_finite(c.gain_db) {
+            fail AudioError {
+                code: "BEAT_GRID_GAIN",
+                message: "cue '${c.name}' gain_db must be finite",
+            }
+        }
+        if c.start_ns is .Some(actual_ns) {
+            let exp_ns = clock.beat_ns(c.beat)
+            if actual_ns != exp_ns {
+                fail AudioError {
+                    code: "BEAT_GRID_DRIFT",
+                    message: "cue '${c.name}' start_ns=$actual_ns disagrees with BeatClock.beat_ns(${c.beat})=$exp_ns",
+                }
+            }
+        }
+        if c.start_sample is .Some(actual_s) {
+            let exp_s = clock.beat_sample(c.beat)
+            if actual_s != exp_s {
+                fail AudioError {
+                    code: "BEAT_GRID_DRIFT",
+                    message: "cue '${c.name}' start_sample=$actual_s disagrees with BeatClock.beat_sample(${c.beat})=$exp_s",
+                }
+            }
+        }
+    }
+
+    let duck_max_music_db: Option<f64> = .None
+    if manifest.ducking is .Some(d) {
+        let all_finite = std.f64.is_finite(d.speech_bus_db)
+            && std.f64.is_finite(d.music_idle_db)
+            && std.f64.is_finite(d.sfx_idle_db)
+            && std.f64.is_finite(d.music_ducked_db)
+            && std.f64.is_finite(d.dialogue_threshold_db)
+            && std.f64.is_finite(d.attack_ms)
+            && std.f64.is_finite(d.release_ms)
+            && std.f64.is_finite(d.ratio)
+            && std.f64.is_finite(d.speech_separation_db)
+        if !all_finite || d.attack_ms <= 0.0 || d.release_ms <= 0.0 || d.ratio < 1.0 {
+            fail AudioError {
+                code: "BEAT_GRID_DUCKING",
+                message: "beat-grid ducking config contains non-finite or out-of-range compressor parameters",
+            }
+        }
+        let actual_sep = d.speech_bus_db - d.music_ducked_db
+        if actual_sep < 20.0 || (d.speech_separation_db > 0.0 && d.speech_separation_db < 20.0) {
+            fail AudioError {
+                code: "BEAT_GRID_DUCKING",
+                message: "beat-grid ducking separation ${actual_sep} dB (declared ${d.speech_separation_db} dB) violates WCAG 2.2 SC 1.4.7 (>= 20.0 dB)",
+            }
+        }
+        if d.speech_separation_db > 0.0 && std.f64.abs(actual_sep - d.speech_separation_db) > 0.01 {
+            fail AudioError {
+                code: "BEAT_GRID_DUCKING",
+                message: "beat-grid ducking speech_separation_db=${d.speech_separation_db} disagrees with speech_bus_db - music_ducked_db=${actual_sep}",
+            }
+        }
+        duck_max_music_db = .Some(d.speech_bus_db - 20.0)
+    }
+
+    let prev_start_ns: u64 = 0u64
+    let has_prev = false
+    for w in manifest.speech_windows {
+        if w.end_ns <= w.start_ns || w.end_sample <= w.start_sample {
+            fail AudioError {
+                code: "BEAT_GRID_SPEECH_WINDOW",
+                message: "speech window cue_index=${w.cue_index} has reversed or empty span [${w.start_ns}..${w.end_ns})",
+            }
+        }
+        if has_prev && w.start_ns < prev_start_ns {
+            fail AudioError {
+                code: "BEAT_GRID_SPEECH_WINDOW",
+                message: "speech window cue_index=${w.cue_index} start_ns=${w.start_ns} is out of chronological order (< $prev_start_ns)",
+            }
+        }
+        let exp_start = ns_to_sample_at_rate(w.start_ns, manifest.sample_rate_hz)
+        let exp_end = ns_to_sample_at_rate(w.end_ns, manifest.sample_rate_hz)
+        if w.start_sample != exp_start || w.end_sample != exp_end {
+            fail AudioError {
+                code: "BEAT_GRID_SPEECH_WINDOW",
+                message: "speech window cue_index=${w.cue_index} samples [${w.start_sample}..${w.end_sample}) disagree with expected [${exp_start}..${exp_end}) at ${manifest.sample_rate_hz} Hz",
+            }
+        }
+        if !std.f64.is_finite(w.music_gain_db) {
+            fail AudioError {
+                code: "BEAT_GRID_SPEECH_WINDOW",
+                message: "speech window cue_index=${w.cue_index} music_gain_db must be finite",
+            }
+        }
+        if duck_max_music_db is .Some(max_db) {
+            if w.music_gain_db > max_db {
+                fail AudioError {
+                    code: "BEAT_GRID_DUCKING",
+                    message: "speech window cue_index=${w.cue_index} music_gain_db=${w.music_gain_db} exceeds WCAG 2.2 SC 1.4.7 ceiling ${max_db} dB",
+                }
+            }
+        }
+        prev_start_ns = w.start_ns
+        has_prev = true
+    }
+}

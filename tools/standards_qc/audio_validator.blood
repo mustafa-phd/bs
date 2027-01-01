@@ -28,6 +28,57 @@ pub struct AudioQcInput {
     pub stem_channels: u64
     pub has_adm_metadata: bool
     pub language: str = ""
+    pub source_media_path: str = ""
+    pub source_sha256: str = ""
+    pub measured_at: str = ""
+    pub measurement_tool: str = ""
+    pub require_provenance: bool = false
+    pub disk_hash_verified: bool = true
+}
+
+/// Validates measured audio provenance on `AudioQcInput` via Tier-0 `bs.audio_qc_core`.
+pub fn audio_input_provenance_errors(a: AudioQcInput) -> Vec<str> {
+    bs.audio_qc_core.validate_audio_provenance(bs.audio_qc_core.AudioProvenance {
+        source_media_path: a.source_media_path.clone(),
+        source_sha256: a.source_sha256.clone(),
+        measured_at: a.measured_at.clone(),
+        measurement_tool: a.measurement_tool.clone(),
+    })
+}
+
+/// Verifies on-disk existence and SHA-256 match for `a.source_media_path` (checked directly or under `base_dir`).
+/// Fails closed (returns `false`) when the path is invalid, missing, unreadable, or mismatched.
+pub fn verify_audio_input_disk_hash(base_dir: str, a: AudioQcInput) -> bool needs { std.sys.Fs } {
+    if !audio_input_provenance_errors(a).is_empty() {
+        return false
+    }
+    let src = a.source_media_path.trim()
+    let expected = a.source_sha256.trim()
+    let candidate = if (std.sys.Fs.exists(src) ?? false) {
+        src
+    } else if !base_dir.is_empty() {
+        let joined = std.path.join(base_dir, src)
+        if (std.sys.Fs.exists(joined) ?? false) { joined } else { "" }
+    } else {
+        ""
+    }
+    if candidate.is_empty() {
+        return false
+    }
+    let actual = bs.security.sha256_file(candidate) catch {
+        bs.security.SecurityError { .. } => return false
+    }
+    std.text.ascii_lower_str(actual) == std.text.ascii_lower_str(expected)
+}
+
+/// Normalizes `AAC-LC` / `aac_lc` codec aliases and defaults empty `profile` to `"LC"`.
+pub fn normalize_audio_codec_profile(mut a: AudioQcInput) {
+    if a.codec == "AAC-LC" || a.codec == "aac_lc" {
+        a.codec = "aac"
+        if a.profile.is_empty() {
+            a.profile = "LC"
+        }
+    }
 }
 
 /// Q7 (10 pts): ITU-R BS.1770-6 + EBU R128 integrated loudness `-14.0 LUFS` (+/- 0.5 LU),
@@ -55,6 +106,7 @@ pub fn eval_gate_q7(a: AudioQcInput) -> GateResult {
     let allowed_platforms = std.text.join(bs.standards.allowed_audio_platforms(), ",")
     let headroom_ok = a.pre_aac_headroom_measured && a.aac_headroom_dbtp <= -1.5
     let language_ok = a.language == "ara" || a.language == "eng"
+    let prov_ok = !a.require_provenance || (audio_input_provenance_errors(a).is_empty() && a.disk_hash_verified)
     let ok = finite_ok
         && platform_ok
         && a.standard == "ITU-R BS.1770-6"
@@ -65,6 +117,7 @@ pub fn eval_gate_q7(a: AudioQcInput) -> GateResult {
         && a.true_peak_dbtp <= -1.0
         && headroom_ok
         && language_ok
+        && prov_ok
         && a.codec == "aac"
         && (a.profile == "aac_low" || a.profile == "LC")
         && a.sample_rate_hz == 48000u64
@@ -91,6 +144,7 @@ pub fn eval_gate_q7(a: AudioQcInput) -> GateResult {
 /// Q8 (10 pts): WCAG 2.2 SC 1.4.7 `>= 20.0 dB` speech-to-background separation,
 /// 48 kHz 24-bit `pcm_s24le` archival stems, and zero `ITU-R BS.2076-3` ADM metadata.
 pub fn eval_gate_q8(a: AudioQcInput) -> GateResult {
+    let prov_ok = !a.require_provenance || (audio_input_provenance_errors(a).is_empty() && a.disk_hash_verified)
     let ok = std.f64.is_finite(a.speech_separation_db)
         && a.speech_separation_db >= 20.0
         && a.stem_codec == "pcm_s24le"
@@ -98,6 +152,7 @@ pub fn eval_gate_q8(a: AudioQcInput) -> GateResult {
         && a.stem_bit_depth == 24u64
         && a.stem_channels == 2u64
         && !a.has_adm_metadata
+        && prov_ok
 
     GateResult {
         gate_id: "Q8",
@@ -125,12 +180,8 @@ pub struct AudioQaFileReport {
 /// Fails closed if any required compliance field is omitted or invalid.
 pub fn validate_audio_qa_json_str(path: str, raw: str) -> AudioQaFileReport fails { std.json.Bad } {
     let inp = std.json.decode<AudioQcInput>(raw)?
-    if inp.codec == "AAC-LC" || inp.codec == "aac_lc" {
-        inp.codec = "aac"
-        if inp.profile.is_empty() {
-            inp.profile = "LC"
-        }
-    }
+    normalize_audio_codec_profile(mut inp)
+    inp.require_provenance = true
     let q7 = eval_gate_q7(inp)
     let q8 = eval_gate_q8(inp)
     AudioQaFileReport {
@@ -141,7 +192,8 @@ pub fn validate_audio_qa_json_str(path: str, raw: str) -> AudioQaFileReport fail
     }
 }
 
-/// Runs `bs.standards_qc check-audio-qa <audio_qa.json>`, failing closed when missing or non-compliant.
+/// Runs `bs.standards_qc check-audio-qa <audio_qa.json>`, failing closed when missing,
+/// lacking valid audio provenance, or failing on-disk SHA-256 verification.
 pub fn run_check_audio_qa(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if !validate_positional_args("check-audio-qa", args, 2u64, 2u64, "bs.standards_qc check-audio-qa <audio_qa.json>") {
         return 2u8
@@ -158,20 +210,66 @@ pub fn run_check_audio_qa(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdi
             return 1u8
         }
     }
+    let base_dir = std.path.parent(args[1]) catch { NotFound { .. } => "." }
+    if rep.passed {
+        if (try std.json.decode<AudioQcInput>(raw)) is .Ok(inp) {
+            if !verify_audio_input_disk_hash(base_dir, inp) {
+                rep.q7.passed = false
+                rep.q7.points = 0u64
+                rep.q8.passed = false
+                rep.q8.points = 0u64
+                rep.passed = false
+            }
+        }
+    }
     bs.cli_runtime.write_line(std.json.encode(rep))
     if rep.passed { 0u8 } else { 1u8 }
 }
 
-test "validate_audio_qa_json_str fails closed when SC 1.4.7 fields are missing or invalid" {
-    let legacy_missing = "{\"integrated_lufs\": -14.0, \"true_peak_dbtp\": -1.5, \"sample_rate_hz\": 48000, \"codec\": \"AAC-LC\"}"
-    let err_res = try validate_audio_qa_json_str("audio_qa.json", legacy_missing)
-    assert(err_res.is_err())
+test "validate_audio_qa_json_str and check-audio-qa enforce SC 1.4.7 and strict audio provenance" {
+    provide { std.sys.Host } {
+        let legacy_missing = "{\"integrated_lufs\": -14.0, \"true_peak_dbtp\": -1.5, \"sample_rate_hz\": 48000, \"codec\": \"AAC-LC\"}"
+        let err_res = try validate_audio_qa_json_str("audio_qa.json", legacy_missing)
+        assert(err_res.is_err())
 
-    let valid_json = "{\"standard\":\"ITU-R BS.1770-6\",\"ebu_r128_compliant\":true,\"resampler\":\"soxr\",\"resampler_precision\":28,\"target_platform\":\"youtube\",\"integrated_lufs\":-14.0,\"true_peak_dbtp\":-1.5,\"aac_headroom_dbtp\":-1.5,\"pre_aac_headroom_measured\":true,\"codec\":\"AAC-LC\",\"profile\":\"LC\",\"sample_rate_hz\":48000,\"channels\":2,\"bitrate_kbps\":384,\"target_bitrate_kbps\":384,\"language\":\"ara\",\"speech_separation_db\":22.0,\"stem_codec\":\"pcm_s24le\",\"stem_sample_rate_hz\":48000,\"stem_bit_depth\":24,\"stem_channels\":2,\"has_adm_metadata\":false}"
-    let ok_res = try validate_audio_qa_json_str("audio_qa.json", valid_json)
-    assert(ok_res is .Ok(ok_rep) && ok_rep.passed && ok_rep.q7.passed && ok_rep.q8.passed)
+        let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let valid_json = "{\"standard\":\"ITU-R BS.1770-6\",\"ebu_r128_compliant\":true,\"resampler\":\"soxr\",\"resampler_precision\":28,\"target_platform\":\"youtube\",\"integrated_lufs\":-14.0,\"true_peak_dbtp\":-1.5,\"aac_headroom_dbtp\":-1.5,\"pre_aac_headroom_measured\":true,\"codec\":\"AAC-LC\",\"profile\":\"LC\",\"sample_rate_hz\":48000,\"channels\":2,\"bitrate_kbps\":384,\"target_bitrate_kbps\":384,\"language\":\"ara\",\"speech_separation_db\":22.0,\"stem_codec\":\"pcm_s24le\",\"stem_sample_rate_hz\":48000,\"stem_bit_depth\":24,\"stem_channels\":2,\"has_adm_metadata\":false,\"source_media_path\":\"stems/master.wav\",\"source_sha256\":\"${sha}\",\"measured_at\":\"2026-12-31T18:41:19Z\",\"measurement_tool\":\"bs.audio_master\"}"
+        let ok_res = try validate_audio_qa_json_str("audio_qa.json", valid_json)
+        assert(ok_res is .Ok(ok_rep) && ok_rep.passed && ok_rep.q7.passed && ok_rep.q8.passed)
 
-    let low_sep_json = valid_json.replace("\"speech_separation_db\":22.0", "\"speech_separation_db\":16.0")
-    let low_res = try validate_audio_qa_json_str("audio_qa.json", low_sep_json)
-    assert(low_res is .Ok(low_rep) && !low_rep.passed && !low_rep.q8.passed)
+        // Subtitle path or beat-grid tool must fail both Q7 and Q8
+        let srt_json = valid_json
+            .replace("stems/master.wav", "captions/ar.srt")
+            .replace("bs.audio_master", "bs_audio_master beat-grid")
+        let srt_res = try validate_audio_qa_json_str("audio_qa.json", srt_json)
+        assert(srt_res is .Ok(srt_rep) && !srt_rep.passed && !srt_rep.q7.passed && !srt_rep.q8.passed)
+
+        let low_sep_json = valid_json.replace("\"speech_separation_db\":22.0", "\"speech_separation_db\":16.0")
+        let low_res = try validate_audio_qa_json_str("audio_qa.json", low_sep_json)
+        assert(low_res is .Ok(low_rep) && !low_rep.passed && !low_rep.q8.passed)
+
+        // check-audio-qa verifies real on-disk SHA-256 and fails when missing or mismatched
+        let tmp = std.r#test.TempDir.with_prefix("bs_audio_qa_prov_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let stems_dir = tmp.join("stems")?
+        std.sys.Fs.make_dir_all(stems_dir)?
+        let wav_path = std.path.join(stems_dir, "master.wav")
+        let wav_body = "RIFF____WAVE"
+        std.sys.write_text(wav_path, wav_body)?
+        let real_sha = bs.security.sha256_bytes(std.bytes.of_str(wav_body).view_of())
+        let qa_path = tmp.join("audio_qa.json")?
+        let on_disk_ok = valid_json.replace(sha, real_sha)
+        std.sys.write_text(qa_path, on_disk_ok)?
+        assert(run_check_audio_qa(["check-audio-qa", qa_path.clone()]) == 0u8)
+
+        // Missing source file fails closed
+        let on_disk_missing = on_disk_ok.replace("stems/master.wav", "stems/missing.wav")
+        std.sys.write_text(qa_path, on_disk_missing)?
+        assert(run_check_audio_qa(["check-audio-qa", qa_path.clone()]) == 1u8)
+
+        // Hash mismatch fails closed
+        let on_disk_bad_hash = valid_json
+        std.sys.write_text(qa_path, on_disk_bad_hash)?
+        assert(run_check_audio_qa(["check-audio-qa", qa_path]) == 1u8)
+    }
 }

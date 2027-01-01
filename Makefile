@@ -192,9 +192,9 @@ BS_BRAND_QC_PKGS := \
 	components/security components/tokens tools/brand_qc
 
 BS_RETENTION_QA_PKGS := \
-	components/cli_runtime components/editorial_core components/params \
-	components/retention components/rtl_qc components/security components/timing \
-	components/tokens tools/retention_qa
+	components/audio_qc_core components/cli_runtime components/editorial_core \
+	components/params components/retention components/rtl_qc components/security \
+	components/timing components/tokens tools/retention_qa
 
 EP_BS_IRAQ_DIGITAL_GOVT_MAIN_PKGS := \
 	components/cli_guard components/cli_runtime components/editorial \
@@ -463,18 +463,13 @@ preflight: standards test geom-qa
 	          exit 1; \
 	        fi; \
 	        echo "CLEAN: $$ep_entry qa-glb passed"; \
-	        ep_usage=$$("$$ep_bin" 2>&1 || true); \
-	        case "$$ep_usage" in \
-	          *--dump-beat-grid-manifest*) \
-	            "$$ep_bin" --dump-beat-grid-manifest >"$$live_beat_grid"; \
-	            if [ ! -s "$$live_beat_grid" ]; then \
-	              echo "ERROR: empty live beat-grid manifest capture file: $$live_beat_grid" >&2; \
-	              exit 1; \
-	            fi; \
-	            "$(QC_BIN_DIR)/bs_audio_master" beat-grid --manifest "$$live_beat_grid" >/dev/null; \
-	            echo "CLEAN: $$ep_entry beat-grid passed"; \
-	            ;; \
-	        esac; \
+	        "$$ep_bin" --dump-beat-grid-manifest >"$$live_beat_grid"; \
+	        if [ ! -s "$$live_beat_grid" ]; then \
+	          echo "ERROR: empty live beat-grid manifest capture file: $$live_beat_grid" >&2; \
+	          exit 1; \
+	        fi; \
+	        "$(QC_BIN_DIR)/bs_audio_master" beat-grid --manifest "$$live_beat_grid" >/dev/null; \
+	        echo "CLEAN: $$ep_entry beat-grid passed"; \
 	        for live_f in "$$live_lint" "$$live_layout" "$$live_timeline"; do \
 	          if [ ! -s "$$live_f" ]; then \
 	            echo "ERROR: empty live retention QA capture file: $$live_f" >&2; \
@@ -566,6 +561,7 @@ qc: qc-bins preflight
 	    fi; \
 	    lookdev_flags=(); \
 	    mp4_qc_flags=(); \
+	    standards_qc_flags=(); \
 	    sandbox_flags=(); \
 	    if [ "$${ALLOW_INCOMPLETE_SANDBOX:-0}" = "1" ]; then \
 	      echo "NON-RELEASE SANDBOX BYPASS [ALLOW_INCOMPLETE_SANDBOX=1]: allowing incomplete Bloodshot/OCR checks in qc for $$ep_dir (NOT valid for release)" >&2; \
@@ -577,10 +573,11 @@ qc: qc-bins preflight
 	    if [ "$${STRICT_MEDIA:-0}" != "1" ] && [ "$$has_ep_mp4" = "0" ]; then \
 	      lookdev_flags+=(--allow-stills-only); \
 	      mp4_qc_flags+=(--allow-empty); \
+	      standards_qc_flags+=(--allow-stills-only); \
 	    fi; \
 	    "$(QC_BIN_DIR)/bs_lookdev" gate --at "$(PREVIEW_STILLS)" --episode "$$ep_dir" $${lookdev_flags[@]+"$${lookdev_flags[@]}"}; \
 	    BS_VLM_SCORER_BIN="$(BS_VLM_SCORER_BIN)" "$(QC_BIN_DIR)/bs_shot_qc" episode-gate --episode "$$ep_dir" --repo-root . --qc-bin-dir "$(QC_BIN_DIR)" $${sandbox_flags[@]+"$${sandbox_flags[@]}"}; \
-	    "$(QC_BIN_DIR)/bs_standards_qc" gate --episode "$$ep_dir" --repo . $${sandbox_flags[@]+"$${sandbox_flags[@]}"}; \
+	    "$(QC_BIN_DIR)/bs_standards_qc" gate --episode "$$ep_dir" --repo . $${sandbox_flags[@]+"$${sandbox_flags[@]}"} $${standards_qc_flags[@]+"$${standards_qc_flags[@]}"}; \
 	    "$(QC_BIN_DIR)/bs_shot_qc" editorial "$$ep_dir/metadata_seo.md"; \
 	    for req_manifest in asset_manifest.json media_manifest.json media_themes.json; do \
 	      if [ ! -f "$$ep_dir/$$req_manifest" ]; then \

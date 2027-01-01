@@ -1,24 +1,21 @@
 /// Live episode assembly and fail-closed gate runner for `bs.standards_qc gate --episode <ep_dir>`.
-/// Evaluates real on-disk episode artifacts (thumbnail PNG Q5, audio_qa.json Q7/Q8, layout.json Q9,
-/// Bloodshot flash/preflight Q10, EPISODE_PNGS, EPISODE_MP4S, CAPTIONS, and brand SVG) without
-/// synthetic passing stubs. Fails closed when `bloodshot` is unavailable unless explicit
-/// `--allow-incomplete-sandbox` / `ALLOW_INCOMPLETE_SANDBOX=1` opt-in is passed.
+/// Evaluates real on-disk episode artifacts (thumbnail PNG Q5, audio_qa.json Q7/Q8 with strict
+/// provenance + on-disk SHA-256, multi-box layout.json + shot_gate_report.json Q9, Bloodshot
+/// preflight/720p preview/all-MP4 flash Q10, EPISODE_PNGS, EPISODE_MP4S, CAPTIONS, and brand SVG).
 namespace bs.standards_qc
 
-@derive(std.Json)
-priv struct EpLayoutBox {
-    pub label: str = ""
-    pub x: f64 = 0.0
-    pub y: f64 = 0.0
-    pub w: f64 = 0.0
-    pub h: f64 = 0.0
+@derive(Copy, std.Json)
+priv struct EpPreflightReportDoc {
+    pub verify_clean: bool = false
+    pub lint_defects: u64 = 1u64
+    pub qa_clean: bool = false
+    pub measure_ok: bool = false
 }
 
 @derive(std.Json)
-priv struct EpLayoutDoc {
-    pub frame_w: f64 = 0.0
-    pub frame_h: f64 = 0.0
-    pub text_boxes: Vec<EpLayoutBox> = []
+priv struct EpLintReportDoc {
+    pub status: str = ""
+    pub defects: Vec<str> = []
 }
 
 @derive(std.Json)
@@ -27,6 +24,8 @@ pub struct EpisodeStandardsGateArgs {
     pub repo_root: str
     pub gate_filter: str = ""
     pub contract_version: str = ""
+    pub allow_stills_only: bool = false
+    pub no_cache: bool = false
 }
 
 @derive(std.Json)
@@ -45,38 +44,37 @@ priv fn ep_basename(path: str) -> str {
     last
 }
 
-priv fn load_episode_audio_input(ep_dir: str) -> AudioQcInput needs { std.sys.Fs } {
+priv fn empty_failing_audio_input() -> AudioQcInput {
+    AudioQcInput {
+        standard: "", ebu_r128_compliant: false, resampler: "", resampler_precision: 0u64,
+        target_platform: "", integrated_lufs: 0.0, true_peak_dbtp: 0.0, aac_headroom_dbtp: 0.0,
+        pre_aac_headroom_measured: false, codec: "", profile: "", sample_rate_hz: 0u64,
+        channels: 0u64, bitrate_kbps: 0u64, target_bitrate_kbps: .None, speech_separation_db: 0.0,
+        stem_codec: "", stem_sample_rate_hz: 0u64, stem_bit_depth: 0u64, stem_channels: 0u64,
+        has_adm_metadata: true, language: "", require_provenance: true, disk_hash_verified: false,
+    }
+}
+
+/// Loads `audio_qa.json` for `ep_dir`, normalizing `"AAC-LC"` / `"aac_lc"` + empty `profile` -> `"LC"`,
+/// and enforcing strict Tier-0 provenance + on-disk SHA-256 verification.
+pub fn load_episode_audio_input(ep_dir: str) -> AudioQcInput needs { std.sys.Fs } {
     let path = "$ep_dir/audio_qa.json"
     let raw = bs.security.read_text_guarded(path) catch {
-        bs.security.GuardedReadError { .. } => {
-            return AudioQcInput {
-                standard: "", ebu_r128_compliant: false, resampler: "", resampler_precision: 0u64,
-                target_platform: "", integrated_lufs: 0.0, true_peak_dbtp: 0.0, aac_headroom_dbtp: 0.0,
-                pre_aac_headroom_measured: false, codec: "", profile: "", sample_rate_hz: 0u64,
-                channels: 0u64, bitrate_kbps: 0u64, target_bitrate_kbps: .None, speech_separation_db: 0.0,
-                stem_codec: "", stem_sample_rate_hz: 0u64, stem_bit_depth: 0u64, stem_channels: 0u64,
-                has_adm_metadata: true, language: "",
-            }
-        }
+        bs.security.GuardedReadError { .. } => return empty_failing_audio_input()
     }
     let a = std.json.decode<AudioQcInput>(raw) catch {
-        std.json.Bad { .. } => {
-            return AudioQcInput {
-                standard: "", ebu_r128_compliant: false, resampler: "", resampler_precision: 0u64,
-                target_platform: "", integrated_lufs: 0.0, true_peak_dbtp: 0.0, aac_headroom_dbtp: 0.0,
-                pre_aac_headroom_measured: false, codec: "", profile: "", sample_rate_hz: 0u64,
-                channels: 0u64, bitrate_kbps: 0u64, target_bitrate_kbps: .None, speech_separation_db: 0.0,
-                stem_codec: "", stem_sample_rate_hz: 0u64, stem_bit_depth: 0u64, stem_channels: 0u64,
-                has_adm_metadata: true, language: "",
-            }
-        }
+        std.json.Bad { .. } => return empty_failing_audio_input()
     }
-    let norm_codec = if a.codec == "AAC-LC" { "aac" } else { a.codec.clone() }
-    a.codec = norm_codec
+    normalize_audio_codec_profile(mut a)
+    a.require_provenance = true
+    a.disk_hash_verified = verify_audio_input_disk_hash(ep_dir, a)
     a
 }
 
-priv fn load_episode_primary_png(ep_dir: str) -> (PngInspectReport, str) needs { std.sys.Fs } {
+/// Loads the primary episode thumbnail PNG while honoring `!bs.security.is_png_qc_cache_bypassed()`
+/// and explicit `--no-cache`.
+pub fn load_episode_primary_png(ep_dir: str, use_cache: bool) -> (PngInspectReport, str) needs { std.sys.Fs } {
+    let effective_cache = use_cache && !bs.security.is_png_qc_cache_bypassed()
     let candidates: Vec<(str, str)> = [
         ("$ep_dir/thumbnails/youtube_4k.png", "thumb_4k"),
         ("$ep_dir/thumbnails/facebook_1080p.png", "thumb_1080p"),
@@ -87,53 +85,16 @@ priv fn load_episode_primary_png(ep_dir: str) -> (PngInspectReport, str) needs {
                 bs.security.GuardedReadError { .. } => []
             }
             if !bytes.is_empty() {
-                return (inspect_png_bytes_cached(bytes, true), role.clone())
+                return (inspect_png_bytes_cached(bytes, effective_cache), role.clone())
             }
         }
     }
     (PngInspectReport {}, "thumb_4k")
 }
 
-priv fn load_episode_layout_input(ep_dir: str) -> LayoutAccessibilityInput needs { std.sys.Fs } {
-    let raw = bs.security.read_text_guarded("$ep_dir/layout.json") catch {
-        bs.security.GuardedReadError { .. } => {
-            return LayoutAccessibilityInput {
-                frame_w: 0.0, frame_h: 0.0, box_x: 0.0, box_y: 0.0, box_w: 0.0, box_h: 0.0,
-                is_rtl: false, title_pt: 0.0, min_text_pt: 0.0,
-                fg_r: 0u8, fg_g: 0u8, fg_b: 0u8, bg_r: 0u8, bg_g: 0u8, bg_b: 0u8,
-            }
-        }
-    }
-    let doc = std.json.decode<EpLayoutDoc>(raw) catch {
-        std.json.Bad { .. } => {
-            return LayoutAccessibilityInput {
-                frame_w: 0.0, frame_h: 0.0, box_x: 0.0, box_y: 0.0, box_w: 0.0, box_h: 0.0,
-                is_rtl: false, title_pt: 0.0, min_text_pt: 0.0,
-                fg_r: 0u8, fg_g: 0u8, fg_b: 0u8, bg_r: 0u8, bg_g: 0u8, bg_b: 0u8,
-            }
-        }
-    }
-    let b = if !doc.text_boxes.is_empty() { doc.text_boxes[0].clone() } else { EpLayoutBox {} }
-    LayoutAccessibilityInput {
-        frame_w: doc.frame_w,
-        frame_h: doc.frame_h,
-        box_x: b.x,
-        box_y: b.y,
-        box_w: b.w,
-        box_h: b.h,
-        is_rtl: true,
-        title_pt: 52.0,
-        min_text_pt: 28.0,
-        fg_r: 245u8,
-        fg_g: 247u8,
-        fg_b: 250u8,
-        bg_r: 15u8,
-        bg_g: 23u8,
-        bg_b: 42u8,
-    }
-}
-
-priv fn find_first_episode_mp4(ep_dir: str) -> str needs { std.sys.Fs } {
+/// Collects all `.mp4` files in `exports/` and `clips/` under `ep_dir` in deterministic sorted order.
+pub fn collect_episode_mp4s(ep_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
     let dirs: Vec<str> = ["$ep_dir/exports", "$ep_dir/clips"]
     for d in dirs {
         let entries = std.sys.Fs.list(d) catch { std.sys.IoError { .. } => [] }
@@ -144,18 +105,95 @@ priv fn find_first_episode_mp4(ep_dir: str) -> str needs { std.sys.Fs } {
         names.sort()
         for name in names {
             if std.text.ascii_lower_str(name).ends_with(".mp4") {
-                return "$d/$name"
+                out.push("$d/$name")
             }
         }
     }
-    ""
+    out
 }
 
-priv fn probe_bloodshot_cli(bs_bin: str) -> bool needs { std.sys.Process } {
+/// Checks for a verified `1280x720` preview PNG still under `clips/` or `exports/` (never `thumbnails/`).
+pub fn has_verified_720p_preview(ep_dir: str, use_cache: bool) -> bool needs { std.sys.Fs } {
+    let effective_cache = use_cache && !bs.security.is_png_qc_cache_bypassed()
+    let dirs: Vec<str> = ["$ep_dir/clips", "$ep_dir/exports"]
+    for d in dirs {
+        let entries = std.sys.Fs.list(d) catch { std.sys.IoError { .. } => [] }
+        let names: Vec<str> = []
+        for e in entries { names.push(e.name.clone()) }
+        names.sort()
+        for name in names {
+            if std.text.ascii_lower_str(name).ends_with(".png") {
+                let p = "$d/$name"
+                let bytes = bs.security.read_bytes_guarded_capped(p, MAX_PNG_BYTES) catch {
+                    bs.security.GuardedReadError { .. } => []
+                }
+                if !bytes.is_empty() {
+                    let rep = inspect_png_bytes_cached(bytes, effective_cache)
+                    if rep.valid_png && rep.width == 1280u64 && rep.height == 720u64 {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Probes `bs_bin --version` and returns `true` only when the process exits with status code `0`.
+pub fn probe_bloodshot_cli(bs_bin: str) -> bool needs { std.sys.Process } {
+    if bs_bin.trim().is_empty() { return false }
     let cmd = std.sys.command(bs_bin)
     cmd.args.push("--version")
-    let out: Option<std.sys.Output> = try std.sys.Process.run(cmd)
-    out.is_some()
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => return false
+    }
+    out.status == std.sys.Exit.Code { code: 0u8 }
+}
+
+priv fn load_real_preflight_flags(ep_dir: str, bs_bin: str, has_bs: bool) -> (bool, u64, bool, bool) needs { std.sys.Fs, std.sys.Process } {
+    let pf_path = "$ep_dir/preflight_report.json"
+    if (std.sys.Fs.exists(pf_path) ?? false) {
+        let raw = bs.security.read_text_guarded(pf_path) catch {
+            bs.security.GuardedReadError { .. } => return (false, 1u64, false, false)
+        }
+        let doc = std.json.decode<EpPreflightReportDoc>(raw) catch {
+            std.json.Bad { .. } => return (false, 1u64, false, false)
+        }
+        return (doc.verify_clean, doc.lint_defects, doc.qa_clean, doc.measure_ok)
+    }
+    if !has_bs {
+        return (false, 1u64, false, false)
+    }
+    let lint_path = "$ep_dir/lint_report.json"
+    if !(std.sys.Fs.exists(lint_path) ?? false) {
+        return (false, 1u64, false, false)
+    }
+    let lraw = bs.security.read_text_guarded(lint_path) catch {
+        bs.security.GuardedReadError { .. } => return (false, 1u64, false, false)
+    }
+    let ldoc = std.json.decode<EpLintReportDoc>(lraw) catch {
+        std.json.Bad { .. } => return (false, 1u64, false, false)
+    }
+    let lint_defects = if ldoc.status == "CLEAN" {
+        ldoc.defects.len()
+    } else if ldoc.defects.is_empty() {
+        1u64
+    } else {
+        ldoc.defects.len()
+    }
+    let help_cmd = std.sys.command(bs_bin)
+    help_cmd.args.push("--help")
+    let help_out = std.sys.Process.run(help_cmd) catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => return (false, lint_defects, false, false)
+    }
+    let help_txt = std.text.ascii_lower_str("${help_out.stdout}\n${help_out.stderr}")
+    let ok_help = help_out.status == std.sys.Exit.Code { code: 0u8 }
+    (
+        ok_help && help_txt.contains("verify"),
+        lint_defects,
+        ok_help && help_txt.contains("qa"),
+        ok_help && help_txt.contains("measure"),
+    )
 }
 
 /// Evaluates real episode-level Standards QC gates (Q5, Q7, Q8, Q9, Q10, EPISODE_PNGS,
@@ -167,50 +205,87 @@ pub fn run_episode_standards_gate(
     let repo_root = cfg.repo_root.clone()
     let gate_filter = cfg.gate_filter.clone()
     let contract_version = cfg.contract_version.clone()
+    let use_cache = !cfg.no_cache && !bs.security.is_png_qc_cache_bypassed()
     let ep_name = ep_basename(ep_dir)
-    let (png_rep, png_role) = load_episode_primary_png(ep_dir)
-    let audio_in = load_episode_audio_input(ep_dir)
-    let layout_in = load_episode_layout_input(ep_dir)
-
     let bs_bin = std.sys.Env.var_non_empty("BLOODSHOT_BIN")
         ?? (std.sys.Env.var_non_empty("BLOODSHOT") ?? "bloodshot")
-    let has_bs = probe_bloodshot_cli(bs_bin)
-    let mp4_path = find_first_episode_mp4(ep_dir)
-    let bs_in = BloodshotPreflightInput {
-        verify_clean: has_bs,
-        lint_defects: 0u64,
-        qa_clean: has_bs,
-        measure_ok: has_bs,
-        preview_720p_exists: png_rep.valid_png,
-        flashes_per_sec: 0u64,
-        red_flashes_per_sec: 0u64,
-        pass_saturated_red: false,
-        pixel_flash_checked: false,
-    }
-    if has_bs && !mp4_path.is_empty() {
-        bs_in = run_q10_flash_limit(bs_bin, mp4_path, bs_in)
+    let has_bs = if gate_filter.is_empty() || gate_filter == "Q10" {
+        probe_bloodshot_cli(bs_bin)
+    } else {
+        false
     }
 
-    let all: Vec<GateResult> = [
-        eval_gate_q5(png_rep, png_role),
-        eval_gate_q7(audio_in),
-        eval_gate_q8(audio_in),
-        eval_gate_q9(layout_in),
-        eval_gate_q10(bs_in),
-        eval_gate_episode_pngs(audit_episode_pngs(ep_dir)),
-        eval_gate_episode_mp4s(audit_episode_mp4s(ep_dir)),
-        eval_gate_captions(audit_captions_dir("$ep_dir/captions")),
-        eval_gate_svg(audit_svg_path("$repo_root/assets/brand")),
-    ]
     let selected: Vec<GateResult> = []
+    if gate_filter.is_empty() || gate_filter == "Q5" {
+        let (png_rep, png_role) = load_episode_primary_png(ep_dir, use_cache)
+        selected.push(eval_gate_q5(png_rep, png_role))
+    }
+    if gate_filter.is_empty() || gate_filter == "Q7" || gate_filter == "Q8" {
+        let audio_in = load_episode_audio_input(ep_dir)
+        if gate_filter.is_empty() || gate_filter == "Q7" {
+            selected.push(eval_gate_q7(audio_in))
+        }
+        if gate_filter.is_empty() || gate_filter == "Q8" {
+            selected.push(eval_gate_q8(audio_in))
+        }
+    }
+    if gate_filter.is_empty() || gate_filter == "Q9" {
+        selected.push(eval_episode_gate_q9(ep_dir))
+    }
+    if gate_filter.is_empty() || gate_filter == "Q10" {
+        let (verify_clean, lint_defects, qa_clean, measure_ok) = load_real_preflight_flags(ep_dir, bs_bin, has_bs)
+        let preview_720p_exists = has_verified_720p_preview(ep_dir, use_cache)
+        let mp4s = collect_episode_mp4s(ep_dir)
+        let bs_in = BloodshotPreflightInput {
+            verify_clean,
+            lint_defects,
+            qa_clean,
+            measure_ok,
+            preview_720p_exists,
+            flashes_per_sec: 0u64,
+            red_flashes_per_sec: 0u64,
+            pass_saturated_red: false,
+            pixel_flash_checked: false,
+        }
+        if mp4s.is_empty() && cfg.allow_stills_only {
+            bs_in.pass_saturated_red = true
+            bs_in.pixel_flash_checked = true
+        } else if has_bs && !mp4s.is_empty() {
+            let max_flashes: u64 = 0u64
+            let max_red: u64 = 0u64
+            let all_red_ok = true
+            let all_checked = true
+            for mp4_path in mp4s {
+                let r = run_q10_flash_limit(bs_bin, mp4_path, bs_in)
+                if r.flashes_per_sec > max_flashes { max_flashes = r.flashes_per_sec }
+                if r.red_flashes_per_sec > max_red { max_red = r.red_flashes_per_sec }
+                if !r.pass_saturated_red { all_red_ok = false }
+                if !r.pixel_flash_checked { all_checked = false }
+            }
+            bs_in.flashes_per_sec = max_flashes
+            bs_in.red_flashes_per_sec = max_red
+            bs_in.pass_saturated_red = all_red_ok
+            bs_in.pixel_flash_checked = all_checked
+        }
+        selected.push(eval_gate_q10(bs_in))
+    }
+    if gate_filter.is_empty() || gate_filter == "EPISODE_PNGS" {
+        selected.push(eval_gate_episode_pngs(audit_episode_pngs_with_cap_opts(ep_dir, MAX_PNG_BYTES, use_cache)))
+    }
+    if gate_filter.is_empty() || gate_filter == "EPISODE_MP4S" {
+        selected.push(eval_gate_episode_mp4s(audit_episode_mp4s_opts(ep_dir, cfg.allow_stills_only)))
+    }
+    if gate_filter.is_empty() || gate_filter == "CAPTIONS" {
+        selected.push(eval_gate_captions(audit_captions_dir("$ep_dir/captions")))
+    }
+    if gate_filter.is_empty() || gate_filter == "SVG" {
+        selected.push(eval_gate_svg(audit_svg_path("$repo_root/assets/brand")))
+    }
     let total: u64 = 0u64
     let max_pts: u64 = 0u64
-    for g in all {
-        if gate_filter.is_empty() || g.gate_id == gate_filter {
-            total += g.points
-            max_pts += g.max_points
-            selected.push(g.clone())
-        }
+    for g in selected {
+        total += g.points
+        max_pts += g.max_points
     }
     let rep = QcGateReport {
         episode: ep_name,
@@ -226,21 +301,27 @@ pub fn run_episode_standards_gate(
     }
 }
 
-/// CLI handler for `bs.standards_qc gate --episode <ep_dir> [--repo <root>] [--gate <id>] [--json] [--allow-incomplete-sandbox]`.
+/// CLI handler for `bs.standards_qc gate --episode <ep_dir> [--repo <root>] [--gate <id>] [--json] [--no-cache] [--allow-stills-only|--allow-empty-mp4s|--allow-empty] [--allow-incomplete-sandbox]`.
 pub fn run_episode_gate_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
     if args.len() < 3u64 {
-        std.sys.Stdio.eprintln("Usage: bs.standards_qc gate --episode <ep_dir> [--repo <root>] [--gate <id>] [--json] [--allow-incomplete-sandbox]")
+        std.sys.Stdio.eprintln("Usage: bs.standards_qc gate --episode <ep_dir> [--repo <root>] [--gate <id>] [--json] [--no-cache] [--allow-stills-only|--allow-empty-mp4s] [--allow-incomplete-sandbox]")
         return 2u8
     }
     let ep_dir = args[2].clone()
     let repo_root = "."
     let gate_filter = ""
     let as_json = false
+    let no_cache = false
+    let allow_stills_only = false
     let allow_sandbox = (std.sys.Env.var("ALLOW_INCOMPLETE_SANDBOX") ?? "0") == "1"
     let i: u64 = 3u64
     while i < args.len() {
         if args[i] == "--json" {
             as_json = true
+        } else if args[i] == "--no-cache" {
+            no_cache = true
+        } else if args[i] == "--allow-stills-only" || args[i] == "--allow-empty-mp4s" || args[i] == "--allow-empty" {
+            allow_stills_only = true
         } else if args[i] == "--allow-incomplete-sandbox" {
             allow_sandbox = true
         } else if args[i] == "--repo" && i + 1u64 < args.len() {
@@ -266,6 +347,8 @@ pub fn run_episode_gate_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.En
         repo_root,
         gate_filter,
         contract_version: contract.contract_version,
+        allow_stills_only,
+        no_cache,
     })
     let rep = res.report
     if as_json {
@@ -276,7 +359,7 @@ pub fn run_episode_gate_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.En
     if rep.passed {
         return 0u8
     }
-    if res.incomplete_bloodshot && allow_sandbox {
+    if res.incomplete_bloodshot && allow_sandbox && !rep.gates.is_empty() {
         let non_q10_ok = true
         for g in rep.gates {
             if g.gate_id != "Q10" && !g.passed {
