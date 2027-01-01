@@ -1,0 +1,92 @@
+/// Episode-level Gate Q6 evaluator for `bs.standards_qc`: validates all upload JPEGs
+/// under `<ep_dir>/exports/` plus read-only brand asset caps under `<repo_root>/assets/brand/`.
+namespace bs.standards_qc
+
+priv fn load_brand_asset_caps(repo_root: str, use_cache: bool) -> BrandAssetCaps needs { std.sys.Fs } {
+    let effective_cache = use_cache && !bs.security.is_png_qc_cache_bypassed()
+    let yt_banner = "$repo_root/assets/brand/banner_youtube.png"
+    let yt_avatar = "$repo_root/assets/brand/logo_avatar_1080.png"
+    let fb_banner = "$repo_root/assets/brand/banner_facebook.png"
+    let yt_banner_bytes = match (try std.sys.Fs.stat(yt_banner)) {
+        .Ok(st) => if st.kind == std.sys.FileKind.File && st.len > 0u64 { st.len } else { 999999999u64 }
+        .Err(_) => 999999999u64
+    }
+    let yt_avatar_bytes = match (try std.sys.Fs.stat(yt_avatar)) {
+        .Ok(st) => if st.kind == std.sys.FileKind.File && st.len > 0u64 { st.len } else { 999999999u64 }
+        .Err(_) => 999999999u64
+    }
+    let fb_raw = bs.security.read_bytes_guarded_capped(fb_banner, MAX_PNG_BYTES) catch {
+        bs.security.GuardedReadError { .. } => []
+    }
+    let (fb_w, fb_h) = if fb_raw.is_empty() {
+        (0u64, 0u64)
+    } else {
+        let rep = inspect_png_bytes_cached(fb_raw, effective_cache)
+        if rep.valid_png { (rep.width, rep.height) } else { (0u64, 0u64) }
+    }
+    BrandAssetCaps {
+        youtube_banner_bytes: yt_banner_bytes,
+        youtube_avatar_bytes: yt_avatar_bytes,
+        facebook_banner_w: fb_w,
+        facebook_banner_h: fb_h,
+    }
+}
+
+/// Evaluates Gate Q6 for an episode: audits all upload JPEGs under `<ep_dir>/exports/`
+/// plus read-only brand asset caps under `<repo_root>/assets/brand/`.
+pub fn eval_episode_gate_q6(ep_dir: str, repo_root: str, use_cache: bool) -> GateResult needs { std.sys.Fs } {
+    let brand = load_brand_asset_caps(repo_root, use_cache)
+    let exports_dir = "$ep_dir/exports"
+    let entries = std.sys.Fs.list(exports_dir) catch { std.sys.IoError { .. } => [] }
+    let jpeg_names: Vec<str> = []
+    for e in entries {
+        let lower = std.text.ascii_lower_str(e.name)
+        if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+            jpeg_names.push(e.name.clone())
+        }
+    }
+    jpeg_names.sort()
+    if jpeg_names.is_empty() {
+        let brand_ok = brand.youtube_banner_bytes <= 6000000u64
+            && brand.youtube_avatar_bytes <= 4000000u64
+            && brand.facebook_banner_w == 1640u64
+            && brand.facebook_banner_h == 924u64
+        return GateResult {
+            gate_id: "Q6",
+            name: "YouTube <= 2MB 16:9 sRGB ICC JPEG Placement & Brand Asset Caps",
+            passed: brand_ok,
+            points: if brand_ok { 10u64 } else { 0u64 },
+            max_points: 10u64,
+            measured: "upload_jpegs=0 banner=${brand.youtube_banner_bytes} avatar=${brand.youtube_avatar_bytes} fb=${brand.facebook_banner_w}x${brand.facebook_banner_h}",
+            threshold: "dims=16:9(1280x720..3840x2160) jpeg<=2000000 outside thumbnails/ icc=true(valid=true) com=false banner<=6000000 avatar<=4000000 fb=1640x924",
+            remediation: if brand_ok { "" } else { "Ensure read-only brand caps: banner_youtube.png<=6000000, logo_avatar_1080.png<=4000000, banner_facebook.png=1640x924" },
+        }
+    }
+    let last_ok = GateResult {
+        gate_id: "Q6",
+        name: "YouTube <= 2MB 16:9 sRGB ICC JPEG Placement & Brand Asset Caps",
+        passed: false,
+        points: 0u64,
+        max_points: 10u64,
+        measured: "",
+        threshold: "",
+        remediation: "",
+    }
+    for name in jpeg_names {
+        let full = "$exports_dir/$name"
+        let raw = bs.security.read_bytes_guarded_capped(full, MAX_JPEG_BYTES) catch {
+            bs.security.GuardedReadError { .. } => []
+        }
+        let jpg = if raw.is_empty() {
+            bs.png.JpegInspectReport {}
+        } else {
+            inspect_jpeg_bytes(raw)
+        }
+        let g = eval_gate_q6(full, jpg, brand)
+        if !g.passed {
+            return g
+        }
+        last_ok = g
+    }
+    last_ok
+}

@@ -24,7 +24,7 @@ test "audit_episode_mp4s rejects newly added valid MP4 in clips/ when episode.js
     }
 }
 
-test "run_episode_standards_gate evaluates real on-disk iraq-digital-govt gates and fails closed on unmeasured audio_qa.json" {
+test "run_episode_standards_gate evaluates real on-disk iraq-digital-govt gates, defers Q7/Q8 only in stills-only mode, and fails closed strictly" {
     provide { std.sys.Host } {
         let res = run_episode_standards_gate(EpisodeStandardsGateArgs {
             ep_dir: "videos/iraq-digital-govt",
@@ -33,15 +33,68 @@ test "run_episode_standards_gate evaluates real on-disk iraq-digital-govt gates 
             contract_version: "1.0.0",
             allow_stills_only: true,
         })
-        assert(res.report.gates.len() == 9u64)
+        assert(res.report.gates.len() == 10u64)
         for g in res.report.gates {
             if g.gate_id == "Q7" || g.gate_id == "Q8" {
-                // videos/iraq-digital-govt/audio_qa.json is explicitly unmeasured until real mastered audio exists
-                assert(!g.passed)
+                // Zero MP4s and zero stems on disk + allow_stills_only: explicit non-release deferral
+                assert(g.passed)
+                assert(g.measured.contains("NON-RELEASE STILLS-ONLY DEFERRAL"))
             } else if g.gate_id != "Q10" {
                 assert(g.passed)
             }
         }
+
+        // Gate Q6 runs directly via --gate Q6 and passes on compliant iraq-digital-govt exports + brand caps
+        let q6_res = run_episode_standards_gate(EpisodeStandardsGateArgs {
+            ep_dir: "videos/iraq-digital-govt",
+            repo_root: ".",
+            gate_filter: "Q6",
+            contract_version: "1.0.0",
+        })
+        assert(q6_res.report.max_score == 10u64 && q6_res.report.passed && q6_res.report.gates.len() == 1u64 && q6_res.report.gates[0].gate_id == "Q6")
+
+        // Strict mode (allow_stills_only: false) fails closed on unmeasured audio_qa.json with provenance diagnostics
+        let strict_res = run_episode_standards_gate(EpisodeStandardsGateArgs {
+            ep_dir: "videos/iraq-digital-govt",
+            repo_root: ".",
+            gate_filter: "Q7",
+            contract_version: "1.0.0",
+            allow_stills_only: false,
+        })
+        assert(strict_res.report.gates.len() == 1u64)
+        assert(!strict_res.report.gates[0].passed)
+        assert(strict_res.report.gates[0].measured.contains("prov_ok=false"))
+        assert(strict_res.report.gates[0].measured.contains("disk_hash_verified=false"))
+
+        let strict_q8 = run_episode_standards_gate(EpisodeStandardsGateArgs {
+            ep_dir: "videos/iraq-digital-govt",
+            repo_root: ".",
+            gate_filter: "Q8",
+            contract_version: "1.0.0",
+            allow_stills_only: false,
+        })
+        assert(strict_q8.report.gates.len() == 1u64)
+        assert(!strict_q8.report.gates[0].passed)
+        assert(strict_q8.report.gates[0].measured.contains("prov_ok=false"))
+        assert(strict_q8.report.gates[0].measured.contains("disk_hash_verified=false"))
+
+        // Presence of any stem file disables stills-only deferral even when allow_stills_only=true
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_std_stem_nod_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let p = td.path()
+        std.sys.Fs.make_dir_all("$p/stems")?
+        std.sys.Fs.write("$p/stems/vo.wav", [0u8, 1u8, 2u8, 3u8])?
+        std.sys.write_text("$p/audio_qa.json", "{}")?
+        assert(!is_episode_stills_only_audio_deferrable(p, true))
+        let stem_q7 = run_episode_standards_gate(EpisodeStandardsGateArgs {
+            ep_dir: p.clone(),
+            repo_root: ".",
+            gate_filter: "Q7",
+            contract_version: "1.0.0",
+            allow_stills_only: true,
+        })
+        assert(!stem_q7.report.gates[0].passed)
+        assert(run_check_audio_qa(["check-audio-qa", "$p/audio_qa.json", "--allow-stills-only"]) == 1u8)
     }
 }
 
@@ -53,9 +106,22 @@ test "eval_episode_gate_q9 audits text_boxes[1..], clip_text_boxes, RTL, font si
         let ok_sgr = "{\"shots\":[{\"shot_id\":\"s1\",\"categories\":[{\"category\":\"accessibility_contrast\",\"measured\":\"wcag=12.5 apca_lc=88.0\"}]}]}"
         std.sys.write_text("$p/shot_gate_report.json", ok_sgr)?
 
-        let ok_layout = "{\"frame_w\":960,\"frame_h\":540,\"is_rtl\":true,\"title_pt\":52.0,\"min_text_pt\":28.0,\"text_boxes\":[{\"label\":\"t0\",\"x\":96,\"y\":100,\"w\":600,\"h\":60},{\"label\":\"t1\",\"x\":96,\"y\":180,\"w\":600,\"h\":60}],\"clip_text_boxes\":[{\"clip_name\":\"c1.png\",\"text_boxes\":[{\"label\":\"c1\",\"x\":96,\"y\":120,\"w\":500,\"h\":60}]}]}"
+        let ok_layout = "{\"frame_w\":960,\"frame_h\":540,\"is_rtl\":true,\"title_pt\":52.0,\"min_text_pt\":28.0,\"max_bullet_lines\":1,\"text_overflow\":false,\"text_boxes\":[{\"label\":\"t0\",\"x\":96,\"y\":100,\"w\":600,\"h\":60},{\"label\":\"t1\",\"x\":96,\"y\":180,\"w\":600,\"h\":60}],\"clip_text_boxes\":[{\"clip_name\":\"c1.png\",\"text_boxes\":[{\"label\":\"c1\",\"x\":96,\"y\":120,\"w\":500,\"h\":60}]}]}"
         std.sys.write_text("$p/layout.json", ok_layout)?
         assert(eval_episode_gate_q9(p).passed)
+
+        // Omitted max_bullet_lines fails Q9 closed
+        std.sys.write_text("$p/layout.json", ok_layout.replace("\"max_bullet_lines\":1,", ""))?
+        assert(!eval_episode_gate_q9(p).passed)
+
+        // Omitted text_overflow fails Q9 closed
+        std.sys.write_text("$p/layout.json", ok_layout.replace("\"text_overflow\":false,", ""))?
+        assert(!eval_episode_gate_q9(p).passed)
+
+        // Misaligned standalone _title box in doc.text_boxes (left-aligned, y<=20%, w<72%) fails Q9
+        let bad_title_tb = ok_layout.replace("{\"label\":\"t0\",\"x\":96,\"y\":100,\"w\":600,\"h\":60}", "{\"label\":\"s01_title\",\"x\":96,\"y\":60,\"w\":300,\"h\":60}")
+        std.sys.write_text("$p/layout.json", bad_title_tb)?
+        assert(!eval_episode_gate_q9(p).passed)
 
         // Violation in text_boxes[1] (x=10 < 10% margin 96) fails Q9
         let bad_t1 = ok_layout.replace("{\"label\":\"t1\",\"x\":96", "{\"label\":\"t1\",\"x\":10")
@@ -75,10 +141,22 @@ test "eval_episode_gate_q9 audits text_boxes[1..], clip_text_boxes, RTL, font si
         std.sys.write_text("$p/layout.json", ok_layout.replace("\"min_text_pt\":28.0", "\"min_text_pt\":18.0"))?
         assert(!eval_episode_gate_q9(p).passed)
 
-        // Low contrast in shot_gate_report.json fails Q9
-        std.sys.write_text("$p/layout.json", ok_layout)?
+        // Low contrast in shot_gate_report.json fails Q9 even when passing fg_r..bg_b exist in layout.json
+        let rgb_layout = ok_layout.replace("\"is_rtl\":true,", "\"is_rtl\":true,\"fg_r\":255,\"fg_g\":255,\"fg_b\":255,\"bg_r\":0,\"bg_g\":0,\"bg_b\":0,")
+        std.sys.write_text("$p/layout.json", rgb_layout)?
         std.sys.write_text("$p/shot_gate_report.json", "{\"shots\":[{\"shot_id\":\"s1\",\"categories\":[{\"category\":\"accessibility_contrast\",\"measured\":\"wcag=4.2 apca_lc=50.0\"}]}]}")?
         assert(!eval_episode_gate_q9(p).passed)
+
+        // Incomplete preflight_report.json (missing qa_clean/measure_ok) fails Q10 closed
+        std.sys.write_text("$p/preflight_report.json", "{\"verify_clean\":true,\"lint_defects\":0}")?
+        let pf_q10 = run_episode_standards_gate(EpisodeStandardsGateArgs {
+            ep_dir: p,
+            repo_root: ".",
+            gate_filter: "Q10",
+            contract_version: "1.0.0",
+            allow_stills_only: true,
+        })
+        assert(!pf_q10.report.gates[0].passed)
     }
 }
 

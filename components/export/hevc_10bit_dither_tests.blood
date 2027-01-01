@@ -3,7 +3,18 @@
 /// error-diffusion dithering across FFmpeg export pipelines (`bs.export`).
 namespace bs.export
 
-test "youtube_8k60 enforces 10-bit Main 10 yuv420p10le and sws_dither=ed while facebook_1080p60 stays strictly 8-bit yuv420p" {
+priv fn has_flag_pair(args: Vec<str>, flag: str, val: str) -> bool {
+    let i: u64 = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == flag && args[i + 1u64] == val {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+test "youtube_8k60 enforces 10-bit Main 10 yuv420p10le and -sws_dither ed while facebook_1080p60 stays strictly 8-bit yuv420p" {
     let yt = youtube_8k60()
     validate_profile(yt)?
     assert(yt.codec == "libx265" && yt.codec_tag == "hvc1")
@@ -27,7 +38,7 @@ test "youtube_8k60 enforces 10-bit Main 10 yuv420p10le and sws_dither=ed while f
     let r_fb_10 = try validate_profile(fb_10bit)
     assert(r_fb_10 is .Err(e) && e.code == "PIX_FMT")
 
-    // Direct pipe commands emit main10 + yuv420p10le + sws_dither=ed for YouTube and yuv420p + sws_dither=ed for Facebook
+    // Direct pipe commands emit main10 + yuv420p10le + standalone -sws_dither ed for YouTube and yuv420p + -sws_dither ed for Facebook
     let bins = ToolchainBins {}
     let yt_pipe = build_direct_bloodshot_ffmpeg_cmd(
         bins,
@@ -36,7 +47,11 @@ test "youtube_8k60 enforces 10-bit Main 10 yuv420p10le and sws_dither=ed while f
     )?
     assert(yt_pipe.args.contains("-profile:v") && yt_pipe.args.contains("main10"))
     assert(yt_pipe.args.contains("-pix_fmt") && yt_pipe.args.contains("yuv420p10le"))
-    assert(yt_pipe.args.contains("scale=7680:4320:flags=lanczos:in_color_matrix=bt709:out_color_matrix=bt709:out_range=tv:sws_dither=ed"))
+    assert(yt_pipe.args.contains("scale=7680:4320:flags=lanczos:in_color_matrix=bt709:out_color_matrix=bt709:out_range=tv"))
+    assert(has_flag_pair(yt_pipe.args, "-sws_dither", "ed"))
+    for a in yt_pipe.args {
+        assert(!a.contains(":sws_dither=ed"))
+    }
 
     let fb_pipe = build_direct_bloodshot_ffmpeg_cmd(
         bins,
@@ -45,13 +60,100 @@ test "youtube_8k60 enforces 10-bit Main 10 yuv420p10le and sws_dither=ed while f
     )?
     assert(fb_pipe.args.contains("-profile:v") && fb_pipe.args.contains("high"))
     assert(fb_pipe.args.contains("-pix_fmt") && fb_pipe.args.contains("yuv420p"))
-    assert(fb_pipe.args.contains("scale=1920:1080:flags=lanczos:in_color_matrix=bt709:out_color_matrix=bt709:out_range=tv:sws_dither=ed"))
+    assert(fb_pipe.args.contains("scale=1920:1080:flags=lanczos:in_color_matrix=bt709:out_color_matrix=bt709:out_range=tv"))
+    assert(has_flag_pair(fb_pipe.args, "-sws_dither", "ed"))
 
-    // Preview video & PNG still commands also emit sws_dither=ed
+    // Preview PNG still commands also emit clean scale filter and standalone -sws_dither ed
     let pv_png = build_direct_bloodshot_preview_png_cmd(
         bins,
         mobile_preview_720p(),
         DirectPipeRequest { film: "ep01.blood", output_path: "videos/ep01/previews/s01.png" },
     )?
-    assert(pv_png.args.contains("scale=1280:720:flags=fast_bilinear:in_color_matrix=bt709:sws_dither=ed"))
+    assert(pv_png.args.contains("scale=1280:720:flags=fast_bilinear:in_color_matrix=bt709"))
+    assert(has_flag_pair(pv_png.args, "-sws_dither", "ed"))
+    for a in pv_png.args {
+        assert(!a.contains(":sws_dither=ed"))
+    }
+}
+
+test "perceptual commands thread PerceptualPixFmt from export profile (10-bit for youtube_8k60, 8-bit for facebook_1080p60)" {
+    assert(perceptual_pix_fmt_for_export_profile(youtube_8k60()) == bs.standards.PerceptualPixFmt.Yuv420p10le)
+    assert(perceptual_pix_fmt_for_export_profile(facebook_1080p60()) == bs.standards.PerceptualPixFmt.Yuv420p)
+    assert(bs.standards.perceptual_pix_fmt_for_profile("youtube_8k60")? == bs.standards.PerceptualPixFmt.Yuv420p10le)
+    assert(bs.standards.perceptual_pix_fmt_for_profile("facebook_1080p60")? == bs.standards.PerceptualPixFmt.Yuv420p)
+
+    let vmaf_10 = build_vmaf_cmd(VmafCmdSpec {
+        ffmpeg_bin: "ffmpeg",
+        distorted_path: "dist.mp4",
+        reference_path: "ref.mp4",
+        log_json_path: "vmaf.json",
+        model: bs.standards.VmafModel.Uhd4k,
+        pix_fmt: bs.standards.PerceptualPixFmt.Yuv420p10le,
+    })?
+    assert(vmaf_10.args[10].contains("format=yuv420p10le[dist]"))
+    assert(vmaf_10.args[10].contains("format=yuv420p10le[ref]"))
+
+    let xpsnr_10 = build_xpsnr_cmd_with_pix_fmt("ffmpeg", "dist.mp4", "ref.mp4", bs.standards.PerceptualPixFmt.Yuv420p10le)?
+    assert(xpsnr_10.args[10].contains("format=yuv420p10le[ref]"))
+    assert(xpsnr_10.args[10].contains("format=yuv420p10le[dist]"))
+}
+
+test "live FFmpeg smoke test: standalone -sws_dither ed passes video 10-bit Main 10 and preview PNG filtergraph" {
+    provide { std.sys.Host } {
+        let bins = resolve_toolchain_bins()
+        if !bs.cli_runtime.require_tool_or_sandbox_bypass(bins.ffmpeg_bin, "bs.export live FFmpeg sws_dither smoke test")? {
+            return
+        }
+        let out_dir = "target/bs_test_live_sws_dither_smoke"
+        defer { let _ = try std.sys.Fs.remove_tree(out_dir) }
+        std.sys.Fs.make_dir_all(out_dir)?
+
+        // 1. Generate synthetic 1-frame 640x360 BT.709 source MKV
+        let src_mkv = "$out_dir/src.mkv"
+        let gen_res = execute_export_command(
+            ExportCommand {
+                stage: "ffmpeg_gen_smoke_src",
+                program: bins.ffmpeg_bin.clone(),
+                args: [
+                    "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=15:duration=0.2",
+                    "-c:v", "ffv1", "-pix_fmt", "yuv420p", src_mkv.clone(),
+                ],
+            },
+            true,
+        )?
+        assert(gen_res.exit_ok)
+
+        // 2. Preview PNG encode via build_preview_png_encode_args (-sws_dither ed)
+        let out_png = "$out_dir/preview.png"
+        let png_args = build_preview_png_encode_args(
+            preview_360p15(),
+            FfmpegEncodeInput { video_input: src_mkv.clone(), output_path: out_png.clone() },
+        )?
+        let png_res = execute_export_command(
+            ExportCommand { stage: "ffmpeg_smoke_png", program: bins.ffmpeg_bin.clone(), args: png_args },
+            true,
+        )?
+        assert(png_res.exit_ok)
+
+        // 3. Synthetic 10-bit Main 10 HEVC encode using append_ffmpeg_output_args pattern (-sws_dither ed)
+        let out_10bit = "$out_dir/smoke_main10.mp4"
+        let hevc_args: Vec<str> = [
+            "-y", "-i", src_mkv,
+            "-vf", "scale=640:360:flags=lanczos:in_color_matrix=bt709:out_color_matrix=bt709:out_range=tv",
+            "-sws_dither", "ed",
+            "-frames:v", "2",
+            "-c:v", "libx265", "-preset", "ultrafast", "-tag:v", "hvc1",
+            "-pix_fmt", "yuv420p10le", "-profile:v", "main10",
+            "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv",
+            "-an", "-movflags", "+faststart",
+            out_10bit.clone(),
+        ]
+        let hevc_res = execute_export_command(
+            ExportCommand { stage: "ffmpeg_smoke_hevc10", program: bins.ffmpeg_bin.clone(), args: hevc_args },
+            true,
+        )?
+        assert(hevc_res.exit_ok)
+        let boxes = inspect_mp4_boxes_file(out_10bit)?
+        assert(boxes.video_codec == "hevc" && boxes.codec_profile_idc == 2u64)
+    }
 }

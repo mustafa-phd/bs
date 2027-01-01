@@ -80,7 +80,7 @@ pkg-fetch:
 	@[ ! -f package.lock ] || $(BLOOD) pkg fetch
 
 shot-gate-report: preflight-bins
-	@for ep in videos/*/episode.json; do [ -f "$$ep" ] && "$(QC_BIN_DIR)/bs_shot_qc" generate-report "$$(dirname "$$ep")" --write --require-vlm || true; done
+	@for ep in videos/*/episode.json; do if [ -f "$$ep" ]; then "$(QC_BIN_DIR)/bs_shot_qc" generate-report "$$(dirname "$$ep")" --write --require-vlm || exit 1; fi; done
 
 build-release:
 	@mkdir -p "$(BLOOD_DB)" "$(BLOODSHOT_CACHE_DIR)" target
@@ -151,7 +151,7 @@ $(CONTRACT_SCHEMA_STAMP): standards/contract.schema.json standards/contract.v1.j
 standards: preflight-bins $(CONTRACT_SCHEMA_STAMP)
 	@mkdir -p "$(BLOOD_DB)"
 	@"$(BPF)" standards-check .
-	@for ep in videos/*/episode.json; do [ -f "$$ep" ] && "$(BPF)" standards-check . "$$(dirname "$$ep")" || true; done
+	@for ep in videos/*/episode.json; do if [ -f "$$ep" ]; then "$(BPF)" standards-check . "$$(dirname "$$ep")" || exit 1; fi; done
 	@"$(SQC)" check-contract .
 	@for p in youtube_8k60 facebook_1080p60 mobile_preview_720p preview_360p15; do "$(QC_BIN_DIR)/bs_export" validate-profile "$$p"; done
 	@"$(QC_BIN_DIR)/bs_audio_master" validate-spec
@@ -179,8 +179,7 @@ check: py-check
 test: check py-test
 	@$(call RUN_WITH_DB_LOCK,$(BLOOD) $(DB_FLAGS) test)
 
-gate: standards check py-test
-	@$(call RUN_WITH_DB_LOCK,$(BLOOD) $(DB_FLAGS) test)
+gate: standards test
 
 install-hooks:
 	@chmod +x .githooks/pre-push && git config core.hooksPath .githooks
@@ -220,9 +219,15 @@ preflight: standards test geom-qa
 	          "$(QC_BIN_DIR)/bs_retention_qa" audit --episode "$$ep_dir" --live-lint "$$ll" --live-layout "$$ly" --live-timeline "$$lt"; \
 	          [ -n "$${FILM:-}" ] || "$(QC_BIN_DIR)/bs_preflight" preflight "$$ep_bin" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)" --lint-file "$$ll" --skip-dump-layout $${sb[@]+"$${sb[@]}"}; \
 	          "$(QC_BIN_DIR)/bs_lookdev" preflight --at "$(PREVIEW_STILLS)" --episode "$$ep_dir"; \
-	          vc=false; command -v "$(BLOODSHOT)" >/dev/null 2>&1 && vc=true; \
+	          vc=false; qc=false; mo=false; \
+	          if command -v "$(BLOODSHOT)" >/dev/null 2>&1; then \
+	            "$(BLOODSHOT)" verify "$$ep_bin" >/dev/null 2>&1 && vc=true || vc=false; \
+	            probe_media=$$(find "$$ep_dir/exports" "$$ep_dir/clips" "$$ep_dir/thumbnails" -maxdepth 1 -type f \( -iname '*.mp4' -o -iname '*.png' \) 2>/dev/null | sort | head -n1); \
+	            if [ -n "$$probe_media" ]; then "$(BLOODSHOT)" qa "$$probe_media" --json >/dev/null 2>&1 && qc=true || qc=false; fi; \
+	            "$(BLOODSHOT)" measure "$$ep_bin" --at "$${AT_FRAME:-f0}" --json >/dev/null 2>&1 && mo=true || mo=false; \
+	          fi; \
 	          ld=$$($(PYTHON) -c 'import json,sys; d=json.load(open(sys.argv[1])); ds=d.get("defects",[]); print(len(ds) if d.get("status")=="CLEAN" else max(1,len(ds)))' "$$ll"); \
-	          printf '{"verify_clean":%s,"lint_defects":%s,"qa_clean":%s,"measure_ok":%s}\n' "$$vc" "$$ld" "$$vc" "$$vc" >"$$pf_tmp"; mv -f "$$pf_tmp" "$$ep_dir/preflight_report.json"; ); fi; fi; \
+	          printf '{"verify_clean":%s,"lint_defects":%s,"qa_clean":%s,"measure_ok":%s}\n' "$$vc" "$$ld" "$$qc" "$$mo" >"$$pf_tmp"; mv -f "$$pf_tmp" "$$ep_dir/preflight_report.json"; ); fi; fi; \
 	    "$(SQC)" check-episode-pngs "$$ep_dir"; "$(QC_BIN_DIR)/bs_shot_qc" episode-live "$$ep_dir" --strict-cicp; done; \
 	  "$(QC_BIN_DIR)/bs_shot_qc" audit-workspace . --qc-bin-dir "$(QC_BIN_DIR)" "$${ocr_flags[@]}"; \
 	  [ -z "$${FILM:-}" ] || "$(QC_BIN_DIR)/bs_preflight" preflight "$$FILM" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)" $${sb[@]+"$${sb[@]}"}
@@ -248,9 +253,12 @@ qc: qc-bins preflight
 	  ( set -euo pipefail; dig=$$(mktemp); trap 'rm -f "$$dig"' EXIT; \
 	    has_mp4=0; mp4_dirs=(); [ -d "$$ep_dir/clips" ] && mp4_dirs+=("$$ep_dir/clips"); [ -d "$$ep_dir/exports" ] && mp4_dirs+=("$$ep_dir/exports"); \
 	    if [ "$${#mp4_dirs[@]}" -gt 0 ] && [ -n "$$(find "$${mp4_dirs[@]}" -maxdepth 1 -type f -iname '*.mp4' -print -quit)" ]; then has_mp4=1; fi; \
-	    lookdev_flags=(); mp4_f=(); std_f=(); sb=(); \
+	    has_stems=0; stem_dirs=(); [ -d "$$ep_dir/stems" ] && stem_dirs+=("$$ep_dir/stems"); [ -d "$$ep_dir/clips" ] && stem_dirs+=("$$ep_dir/clips"); [ -d "$$ep_dir/exports" ] && stem_dirs+=("$$ep_dir/exports"); \
+	    if [ "$${#stem_dirs[@]}" -gt 0 ] && [ -n "$$(find "$${stem_dirs[@]}" -maxdepth 1 -type f \( -iname '*.wav' -o -iname '*.m4a' \) -print -quit)" ]; then has_stems=1; fi; \
+	    lookdev_flags=(); mp4_f=(); std_f=(); audio_f=(); sb=(); \
 	    if [ "$${ALLOW_INCOMPLETE_SANDBOX:-0}" = "1" ]; then echo "NON-RELEASE SANDBOX BYPASS [ALLOW_INCOMPLETE_SANDBOX=1]: qc $$ep_dir" >&2; lookdev_flags+=(--allow-incomplete-sandbox); sb+=(--allow-incomplete-sandbox); else lookdev_flags+=(--require-bloodshot-cli); fi; \
 	    if [ "$${STRICT_MEDIA:-0}" != "1" ] && [ "$$has_mp4" = "0" ]; then lookdev_flags+=(--allow-stills-only); mp4_f+=(--allow-empty); std_f+=(--allow-stills-only); fi; \
+	    if [ "$${STRICT_MEDIA:-0}" != "1" ] && [ "$$has_mp4" = "0" ] && [ "$$has_stems" = "0" ]; then audio_f+=(--allow-stills-only); fi; \
 	    "$(QC_BIN_DIR)/bs_lookdev" gate --at "$(PREVIEW_STILLS)" --episode "$$ep_dir" $${lookdev_flags[@]+"$${lookdev_flags[@]}"}; \
 	    "$(QC_BIN_DIR)/bs_shot_qc" episode-gate --episode "$$ep_dir" --repo-root . --qc-bin-dir "$(QC_BIN_DIR)" $${sb[@]+"$${sb[@]}"}; \
 	    "$(QC_BIN_DIR)/bs_standards_qc" gate --episode "$$ep_dir" --repo . $${sb[@]+"$${sb[@]}"} $${std_f[@]+"$${std_f[@]}"}; \
@@ -260,9 +268,9 @@ qc: qc-bins preflight
 	    "$(BMD)" verify-provenance . "$$ep_dir/asset_manifest.json"; \
 	    msha=$$(sha256sum "$$ep_dir/asset_manifest.json" | awk '{print $$1}'); "$(BMD)" verify-render-guard "$$ep_dir/shot_gate_report.json" "$$msha"; \
 	    "$(QC_BIN_DIR)/bs_shot_qc" verify-manifest "$$ep_dir" --repo-root . --require-vlm --plate-digests "$$dig"; \
-	    "$(BMD)" validate-themes "$$ep_dir/media_themes.json"; "$(SQC)" check-episode-mp4s "$$ep_dir" $${mp4_f[@]+"$${mp4_f[@]}"}; "$(SQC)" check-captions "$$ep_dir/captions"; "$(SQC)" check-audio-qa "$$ep_dir/audio_qa.json"; ); done
-	@for d in assets/brand assets/icons assets/products; do [ -d "$$d" ] && "$(SQC)" check-svg "$$d" || true; done
-	@for j in assets/products/*.jpg assets/products/*.jpeg assets/emblems/*.jpg assets/emblems/*.jpeg videos/*/exports/*.jpg videos/*/exports/*.jpeg; do [ -f "$$j" ] && "$(SQC)" check-jpeg "$$j" || true; done
+	    "$(BMD)" validate-themes "$$ep_dir/media_themes.json"; "$(SQC)" check-episode-mp4s "$$ep_dir" $${mp4_f[@]+"$${mp4_f[@]}"}; "$(SQC)" check-captions "$$ep_dir/captions"; "$(SQC)" check-audio-qa "$$ep_dir/audio_qa.json" $${audio_f[@]+"$${audio_f[@]}"}; ); done
+	@for d in assets/brand assets/icons assets/products; do if [ -d "$$d" ]; then "$(SQC)" check-svg "$$d" || exit 1; fi; done
+	@for j in assets/products/*.jpg assets/products/*.jpeg assets/emblems/*.jpg assets/emblems/*.jpeg videos/*/exports/*.jpg videos/*/exports/*.jpeg; do if [ -f "$$j" ]; then "$(SQC)" check-jpeg "$$j" || exit 1; fi; done
 	@[ -z "$${QC_BUNDLE_JSON:-}" ] || "$(SQC)" gate "$$QC_BUNDLE_JSON" --repo .
 	@if [ -n "$${VIDEO_PROBE_JSON:-}" ]; then [ -n "$${VIDEO_PROBE_MP4:-}" ] || { echo "ERROR [VIDEO_PROBE_MP4]" >&2; exit 2; }; "$(SQC)" check-video-probe "$${VIDEO_PROBE_PLATFORM:-youtube}" "$$VIDEO_PROBE_JSON" --mp4 "$$VIDEO_PROBE_MP4"; fi
 	@if [ -n "$${AUDIO_PROBE_JSON:-}$${AUDIO_LOUDNESS_JSON:-}$${AUDIO_TELEMETRY_JSON:-}$${AUDIO_DIALOGUE_EBUR128:-}$${AUDIO_BG_EBUR128:-}" ]; then \
