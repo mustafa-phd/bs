@@ -2,18 +2,33 @@
 /// workspace containment, symlink escape rejection, and pre-read `Fs.stat()` byte cap.
 namespace bs.iraq_digital_govt
 
+priv fn synthetic_rle_hdr_bytes(w: u64, h: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64u64 + h * (4u64 + 4u64 * ((w + 127u64) / 128u64) * 2u64))
+    b.push_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y $h +X $w\n")
+    let w_hi = ((w >> 8u64) & 0xFFu64).to_u8()
+    let w_lo = (w & 0xFFu64).to_u8()
+    let ch_vals: Vec<u8> = [160u8, 140u8, 120u8, 128u8]
+    for _ in 0u64..h {
+        b.push_byte(2u8)
+        b.push_byte(2u8)
+        b.push_byte(w_hi)
+        b.push_byte(w_lo)
+        for ch in 0u64..4u64 {
+            let val = ch_vals[ch]
+            let rem = w
+            while rem > 0u64 {
+                let run = if rem > 127u64 { 127u64 } else { rem }
+                b.push_byte((128u64 + run).to_u8())
+                b.push_byte(val)
+                rem -= run
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
 priv fn minimal_valid_hdr_bytes() -> Vec<u8> {
-    let raw: Vec<u8> = []
-    for b in std.bytes.of_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 2\n") {
-        raw.push(b)
-    }
-    for _ in 0u64..4u64 {
-        raw.push(160u8)
-        raw.push(140u8)
-        raw.push(120u8)
-        raw.push(128u8)
-    }
-    raw
+    synthetic_rle_hdr_bytes(2048u64, 1024u64)
 }
 
 test "media_binding rejects symlink escapes, traversal paths, non-regular files, and oversized files before Fs.read" {
@@ -252,6 +267,39 @@ test "load_resolved_hdri_for_shot_with_resolver decodes distinct HdriEnvMap buff
         }
         let flag_res = try load_resolved_hdri_for_shot_with_resolver(flag_resolver, root, "ch07_s01", "interior")
         assert flag_res is .Err(e) && e.code == "FLAG_FORBIDDEN_IN_HDRI"
+    }
+}
+
+test "decode_guarded_hdri_rel rejects undersized, XML-disguised, and C2PA-bearing .hdr payloads before decoding" {
+    provide { std.sys.MemFs } {
+        let ws = "ws_hdri_guard"
+        std.sys.Fs.make_dir_all("$ws/assets/hdri")?
+
+        // 1. Undersized 1024x512 HDRI rejected with HDRI_RESOLUTION_LOW
+        std.sys.Fs.write("$ws/assets/hdri/small.hdr", synthetic_rle_hdr_bytes(1024u64, 512u64))?
+        let r_small = try decode_guarded_hdri_rel(ws, "assets/hdri/small.hdr")
+        assert r_small is .Err(e) && e.code == "HDRI_RESOLUTION_LOW"
+
+        // 2. Disguised XML/SVG payload rejected with SVG_SECURITY_FAIL
+        std.sys.write_text("$ws/assets/hdri/xml.hdr", "<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>")?
+        let r_xml = try decode_guarded_hdri_rel(ws, "assets/hdri/xml.hdr")
+        assert r_xml is .Err(e) && e.code == "SVG_SECURITY_FAIL"
+
+        // 3. C2PA-bearing payload rejected with C2PA_JUMBF_DETECTED
+        let c2pa = std.bytes.Bytes.new()
+        c2pa.push_bytes(synthetic_rle_hdr_bytes(2048u64, 1024u64).view_of())
+        c2pa.push_u32_be(33u32)
+        c2pa.push_str("jumb")
+        c2pa.push_u32_be(25u32)
+        c2pa.push_str("jumd")
+        c2pa.push_bytes([
+            0xD8u8, 0xFEu8, 0xC3u8, 0xD6u8, 0x1Bu8, 0x0Eu8, 0x48u8, 0x3Cu8,
+            0x92u8, 0x97u8, 0x58u8, 0x28u8, 0x87u8, 0x7Eu8, 0xC4u8, 0x81u8,
+            0x00u8,
+        ])
+        std.sys.Fs.write("$ws/assets/hdri/c2pa.hdr", std.bytes.Bytes.into_vec(move c2pa))?
+        let r_c2pa = try decode_guarded_hdri_rel(ws, "assets/hdri/c2pa.hdr")
+        assert r_c2pa is .Err(e) && e.code == "C2PA_JUMBF_DETECTED"
     }
 }
 

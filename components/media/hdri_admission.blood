@@ -12,59 +12,179 @@ pub struct VerifiedHdriDiskInfo {
 }
 
 /// Validates raw Radiance `.hdr` bytes before caching or manifest admission:
-/// rejects disguised SVG/XML, embedded C2PA JUMBF markers, invalid Radiance headers,
-/// out-of-bounds dimensions/byte sizes (`check_image_admission`), and below-minimum resolution.
+/// delegates to `bs.security.admit_hdri_bytes` (single source of truth).
 pub fn admit_hdri_bytes(
     raw_bytes: [u8],
     max_bytes: u64,
     min_w: u64,
     min_h: u64,
 ) -> RasterHeaderInfo fails { bs.security.SecurityError } {
+    let h = bs.security.admit_hdri_bytes(raw_bytes, max_bytes, min_w, min_h)?
+    RasterHeaderInfo {
+        valid: h.valid,
+        width: h.width,
+        height: h.height,
+        format: "HDR",
+        error: h.error,
+    }
+}
+
+/// Maps an `admit_hdri_bytes` `SecurityError.code` to its canonical `PreflightDiagnostic` code.
+pub fn hdri_admission_diag_code(sec_code: str) -> str {
+    match sec_code {
+        "HDRI_RESOLUTION_LOW" => "HDRI_RESOLUTION_LOW"
+        "SVG_SECURITY_FAIL" => "SVG_SECURITY_FAIL"
+        "C2PA_JUMBF_DETECTED" => "C2PA_JUMBF_DETECTED"
+        "IMAGE_HEADER_INVALID" => "IMAGE_HEADER_INVALID"
+        _ => "IMAGE_ADMISSION_FAIL"
+    }
+}
+
+/// Validates a `.hdr` `AssetEntry` payload via `admit_hdri_bytes` with `HDRI_MIN_WIDTH` x
+/// `HDRI_MIN_HEIGHT` and exact manifest dimension parity.
+pub fn validate_hdri_entry_bytes(
+    a: AssetEntry,
+    v: [u8],
+    max_bytes: u64,
+    mut diags: Vec<PreflightDiagnostic>,
+) {
+    let hinfo = admit_hdri_bytes(v, max_bytes, HDRI_MIN_WIDTH, HDRI_MIN_HEIGHT) catch {
+        e => {
+            let code = hdri_admission_diag_code(e.code)
+            diags.push(PreflightDiagnostic {
+                code: code.clone(),
+                asset_id: a.id.clone(),
+                message: "[${e.code}] ${e.message} ('${a.path}')",
+                remediation: "Provide a clean >= ${HDRI_MIN_WIDTH}x${HDRI_MIN_HEIGHT} Radiance .hdr without XML or C2PA",
+            })
+            if code == "SVG_SECURITY_FAIL" {
+                diags.push(PreflightDiagnostic {
+                    code: "IMAGE_HEADER_INVALID",
+                    asset_id: a.id.clone(),
+                    message: "disguised SVG/XML payload does not match HDR extension for '${a.path}'",
+                    remediation: "Provide a valid Radiance .hdr image matching '${a.path}'",
+                })
+            }
+            return
+        }
+    }
+    if a.width != hinfo.width || a.height != hinfo.height {
+        diags.push(PreflightDiagnostic {
+            code: "IMAGE_DIMENSIONS_MISMATCH",
+            asset_id: a.id.clone(),
+            message: "manifest dimensions ${a.width}x${a.height} do not match HDR header ${hinfo.width}x${hinfo.height} for '${a.path}'",
+            remediation: "Update manifest width/height to match actual on-disk header dimensions",
+        })
+    }
+}
+
+priv fn normalize_hdri_rel_path(hdri_dir: str, repo_root: str, fname: str) -> str {
+    let joined = std.path.join(hdri_dir, fname)
+    let stripped = if joined.starts_with("./") { joined[2..joined.len()].clone() } else { joined }
+    if !repo_root.is_empty() && repo_root != "." {
+        let prefix = if repo_root.ends_with("/") { repo_root.clone() } else { "$repo_root/" }
+        if stripped.starts_with(prefix) {
+            return stripped[prefix.len()..stripped.len()].clone()
+        }
+    }
+    stripped
+}
+
+/// Scans an on-disk HDRI directory (`assets/hdri/*.hdr`), verifying path containment,
+/// symlink safety, pre-read byte cap, `admit_hdri_bytes` (2048x1024 minimum, XML/C2PA/header/bounds),
+/// and SHA-256, populating `plate_cache` with `is_hdri: true`.
+pub fn scan_hdri_directory_verified(
+    hdri_dir: str,
+    max_bytes: u64,
+    repo_root: str,
+    mut plate_cache: Map<str, VerifiedPlateEntry>,
+) -> (Vec<PreflightDiagnostic>, u64) needs { std.sys.Fs } {
+    let diags: Vec<PreflightDiagnostic> = []
+    let entries = std.sys.Fs.list(hdri_dir) catch {
+        std.sys.IoError { .. } => {
+            diags.push(PreflightDiagnostic {
+                code: "HDRI_DIR_UNREADABLE",
+                asset_id: hdri_dir.clone(),
+                message: "cannot list HDRI directory '$hdri_dir'",
+                remediation: "Ensure assets/hdri/ exists and is readable",
+            })
+            return (diags, 0u64)
+        }
+    }
+    let hdr_names: Vec<str> = []
+    for e in entries {
+        if std.text.ascii_lower_str(e.name).ends_with(".hdr") {
+            hdr_names.push(e.name.clone())
+        }
+    }
+    hdr_names.sort()
     let eff_max = if max_bytes > 0u64 { max_bytes } else { bs.security.DEFAULT_MAX_IMAGE_BYTES }
-    if raw_bytes.is_empty() {
-        fail bs.security.SecurityError {
-            code: "IMG_EMPTY",
-            message: "HDRI payload is empty",
+    let checked: u64 = 0u64
+    for fname in hdr_names {
+        checked += 1u64
+        let full = bs.security.check_contained_path(hdri_dir, fname) catch {
+            err => {
+                diags.push(PreflightDiagnostic { code: "PATH_SECURITY_FAIL", asset_id: fname.clone(), message: "[${err.code}] ${err.message}", remediation: "Keep all HDRIs contained inside '$hdri_dir'" })
+                continue
+            }
         }
-    }
-    if raw_bytes.len() > eff_max {
-        fail bs.security.SecurityError {
-            code: "IMG_TOO_LARGE_BYTES",
-            message: "HDRI payload size ${raw_bytes.len()} exceeds cap $eff_max",
+        if (try bs.security.check_symlink_target(hdri_dir, full)) is .Err(err) {
+            diags.push(PreflightDiagnostic { code: "PATH_SECURITY_FAIL", asset_id: full.clone(), message: "[${err.code}] ${err.message}", remediation: "Remove external symlinks from '$hdri_dir'" })
+            continue
         }
-    }
-    if looks_like_svg_or_xml(raw_bytes) {
-        fail bs.security.SecurityError {
-            code: "SVG_SECURITY_FAIL",
-            message: "disguised SVG/XML payload rejected in HDRI",
+        let st = std.sys.Fs.stat(full) catch {
+            std.sys.IoError { .. } => {
+                diags.push(PreflightDiagnostic { code: "HDRI_READ_FAIL", asset_id: full.clone(), message: "cannot stat HDRI '$full'", remediation: "Restore readable HDRI at '$full'" })
+                continue
+            }
         }
-    }
-    if bs.security.has_c2pa_jumbf_marker(raw_bytes) {
-        fail bs.security.SecurityError {
-            code: "C2PA_JUMBF_DETECTED",
-            message: "HDRI payload contains embedded C2PA JUMBF provenance marker",
+        if st.kind != std.sys.FileKind.File {
+            diags.push(PreflightDiagnostic { code: "HDRI_READ_FAIL", asset_id: full.clone(), message: "HDRI '$full' is not a regular file", remediation: "Replace '$full' with a regular .hdr file" })
+            continue
         }
-    }
-    let info = inspect_radiance_hdr_header(raw_bytes)
-    if !info.valid || info.width == 0u64 || info.height == 0u64 {
-        fail bs.security.SecurityError {
-            code: "IMAGE_HEADER_INVALID",
-            message: "invalid Radiance HDR header: ${info.error}",
+        if st.len > eff_max {
+            diags.push(PreflightDiagnostic { code: "IMAGE_ADMISSION_FAIL", asset_id: full.clone(), message: "[IMG_TOO_LARGE_BYTES] HDRI '$full' size (${st.len} B) exceeds pre-read cap ($eff_max B)", remediation: "Keep HDRIs within max_bytes ($eff_max B)" })
+            continue
         }
-    }
-    let policy = bs.security.ImageAdmissionPolicy {
-        max_pixels: bs.security.MAX_UNTRUSTED_PIXELS,
-        max_bytes: eff_max,
-        max_dimension: HDRI_MAX_DIM,
-    }
-    let _ = bs.security.check_image_admission(info.width, info.height, raw_bytes.len(), policy)?
-    if (min_w > 0u64 && info.width < min_w) || (min_h > 0u64 && info.height < min_h) {
-        fail bs.security.SecurityError {
-            code: "HDRI_RESOLUTION_LOW",
-            message: "HDRI ${info.width}x${info.height} is below minimum ${min_w}x${min_h}",
+        let raw = bs.security.read_bytes_guarded_capped(full, eff_max) catch {
+            bs.security.GuardedReadError { kind, message } => {
+                let code = if kind == .TooLarge { "IMAGE_ADMISSION_FAIL" } else { "HDRI_READ_FAIL" }
+                diags.push(PreflightDiagnostic { code, asset_id: full.clone(), message: "cannot read HDRI '$full': $message", remediation: "Keep HDRIs readable and within max_bytes ($eff_max B)" })
+                continue
+            }
         }
+        let info = admit_hdri_bytes(raw.view_of(), eff_max, HDRI_MIN_WIDTH, HDRI_MIN_HEIGHT) catch {
+            err => {
+                diags.push(PreflightDiagnostic {
+                    code: hdri_admission_diag_code(err.code),
+                    asset_id: full.clone(),
+                    message: "[${err.code}] ${err.message}",
+                    remediation: "Replace '$full' with a clean >= ${HDRI_MIN_WIDTH}x${HDRI_MIN_HEIGHT} Radiance .hdr without XML or C2PA",
+                })
+                continue
+            }
+        }
+        let rel_path = normalize_hdri_rel_path(hdri_dir, repo_root, fname)
+        let vp = VerifiedPlateEntry {
+            rel_path: rel_path.clone(),
+            sha256: bs.security.sha256_bytes(raw.view_of()),
+            width: info.width,
+            height: info.height,
+            byte_size: st.len,
+            is_hdri: true,
+            mtime_ns: st.modified.ns,
+        }
+        plate_cache.insert(rel_path, vp)
     }
-    info
+    if checked == 0u64 {
+        diags.push(PreflightDiagnostic {
+            code: "HDRI_DIR_EMPTY",
+            asset_id: hdri_dir.clone(),
+            message: "no .hdr files found under '$hdri_dir'",
+            remediation: "Populate compliant >= 2K CC0 HDRIs under assets/hdri/",
+        })
+    }
+    (diags, checked)
 }
 
 /// Verifies an on-disk HDRI under `repo_root`: path containment, symlink safety, capped guarded
