@@ -102,19 +102,24 @@ priv fn raymarch_chapter_3d_buffer(
     let up = bs.visuals.v3_cross(right, fwd)
     let focal = std.num.clamp((cam.camera.focal_m * reengage_zoom) / 0.024, 1.35, 3.2)
 
+    let kit_id = bs.visuals.facility_kit_id(hook.facility.kit)
+    let cloth = eval_chapter_cloth_sample(spec, t_s, controls.seed)
+    let cloth_on = is_cloth_drape_kit(kit_id)
+    let cloth_phase = if cloth_on { cloth.sway_x_m * 6.0 + cloth.hem_drop_m * 0.45 } else { 0.0 }
+    let cloth_energy_gain = if cloth_on { 1.0 + std.num.clamp(cloth.fold_energy, 0.0, 0.5) * 0.14 } else { 1.0 }
     let fac = bs.visuals.FacilitySpec {
         kit: hook.facility.kit,
         origin: hook.facility.origin,
         yaw_rad: hook.facility.yaw_rad,
         accent_led_mat: if bundle.pulse.intensity > 0.55 { 110u64 } else { 111u64 },
-        motion_phase: hook.facility.motion_phase + t_s * 0.55 + bundle.packet.u * 1.5707963,
+        motion_phase: hook.facility.motion_phase + t_s * 0.55 + bundle.packet.u * 1.5707963 + cloth_phase,
     }
-    let kit_id = bs.visuals.facility_kit_id(fac.kit)
     let env_mode = bs.visuals.arch_kit_env_mode(kit_id)
     let acc = chapter_accent_v3(spec.accent_kind)
     let pulse = bundle.pulse.intensity
     let has_hdri = studio_hdri.is_valid()
-    let has_glb = !glb_scene.instances.is_empty()
+    let glb_shutter = build_chapter_3d_shutter_glb_taps(spec, glb_scene, t_s, bundle)
+    let has_glb = !glb_shutter.scene_open.instances.is_empty()
     let ev_gain = std.num.clamp(std.f64.pow(2.0, controls.exposure_ev * 0.30), 0.70, 1.45)
 
     let az = bundle.shading.key_azimuth_rad + reengage_w * 0.18
@@ -123,10 +128,10 @@ priv fn raymarch_chapter_3d_buffer(
     let rim_dir = bs.visuals.v3_norm(bs.visuals.v3(0.10, 0.55, -0.82))
     let warm = std.num.clamp(bundle.shading.warmth + reengage_w * 0.22, 0.0, 1.0)
     let key_tint = bs.visuals.v3_mix(bs.visuals.v3(0.92, 0.96, 1.05), bs.visuals.v3(1.18, 0.94, 0.72), warm)
-    let key_col = bs.visuals.v3_scale(key_tint, 2.25 * bundle.shading.key_intensity * (1.0 + 0.18 * reengage_w))
+    let key_col = bs.visuals.v3_scale(key_tint, 2.25 * bundle.shading.key_intensity * (1.0 + 0.18 * reengage_w) * cloth_energy_gain)
     let fill_col = bs.visuals.v3(0.62, 0.72, 0.92)
     let backend_rim = if backend == .BloodshotNative { 1.15 } else { 1.0 }
-    let rim_col = bs.visuals.v3_scale(acc, 1.10 * bundle.shading.rim_boost * backend_rim * (1.0 + 0.25 * reengage_w))
+    let rim_col = bs.visuals.v3_scale(acc, 1.10 * bundle.shading.rim_boost * backend_rim * (1.0 + 0.25 * reengage_w) * cloth_energy_gain)
 
     let fw = rw.to_f64()
     let fh = rh.to_f64()
@@ -160,16 +165,31 @@ priv fn raymarch_chapter_3d_buffer(
 
             let hit_n = bs.visuals.v3(0.0, 1.0, 0.0)
             let hit_glb = false
+            let glb_shutter_w: f64 = 1.0
             if has_glb {
                 let max_t = if hit { t } else { 24.0 }
-                let gh = bs.visuals.ray_intersect_glb_scene(glb_scene, ro, rd, max_t)
-                if gh.hit {
+                let gh0 = bs.visuals.ray_intersect_glb_scene(glb_shutter.scene_open, ro, rd, max_t)
+                let gh1 = if glb_shutter.use_two_tap {
+                    bs.visuals.ray_intersect_glb_scene(glb_shutter.scene_close, ro, rd, max_t)
+                } else {
+                    gh0
+                }
+                if gh0.hit && gh1.hit {
                     hit = true
                     hit_glb = true
-                    t = gh.d
-                    hit_mat = gh.mat
+                    t = 0.5 * (gh0.d + gh1.d)
+                    hit_mat = gh0.mat
                     hit_p = bs.visuals.v3_add(ro, bs.visuals.v3_scale(rd, t))
-                    hit_n = gh.n
+                    hit_n = bs.visuals.v3_norm(bs.visuals.v3_add(gh0.n, gh1.n))
+                } else if gh0.hit || gh1.hit {
+                    let g = if gh0.hit { gh0 } else { gh1 }
+                    hit = true
+                    hit_glb = true
+                    glb_shutter_w = 0.5
+                    t = g.d
+                    hit_mat = g.mat
+                    hit_p = bs.visuals.v3_add(ro, bs.visuals.v3_scale(rd, t))
+                    hit_n = g.n
                 }
             }
 
@@ -224,6 +244,10 @@ priv fn raymarch_chapter_3d_buffer(
                 let fog = std.f64.exp(-t * 0.032)
                 let fog_col = bs.visuals.v3_scale(bs.visuals.eval_arch_env(rd, env_mode, acc), 0.18)
                 col = bs.visuals.v3_add(bs.visuals.v3_scale(col, fog * ev_gain), bs.visuals.v3_scale(fog_col, 1.0 - fog))
+                if hit_glb && glb_shutter_w < 0.99 {
+                    let env_bg = bs.visuals.v3_scale(bs.visuals.eval_arch_env(rd, env_mode, acc), 0.72 * ev_gain)
+                    col = bs.visuals.v3_mix(env_bg, col, glb_shutter_w)
+                }
                 lin_rgb[off] = col.x
                 lin_rgb[off + 1u64] = col.y
                 lin_rgb[off + 2u64] = col.z
@@ -237,6 +261,7 @@ priv fn raymarch_chapter_3d_buffer(
             }
         }
     }
+    let _ = composite_chapter_dust_linear(mut lin_rgb, rw, rh, ro, fwd, right, up, focal, acc, t_s, controls.seed)
     (lin_rgb, plate_w, cam)
 }
 

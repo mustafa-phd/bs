@@ -1,0 +1,278 @@
+/// Live `bs.motion` pass helpers for Chapters 2–14 (`bs.iraq_digital_govt`):
+/// - `bundle.zoom_2d` bounded CSS container transform inside 10% safe margins
+/// - `bs.motion.plan_2d_shutter_blur` directional 2D blur during fast card moves
+/// - `bs.motion.eval_cloth_take` (`XpbdWorld`) deterministic drape sway for courtroom/archive/rotunda
+/// - `bs.motion.eval_dust_sim` (`DustSim`) linear-RGB atmospheric dust motes
+/// - `bs.motion.begin_scene3d_shutter` 2-tap GLB transform shutter blend during fast 3D motion
+namespace bs.iraq_digital_govt
+
+/// Returns `true` for architectural kits with ceremonial drapes/banners driven by `XpbdWorld`.
+pub fn is_cloth_drape_kit(kit_id: str) -> bool {
+    kit_id == "facility:courtroom"
+        || kit_id == "facility:archive_bay"
+        || kit_id == "facility:civic_rotunda"
+}
+
+/// Pure deterministic `bs.motion.eval_cloth_take` evaluation from `(spec, t_s, seed)`.
+pub fn eval_chapter_cloth_sample(
+    spec: ChapterShotSpec,
+    t_s: f64,
+    seed: u64,
+) -> bs.motion.ClothSample {
+    let world = bs.motion.XpbdWorld.new(bs.motion.XpbdConfig.drape_64())
+    world.add_woven_mesh(bs.motion.WovenMeshSpec {
+        id: "${spec.shot_id}_drape",
+        cols: 64u64,
+        rows: 64u64,
+        width_m: 1.4,
+        height_m: 2.2,
+        hem_weight_kg: 0.30,
+    })
+    let take = bs.motion.Take {
+        label: "${spec.shot_id}_cloth",
+        solver: bs.motion.Solver {
+            name: "xpbd_drape",
+            seed,
+            dt_hz: 60u64,
+            initial_state: world,
+        },
+        time_map: bs.motion.TimeMap.realtime(),
+    }
+    let t_ns = std.f64.round(std.num.max(0.0, t_s) * 1000000000.0).to_u64()
+    bs.motion.eval_cloth_take(take, t_ns)
+}
+
+/// Evaluated 2D overlay motion CSS parameters (`zoom_2d`, `plan_2d_shutter_blur`, `eval_cloth_take`).
+pub struct ChapterOverlayMotionCss {
+    pub zoom_scale: f64
+    pub origin_x_px: f64
+    pub origin_y_px: f64
+    pub rig_transform_css: str
+    pub shutter_blur: bs.motion.DirectionalBlur
+    pub shutter_svg_defs: str
+    pub shutter_filter_css: str
+    pub cloth_active: bool
+    pub cloth_sway_px: f64
+    pub cloth_energy: f64
+}
+
+priv fn fmt_fixed_3(v: f64) -> str {
+    let scaled = std.f64.round(v * 1000.0)
+    let neg = scaled < 0.0
+    let abs_i = (if neg { -scaled } else { scaled }).to_u64()
+    let whole = abs_i / 1000u64
+    let frac = abs_i % 1000u64
+    let f_str = if frac < 10u64 {
+        "00$frac"
+    } else if frac < 100u64 {
+        "0$frac"
+    } else {
+        "$frac"
+    }
+    if neg { "-${whole}.${f_str}" } else { "${whole}.${f_str}" }
+}
+
+/// Maps `bundle.zoom_2d` into a safe-margin-preserving CSS scale in `[0.970, 0.996]`
+/// so scaling around `(origin_x_px, origin_y_px)` pulls card edges inward and never crosses `[128..1152, 72..648]`.
+pub fn bounded_overlay_zoom_scale(rig: bs.motion.CameraRig) -> f64 {
+    let norm = std.num.clamp((rig.zoom - 1.0) / 0.15, 0.0, 1.0)
+    0.970 + norm * 0.026
+}
+
+/// Evaluates `bundle.zoom_2d`, `bs.motion.plan_2d_shutter_blur`, and `bs.motion.eval_cloth_take`
+/// for `chapter_overlays.blood` as a pure function of `(spec, t_s, bundle)`.
+pub fn eval_chapter_overlay_motion_css(
+    spec: ChapterShotSpec,
+    t_s: f64,
+    bundle: bs.motion.ShotMotionBundleSample,
+) -> ChapterOverlayMotionCss {
+    let ctrl = bs.params.ShotControls {}
+    let dt = 1.0 / 60.0
+    let (_, next_b) = eval_chapter_motion_at(spec, t_s + dt, ctrl)
+
+    let zoom_scale = bounded_overlay_zoom_scale(bundle.zoom_2d)
+    let origin_x_px = std.num.clamp(bundle.zoom_2d.center_x * (1280.0 / 960.0), 320.0, 960.0)
+    let origin_y_px = std.num.clamp(bundle.zoom_2d.center_y * (720.0 / 540.0), 180.0, 540.0)
+
+    let cloth_active = is_cloth_drape_kit(spec.arch_kit_id)
+    let cloth = eval_chapter_cloth_sample(spec, t_s, ctrl.seed)
+    let cloth_next = eval_chapter_cloth_sample(spec, t_s + dt, ctrl.seed)
+    let cloth_sway_px = if cloth_active {
+        std.num.clamp(cloth.sway_x_m * 42.0, -1.6, 1.6)
+    } else {
+        0.0
+    }
+    let cloth_energy = if cloth_active { cloth.fold_energy } else { 0.0 }
+
+    // Instantaneous 2D card velocity in px/s (float + zoom + cloth sway + beat switch impulse)
+    let y0 = bundle.floating.offset.y * 18.0
+    let y1 = next_b.floating.offset.y * 18.0
+    let z0 = bounded_overlay_zoom_scale(bundle.zoom_2d)
+    let z1 = bounded_overlay_zoom_scale(next_b.zoom_2d)
+    let x0 = if cloth_active { cloth.sway_x_m * 42.0 } else { 0.0 }
+    let x1 = if cloth_active { cloth_next.sway_x_m * 42.0 } else { 0.0 }
+    let beat_impulse_y = if bundle.state.active_state != next_b.state.active_state { 160.0 } else { 0.0 }
+    let vx_px_s = (x1 - x0) / dt + (z1 - z0) * 640.0 / dt
+    let vy_px_s = (y1 - y0) / dt + beat_impulse_y
+
+    let shutter_blur = bs.motion.plan_2d_shutter_blur(
+        bs.motion.Shutter2DConfig.cinema_180(),
+        vx_px_s,
+        vy_px_s,
+        RENDER_FPS,
+    )
+    let (shutter_svg_defs, shutter_filter_css) = if shutter_blur.enabled || shutter_blur.taps > 1u64 {
+        let bx = std.num.clamp(std.f64.abs(shutter_blur.dx_px) * 0.18, 0.0, 1.2)
+        let by = std.num.clamp(std.f64.abs(shutter_blur.dy_px) * 0.18, 0.0, 1.2)
+        if bx > 0.05 || by > 0.05 {
+            let defs = "<svg width=\"0\" height=\"0\" style=\"position:absolute\"><defs><filter id=\"shutter2d\"><feGaussianBlur in=\"SourceGraphic\" stdDeviation=\"${fmt_fixed_3(bx)} ${fmt_fixed_3(by)}\"/></filter></defs></svg>\n"
+            (defs, " filter: url(#shutter2d);")
+        } else {
+            ("", "")
+        }
+    } else {
+        ("", "")
+    }
+
+    let rig_transform_css = "transform-origin: ${fmt_fixed_3(origin_x_px)}px ${fmt_fixed_3(origin_y_px)}px; transform: scale(${fmt_fixed_3(zoom_scale)});"
+    ChapterOverlayMotionCss {
+        zoom_scale,
+        origin_x_px,
+        origin_y_px,
+        rig_transform_css,
+        shutter_blur,
+        shutter_svg_defs,
+        shutter_filter_css,
+        cloth_active,
+        cloth_sway_px,
+        cloth_energy,
+    }
+}
+
+/// 2-tap in-path 3D GLB shutter state constructed via `bs.motion.begin_scene3d_shutter`.
+pub struct ChapterGlbShutterState {
+    pub pass: bs.motion.Scene3DShutterPass
+    pub scene_open: bs.visuals.GlbScene
+    pub scene_close: bs.visuals.GlbScene
+    pub use_two_tap: bool
+}
+
+/// Builds a 1-outer-tap `Scene3DShutterPass` via `bs.motion.begin_scene3d_shutter` and registers
+/// animated GLB open/close transforms via `animate_chapter_glb_scene` without reloading `.glb` bytes.
+pub fn build_chapter_3d_shutter_glb_taps(
+    spec: ChapterShotSpec,
+    base_glb: bs.visuals.GlbScene,
+    t_s: f64,
+    bundle: bs.motion.ShotMotionBundleSample,
+) -> ChapterGlbShutterState {
+    let t_ns = std.f64.round(std.num.max(0.0, t_s) * 1000000000.0).to_u64()
+    let pass = bs.motion.begin_scene3d_shutter(t_ns, RENDER_FPS, 180.0)
+    if base_glb.instances.is_empty() || base_glb.meshes.is_empty() {
+        return ChapterGlbShutterState {
+            pass,
+            scene_open: base_glb.clone(),
+            scene_close: base_glb.clone(),
+            use_two_tap: false,
+        }
+    }
+    let t_open_s = pass.t_open_ns.to_f64() / 1000000000.0
+    let t_close_s = pass.t_close_ns.to_f64() / 1000000000.0
+    let scene_open = animate_chapter_glb_scene(spec, base_glb, t_open_s, bundle)
+    let scene_close = animate_chapter_glb_scene(spec, base_glb, t_close_s, bundle)
+
+    let max_motion = 0.0
+    for i in 0u64..scene_open.instances.len() {
+        let a = scene_open.instances[i]
+        let b = scene_close.instances[i]
+        let dx = b.pos.x - a.pos.x
+        let dy = b.pos.y - a.pos.y
+        let dz = b.pos.z - a.pos.z
+        let dp = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+        let dyaw = std.f64.abs(b.cos_y - a.cos_y) + std.f64.abs(b.sin_y - a.sin_y)
+        let m = dp + dyaw * 0.5
+        if m > max_motion { max_motion = m }
+        let yaw_a_deg = std.f64.atan2(a.sin_y, a.cos_y) * 57.2957795
+        let yaw_b_deg = std.f64.atan2(b.sin_y, b.cos_y) * 57.2957795
+        pass.moving_instance_trs(
+            "${spec.shot_id}_glb_${i}",
+            bs.motion.Trs3D.at(bs.scene.Vec3.new(a.pos.x, a.pos.y, a.pos.z), bs.scene.Vec3.new(0.0, yaw_a_deg, 0.0)),
+            bs.motion.Trs3D.at(bs.scene.Vec3.new(b.pos.x, b.pos.y, b.pos.z), bs.scene.Vec3.new(0.0, yaw_b_deg, 0.0)),
+        )
+    }
+    ChapterGlbShutterState {
+        pass,
+        scene_open,
+        scene_close,
+        use_two_tap: max_motion > 0.0001,
+    }
+}
+
+/// Evaluates `bs.motion.eval_dust_sim` purely from `(t_s, seed)` and composites seeded
+/// atmospheric dust motes into `lin_rgb` before `tonemap_and_blend_plate`.
+pub fn composite_chapter_dust_linear(
+    mut lin_rgb: Vec<f64>,
+    rw: u64,
+    rh: u64,
+    ro: bs.visuals.V3,
+    fwd: bs.visuals.V3,
+    right: bs.visuals.V3,
+    up: bs.visuals.V3,
+    focal: f64,
+    acc: bs.visuals.V3,
+    t_s: f64,
+    seed: u64,
+) -> u64 {
+    if rw == 0u64 || rh == 0u64 {
+        return 0u64
+    }
+    let t_ns = std.f64.round(std.num.max(0.0, t_s) * 1000000000.0).to_u64()
+    let sim = bs.motion.DustSim {
+        seed,
+        particle_count: 64u64,
+        bounds_m: 4.0,
+        drift_m_s: 0.07,
+        turbulence: 0.16,
+    }
+    let motes = bs.motion.eval_dust_sim(sim, t_ns, 48u64)
+    let fw = rw.to_f64()
+    let fh = rh.to_f64()
+    let aspect = fw / fh
+    let anchor = bs.visuals.v3_add(ro, bs.visuals.v3_scale(fwd, 3.0))
+    let mote_col = bs.visuals.v3_mix(bs.visuals.v3(0.95, 0.88, 0.72), acc, 0.28)
+    let visible: u64 = 0u64
+
+    for m in motes {
+        // Wrap vertical drift deterministically inside [-2.0, 2.0]m around anchor
+        let wy = m.position.y - std.f64.floor((m.position.y + 2.0) / 4.0) * 4.0
+        let wp = bs.visuals.v3(anchor.x + m.position.x, anchor.y + wy, anchor.z + m.position.z)
+        let rel = bs.visuals.v3_sub(wp, ro)
+        let depth = bs.visuals.v3_dot(rel, fwd)
+        if depth <= 0.35 || depth >= 10.0 {
+            continue
+        }
+        let sx = (bs.visuals.v3_dot(rel, right) * focal) / (depth * aspect)
+        let sy = (bs.visuals.v3_dot(rel, up) * focal) / depth
+        if sx < -0.98 || sx > 0.98 || sy < -0.98 || sy > 0.98 {
+            continue
+        }
+        let px_i = std.f64.round((sx * 0.5 + 0.5) * (fw - 1.0)).to_u64()
+        let py_i = std.f64.round((0.5 - sy * 0.5) * (fh - 1.0)).to_u64()
+        let gain = m.alpha * 0.14 * std.num.clamp(2.2 / depth, 0.25, 1.0)
+        let rad = if rw >= 640u64 { 1u64 } else { 0u64 }
+        let y0 = if py_i > rad { py_i - rad } else { 0u64 }
+        let y1 = std.num.min(rh - 1u64, py_i + rad)
+        let x0 = if px_i > rad { px_i - rad } else { 0u64 }
+        let x1 = std.num.min(rw - 1u64, px_i + rad)
+        for yy in y0..=y1 {
+            for xx in x0..=x1 {
+                let falloff = if xx == px_i && yy == py_i { 1.0 } else { 0.45 }
+                let off = (yy * rw + xx) * 3u64
+                lin_rgb[off] = lin_rgb[off] + mote_col.x * gain * falloff
+                lin_rgb[off + 1u64] = lin_rgb[off + 1u64] + mote_col.y * gain * falloff
+                lin_rgb[off + 2u64] = lin_rgb[off + 2u64] + mote_col.z * gain * falloff
+            }
+        }
+        visible += 1u64
+    }
+    visible
+}
