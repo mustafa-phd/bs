@@ -1,0 +1,167 @@
+/// Shared Radiance `.hdr` admission checks, on-disk HDRI manifest verification, and
+/// fail-closed guarded-read diagnostic mapping for `bs.media`.
+namespace bs.media
+
+/// Result of on-disk HDRI verification for `verify_media_manifest_with_cache`.
+pub struct VerifiedHdriDiskInfo {
+    pub width: u64 = 0u64
+    pub height: u64 = 0u64
+    pub byte_size: u64 = 0u64
+    pub mtime_ns: i64 = 0i64
+    pub error: str = ""
+}
+
+/// Validates raw Radiance `.hdr` bytes before caching or manifest admission:
+/// rejects disguised SVG/XML, embedded C2PA JUMBF markers, invalid Radiance headers,
+/// out-of-bounds dimensions/byte sizes (`check_image_admission`), and below-minimum resolution.
+pub fn admit_hdri_bytes(
+    raw_bytes: [u8],
+    max_bytes: u64,
+    min_w: u64,
+    min_h: u64,
+) -> RasterHeaderInfo fails { bs.security.SecurityError } {
+    let eff_max = if max_bytes > 0u64 { max_bytes } else { bs.security.DEFAULT_MAX_IMAGE_BYTES }
+    if raw_bytes.is_empty() {
+        fail bs.security.SecurityError {
+            code: "IMG_EMPTY",
+            message: "HDRI payload is empty",
+        }
+    }
+    if raw_bytes.len() > eff_max {
+        fail bs.security.SecurityError {
+            code: "IMG_TOO_LARGE_BYTES",
+            message: "HDRI payload size ${raw_bytes.len()} exceeds cap $eff_max",
+        }
+    }
+    if looks_like_svg_or_xml(raw_bytes) {
+        fail bs.security.SecurityError {
+            code: "SVG_SECURITY_FAIL",
+            message: "disguised SVG/XML payload rejected in HDRI",
+        }
+    }
+    if bs.security.has_c2pa_jumbf_marker(raw_bytes) {
+        fail bs.security.SecurityError {
+            code: "C2PA_JUMBF_DETECTED",
+            message: "HDRI payload contains embedded C2PA JUMBF provenance marker",
+        }
+    }
+    let info = inspect_radiance_hdr_header(raw_bytes)
+    if !info.valid || info.width == 0u64 || info.height == 0u64 {
+        fail bs.security.SecurityError {
+            code: "IMAGE_HEADER_INVALID",
+            message: "invalid Radiance HDR header: ${info.error}",
+        }
+    }
+    let policy = bs.security.ImageAdmissionPolicy {
+        max_pixels: bs.security.MAX_UNTRUSTED_PIXELS,
+        max_bytes: eff_max,
+        max_dimension: HDRI_MAX_DIM,
+    }
+    let _ = bs.security.check_image_admission(info.width, info.height, raw_bytes.len(), policy)?
+    if (min_w > 0u64 && info.width < min_w) || (min_h > 0u64 && info.height < min_h) {
+        fail bs.security.SecurityError {
+            code: "HDRI_RESOLUTION_LOW",
+            message: "HDRI ${info.width}x${info.height} is below minimum ${min_w}x${min_h}",
+        }
+    }
+    info
+}
+
+/// Verifies an on-disk HDRI under `repo_root`: path containment, symlink safety, capped guarded
+/// read, XML absence, C2PA absence, Radiance header, admission limits, and exact dimension match.
+pub fn verify_hdri_on_disk_capped(
+    repo_root: str,
+    rel_path: str,
+    expected_w: u64,
+    expected_h: u64,
+    max_bytes: u64,
+) -> VerifiedHdriDiskInfo needs { std.sys.Fs } {
+    let resolved = bs.security.check_contained_path(repo_root, rel_path) catch {
+        e => return VerifiedHdriDiskInfo { error: "[${e.code}] ${e.message}" }
+    }
+    if (try bs.security.check_symlink_target(repo_root, resolved)) is .Err(e) {
+        return VerifiedHdriDiskInfo { error: "[${e.code}] ${e.message}" }
+    }
+    let eff_cap = if max_bytes > 0u64 { max_bytes } else { bs.security.DEFAULT_MAX_IMAGE_BYTES }
+    let st = std.sys.Fs.stat(resolved) catch {
+        std.sys.IoError { .. } => return VerifiedHdriDiskInfo { error: "unable to stat HDRI '$rel_path'" }
+    }
+    let raw = bs.security.read_bytes_guarded_capped(resolved, eff_cap) catch {
+        e => {
+            let msg = match e.kind {
+                .TooLarge => "[IMG_TOO_LARGE_BYTES] HDRI '$rel_path' exceeds pre-read cap ($eff_cap B)"
+                .NonRegular => "HDRI '$rel_path' is not a regular file"
+                _ => "unable to read HDRI '$rel_path'"
+            }
+            return VerifiedHdriDiskInfo { error: msg }
+        }
+    }
+    let info = admit_hdri_bytes(raw.view_of(), eff_cap, HDRI_MIN_WIDTH, HDRI_MIN_HEIGHT) catch {
+        e => return VerifiedHdriDiskInfo { error: "[${e.code}] ${e.message}" }
+    }
+    if info.width != expected_w || info.height != expected_h {
+        return VerifiedHdriDiskInfo {
+            error: "IMAGE_DIMENSIONS_MISMATCH for '$rel_path': expected ${expected_w}x${expected_h}, actual ${info.width}x${info.height}",
+        }
+    }
+    VerifiedHdriDiskInfo {
+        width: info.width,
+        height: info.height,
+        byte_size: raw.len(),
+        mtime_ns: st.modified.ns,
+        error: "",
+    }
+}
+
+/// Maps an on-disk manifest verification error message to its canonical `PreflightDiagnostic` code.
+pub fn manifest_verify_error_code(err_msg: str) -> str {
+    if err_msg.contains("SHA256_MISMATCH") {
+        "SHA256_MISMATCH"
+    } else if err_msg.contains("PNG_C2PA_DETECTED") {
+        "PNG_C2PA_DETECTED"
+    } else if err_msg.contains("C2PA_JUMBF_DETECTED") {
+        "C2PA_JUMBF_DETECTED"
+    } else if err_msg.contains("SVG_SECURITY_FAIL") {
+        "SVG_SECURITY_FAIL"
+    } else if err_msg.contains("IMAGE_HEADER_INVALID") {
+        "IMAGE_HEADER_INVALID"
+    } else if err_msg.contains("IMAGE_DIMENSIONS_MISMATCH") {
+        "IMAGE_DIMENSIONS_MISMATCH"
+    } else if err_msg.contains("IMG_TOO_LARGE_BYTES")
+        || err_msg.contains("IMG_DECOMPRESSION_BOMB")
+        || err_msg.contains("IMG_DIM_CAP")
+        || err_msg.contains("IMG_ZERO_DIM")
+        || err_msg.contains("IMG_EMPTY")
+    {
+        "IMAGE_ADMISSION_FAIL"
+    } else if err_msg.contains("HDRI_RESOLUTION_LOW") {
+        "HDRI_RESOLUTION_LOW"
+    } else if err_msg.contains("PNG_") {
+        "PNG_COLOR_CHUNK_FAIL"
+    } else {
+        "ON_DISK_VERIFY_FAIL"
+    }
+}
+
+/// Builds a fail-closed `PreflightDiagnostic` for a `bs.security.read_bytes_guarded_capped` error.
+pub fn guarded_read_err_diagnostic(
+    asset_id: str,
+    is_svg: bool,
+    path: str,
+    err: bs.security.GuardedReadError,
+) -> PreflightDiagnostic {
+    match err.kind {
+        .TooLarge => PreflightDiagnostic {
+            code: if is_svg { "SVG_SECURITY_FAIL" } else { "IMAGE_ADMISSION_FAIL" },
+            asset_id: asset_id.clone(),
+            message: "[IMG_TOO_LARGE_BYTES] guarded read rejected '$path': ${err.message}",
+            remediation: "Keep assets within max_bytes and XML_MAX_BYTES limits",
+        }
+        _ => PreflightDiagnostic {
+            code: "PATH_SECURITY_FAIL",
+            asset_id: asset_id.clone(),
+            message: "guarded read failed for '$path': ${err.message}",
+            remediation: "Ensure asset '$path' is a readable regular file contained within the repository root",
+        }
+    }
+}

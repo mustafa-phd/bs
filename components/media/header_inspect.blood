@@ -85,6 +85,19 @@ pub fn is_raster_image_ext(lower_path: str) -> bool {
         || lower_path.ends_with(".tif") || lower_path.ends_with(".tiff") || lower_path.ends_with(".avif")
 }
 
+/// Returns true when `lower_path` has a Radiance `.hdr` environment map extension.
+pub fn is_hdri_ext(lower_path: str) -> bool {
+    lower_path.ends_with(".hdr")
+}
+
+/// Radiance `.hdr` admission limits mirroring `bs.visuals` without depending on `bs.visuals`.
+pub const HDRI_MAX_DIM: u64 = 16384u64
+pub const HDRI_MAX_PIXELS: u64 = 64000000u64
+pub const HDRI_MAX_INPUT_BYTES: u64 = 52428800u64
+pub const HDRI_MIN_WIDTH: u64 = 2048u64
+pub const HDRI_MIN_HEIGHT: u64 = 1024u64
+priv const HDRI_MAX_LINE_BYTES: u64 = 4096u64
+
 /// Inspects a WebP (RIFF `VP8 `, `VP8L`, or `VP8X`) header for verified dimensions.
 pub fn inspect_webp_header(v: [u8]) -> RasterHeaderInfo {
     if v.len() < 20u64
@@ -262,146 +275,116 @@ pub fn inspect_tiff_header(v: [u8]) -> RasterHeaderInfo {
     rep
 }
 
-@derive(Copy)
-priv struct IsoBoxSpan {
-    pub ok: bool = false
-    pub pay_start: u64 = 0u64
-    pub box_end: u64 = 0u64
+priv fn read_hdr_ascii_line(v: [u8], start: u64) -> Option<(str, u64)> {
+    let n = v.len()
+    if start >= n { return .None }
+    let pos = start
+    while pos < n && v[pos] != 10u8 {
+        if pos - start >= HDRI_MAX_LINE_BYTES { return .None }
+        pos += 1u64
+    }
+    let end = if pos > start && v[pos - 1u64] == 13u8 { pos - 1u64 } else { pos }
+    let line_bytes: Vec<u8> = []
+    for i in start..end { line_bytes.push(v[i]) }
+    let line = std.text.from_utf8(line_bytes) catch {
+        std.Malformed { .. } => return .None
+    }
+    let next_pos = if pos < n { pos + 1u64 } else { n }
+    .Some((line, next_pos))
 }
 
-priv fn parse_isobmff_box(v: [u8], off: u64, parent_end: u64) -> IsoBoxSpan {
-    if off >= parent_end || parent_end - off < 8u64 {
-        return IsoBoxSpan {}
-    }
-    let size32 = hdr_be_u32(v, off)
-    let hdr_len: u64 = 8u64
-    let box_size: u64 = size32
-    if size32 == 1u64 {
-        if parent_end - off < 16u64 {
-            return IsoBoxSpan {}
-        }
-        hdr_len = 16u64
-        box_size = hdr_be_u64(v, off + 8u64)
-    } else if size32 == 0u64 {
-        box_size = parent_end - off
-    }
-    if box_size < hdr_len || box_size > parent_end - off {
-        return IsoBoxSpan {}
-    }
-    IsoBoxSpan { ok: true, pay_start: off + hdr_len, box_end: off + box_size }
-}
-
-priv fn is_avif_brand(v: [u8], off: u64) -> bool {
-    hdr_match4(v, off, 0x61u8, 0x76u8, 0x69u8, 0x66u8)
-        || hdr_match4(v, off, 0x61u8, 0x76u8, 0x69u8, 0x73u8)
-}
-
-priv fn scan_ipco_for_ispe(v: [u8], start: u64, end: u64) -> (bool, u64, u64) {
-    let off = start
-    let steps: u64 = 0u64
-    let found = false
-    let best_w: u64 = 0u64
-    let best_h: u64 = 0u64
-    while off < end && steps < 256u64 {
-        steps += 1u64
-        let sp = parse_isobmff_box(v, off, end)
-        if !sp.ok { return (false, 0u64, 0u64) }
-        if hdr_match4(v, off + 4u64, 0x69u8, 0x73u8, 0x70u8, 0x65u8) {
-            if sp.box_end - sp.pay_start < 12u64 {
-                return (false, 0u64, 0u64)
-            }
-            let w = hdr_be_u32(v, sp.pay_start + 4u64)
-            let h = hdr_be_u32(v, sp.pay_start + 8u64)
-            if w == 0u64 || h == 0u64 {
-                return (false, 0u64, 0u64)
-            }
-            if !found || (w * h > best_w * best_h) {
-                found = true
-                best_w = w
-                best_h = h
-            }
-        }
-        off = sp.box_end
-    }
-    (found, best_w, best_h)
-}
-
-priv fn scan_meta_for_ispe(v: [u8], meta_pay_start: u64, meta_end: u64) -> (bool, u64, u64) {
-    if meta_end - meta_pay_start < 4u64 {
-        return (false, 0u64, 0u64)
-    }
-    let off = meta_pay_start + 4u64
-    let steps: u64 = 0u64
-    while off < meta_end && steps < 256u64 {
-        steps += 1u64
-        let sp = parse_isobmff_box(v, off, meta_end)
-        if !sp.ok { return (false, 0u64, 0u64) }
-        if hdr_match4(v, off + 4u64, 0x69u8, 0x70u8, 0x72u8, 0x70u8) {
-            let ioff = sp.pay_start
-            let isteps: u64 = 0u64
-            while ioff < sp.box_end && isteps < 256u64 {
-                isteps += 1u64
-                let isp = parse_isobmff_box(v, ioff, sp.box_end)
-                if !isp.ok { return (false, 0u64, 0u64) }
-                if hdr_match4(v, ioff + 4u64, 0x69u8, 0x70u8, 0x63u8, 0x6Fu8) {
-                    return scan_ipco_for_ispe(v, isp.pay_start, isp.box_end)
-                }
-                ioff = isp.box_end
-            }
-        }
-        off = sp.box_end
-    }
-    (false, 0u64, 0u64)
-}
-
-/// Inspects an AVIF ISOBMFF container (`ftyp` with `avif`/`avis` brand and `meta`/`iprp`/`ipco`/`ispe`).
-pub fn inspect_avif_header(v: [u8]) -> RasterHeaderInfo {
-    let rep = RasterHeaderInfo { format: "AVIF" }
-    let first = parse_isobmff_box(v, 0u64, v.len())
-    if !first.ok
-        || !hdr_match4(v, 4u64, 0x66u8, 0x74u8, 0x79u8, 0x70u8)
-        || first.box_end - first.pay_start < 8u64
-    {
-        rep.error = "invalid or missing AVIF ftyp box"
+/// Inspects a Radiance `.hdr` header (`#?RADIANCE` or `#?RGBE`, `FORMAT=32-bit_rle_rgbe`,
+/// blank line terminator, `-Y/+Y` & `+X/-X` orientation tokens, and bounded non-zero dimensions).
+pub fn inspect_radiance_hdr_header(v: [u8]) -> RasterHeaderInfo {
+    let rep = RasterHeaderInfo { format: "HDR" }
+    if v.len() < 16u64 {
+        rep.error = "Radiance .hdr buffer is too short"
         return rep
     }
-    let has_brand = is_avif_brand(v, first.pay_start)
-    let boff = first.pay_start + 8u64
-    while !has_brand && boff + 4u64 <= first.box_end {
-        if is_avif_brand(v, boff) { has_brand = true }
-        boff += 4u64
-    }
-    if !has_brand {
-        rep.error = "ISOBMFF ftyp box lacks avif/avis brand"
+    if v.len() > HDRI_MAX_INPUT_BYTES {
+        rep.error = "Radiance .hdr buffer ${v.len()} bytes exceeds ${HDRI_MAX_INPUT_BYTES}-byte cap"
         return rep
     }
-    let off = first.box_end
-    let steps: u64 = 0u64
-    while off < v.len() && steps < 256u64 {
-        steps += 1u64
-        let sp = parse_isobmff_box(v, off, v.len())
-        if !sp.ok {
-            rep.error = "malformed ISOBMFF box structure in AVIF"
-            return rep
-        }
-        if hdr_match4(v, off + 4u64, 0x6Du8, 0x65u8, 0x74u8, 0x61u8) {
-            let (found, w, h) = scan_meta_for_ispe(v, sp.pay_start, sp.box_end)
-            if found && w > 0u64 && h > 0u64 {
-                rep.valid = true
-                rep.width = w
-                rep.height = h
-                return rep
-            }
-            rep.error = "missing or invalid AVIF ispe dimensions in meta box"
-            return rep
-        }
-        off = sp.box_end
+    let .Some((magic, pos)) = read_hdr_ascii_line(v, 0u64) else {
+        rep.error = "truncated or non-UTF-8 Radiance .hdr magic line"
+        return rep
     }
-    rep.error = "missing AVIF meta/ispe box"
+    if !magic.starts_with("#?RADIANCE") && !magic.starts_with("#?RGBE") {
+        rep.error = "invalid Radiance .hdr magic header"
+        return rep
+    }
+    let has_format = false
+    let format_ok = true
+    let found_blank = false
+    let header_lines = 0u64
+    while header_lines < 256u64 {
+        let .Some((line, next_pos)) = read_hdr_ascii_line(v, pos) else {
+            rep.error = "unexpected EOF or invalid UTF-8 in Radiance .hdr header"
+            return rep
+        }
+        pos = next_pos
+        header_lines += 1u64
+        let trimmed = line.trim()
+        if trimmed.is_empty() { found_blank = true; break }
+        if trimmed.starts_with("FORMAT=") {
+            has_format = true
+            if trimmed[7..trimmed.len()].trim() != "32-bit_rle_rgbe" { format_ok = false }
+        }
+    }
+    if !found_blank {
+        rep.error = "missing blank line in Radiance .hdr header"
+        return rep
+    }
+    if !has_format || !format_ok {
+        rep.error = "only FORMAT=32-bit_rle_rgbe is supported"
+        return rep
+    }
+    let .Some((res_line, _)) = read_hdr_ascii_line(v, pos) else {
+        rep.error = "missing Radiance .hdr resolution line"
+        return rep
+    }
+    let toks: Vec<str> = []
+    for t in res_line.trim().split(" ") {
+        let clean = t.trim()
+        if !clean.is_empty() { toks.push(clean) }
+    }
+    if toks.len() != 4u64 {
+        rep.error = "expected 4-token Radiance .hdr resolution line"
+        return rep
+    }
+    let y_axis = toks[0]
+    let x_axis = toks[2]
+    if (y_axis != "-Y" && y_axis != "+Y") || (x_axis != "+X" && x_axis != "-X") {
+        rep.error = "unsupported Radiance .hdr orientation '$y_axis $x_axis'"
+        return rep
+    }
+    let height = std.num.parse_u64(toks[1]) catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            rep.error = "invalid Radiance .hdr height '${toks[1]}'"
+            return rep
+        }
+    }
+    let width = std.num.parse_u64(toks[3]) catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            rep.error = "invalid Radiance .hdr width '${toks[3]}'"
+            return rep
+        }
+    }
+    if width == 0u64 || height == 0u64 || width > HDRI_MAX_DIM || height > HDRI_MAX_DIM {
+        rep.error = "Radiance .hdr dimensions ${width}x${height} out of bounds"
+        return rep
+    }
+    if width > HDRI_MAX_PIXELS / height || width * height > HDRI_MAX_PIXELS {
+        rep.error = "Radiance .hdr dimensions ${width}x${height} exceed ${HDRI_MAX_PIXELS} pixel cap"
+        return rep
+    }
+    rep.valid = true
+    rep.width = width
+    rep.height = height
     rep
 }
 
-/// Dispatches fail-closed raster header inspection strictly by file extension, requiring
+/// Dispatches fail-closed raster/HDRI header inspection strictly by file extension, requiring
 /// matching magic bytes and verified non-zero dimensions.
 pub fn inspect_raster_header_for_ext(
     lower_path: str,
@@ -429,5 +412,6 @@ pub fn inspect_raster_header_for_ext(
     if lower_path.ends_with(".bmp") { return inspect_bmp_header(v) }
     if lower_path.ends_with(".tif") || lower_path.ends_with(".tiff") { return inspect_tiff_header(v) }
     if lower_path.ends_with(".avif") { return inspect_avif_header(v) }
+    if lower_path.ends_with(".hdr") { return inspect_radiance_hdr_header(v) }
     RasterHeaderInfo { format: "raster", error: "unsupported raster extension" }
 }
