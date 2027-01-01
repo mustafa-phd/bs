@@ -31,7 +31,7 @@ Question: بحلقة المتابعة الجاية نريد نختبر معام�
 - Constructive disagreement: Acknowledge the local context and cite verifiable data.
 
 ## End-Screen Timing (Final 20s)
-- Window: 29:11 - 29:31 (final 20s of episode)
+- Window: 29:06 - 29:26 (final 20s of episode)
 - Elements: Subscribe button + Next related episode card + Verified sources playlist
 
 ## Info-Card Timestamps
