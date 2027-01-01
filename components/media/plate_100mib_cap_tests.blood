@@ -1,0 +1,185 @@
+/// Unit tests verifying 100 MiB (`max_plate_bytes`) propagation across Wikimedia candidate
+/// filtering, capped downloads, cache ingestion without silent 4K downscaling, plate verification,
+/// and manifest verification, while keeping non-plate images and HDRIs capped at 50 MiB.
+namespace bs.media
+
+priv fn make_100m_allowlist() -> bs.security.HostAllowlist needs { std.sys.Random } fails { bs.security.SecurityError } {
+    bs.security.HostAllowlist.from_config(bs.security.DomainAllowlistConfig {
+        schema_version: "1.0.0",
+        require_https: true,
+        allow_redirects_to_unlisted_hosts: false,
+        max_redirects: 3u64,
+        max_megapixels: 64u64,
+        max_bytes: bs.security.DEFAULT_MAX_IMAGE_BYTES,
+        max_plate_bytes: bs.security.DEFAULT_MAX_PLATE_BYTES,
+        allowed_hosts: ["upload.wikimedia.org", "commons.wikimedia.org", "dl.polyhaven.org"],
+        denied_hosts: ["localhost"],
+        denied_cidrs: ["127.0.0.0/8"],
+    })?
+}
+
+priv fn make_synthetic_8k_plate_bytes(pad_bytes: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(pad_bytes + 1024u64)
+    out.push_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8])
+    let ihdr = std.bytes.Bytes.with_capacity(13u64)
+    ihdr.push_u32_be(7680u32)
+    ihdr.push_u32_be(4320u32)
+    ihdr.push_bytes([8u8, 2u8, 0u8, 0u8, 0u8])
+    bs.png.push_png_chunk(mut out, "IHDR", ihdr.view_of())
+    bs.png.push_srgb_color_chunks(mut out)
+    let pad = Vec.filled(pad_bytes, 0u8)
+    bs.png.push_png_chunk(mut out, "IDAT", pad.view_of())
+    let empty: Vec<u8> = []
+    bs.png.push_png_chunk(mut out, "IEND", empty.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv layer Mock8kPassthroughProcess(png_path: str, probe_dims: str, payload: Vec<u8>): std.sys.Process needs { std.sys.Fs, std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "ffprobe" {
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 0u8 },
+                stdout: "$probe_dims\n",
+                stderr: "",
+            }
+        }
+        if cmd.program == "python3" && cmd.args.len() >= 6u64 {
+            assert(cmd.args[4] == "7680" && cmd.args[5] == "4320")
+            std.sys.Fs.write(png_path, payload)?
+            return std.sys.Output { status: std.sys.Exit.Code { code: 0u8 }, stdout: "", stderr: "" }
+        }
+        std.sys.Output { status: std.sys.Exit.Code { code: 1u8 }, stdout: "", stderr: "unexpected command" }
+    }
+    ..
+}
+
+priv layer FakeStatLenFs(target_path: str, fake_len: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat(path)?
+        if path == target_path {
+            st.kind = .File
+            st.len = fake_len
+        }
+        st
+    }
+    ..
+}
+
+test "Wikimedia candidate filtering admits 8K 50-100 MiB plates while capping 4K at 50 MiB and >100 MiB 8K" {
+    provide { std.sys.Random.Fixed } {
+        let list = make_100m_allowlist()?
+        let cluster = MotifQueryCluster {
+            cluster_id: "datacenter_servers",
+            search_query: "server room racks",
+            tags: ["datacenter", "server"],
+            role: "background_8k",
+            prefer_8k: true,
+            shot_count: 4u64,
+        }
+        let p_8k_ok = "\"1\":{\"title\":\"File:Server_Room_8K.png\",\"imageinfo\":[{\"url\":\"https://upload.wikimedia.org/wikipedia/commons/ok8k.png\",\"width\":7680,\"height\":4320,\"size\":75000000,\"extmetadata\":{\"LicenseShortName\":{\"value\":\"CC0\"},\"Artist\":{\"value\":\"A\"},\"ImageDescription\":{\"value\":\"Server room\"},\"Categories\":{\"value\":\"Data_centers\"}}}]}"
+        let p_8k_big = "\"2\":{\"title\":\"File:Server_Room_Huge.png\",\"imageinfo\":[{\"url\":\"https://upload.wikimedia.org/wikipedia/commons/huge8k.png\",\"width\":7680,\"height\":4320,\"size\":105000000,\"extmetadata\":{\"LicenseShortName\":{\"value\":\"CC0\"},\"Artist\":{\"value\":\"A\"},\"ImageDescription\":{\"value\":\"Server room\"},\"Categories\":{\"value\":\"Data_centers\"}}}]}"
+        let p_4k_big = "\"3\":{\"title\":\"File:Server_Room_4K_Big.png\",\"imageinfo\":[{\"url\":\"https://upload.wikimedia.org/wikipedia/commons/big4k.png\",\"width\":3840,\"height\":2160,\"size\":60000000,\"extmetadata\":{\"LicenseShortName\":{\"value\":\"CC0\"},\"Artist\":{\"value\":\"A\"},\"ImageDescription\":{\"value\":\"Server room\"},\"Categories\":{\"value\":\"Data_centers\"}}}]}"
+        let body = "{\"query\":{\"pages\":{$p_8k_ok,$p_8k_big,$p_4k_big}}}"
+        let cands = pick_top_k_wiki_candidates_from_body(body, cluster, list, 5u64)
+        assert(cands.len() == 1u64)
+        assert(cands[0].source_url == "https://upload.wikimedia.org/wikipedia/commons/ok8k.png")
+        assert(cands[0].width == 7680u64 && cands[0].height == 4320u64)
+        assert(cands[0].byte_size == 75000000u64)
+    }
+}
+
+test "guarded_download_file_capped enforces explicit plate cap and rejects unlisted URLs" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Random.Fixed } {
+        let list = make_100m_allowlist()?
+        let cmd_plate = build_curl_cmd("upload.wikimedia.org", "203.0.113.10", list.max_plate_bytes, "120", "/tmp/p.hdr")
+        assert(cmd_plate.args.contains("104857600"))
+        let cmd_hdri = build_curl_cmd("dl.polyhaven.org", "203.0.113.11", list.max_bytes, "120", "/tmp/h.hdr")
+        assert(cmd_hdri.args.contains("52428800"))
+        assert((try guarded_download_file_capped("https://10.0.0.1/plate.png", list, "/tmp/unused.png", list.max_plate_bytes)).is_err())
+    }
+}
+
+test "synthetic 53 MiB 8K PNG plate passes cache_store, verify_plate_png_on_disk_capped, and scan_plates_directory_verified without downscaling" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Random.Fixed } {
+        let repo = "ws_plate_100m"
+        let plates_dir = "$repo/assets/plates"
+        std.sys.Fs.make_dir_all(plates_dir)?
+        std.sys.Fs.make_dir_all("$repo/assets/hdri")?
+        std.sys.Fs.make_dir_all("$repo/tmp")?
+
+        let plate_53m = make_synthetic_8k_plate_bytes(55574528u64)
+        assert(plate_53m.len() > bs.security.DEFAULT_MAX_IMAGE_BYTES)
+        assert(plate_53m.len() < bs.security.DEFAULT_MAX_PLATE_BYTES)
+
+        let raw_path = "$repo/tmp/raw_8k.png"
+        let png_path = "$repo/tmp/norm_8k.png"
+        std.sys.Fs.write(raw_path, plate_53m)?
+
+        let cand = MediaCandidate {
+            candidate_id: "wiki_baghdad_8k",
+            provider: "wikimedia_commons",
+            role: "background_8k",
+            source_url: "https://upload.wikimedia.org/wikipedia/commons/baghdad_8k.png",
+            creator: "Author",
+            license: "CC0",
+            width: 7680u64,
+            height: 4320u64,
+            color_space: "ITU-R BT.709",
+            pix_fmt: "yuv420p",
+            color_range: "tv",
+            hdr_enabled: false,
+            sha256: "",
+            tags: ["baghdad", "skyline"],
+            sharpness_score: 0.95,
+            byte_size: plate_53m.len(),
+            redirect_hops: [],
+        }
+        let policy = bs.security.ImageAdmissionPolicy.studio_plate()
+
+        // 1. store_normalized_plate_with_policy keeps 53 MiB 8K plate at native 7680x4320
+        let stored = provide { Mock8kPassthroughProcess(png_path, "7680x4320", plate_53m.clone()) } {
+            store_normalized_plate_with_policy(repo, raw_path, png_path, cand, policy)?
+        }
+        assert(stored.width == 7680u64 && stored.height == 4320u64)
+        assert(stored.byte_size > bs.security.DEFAULT_MAX_IMAGE_BYTES)
+        assert(stored.byte_size <= bs.security.DEFAULT_MAX_PLATE_BYTES)
+
+        // 2. verify_plate_png_on_disk_capped and scan_plates_directory_verified pass at 100 MiB cap
+        let rel_path = cache_path_for_candidate(stored)
+        assert(verify_plate_png_on_disk_capped(repo, rel_path, 7680u64, 4320u64, bs.security.DEFAULT_MAX_PLATE_BYTES).is_none())
+        let scan_cache = Map.new<str, VerifiedPlateEntry>()
+        let (scan_diags, scan_cnt) = scan_plates_directory_verified(plates_dir, bs.security.DEFAULT_MAX_PLATE_BYTES, mut scan_cache)
+        assert(scan_diags.is_empty() && scan_cnt == 1u64)
+
+        // 3. Plate > 100 MiB fails closed with IMG_TOO_LARGE_BYTES / CACHE_SIZE_FAIL across stages
+        let over_100 = bs.security.DEFAULT_MAX_PLATE_BYTES + 1u64
+        provide { FakeStatLenFs(raw_path, over_100) } {
+            let r_raw = try store_normalized_plate_with_policy(repo, raw_path, png_path, cand, policy)
+            assert(r_raw is .Err(e) && e.code == "IMG_TOO_LARGE_BYTES")
+        }
+        provide { Mock8kPassthroughProcess(png_path, "7680x4320", [1u8, 2u8, 3u8, 4u8]), FakeStatLenFs(png_path, over_100) } {
+            let r_norm = try store_normalized_plate_with_policy(repo, raw_path, png_path, cand, policy)
+            assert(r_norm is .Err(e) && e.code == "CACHE_SIZE_FAIL")
+        }
+        let stored_abs = std.path.join(repo, rel_path)
+        provide { FakeStatLenFs(stored_abs, over_100) } {
+            let v_big = verify_plate_png_on_disk_capped(repo, rel_path, 7680u64, 4320u64, bs.security.DEFAULT_MAX_PLATE_BYTES)
+            assert(v_big is .Some(msg) && msg.contains("IMG_TOO_LARGE_BYTES"))
+        }
+
+        // 4. Non-8K (4K) plate > 50 MiB fails closed with IMG_TOO_LARGE_BYTES; HDRI > 50 MiB fails with CACHE_SIZE_FAIL
+        provide { Mock8kPassthroughProcess(png_path, "3840x2160", [1u8]) } {
+            let r_4k_big = try store_normalized_plate_with_policy(repo, raw_path, png_path, cand, policy)
+            assert(r_4k_big is .Err(e) && e.code == "IMG_TOO_LARGE_BYTES")
+        }
+        let hdri_path = "$repo/tmp/big_51m.hdr"
+        std.sys.Fs.write(hdri_path, [1u8, 2u8, 3u8, 4u8])?
+        let hdri_cand = cand.clone()
+        hdri_cand.role = "environment_hdri"
+        hdri_cand.hdr_enabled = true
+        provide { FakeStatLenFs(hdri_path, bs.security.DEFAULT_MAX_IMAGE_BYTES + 1u64) } {
+            let r_hdri = try store_cached_hdri(repo, hdri_path, hdri_cand, bs.security.DEFAULT_MAX_IMAGE_BYTES)
+            assert(r_hdri is .Err(e) && e.code == "CACHE_SIZE_FAIL")
+        }
+    }
+}

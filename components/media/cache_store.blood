@@ -235,9 +235,10 @@ pub fn validate_tagged_plate_png_info(
     .None
 }
 
-/// Validates normalized PNG bytes after `bs.png.inject_srgb_png_chunks` against W3C PNG Third Edition.
-pub fn validate_tagged_plate_png_bytes(png_bytes: [u8], expected_w: u64, expected_h: u64) -> Option<str> {
-    let info = bs.png.inspect_png_metadata(png_bytes)
+/// Validates normalized PNG bytes after `bs.png.inject_srgb_png_chunks` against W3C PNG Third Edition
+/// under an explicit byte cap (`max_bytes`, defaulting to 50 MiB when 0).
+pub fn validate_tagged_plate_png_bytes(png_bytes: [u8], expected_w: u64, expected_h: u64, max_bytes: u64) -> Option<str> {
+    let info = bs.png.inspect_png_metadata_with_cap(png_bytes, max_bytes)
     validate_tagged_plate_png_info(png_bytes, info, expected_w, expected_h)
 }
 
@@ -291,33 +292,32 @@ pub fn store_normalized_plate_with_policy(
     if raw_size == 0u64 {
         fail bs.security.SecurityError { code: "IMG_EMPTY", message: "downloaded plate at $temp_raw_path is empty" }
     }
-    if policy.max_bytes > 0u64 && raw_size > policy.max_bytes {
+    let plate_max_bytes = if policy.max_plate_bytes > 0u64 { policy.max_plate_bytes } else { policy.max_bytes }
+    if plate_max_bytes > 0u64 && raw_size > plate_max_bytes {
         fail bs.security.SecurityError {
             code: "IMG_TOO_LARGE_BYTES",
-            message: "downloaded plate size $raw_size exceeds cap ${policy.max_bytes}",
+            message: "downloaded plate size $raw_size exceeds cap $plate_max_bytes",
         }
     }
     let probed = probe_media_dimensions(temp_raw_path)?
-    let _ = bs.security.check_image_admission(probed.width, probed.height, raw_size, policy)?
     let use_8k = probed.width >= 7680u64 && probed.height >= 4320u64
+    let adm_policy = policy
+    if use_8k && policy.max_plate_bytes > policy.max_bytes { adm_policy.max_bytes = policy.max_plate_bytes }
+    let _ = bs.security.check_image_admission(probed.width, probed.height, raw_size, adm_policy)?
     let out_w = if use_8k { 7680u64 } else { 3840u64 }
     let out_h = if use_8k { 4320u64 } else { 2160u64 }
     normalize_plate_to_sdr_png(temp_raw_path, temp_png_path, out_w, out_h)?
 
-    let max_bytes = if policy.max_plate_bytes > 0u64 { policy.max_plate_bytes } else { policy.max_bytes }
-    let inspect_cap = if max_bytes > 0u64 && max_bytes < bs.security.DEFAULT_MAX_IMAGE_BYTES {
-        max_bytes
-    } else {
-        bs.security.DEFAULT_MAX_IMAGE_BYTES
-    }
-    let raw_png: Vec<u8> = match try bs.security.read_bytes_guarded_capped(temp_png_path, inspect_cap) {
+    let max_bytes = if use_8k && policy.max_plate_bytes > 0u64 { policy.max_plate_bytes } else { policy.max_bytes }
+    let read_cap = if max_bytes > 0u64 { max_bytes } else { bs.security.DEFAULT_MAX_IMAGE_BYTES }
+    let raw_png: Vec<u8> = match try bs.security.read_bytes_guarded_capped(temp_png_path, read_cap) {
         .Ok(bytes) => bytes
         .Err(bs.security.GuardedReadError { kind, message }) => {
-            if kind == .TooLarge && use_8k && inspect_cap > 0u64 {
+            if kind == .TooLarge && use_8k && policy.max_plate_bytes == 0u64 && read_cap > 0u64 {
                 out_w = 3840u64
                 out_h = 2160u64
                 normalize_plate_to_sdr_png(temp_raw_path, temp_png_path, out_w, out_h)?
-                bs.security.read_bytes_guarded_capped(temp_png_path, inspect_cap) catch {
+                bs.security.read_bytes_guarded_capped(temp_png_path, read_cap) catch {
                     bs.security.GuardedReadError { kind: fb_kind, message: fb_msg } => {
                         let code = if fb_kind == .TooLarge { "CACHE_SIZE_FAIL" } else { "CACHE_READ_FAIL" }
                         fail bs.security.SecurityError { code, message: "cannot read fallback 4K plate at $temp_png_path: $fb_msg" }
@@ -335,7 +335,7 @@ pub fn store_normalized_plate_with_policy(
             message: "PNG sRGB chunk injection failed: $message",
         }
     }
-    if validate_tagged_plate_png_bytes(png_bytes.view_of(), out_w, out_h) is .Some(err) {
+    if validate_tagged_plate_png_bytes(png_bytes.view_of(), out_w, out_h, read_cap) is .Some(err) {
         fail bs.security.SecurityError { code: "PNG_VERIFY_FAIL", message: err }
     }
     if png_bytes.is_empty() || (max_bytes > 0u64 && png_bytes.len() > max_bytes) {

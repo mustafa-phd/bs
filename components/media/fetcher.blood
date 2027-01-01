@@ -129,14 +129,16 @@ pub fn guarded_http_get_text(
     fail bs.security.SecurityError { code: "REDIRECT_LIMIT", message: "redirect limit exceeded for ${redact_url_for_log(raw_url)}" }
 }
 
-/// Downloads a remote media file to `dest_path`, enforcing HTTPS-only, DNS IP pinning,
-/// `curl -K -` stdin URL config, bounded 64 KiB header capture, streaming `max_bytes` cap,
-/// and hop-by-hop redirect validation.
-pub fn guarded_download_file(
+/// Downloads a remote media file to `dest_path` under an explicit `max_bytes` cap, enforcing
+/// HTTPS-only, DNS IP pinning, `curl -K -` stdin URL config, bounded 64 KiB header capture,
+/// streaming byte cap, and hop-by-hop redirect validation.
+pub fn guarded_download_file_capped(
     raw_url: str,
     list: bs.security.HostAllowlist,
     dest_path: str,
+    max_bytes: u64,
 ) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { bs.security.SecurityError } {
+    let eff_max = if max_bytes > 0u64 { max_bytes } else if list.max_bytes > 0u64 { list.max_bytes } else { bs.security.DEFAULT_MAX_IMAGE_BYTES }
     let hops: Vec<str> = [raw_url.clone()]
     let cur_url = raw_url.clone()
     let max_iters = list.max_redirects + 2u64
@@ -146,10 +148,10 @@ pub fn guarded_download_file(
         list.validate_redirect_chain(hops)?
         let host = bs.security.extract_https_host(cur_url)?
         let pinned_ip = resolve_and_pin_hop_ip(host, list)?
-        let cmd = build_curl_cmd(host, pinned_ip, list.max_bytes, "120", hdr_path)
+        let cmd = build_curl_cmd(host, pinned_ip, eff_max, "120", hdr_path)
         let cfg = format_pinned_curl_stdin_config(cur_url, host, [])?
         let cfg_bytes = std.bytes.of_str(cfg)
-        let _ = stream_command_to_file_capped(cmd, cfg_bytes.view_of(), dest_path, list.max_bytes)?
+        let _ = stream_command_to_file_capped(cmd, cfg_bytes.view_of(), dest_path, eff_max)?
         let hdr_text = read_capped_http_headers(hdr_path, MAX_HTTP_HEADER_BYTES) catch {
             e => {
                 let _ = best_effort_remove_file(dest_path)
@@ -176,6 +178,11 @@ pub fn guarded_download_file(
         return hops
     }
     fail bs.security.SecurityError { code: "REDIRECT_LIMIT", message: "redirect limit exceeded downloading ${redact_url_for_log(raw_url)}" }
+}
+
+/// Downloads a remote media file to `dest_path` using `list.max_bytes` (50 MiB default).
+pub fn guarded_download_file(raw_url: str, list: bs.security.HostAllowlist, dest_path: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { bs.security.SecurityError } {
+    guarded_download_file_capped(raw_url, list, dest_path, list.max_bytes)?
 }
 
 pub fn strip_html_tags(raw: str) -> str {
@@ -340,7 +347,8 @@ pub fn run_fetch_media_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env
             seen_urls.insert(cand.source_url.clone())
             let raw_tmp = "$tmp_dir/raw_${idx}.img"
             let png_tmp = "$tmp_dir/norm_${idx}.png"
-            let hops = guarded_download_file(cand.source_url, list, raw_tmp) catch {
+            let plate_dl_cap = if admission_policy.max_plate_bytes > 0u64 { admission_policy.max_plate_bytes } else { list.max_bytes }
+            let hops = guarded_download_file_capped(cand.source_url, list, raw_tmp, plate_dl_cap) catch {
                 bs.security.SecurityError { code, message } => {
                     std.sys.Stdio.eprintln("WARN: download skipped (${cluster.cluster_id}): [$code] $message")
                     continue
