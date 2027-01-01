@@ -11,11 +11,11 @@ priv fn write_cli_line(msg: str) needs { std.sys.Stdio } {
     }
 }
 
-/// Runs `bs.standards_qc check-video-probe <youtube|facebook|mobile|mobile_preview|mobile_preview_720p|preview|preview_360p15> <ffprobe_json_or_file> [--mp4 <file.mp4>]`.
-/// Fails closed on unknown/incomplete flags, unmeasured GOP/CABAC, or missing container telemetry.
+/// Runs `bs.standards_qc check-video-probe <youtube|facebook|mobile|mobile_preview|mobile_preview_720p|preview|preview_360p15> <ffprobe_json_or_file> --mp4 <file.mp4>`.
+/// Fails closed on unknown/incomplete flags, missing --mp4, unmeasured GOP/CABAC, or invalid container telemetry.
 pub fn run_check_video_probe(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if args.len() < 3u64 {
-        std.sys.Stdio.eprintln("Usage: bs.standards_qc check-video-probe <youtube|facebook|mobile|mobile_preview|mobile_preview_720p|preview|preview_360p15> <ffprobe_json_or_file> [--mp4 <file.mp4>]")
+        std.sys.Stdio.eprintln("Usage: bs.standards_qc check-video-probe <youtube|facebook|mobile|mobile_preview|mobile_preview_720p|preview|preview_360p15> <ffprobe_json_or_file> --mp4 <file.mp4>")
         return 2u8
     }
     let platform = args[1]
@@ -31,6 +31,10 @@ pub fn run_check_video_probe(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.S
         }
         i += 1u64
     }
+    if mp4_path.is_empty() {
+        std.sys.Stdio.eprintln("FAIL [ARGS]: --mp4 <file.mp4> is required")
+        return 2u8
+    }
     let probe_txt = if args[2].trim().starts_with("{") {
         args[2].clone()
     } else {
@@ -41,66 +45,30 @@ pub fn run_check_video_probe(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.S
             }
         }
     }
-    let mp4_boxes_opt: Option<Mp4BoxReport> = if !mp4_path.is_empty() {
-        let (boxes, _) = inspect_mp4_file(mp4_path) catch {
-            std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("FAIL: cannot read $mp4_path")
-                return 1u8
-            }
+    let (boxes, _) = inspect_mp4_file(mp4_path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("FAIL: cannot read $mp4_path")
+            return 1u8
         }
-        .Some(boxes)
-    } else {
-        .None
     }
-    let spec = match mp4_boxes_opt {
-        .Some(_) => parse_ffprobe_video_spec_with_mp4(probe_txt, platform, mp4_boxes_opt) catch {
-            e => {
-                std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
-                return 1u8
-            }
-        }
-        .None => parse_ffprobe_video_spec(probe_txt, platform) catch {
-            e => {
-                std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
-                return 1u8
-            }
+    let spec = parse_ffprobe_video_spec_with_mp4(probe_txt, platform, .Some(boxes.clone())) catch {
+        e => {
+            std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
+            return 1u8
         }
     }
     let q1 = eval_gate_q1(spec)
-    if mp4_boxes_opt is .Some(boxes) {
-        let q2 = eval_gate_q2(spec, boxes)
-        let q3 = eval_gate_q3(boxes)
-        let results: Vec<GateResult> = [q1.clone(), q2.clone(), q3.clone()]
-        write_cli_line(std.json.encode(results))
-        if q1.passed && q2.passed && q3.passed && !boxes.has_c2pa_jumbf && !boxes.scan_error { 0u8 } else { 1u8 }
-    } else {
-        // Never vacuously skip Q2 (SDR BT.709 / HDR / IMF), Q3 (metadata hygiene & mdhd), or C2PA when --mp4 is omitted:
-        // evaluate VUI color/HDR/IMF on `spec` and fail closed on unmeasured MP4 container boxes.
-        let (moov_ok, elst_count) = parse_explicit_container_metrics(probe_txt) catch {
-            e => {
-                std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
-                return 1u8
-            }
-        }
-        let synthetic_boxes = Mp4BoxReport {
-            has_moov: moov_ok,
-            has_mdat: moov_ok,
-            moov_before_mdat: moov_ok,
-            elst_count,
-        }
-        let q2 = eval_gate_q2(spec, synthetic_boxes)
-        let q3 = eval_gate_q3(synthetic_boxes)
-        let results: Vec<GateResult> = [q1.clone(), q2.clone(), q3.clone()]
-        write_cli_line(std.json.encode(results))
-        std.sys.Stdio.eprintln("FAIL [PROBE_UNMEASURED]: --mp4 <file.mp4> is required to verify colr nclx (Q2), mdhd/udta/meta/ilst (Q3), and C2PA JUMBF (Q4)")
-        1u8
-    }
+    let q2 = eval_gate_q2(spec, boxes)
+    let q3 = eval_gate_q3(boxes)
+    let results: Vec<GateResult> = [q1.clone(), q2.clone(), q3.clone()]
+    write_cli_line(std.json.encode(results))
+    if q1.passed && q2.passed && q3.passed && !boxes.has_c2pa_jumbf && !boxes.scan_error { 0u8 } else { 1u8 }
 }
 
-/// Runs `bs.standards_qc check-audio-probe <youtube|facebook|mla|mobile|mobile_preview|mobile_preview_720p|preview|preview_360p15> --ffprobe <file_or_json> --loudness <file_or_text> --speech-sep <db> --pre-aac-tp <dbtp> --standard <str> --ebu-r128 <true|false> --resampler <str> --resampler-precision <u64> [--target-bitrate-kbps <u64>] [--loudness-mode input|pass2] [--stem-wav <path.wav>] [--adm-present]`.
+/// Runs `bs.standards_qc check-audio-probe <youtube|facebook|mla|mobile|mobile_preview|mobile_preview_720p|preview|preview_360p15> --ffprobe <file_or_json> --loudness <file_or_text> --speech-sep <db> --pre-aac-tp <dbtp> --standard <str> --ebu-r128 <true|false> --resampler <str> --resampler-precision <u64> --stem-wav <path.wav> [--target-bitrate-kbps <u64>] [--loudness-mode input|pass2] [--adm-present]`.
 pub fn run_check_audio_probe(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if args.len() < 4u64 {
-        std.sys.Stdio.eprintln("Usage: bs.standards_qc check-audio-probe <youtube|facebook|mla|mobile|mobile_preview|mobile_preview_720p|preview|preview_360p15> --ffprobe <file_or_json> --loudness <file_or_text> --speech-sep <db> --pre-aac-tp <dbtp> --standard <str> --ebu-r128 <true|false> --resampler <str> --resampler-precision <u64> [--target-bitrate-kbps <u64>] [--loudness-mode input|pass2] [--stem-wav <path.wav>] [--adm-present]")
+        std.sys.Stdio.eprintln("Usage: bs.standards_qc check-audio-probe <youtube|facebook|mla|mobile|mobile_preview|mobile_preview_720p|preview|preview_360p15> --ffprobe <file_or_json> --loudness <file_or_text> --speech-sep <db> --pre-aac-tp <dbtp> --standard <str> --ebu-r128 <true|false> --resampler <str> --resampler-precision <u64> --stem-wav <path.wav> [--target-bitrate-kbps <u64>] [--loudness-mode input|pass2] [--adm-present]")
         return 2u8
     }
     let platform = args[1]
@@ -194,8 +162,9 @@ pub fn run_check_audio_probe(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.S
         || ebu_arg.is_empty()
         || resampler_arg.is_empty()
         || prec_arg.is_empty()
+        || stem_wav_path.is_empty()
     {
-        std.sys.Stdio.eprintln("FAIL [ARGS]: --ffprobe, --loudness, (--speech-sep or --dialogue-ebur128 + --bg-ebur128), --pre-aac-tp, --standard, --ebu-r128, --resampler, and --resampler-precision are all required")
+        std.sys.Stdio.eprintln("FAIL [ARGS]: --ffprobe, --loudness, (--speech-sep or --dialogue-ebur128 + --bg-ebur128), --pre-aac-tp, --standard, --ebu-r128, --resampler, --resampler-precision, and --stem-wav are all required")
         return 2u8
     }
 
@@ -296,37 +265,33 @@ pub fn run_check_audio_probe(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.S
             }
         }
     }
-    let stem_opt: Option<WavStemInfo> = if !stem_wav_path.is_empty() {
-        let wav_st = std.sys.Fs.stat(stem_wav_path) catch {
-            std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("FAIL: cannot stat stem WAV $stem_wav_path")
-                return 1u8
-            }
-        }
-        if wav_st.kind != std.sys.FileKind.File {
-            std.sys.Stdio.eprintln("FAIL: stem WAV $stem_wav_path is not a regular file")
+    let wav_st = std.sys.Fs.stat(stem_wav_path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("FAIL: cannot stat stem WAV $stem_wav_path")
             return 1u8
         }
-        if wav_st.len > MAX_STEM_WAV_BYTES {
-            std.sys.Stdio.eprintln("FAIL: stem WAV $stem_wav_path size ${wav_st.len} bytes exceeds cap $MAX_STEM_WAV_BYTES bytes")
-            return 1u8
-        }
-        let raw_wav = bs.security.read_bytes_guarded_capped(stem_wav_path, MAX_STEM_WAV_BYTES) catch {
-            bs.security.GuardedReadError { message, .. } => {
-                std.sys.Stdio.eprintln("FAIL: cannot read stem WAV $stem_wav_path ($message)")
-                return 1u8
-            }
-        }
-        let info = inspect_wav_stem_bytes(raw_wav) catch {
-            e => {
-                std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
-                return 1u8
-            }
-        }
-        .Some(info)
-    } else {
-        .None
     }
+    if wav_st.kind != std.sys.FileKind.File {
+        std.sys.Stdio.eprintln("FAIL: stem WAV $stem_wav_path is not a regular file")
+        return 1u8
+    }
+    if wav_st.len > MAX_STEM_WAV_BYTES {
+        std.sys.Stdio.eprintln("FAIL: stem WAV $stem_wav_path size ${wav_st.len} bytes exceeds cap $MAX_STEM_WAV_BYTES bytes")
+        return 1u8
+    }
+    let raw_wav = bs.security.read_bytes_guarded_capped(stem_wav_path, MAX_STEM_WAV_BYTES) catch {
+        bs.security.GuardedReadError { message, .. } => {
+            std.sys.Stdio.eprintln("FAIL: cannot read stem WAV $stem_wav_path ($message)")
+            return 1u8
+        }
+    }
+    let stem_info = inspect_wav_stem_bytes(raw_wav) catch {
+        e => {
+            std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}")
+            return 1u8
+        }
+    }
+    let stem_opt: Option<WavStemInfo> = .Some(stem_info)
 
     let provenance = MasteringProvenance {
         standard: standard_arg,
