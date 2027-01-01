@@ -59,3 +59,123 @@ test "verify_ffmpeg_arg_invariants preserves allowlisted stream demuxers and reg
     ]
     verify_ffmpeg_arg_invariants(file_ok)?
 }
+
+test "normalize_rel_media_path and validate_safe_media_path block internal dot and duplicate slash bypasses" {
+    assert normalize_rel_media_path("./videos/./ep01//exports/out.mp4") == "videos/ep01/exports/out.mp4"
+    assert normalize_rel_media_path("assets/brand/.") == "assets/brand"
+    assert normalize_rel_media_path("assets//icons/./star.svg") == "assets/icons/star.svg"
+    assert normalize_rel_media_path("./.") == ""
+
+    let protected: Vec<str> = [
+        "assets/./brand/logo.svg",
+        "assets//brand/logo.svg",
+        "assets/brand/.",
+        "assets//icons/star.svg",
+        "assets/./icons/./star.svg",
+        "./IMAGE-SOURCES.md",
+    ]
+    for p in protected {
+        let res = try validate_safe_media_path(p)
+        assert res is .Err(SecurityError { code: "PROTECTED_PATH", .. })
+    }
+
+    let frozen: Vec<str> = [
+        "videos/iraq-digital-govt/clips/./ch01_s01_hook.mp4",
+        "videos//iraq-digital-govt/clips/ch01_s02_no_law.mp4",
+        "./videos/iraq-digital-govt/./clips//ch01_s03.mp4",
+    ]
+    for p in frozen {
+        let res = try validate_safe_media_path(p)
+        assert res is .Err(SecurityError { code: "FROZEN_OUTPUT", .. })
+    }
+
+    let forbidden_dist: Vec<str> = [
+        "dist/./out.mp4",
+        "dist//out.mp4",
+        "foo//dist/./bar.mp4",
+    ]
+    for p in forbidden_dist {
+        let res = try validate_safe_media_path(p)
+        assert res is .Err(SecurityError { code: "FORBIDDEN_DIST", .. })
+    }
+
+    assert (try validate_safe_media_path(".")) is .Err(SecurityError { code: "PATH_TRAVERSAL", .. })
+    assert (try validate_safe_media_path("./.")) is .Err(SecurityError { code: "PATH_TRAVERSAL", .. })
+    assert (try validate_safe_media_path("/assets/brand/logo.svg")) is .Err(SecurityError { code: "PATH_TRAVERSAL", .. })
+    assert (try validate_safe_media_path("videos/../assets/brand/logo.svg")) is .Err(SecurityError { code: "PATH_TRAVERSAL", .. })
+    assert validate_safe_media_path("./videos/./ep02//exports/out.mp4")? == "videos/ep02/exports/out.mp4"
+}
+
+test "validate_safe_media_path_fs rejects in-workspace symlinks targeting protected, dist, or frozen paths" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "bs_sec_sym_prefix_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let ws = tmp.join("ws")?
+        std.sys.Fs.make_dir_all("$ws/assets/brand")?
+        std.sys.Fs.make_dir_all("$ws/assets/icons")?
+        std.sys.Fs.make_dir_all("$ws/dist")?
+        std.sys.Fs.make_dir_all("$ws/videos/iraq-digital-govt/clips")?
+        std.sys.Fs.make_dir_all("$ws/videos/ep02/exports")?
+
+        std.sys.write_text("$ws/assets/brand/logo.svg", "<svg/>")?
+        std.sys.write_text("$ws/dist/out.mp4", "x")?
+        std.sys.write_text("$ws/videos/iraq-digital-govt/clips/ch01_s01_hook.mp4", "frozen")?
+        std.sys.write_text("$ws/videos/ep02/exports/real.mp4", "ok")?
+
+        // Direct in-workspace file symlinks to protected/frozen/dist targets
+        std.sys.Fs.symlink("$ws/assets/brand/logo.svg", "$ws/videos/ep02/exports/brand_link.svg")?
+        std.sys.Fs.symlink("$ws/videos/iraq-digital-govt/clips/ch01_s01_hook.mp4", "$ws/videos/ep02/exports/frozen_link.mp4")?
+        std.sys.Fs.symlink("$ws/dist/out.mp4", "$ws/videos/ep02/exports/dist_link.mp4")?
+        std.sys.Fs.symlink("$ws/videos/ep02/exports/real.mp4", "$ws/videos/ep02/exports/safe_link.mp4")?
+
+        assert (try validate_safe_media_path_fs(ws, "videos/ep02/exports/brand_link.svg"))
+            is .Err(SecurityError { code: "PROTECTED_PATH", .. })
+        assert (try validate_safe_media_path_fs(ws, "videos/ep02/exports/frozen_link.mp4"))
+            is .Err(SecurityError { code: "FROZEN_OUTPUT", .. })
+        assert (try validate_safe_media_path_fs(ws, "videos/ep02/exports/dist_link.mp4"))
+            is .Err(SecurityError { code: "FORBIDDEN_DIST", .. })
+        assert validate_safe_media_path_fs(ws, "videos/ep02/exports/safe_link.mp4")? == "videos/ep02/exports/safe_link.mp4"
+
+        // Symlinked directories with non-existent child output paths
+        std.sys.Fs.symlink("$ws/assets/brand", "$ws/videos/ep02/exports/brand_dir")?
+        std.sys.Fs.symlink("$ws/videos/iraq-digital-govt/clips", "$ws/videos/ep02/exports/clips_dir")?
+        std.sys.Fs.symlink(ws, "$ws/videos/ep02/exports/root_dir")?
+
+        assert (try validate_safe_media_path_fs(ws, "videos/ep02/exports/brand_dir/new_logo.svg"))
+            is .Err(SecurityError { code: "PROTECTED_PATH", .. })
+        assert (try validate_safe_media_path_fs(ws, "videos/ep02/exports/clips_dir/ch01_s02_new.mp4"))
+            is .Err(SecurityError { code: "FROZEN_OUTPUT", .. })
+        assert (try validate_safe_media_path_fs(ws, "videos/ep02/exports/root_dir/assets/icons/new.svg"))
+            is .Err(SecurityError { code: "PROTECTED_PATH", .. })
+    }
+}
+
+test "verify_ffmpeg_arg_invariants requires -protocol_whitelist on positional zero-input ffprobe commands" {
+    let missing_wl: Vec<str> = [
+        "-v", "error",
+        "-show_streams",
+        "-print_format", "json",
+        "videos/ep01/exports/out.mp4",
+    ]
+    assert (try verify_ffmpeg_arg_invariants(missing_wl))
+        is .Err(SecurityError { code: "FFMPEG_MISSING_WHITELIST", .. })
+
+    let unsafe_wl: Vec<str> = [
+        "-v", "error",
+        "-protocol_whitelist", "file,http",
+        "-show_streams",
+        "videos/ep01/exports/out.mp4",
+    ]
+    assert (try verify_ffmpeg_arg_invariants(unsafe_wl))
+        is .Err(SecurityError { code: "FFMPEG_UNSAFE_WHITELIST", .. })
+
+    let ok_ffprobe: Vec<str> = [
+        "-v", "error",
+        "-protocol_whitelist", "file",
+        "-show_streams",
+        "-print_format", "json",
+        "videos/ep01/exports/out.mp4",
+    ]
+    verify_ffmpeg_arg_invariants(ok_ffprobe)?
+}

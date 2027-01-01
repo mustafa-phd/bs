@@ -1,0 +1,102 @@
+/// Filesystem symlink target relative-path re-validation helpers for `bs.security`.
+/// Split from `ffmpeg_guard.blood` to keep every module under the 450-line / 25 KB guardrail.
+namespace bs.security
+
+/// Resolves `norm_root` and `existing_path` via `std.path.resolve` and returns the canonical
+/// path of `existing_path` relative to `resolved_root` (or `""` when equal to `resolved_root`).
+priv fn resolved_rel_in_workspace(
+    norm_root: str,
+    existing_path: str,
+) -> str needs { std.sys.Fs } fails { SecurityError } {
+    let resolved_root = std.path.resolve(norm_root) catch {
+        std.sys.IoError { .. } => fail SecurityError {
+            code: "SYMLINK_ESCAPE",
+            message: "unable to resolve workspace root: $norm_root",
+        }
+    }
+    let resolved_target = std.path.resolve(existing_path) catch {
+        std.sys.IoError { .. } => fail SecurityError {
+            code: "SYMLINK_ESCAPE",
+            message: "unable to resolve symlink target or path: $existing_path",
+        }
+    }
+    let r_root = std.path.normalize(resolved_root)
+    let r_target = std.path.normalize(resolved_target)
+    if r_target == r_root {
+        return ""
+    }
+    if r_root == "." {
+        if r_target.starts_with("/") || r_target == ".." || r_target.starts_with("../") {
+            fail SecurityError {
+                code: "SYMLINK_ESCAPE",
+                message: "symlink target escapes workspace root: $r_target",
+            }
+        }
+        return r_target
+    }
+    let prefix = if r_root.ends_with("/") { r_root.clone() } else { "$r_root/" }
+    if !r_target.starts_with(prefix) {
+        fail SecurityError {
+            code: "SYMLINK_ESCAPE",
+            message: "symlink target escapes workspace root: $r_target",
+        }
+    }
+    r_target[prefix.len()..r_target.len()].clone()
+}
+
+/// Verifies `existing_path` stays inside `norm_root` via `check_symlink_target`, computes its
+/// resolved path relative to `norm_root`, re-appends any non-existent `suffix`, and re-runs
+/// `validate_safe_media_path` so in-workspace symlinks cannot bypass protected or frozen guards.
+priv fn revalidate_resolved_media_path(
+    norm_root: str,
+    existing_path: str,
+    suffix: str,
+) needs { std.sys.Fs } fails { SecurityError } {
+    check_symlink_target(norm_root, existing_path)?
+    let base_rel = resolved_rel_in_workspace(norm_root, existing_path)?
+    let effective_rel = if base_rel.is_empty() {
+        suffix.clone()
+    } else if suffix.is_empty() {
+        base_rel
+    } else {
+        "$base_rel/$suffix"
+    }
+    let _ = validate_safe_media_path(effective_rel)?
+}
+
+/// Validates a relative media path lexically via `validate_safe_media_path` and enforces
+/// filesystem symlink containment against `workspace_root` using `check_symlink_target`,
+/// re-validating the resolved target path relative to `workspace_root` (with any non-existent
+/// suffix re-appended) so in-workspace symlinks cannot bypass protected or frozen checks.
+pub fn validate_safe_media_path_fs(
+    workspace_root: str,
+    path: str,
+) -> str needs { std.sys.Fs } fails { SecurityError } {
+    let safe_rel = validate_safe_media_path(path)?
+    let norm_root = std.path.normalize(workspace_root)
+    let candidate = check_contained_path(norm_root, safe_rel)?
+    if (try std.sys.Fs.lstat(candidate)).is_ok() {
+        revalidate_resolved_media_path(norm_root, candidate, "")?
+        return safe_rel
+    }
+    let cur = candidate.clone()
+    while true {
+        let parent = std.path.parent(cur) catch { NotFound => break }
+        let norm_parent = std.path.normalize(parent)
+        if norm_parent.is_empty() || norm_parent == norm_root || norm_parent == cur {
+            break
+        }
+        if (try std.sys.Fs.lstat(norm_parent)).is_ok() {
+            let pfx = if norm_parent.ends_with("/") { norm_parent.clone() } else { "$norm_parent/" }
+            let suffix = if candidate.starts_with(pfx) {
+                candidate[pfx.len()..candidate.len()].clone()
+            } else {
+                ""
+            }
+            revalidate_resolved_media_path(norm_root, norm_parent, suffix)?
+            break
+        }
+        cur = norm_parent
+    }
+    safe_rel
+}
