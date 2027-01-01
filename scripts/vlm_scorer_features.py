@@ -20,11 +20,20 @@ MAX_IMAGE_FILE_BYTES = DEFAULT_MAX_IMAGE_BYTES
 
 GRID_W = 64
 GRID_H = 36
+HEURISTIC_MODEL_VERSIONS = frozenset(
+    {
+        "bs-local-semantic-v1.0.0",
+        "local-semantic-vlm-v1",
+        "heuristic",
+        "local-heuristic",
+    }
+)
 
 __all__ = [
     "DEFAULT_MAX_IMAGE_BYTES",
     "GRID_H",
     "GRID_W",
+    "HEURISTIC_MODEL_VERSIONS",
     "MAX_IMAGE_FILE_BYTES",
     "VlmUnavailableError",
     "_check_image_file_size",
@@ -33,6 +42,8 @@ __all__ = [
     "_l2_normalize",
     "compute_file_sha256",
     "encode_image_visual_features",
+    "evaluate_semantic_verification_status",
+    "is_real_vlm_record",
     "score_features_against_prompt",
 ]
 
@@ -201,6 +212,66 @@ def _check_negative_exclusions(
     return ""
 
 
+def is_real_vlm_record(rec: dict[str, Any]) -> bool:
+    """Return True only when `rec` carries a non-heuristic VLM embedding."""
+    if not isinstance(rec, dict):
+        return False
+    backend = str(rec.get("backend", "")).strip().lower()
+    if backend == "heuristic":
+        return False
+    model_ver = str(rec.get("model_version", "")).strip().lower()
+    if (
+        not model_ver
+        or model_ver in HEURISTIC_MODEL_VERSIONS
+        or "heuristic" in model_ver
+    ):
+        return False
+    embedding = rec.get("embedding")
+    if not isinstance(embedding, list) or not embedding:
+        return False
+    norm_sq = 0.0
+    for val in embedding:
+        if not isinstance(val, (int, float)) or isinstance(val, bool):
+            return False
+        fv = float(val)
+        if not math.isfinite(fv):
+            return False
+        norm_sq += fv * fv
+    return math.sqrt(norm_sq) > 1e-6
+
+
+def evaluate_semantic_verification_status(
+    rec: dict[str, Any],
+    similarity: float,
+    negative_hit: str,
+    *,
+    threshold: float = 0.78,
+    max_points: int = 30,
+) -> dict[str, Any]:
+    """Ensure heuristic-only records cannot award 30/30 and report INCOMPLETE."""
+    model_ver = str(rec.get("model_version", "")) if isinstance(rec, dict) else ""
+    if not is_real_vlm_record(rec):
+        return {
+            "status": "INCOMPLETE",
+            "passed": False,
+            "points": 0,
+            "max_points": max_points,
+            "similarity": 0.0,
+            "negative_hit": "vlm_incomplete",
+            "model_version": model_ver,
+        }
+    ok = not negative_hit and float(similarity) >= threshold
+    return {
+        "status": "PASS" if ok else "FAIL",
+        "passed": ok,
+        "points": max_points if ok else 0,
+        "max_points": max_points,
+        "similarity": float(similarity),
+        "negative_hit": negative_hit,
+        "model_version": model_ver,
+    }
+
+
 def score_features_against_prompt(
     rec: dict[str, Any],
     image_path: str,
@@ -210,6 +281,11 @@ def score_features_against_prompt(
     repo_root: str | None = None,
 ) -> tuple[float, str]:
     del seed  # ONNX CPU inference is strictly deterministic
+    if not is_real_vlm_record(rec):
+        raise VlmUnavailableError(
+            "vlm_incomplete: heuristic-only or missing VLM embedding "
+            "cannot satisfy semantic verification"
+        )
     stats = rec["stats"]
 
     neg_hit = _check_negative_exclusions(stats, image_path, negatives)
@@ -229,12 +305,7 @@ def score_features_against_prompt(
     if bins8 <= 2 or dyn_range < 0.08 or mean_edge < 0.008:
         return 0.32, "flat_or_blank_image"
 
-    embedding = rec.get("embedding")
-    if not isinstance(embedding, list) or not embedding:
-        raise VlmUnavailableError(
-            "vlm_unavailable: missing image embedding in cache record"
-        )
-
+    embedding = rec["embedding"]
     return score_embedding_against_prompt(
         embedding, prompt, negatives, repo_root=repo_root
     )

@@ -392,13 +392,21 @@ glb-export: preflight-bins
 	@"$(QC_BIN_DIR)/bs_preflight" glb-export "$${OUT_GLB:-target/studio_preflight.glb}" "$${SCENE_ID:-studio_preflight}"
 
 geom-qa: preflight-bins
-	@"$(QC_BIN_DIR)/bs_preflight" geom-qa "$${SCENE_ID:-studio_preflight}"
-	@for ep in videos/*/episode.json; do \
+	@if [ -n "$${SCENE_ID:-}" ]; then \
+	  "$(QC_BIN_DIR)/bs_preflight" geom-qa "$$SCENE_ID"; \
+	fi
+	@ep_found=0; \
+	for ep in videos/*/episode.json; do \
 	  [ -f "$$ep" ] || continue; \
+	  ep_found=1; \
 	  ep_dir=$$(dirname "$$ep"); \
 	  ep_slug=$$(basename "$$ep_dir"); \
-	  "$(QC_BIN_DIR)/bs_preflight" geom-qa "$$ep_slug"; \
-	done
+	  "$(QC_BIN_DIR)/bs_preflight" geom-qa "$$ep_slug" --chapter all; \
+	done; \
+	if [ "$$ep_found" = "0" ]; then \
+	  echo "ERROR: no videos/*/episode.json found for geom-qa" >&2; \
+	  exit 1; \
+	fi
 
 sheet: preflight-bins
 	@if [ -z "$${STILLS_DIR:-}" ]; then \
@@ -481,13 +489,32 @@ preflight: standards test geom-qa
 	  "$(QC_BIN_DIR)/bs_shot_qc" episode-live "$$ep_dir" --strict-cicp; \
 	done
 	@ocr_flags=(); \
-	  if [ "$${STRICT_MEDIA:-0}" = "1" ] || command -v tesseract >/dev/null 2>&1; then \
+	  if [ "$${ALLOW_INCOMPLETE_SANDBOX:-0}" = "1" ]; then \
+	    echo "NON-RELEASE SANDBOX BYPASS [ALLOW_INCOMPLETE_SANDBOX=1]: allowing incomplete OCR/Bloodshot checks in preflight (NOT valid for release)" >&2; \
+	    ocr_flags+=(--allow-incomplete-sandbox); \
+	  else \
 	    ocr_flags+=(--require-ocr); \
 	  fi; \
 	  "$(QC_BIN_DIR)/bs_shot_qc" audit-workspace . --qc-bin-dir "$(QC_BIN_DIR)" "$${ocr_flags[@]}"
-	@if [ -n "$${FILM:-}" ]; then \
-	  "$(QC_BIN_DIR)/bs_preflight" preflight "$$FILM" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)"; \
-	fi
+	@sandbox_flags=(); \
+	  if [ "$${ALLOW_INCOMPLETE_SANDBOX:-0}" = "1" ]; then \
+	    sandbox_flags+=(--allow-incomplete-sandbox); \
+	  fi; \
+	  if [ -n "$${FILM:-}" ]; then \
+	    "$(QC_BIN_DIR)/bs_preflight" preflight "$$FILM" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)" $${sandbox_flags[@]+"$${sandbox_flags[@]}"}; \
+	  else \
+	    for ep in videos/*/episode.json; do \
+	      [ -f "$$ep" ] || continue; \
+	      ep_dir=$$(dirname "$$ep"); \
+	      if [ -f "$$ep_dir/package.blood" ]; then \
+	        ep_entry=$$(sed -n 's/^[[:space:]]*entry:[[:space:]]*"\([^"]*\)".*/\1/p' "$$ep_dir/package.blood" | head -n1); \
+	        if [ -n "$$ep_entry" ]; then \
+	          ep_bin="$(QC_BIN_DIR)/ep_$$(printf '%s' "$$ep_entry" | tr '.-' '__')"; \
+	          "$(QC_BIN_DIR)/bs_preflight" preflight "$$ep_bin" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)" $${sandbox_flags[@]+"$${sandbox_flags[@]}"}; \
+	        fi; \
+	      fi; \
+	    done; \
+	  fi
 
 # Fast smoke check: crisp 1280x720 HD targeted stills only (never renders full-length video or final deliverables).
 smoke: standards test
@@ -539,7 +566,12 @@ qc: qc-bins preflight
 	    fi; \
 	    lookdev_flags=(); \
 	    mp4_qc_flags=(); \
-	    if [ "$${STRICT_MEDIA:-0}" = "1" ] || command -v "$(BLOODSHOT)" >/dev/null 2>&1; then \
+	    sandbox_flags=(); \
+	    if [ "$${ALLOW_INCOMPLETE_SANDBOX:-0}" = "1" ]; then \
+	      echo "NON-RELEASE SANDBOX BYPASS [ALLOW_INCOMPLETE_SANDBOX=1]: allowing incomplete Bloodshot/OCR checks in qc for $$ep_dir (NOT valid for release)" >&2; \
+	      lookdev_flags+=(--allow-incomplete-sandbox); \
+	      sandbox_flags+=(--allow-incomplete-sandbox); \
+	    else \
 	      lookdev_flags+=(--require-bloodshot-cli); \
 	    fi; \
 	    if [ "$${STRICT_MEDIA:-0}" != "1" ] && [ "$$has_ep_mp4" = "0" ]; then \
@@ -547,6 +579,8 @@ qc: qc-bins preflight
 	      mp4_qc_flags+=(--allow-empty); \
 	    fi; \
 	    "$(QC_BIN_DIR)/bs_lookdev" gate --at "$(PREVIEW_STILLS)" --episode "$$ep_dir" $${lookdev_flags[@]+"$${lookdev_flags[@]}"}; \
+	    BS_VLM_SCORER_BIN="$(BS_VLM_SCORER_BIN)" "$(QC_BIN_DIR)/bs_shot_qc" episode-gate --episode "$$ep_dir" --repo-root . --qc-bin-dir "$(QC_BIN_DIR)" $${sandbox_flags[@]+"$${sandbox_flags[@]}"}; \
+	    "$(QC_BIN_DIR)/bs_standards_qc" gate --episode "$$ep_dir" --repo . $${sandbox_flags[@]+"$${sandbox_flags[@]}"}; \
 	    "$(QC_BIN_DIR)/bs_shot_qc" editorial "$$ep_dir/metadata_seo.md"; \
 	    for req_manifest in asset_manifest.json media_manifest.json media_themes.json; do \
 	      if [ ! -f "$$ep_dir/$$req_manifest" ]; then \
@@ -671,6 +705,22 @@ qc: qc-bins preflight
 	@"$(QC_BIN_DIR)/bs_seo_qc" validate --all --repo-root .
 	@if [ -n "$${MEDIA:-}" ]; then \
 	  "$(QC_BIN_DIR)/bs_preflight" qa "$$MEDIA" --audio --strict-peak; \
+	else \
+	  for ep in videos/*/episode.json; do \
+	    [ -f "$$ep" ] || continue; \
+	    ep_dir=$$(dirname "$$ep"); \
+	    ep_media=$$(find "$$ep_dir/exports" "$$ep_dir/clips" -maxdepth 1 -type f -iname '*.mp4' 2>/dev/null | sort | head -n1 || true); \
+	    if [ -n "$$ep_media" ]; then \
+	      if command -v "$(BLOODSHOT)" >/dev/null 2>&1; then \
+	        "$(QC_BIN_DIR)/bs_preflight" qa "$$ep_media" --audio --strict-peak; \
+	      elif [ "$${ALLOW_INCOMPLETE_SANDBOX:-0}" = "1" ]; then \
+	        echo "NON-RELEASE SANDBOX BYPASS [ALLOW_INCOMPLETE_SANDBOX=1]: skipping bs_preflight qa on $$ep_media because $(BLOODSHOT) is unavailable (NOT valid for release)" >&2; \
+	      else \
+	        echo "ERROR: $(BLOODSHOT) binary not found in PATH for bs_preflight qa on $$ep_media (install bloodshot or set ALLOW_INCOMPLETE_SANDBOX=1 for non-release sandbox runs)" >&2; \
+	        exit 1; \
+	      fi; \
+	    fi; \
+	  done; \
 	fi
 
 cache-prune:

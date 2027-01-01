@@ -36,6 +36,7 @@ pub struct DiskShotGateReport {
     pub min_shot_score: u64
     pub pass_rate_pct: f64
     pub passed: bool
+    pub status: str = "PASS"
     pub nontext_boxes_audited: u64 = 0u64
     pub min_nontext_wcag: f64 = 0.0
     pub shots: Vec<DiskShotScoreResult>
@@ -101,12 +102,17 @@ pub fn generate_episode_shot_gate_report_with_root(
     let clips_dir = std.path.join(episode_dir, "clips")
     let entries = std.sys.Fs.list(clips_dir) catch { std.sys.IoError { .. } => [] }
     let png_names: Vec<str> = []
+    let stray_mp4s: Vec<str> = []
     for e in entries {
-        if e.name.ends_with(".png") {
+        let low = std.text.ascii_lower_str(e.name)
+        if low.ends_with(".png") {
             png_names.push(e.name.clone())
+        } else if low.ends_with(".mp4") && !is_pinned_frozen_ch01_mp4(std.path.join(clips_dir, e.name)) {
+            stray_mp4s.push(e.name.clone())
         }
     }
     png_names.sort()
+    stray_mp4s.sort()
 
     let shots: Vec<DiskShotScoreResult> = []
     let existing_ids = Set.new<str>()
@@ -115,6 +121,7 @@ pub fn generate_episode_shot_gate_report_with_root(
     let min_nontext_wcag = 21.0
     let min_score = if png_names.is_empty() && mp_ctx.mappings.is_empty() { 0u64 } else { 100u64 }
     let report_model_ver = LOCAL_SEMANTIC_MODEL_VERSION
+    let any_heuristic_vlm = false
 
     for idx in 0u64..png_names.len() {
         let name = png_names[idx]
@@ -161,7 +168,10 @@ pub fn generate_episode_shot_gate_report_with_root(
         if !sem.model_version.is_empty() {
             report_model_ver = sem.model_version.clone()
         }
-        let sem_ok = sem.passed
+        if sem.model_version.is_empty() || sem.model_version == LOCAL_SEMANTIC_MODEL_VERSION {
+            any_heuristic_vlm = true
+        }
+        let sem_ok = sem.passed && sem.model_version != LOCAL_SEMANTIC_MODEL_VERSION
 
         let tech_ok = info.valid_signature && info.width == 1280u64 && info.height == 720u64
             && info.has_idat && decoded_ok && info.has_cicp && info.has_iccp
@@ -278,7 +288,11 @@ pub fn generate_episode_shot_gate_report_with_root(
     }
 
     let rate = if shots.is_empty() { 0.0 } else { (passed_count.to_f64() * 100.0) / shots.len().to_f64() }
-    let ep_ok = !shots.is_empty() && passed_count == shots.len() && min_score == 100u64
+    let vlm_incomplete = any_heuristic_vlm || report_model_ver == LOCAL_SEMANTIC_MODEL_VERSION
+    if vlm_incomplete && min_score >= 100u64 { min_score = 99u64 }
+    if !stray_mp4s.is_empty() && min_score >= 100u64 { min_score = 0u64 }
+    let ep_ok = !shots.is_empty() && passed_count == shots.len() && min_score == 100u64 && !vlm_incomplete && stray_mp4s.is_empty()
+    let rep_status = if ep_ok { "PASS" } else if vlm_incomplete { "INCOMPLETE" } else { "FAIL" }
     DiskShotGateReport {
         schema_version: "1.0.0",
         video_slug: slug,
@@ -288,6 +302,7 @@ pub fn generate_episode_shot_gate_report_with_root(
         min_shot_score: min_score,
         pass_rate_pct: rate,
         passed: ep_ok,
+        status: rep_status,
         nontext_boxes_audited: total_nontext_boxes,
         min_nontext_wcag: if total_nontext_boxes > 0u64 { min_nontext_wcag } else { 0.0 },
         shots,
@@ -357,16 +372,10 @@ pub fn verify_shot_gate_report_matches_clips(episode_dir: str) -> Vec<str> needs
         return errs
     }
     let raw = bs.security.read_text_guarded(rep_path) catch {
-        bs.security.GuardedReadError { message, .. } => {
-            errs.push("unable to read $rep_path: $message")
-            return errs
-        }
+        bs.security.GuardedReadError { message, .. } => { errs.push("unable to read $rep_path: $message"); return errs }
     }
     let rep = std.json.decode<DiskShotGateReport>(raw) catch {
-        std.json.Bad { .. } => {
-            errs.push("invalid JSON in $rep_path")
-            return errs
-        }
+        std.json.Bad { .. } => { errs.push("invalid JSON in $rep_path"); return errs }
     }
     match compute_manifest_sha256(episode_dir) {
         .None => errs.push("missing or unreadable asset_manifest.json in $episode_dir")
@@ -378,15 +387,15 @@ pub fn verify_shot_gate_report_matches_clips(episode_dir: str) -> Vec<str> needs
     }
     let clips_dir = std.path.join(episode_dir, "clips")
     let entries = std.sys.Fs.list(clips_dir) catch {
-        std.sys.IoError { .. } => {
-            errs.push("unable to list clips directory: $clips_dir")
-            return errs
-        }
+        std.sys.IoError { .. } => { errs.push("unable to list clips directory: $clips_dir"); return errs }
     }
     let disk_ids: Vec<str> = []
     for e in entries {
-        if e.name.ends_with(".png") {
+        let low = std.text.ascii_lower_str(e.name)
+        if low.ends_with(".png") {
             disk_ids.push(strip_png_ext(e.name))
+        } else if low.ends_with(".mp4") && !is_pinned_frozen_ch01_mp4(std.path.join(clips_dir, e.name)) {
+            errs.push("unrequested MP4 file forbidden in clips/: clips/${e.name} (only PNG stills are allowed in clips/)")
         }
     }
     disk_ids.sort()
@@ -395,18 +404,13 @@ pub fn verify_shot_gate_report_matches_clips(episode_dir: str) -> Vec<str> needs
     for s in rep.shots {
         rep_ids.push(s.shot_id.clone())
         if !disk_ids.contains(s.shot_id) {
-            if mp_ctx.mapping_by_id.contains(s.shot_id) {
-                continue
-            }
+            if mp_ctx.mapping_by_id.contains(s.shot_id) { continue }
             errs.push("stale/legacy shot_id '${s.shot_id}' in $rep_path has no matching clips/${s.shot_id}.png")
             continue
         }
         let clip_path = std.path.join(clips_dir, "${s.shot_id}.png")
         let clip_bytes = bs.security.read_bytes_guarded_capped(clip_path, bs.security.DEFAULT_MAX_IMAGE_BYTES) catch {
-            bs.security.GuardedReadError { message, .. } => {
-                errs.push("unable to read clip PNG '$clip_path': $message")
-                continue
-            }
+            bs.security.GuardedReadError { message, .. } => { errs.push("unable to read clip PNG '$clip_path': $message"); continue }
         }
         if s.byte_size == 0u64 || s.byte_size != clip_bytes.len() {
             errs.push("stale byte_size for '${s.shot_id}' in $rep_path: report=${s.byte_size}, disk=${clip_bytes.len()}")
@@ -424,12 +428,8 @@ pub fn verify_shot_gate_report_matches_clips(episode_dir: str) -> Vec<str> needs
             }
         }
     }
-    for d in disk_ids {
-        if !rep_ids.contains(d) { errs.push("clip 'clips/$d.png' is missing from $rep_path") }
-    }
-    for me in verify_manifest_plan_coverage_in_report(episode_dir, rep, disk_ids, mp_ctx) {
-        errs.push(me.clone())
-    }
+    for d in disk_ids { if !rep_ids.contains(d) { errs.push("clip 'clips/$d.png' is missing from $rep_path") } }
+    for me in verify_manifest_plan_coverage_in_report(episode_dir, rep, disk_ids, mp_ctx) { errs.push(me.clone()) }
     if !rep.passed || rep.min_shot_score < 100u64 {
         errs.push("$rep_path did not pass 100/100 (min_shot_score=${rep.min_shot_score})")
     }

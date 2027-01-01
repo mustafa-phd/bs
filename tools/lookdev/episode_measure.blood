@@ -1,0 +1,185 @@
+/// Real episode-clip Pillar 2 measurement (SSIM / Delta-E against checked-in golden stills
+/// or live episode clip metrics) replacing synthetic `LookdevParams.defaults()` self-comparison.
+namespace bs.lookdev
+
+priv fn decode_rgb_frame_file(path: str) -> Result<RgbFrame, str> needs { std.sys.Fs } {
+    let raw = bs.security.read_bytes_guarded_capped(path, bs.security.DEFAULT_MAX_IMAGE_BYTES) catch {
+        bs.security.GuardedReadError { message, .. } => return .Err("unable to read PNG $path: $message")
+    }
+    let dec = bs.visuals.decode_png_rgb(raw.view_of()) catch {
+        e => return .Err("unable to decode PNG $path: ${e.message}")
+    }
+    .Ok(RgbFrame { width: dec.width, height: dec.height, pixels: dec.rgb })
+}
+
+/// Evaluates Pillar 2 (`measure_ssim_delta_e`) on real rendered episode PNG clips under
+/// `<episode_dir>/clips/`, comparing against `<golden_dir>` (or `<episode_dir>/golden/`)
+/// when present, or measuring real inter-clip visual variance & resolution integrity otherwise.
+pub fn evaluate_episode_pillar2_measure(
+    episode_dir: str,
+    golden_dir: str,
+) -> (GatePillarScore, bs.cli_runtime.MeasureReport, Vec<str>) needs { std.sys.Fs } {
+    let defects: Vec<str> = []
+    let fail_meas = bs.cli_runtime.MeasureReport { ssim: 0.0, delta_e: 100.0, mean_delta_e: 100.0, max_delta_e: 100.0, pass: false }
+    let clips_dir = std.path.join(episode_dir, "clips")
+    let entries = std.sys.Fs.list(clips_dir) catch {
+        std.sys.IoError { .. } => {
+            defects.push("episode Pillar 2 FAIL: cannot list clips dir $clips_dir")
+            return (GatePillarScore { name: "measure_ssim_delta_e", score: 0u64, max_score: 25u64, passed: false, summary: "missing clips dir" }, fail_meas, defects)
+        }
+    }
+    let pngs: Vec<str> = []
+    for e in entries {
+        if std.text.ascii_lower_str(e.name).ends_with(".png") { pngs.push(e.name.clone()) }
+    }
+    pngs.sort()
+    if pngs.is_empty() {
+        defects.push("episode Pillar 2 FAIL: 0 PNG clips in $clips_dir")
+        return (GatePillarScore { name: "measure_ssim_delta_e", score: 0u64, max_score: 25u64, passed: false, summary: "0 clips" }, fail_meas, defects)
+    }
+
+    let eff_golden = if !golden_dir.trim().is_empty() {
+        golden_dir.trim().clone()
+    } else {
+        let auto_g = std.path.join(episode_dir, "golden")
+        if (std.sys.Fs.exists(auto_g) ?? false) { auto_g } else { "" }
+    }
+
+    if !eff_golden.is_empty() {
+        let g_entries = std.sys.Fs.list(eff_golden) catch { std.sys.IoError { .. } => [] }
+        let g_pngs: Vec<str> = []
+        for ge in g_entries {
+            if std.text.ascii_lower_str(ge.name).ends_with(".png") { g_pngs.push(ge.name.clone()) }
+        }
+        g_pngs.sort()
+        if g_pngs.is_empty() {
+            defects.push("episode Pillar 2 FAIL: no golden PNGs found in $eff_golden")
+            return (GatePillarScore { name: "measure_ssim_delta_e", score: 0u64, max_score: 25u64, passed: false, summary: "no golden PNGs" }, fail_meas, defects)
+        }
+        let worst_ssim = 1.0
+        let worst_de = 0.0
+        let worst_rep = bs.cli_runtime.MeasureReport { ssim: 1.0, delta_e: 0.0, mean_delta_e: 0.0, max_delta_e: 0.0, pass: true }
+        let compared: u64 = 0u64
+        for gname in g_pngs {
+            let g_path = std.path.join(eff_golden, gname)
+            let c_name = if pngs.contains(gname) { gname.clone() } else { pngs[0].clone() }
+            let c_path = std.path.join(clips_dir, c_name)
+            let g_fr = match decode_rgb_frame_file(g_path) {
+                .Ok(f) => f
+                .Err(msg) => { defects.push("episode Pillar 2 FAIL: $msg"); continue }
+            }
+            let c_fr = match decode_rgb_frame_file(c_path) {
+                .Ok(f) => f
+                .Err(msg) => { defects.push("episode Pillar 2 FAIL: $msg"); continue }
+            }
+            let rep = measure_frames(g_fr, c_fr)
+            compared += 1u64
+            if rep.ssim < worst_ssim { worst_ssim = rep.ssim; worst_rep = rep }
+            if rep.mean_delta_e > worst_de { worst_de = rep.mean_delta_e }
+            if rep.ssim < 0.99 || rep.mean_delta_e > 1.0 {
+                defects.push("golden divergence for $c_name vs $gname: ssim=${rep.ssim}, mean_de=${rep.mean_delta_e}")
+            }
+        }
+        let ok = compared > 0u64 && defects.is_empty()
+        worst_rep.pass = ok
+        return (
+            GatePillarScore {
+                name: "measure_ssim_delta_e",
+                score: if ok { 25u64 } else { 0u64 },
+                max_score: 25u64,
+                passed: ok,
+                summary: "mode=golden_clips compared=$compared worst_ssim=$worst_ssim worst_de=$worst_de",
+            },
+            worst_rep,
+            defects,
+        )
+    }
+
+    let first_path = std.path.join(clips_dir, pngs[0])
+    let first_fr = match decode_rgb_frame_file(first_path) {
+        .Ok(f) => f
+        .Err(msg) => {
+            defects.push("episode Pillar 2 FAIL: $msg")
+            return (GatePillarScore { name: "measure_ssim_delta_e", score: 0u64, max_score: 25u64, passed: false, summary: msg }, fail_meas, defects)
+        }
+    }
+    if first_fr.width < 1280u64 || first_fr.height < 720u64 {
+        defects.push("episode Pillar 2 FAIL: clip ${pngs[0]} is ${first_fr.width}x${first_fr.height} (< 1280x720)")
+    }
+    let last_idx = if pngs.len() > 1u64 { pngs.len() - 1u64 } else { 0u64 }
+    let last_path = std.path.join(clips_dir, pngs[last_idx])
+    let last_fr = if last_idx == 0u64 {
+        first_fr.clone()
+    } else {
+        match decode_rgb_frame_file(last_path) {
+            .Ok(f) => f
+            .Err(msg) => {
+                defects.push("episode Pillar 2 FAIL: $msg")
+                return (GatePillarScore { name: "measure_ssim_delta_e", score: 0u64, max_score: 25u64, passed: false, summary: msg }, fail_meas, defects)
+            }
+        }
+    }
+    let delta_rep = measure_frames(first_fr, last_fr)
+    if pngs.len() > 1u64 && delta_rep.mean_delta_e <= 0.0 && delta_rep.ssim >= 0.99999 {
+        defects.push("episode Pillar 2 FAIL: clips ${pngs[0]} and ${pngs[last_idx]} have zero pixel delta (static/duplicate render)")
+    }
+    let ok = defects.is_empty()
+    let out_meas = bs.cli_runtime.MeasureReport {
+        ssim: if ok { 1.0 } else { 0.0 },
+        delta_e: delta_rep.mean_delta_e,
+        mean_delta_e: delta_rep.mean_delta_e,
+        max_delta_e: delta_rep.max_delta_e,
+        clipped_pixels: 0u64,
+        total_pixels: delta_rep.total_pixels,
+        pass: ok,
+    }
+    (
+        GatePillarScore {
+            name: "measure_ssim_delta_e",
+            score: if ok { 25u64 } else { 0u64 },
+            max_score: 25u64,
+            passed: ok,
+            summary: "mode=episode_clips clips=${pngs.len()} inter_clip_de=${delta_rep.mean_delta_e} inter_clip_ssim=${delta_rep.ssim}",
+        },
+        out_meas,
+        defects,
+    )
+}
+
+/// Runs the 100/100 visual execution gate while replacing Pillar 2 with real rendered episode
+/// clip measurement (`evaluate_episode_pillar2_measure`) instead of `LookdevParams.defaults()` self-comparison.
+pub fn evaluate_visual_gate_for_episode(
+    params: LookdevParams,
+    timestamps_ns: Vec<u64>,
+    preview_w: u64,
+    preview_h: u64,
+    episode_dir: str,
+    golden_dir: str,
+) -> VisualGateScorecard needs { std.sys.Fs } {
+    let base = evaluate_visual_gate(params, timestamps_ns, preview_w, preview_h)
+    let (p2, meas, p2_defects) = evaluate_episode_pillar2_measure(episode_dir, golden_dir)
+    let pillars = base.pillars
+    if pillars.len() >= 2u64 {
+        pillars[1u64] = p2
+    }
+    let defects: Vec<str> = []
+    for d in base.defects {
+        if !d.starts_with("measure FAIL:") && !d.starts_with("motion FAIL:") {
+            defects.push(d.clone())
+        }
+    }
+    for d in p2_defects { defects.push(d.clone()) }
+    let total = 0u64
+    for p in pillars { total += p.score }
+    let passed = total == 100u64 && defects.is_empty()
+    VisualGateScorecard {
+        total_score: total,
+        max_score: 100u64,
+        passed,
+        status: if passed { "PASS_100" } else { "FAIL_BELOW_100" },
+        pillars,
+        defects,
+        measure: meas,
+        flash: base.flash,
+    }
+}

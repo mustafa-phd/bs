@@ -325,3 +325,25 @@ def test_makefile_preflight_wires_audio_master_beat_grid() -> None:
         "qc must not duplicate bs_audio_master beat-grid already executed by preflight"
     )
 
+
+def test_makefile_enforces_fail_closed_qc_gates_and_real_scorers() -> None:
+    makefile_text = MAKEFILE_PATH.read_text(encoding="utf-8")
+
+    _, geom_recipe = _extract_target_recipe(makefile_text, "geom-qa")
+    assert '--chapter all' in geom_recipe
+    assert '${SCENE_ID:-studio_preflight}' not in geom_recipe
+
+    _, preflight_recipe = _extract_target_recipe(makefile_text, "preflight")
+    assert "ALLOW_INCOMPLETE_SANDBOX" in preflight_recipe
+    assert "NON-RELEASE SANDBOX BYPASS" in preflight_recipe
+    assert "ocr_flags+=(--require-ocr)" in preflight_recipe
+    assert '"$(QC_BIN_DIR)/bs_preflight" preflight' in preflight_recipe
+
+    _, qc_recipe = _extract_target_recipe(makefile_text, "qc")
+    assert "ALLOW_INCOMPLETE_SANDBOX" in qc_recipe
+    assert "lookdev_flags+=(--require-bloodshot-cli)" in qc_recipe
+    assert '"$(QC_BIN_DIR)/bs_shot_qc" episode-gate --episode "$$ep_dir"' in qc_recipe
+    assert '"$(QC_BIN_DIR)/bs_standards_qc" gate --episode "$$ep_dir"' in qc_recipe
+    assert '"$(QC_BIN_DIR)/bs_preflight" qa "$$ep_media"' in qc_recipe
+
+
