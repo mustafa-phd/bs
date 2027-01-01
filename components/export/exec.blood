@@ -41,23 +41,10 @@ pub fn execute_export_command(
     }
 }
 
-/// Ensures the parent directory of `path` exists (creating missing directories via `make_dir_all`).
+/// Validates symlink safety and containment of `path` inside `.`, then ensures its parent
+/// directory exists via `ensure_parent_dir_in_root`.
 pub fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { ExportError } {
-    if path.is_empty() {
-        return
-    }
-    let parent = std.path.parent(path) catch {
-        NotFound => return
-    }
-    if parent.is_empty() || parent == "." {
-        return
-    }
-    std.sys.Fs.make_dir_all(parent) catch {
-        std.sys.IoError { .. } => fail ExportError {
-            code: "EXEC_MKDIR",
-            message: "failed to create output parent directory '$parent' for '$path'",
-        }
-    }
+    let _ = ensure_parent_dir_in_root(".", path)?
 }
 
 priv fn is_preview_png_stage(stage: str) -> bool {
@@ -70,12 +57,21 @@ priv fn is_mp4_output_stage(stage: str) -> bool {
         || stage == "ffmpeg_strip_mp4_meta"
 }
 
+/// Atomically strips FFmpeg's `udta` metadata boxes from an exported MP4 inside `workspace_root`
+/// via `bs.standards.strip_mp4_udta_atomic_in_root`.
+pub fn strip_export_mp4_udta_atomic_in_root(
+    workspace_root: str,
+    path: str,
+) -> bs.standards.Mp4StripReport needs { std.sys.Fs } fails { ExportError } {
+    bs.standards.strip_mp4_udta_atomic_in_root(workspace_root, path) catch {
+        bs.standards.Mp4StripError { code, message } => fail ExportError { code, message }
+    }
+}
+
 /// Atomically strips FFmpeg's `udta` metadata boxes from an exported MP4 inside `.`
 /// via `bs.standards.strip_mp4_udta_atomic`.
 pub fn strip_export_mp4_udta_atomic(path: str) -> bs.standards.Mp4StripReport needs { std.sys.Fs } fails { ExportError } {
-    bs.standards.strip_mp4_udta_atomic(path) catch {
-        bs.standards.Mp4StripError { code, message } => fail ExportError { code, message }
-    }
+    strip_export_mp4_udta_atomic_in_root(".", path)?
 }
 
 priv fn staged_output_path(cmd: ExportCommand, mezzanine_path: str) -> str {
@@ -101,14 +97,16 @@ priv fn staged_output_path(cmd: ExportCommand, mezzanine_path: str) -> str {
     ""
 }
 
-/// Executes every stage in an `ExportPlan` sequentially when `execute == true`,
+/// Executes every stage in an `ExportPlan` sequentially inside `workspace_root` when `execute == true`,
 /// or returns dry-run results when `execute == false`.
-/// Creates missing parent directories for staged output paths when `execute == true`.
+/// Enforces symlink/containment checks and creates missing parent directories for staged output paths
+/// before FFmpeg or Bloodshot writes outputs.
 /// Enforces Q5 sRGB `cICP`/`iCCP` atomic tagging on executed preview PNG stages (`bloodshot_direct_png_*`, `ffmpeg_preview_png_*`).
 /// For every executed `ffprobe_verify` stage, inspects the real MP4 file boxes when present,
 /// parses stdout as native `ffprobe` JSON, and enforces `verify_ffprobe_against_profile`,
 /// failing closed on mismatch, unmeasured fields, or malformed JSON.
-pub fn execute_export_plan(
+pub fn execute_export_plan_in_root(
+    workspace_root: str,
     plan: ExportPlan,
     execute: bool,
 ) -> Vec<bs.cli_runtime.SubprocessExecResult> needs { std.sys.Process, std.sys.Fs } fails { ExportError } {
@@ -130,18 +128,27 @@ pub fn execute_export_plan(
         let staged_out = if execute {
             let out_p = staged_output_path(cmd, plan.mezzanine_path)
             if !out_p.is_empty() {
-                ensure_parent_dir(out_p)?
+                ensure_parent_dir_in_root(workspace_root, out_p)?
+            } else {
+                ""
             }
-            out_p
         } else {
             ""
         }
         let res = execute_export_command(cmd, execute)?
         if execute && is_preview_png_stage(cmd.stage) {
-            let _ = tag_preview_png_atomic(staged_out)?
+            let _ = if workspace_root == "." {
+                tag_preview_png_atomic(staged_out)?
+            } else {
+                tag_preview_png_atomic_in_root(workspace_root, staged_out, bs.security.DEFAULT_MAX_IMAGE_BYTES)?
+            }
         }
         if execute && is_mp4_output_stage(cmd.stage) && !staged_out.is_empty() {
-            let _ = strip_export_mp4_udta_atomic(staged_out)?
+            let _ = if workspace_root == "." {
+                strip_export_mp4_udta_atomic(staged_out)?
+            } else {
+                strip_export_mp4_udta_atomic_in_root(workspace_root, staged_out)?
+            }
         }
         if execute && cmd.stage == "ffprobe_verify" {
             let probe_target = if !cmd.args.is_empty() {
@@ -151,11 +158,18 @@ pub fn execute_export_plan(
             } else {
                 ""
             }
-            let mp4_opt: Option<ExportMp4Boxes> = if !probe_target.is_empty()
-                && probe_target.ends_with(".mp4")
-                && (std.sys.Fs.exists(probe_target) ?? false)
+            let probe_full = if workspace_root == "." || probe_target.starts_with("/") {
+                probe_target.clone()
+            } else if !probe_target.is_empty() {
+                std.path.join(workspace_root, probe_target)
+            } else {
+                ""
+            }
+            let mp4_opt: Option<ExportMp4Boxes> = if !probe_full.is_empty()
+                && probe_full.ends_with(".mp4")
+                && (std.sys.Fs.exists(probe_full) ?? false)
             {
-                let boxes = inspect_mp4_boxes_file(probe_target) catch {
+                let boxes = inspect_mp4_boxes_file(probe_full) catch {
                     std.sys.IoError { .. } => fail ExportError {
                         code: "PROBE_MP4_IO",
                         message: "failed to inspect MP4 container boxes for '$probe_target'",
@@ -177,4 +191,13 @@ pub fn execute_export_plan(
         results.push(res)
     }
     results
+}
+
+/// Executes every stage in an `ExportPlan` sequentially inside `.` when `execute == true`,
+/// or returns dry-run results when `execute == false`.
+pub fn execute_export_plan(
+    plan: ExportPlan,
+    execute: bool,
+) -> Vec<bs.cli_runtime.SubprocessExecResult> needs { std.sys.Process, std.sys.Fs } fails { ExportError } {
+    execute_export_plan_in_root(".", plan, execute)?
 }

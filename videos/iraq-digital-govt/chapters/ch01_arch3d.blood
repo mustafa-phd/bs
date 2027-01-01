@@ -158,45 +158,6 @@ pub fn shot_camera(shot_idx: u64) -> bs.visuals.ShotCamera3D {
     }
 }
 
-/// Uniform C2-continuous cubic B-spline evaluator for scalar tracks over `t_in in [0, duration_s]`.
-/// Guarantees continuous position, velocity, AND acceleration across every segment with ZERO holds or stops.
-priv fn eval_bspline_f64(pts: Vec<f64>, duration_s: f64, t_in: f64) -> f64 {
-    let n = pts.len()
-    if n == 0u64 { return 0.0 }
-    if n < 4u64 { return pts[0] }
-    let seg_count = n - 3u64
-    let t = std.num.clamp(t_in, 0.0, duration_s)
-    let s = (t / duration_s) * seg_count.to_f64()
-    let seg_raw = std.f64.floor(s).to_u64()
-    let seg = if seg_raw >= seg_count { seg_count - 1u64 } else { seg_raw }
-    let u = std.num.clamp(s - seg.to_f64(), 0.0, 1.0)
-    let u2 = u * u
-    let u3 = u2 * u
-    let om = 1.0 - u
-    let b0 = (om * om * om) / 6.0
-    let b1 = (3.0 * u3 - 6.0 * u2 + 4.0) / 6.0
-    let b2 = (-3.0 * u3 + 3.0 * u2 + 3.0 * u + 1.0) / 6.0
-    let b3 = u3 / 6.0
-    b0 * pts[seg] + b1 * pts[seg + 1u64] + b2 * pts[seg + 2u64] + b3 * pts[seg + 3u64]
-}
-
-/// Uniform C2-continuous cubic B-spline evaluator for 3D camera tracks over `t_in in [0, duration_s]`.
-priv fn eval_bspline_v3(pts: Vec<bs.visuals.V3>, duration_s: f64, t_in: f64) -> bs.visuals.V3 {
-    let xs: Vec<f64> = []
-    let ys: Vec<f64> = []
-    let zs: Vec<f64> = []
-    for p in pts {
-        xs.push(p.x)
-        ys.push(p.y)
-        zs.push(p.z)
-    }
-    bs.visuals.v3(
-        eval_bspline_f64(xs, duration_s, t_in),
-        eval_bspline_f64(ys, duration_s, t_in),
-        eval_bspline_f64(zs, duration_s, t_in),
-    )
-}
-
 /// Narration-synced duration (`10.0s` = `broadcast_duration_s` for `S01Hook` in `episode_facts.blood`, trimmed by 5.0s).
 pub const S01_FLYTHROUGH_DURATION_S: f64 = 10.0
 
@@ -225,23 +186,50 @@ pub fn ch01_s01_choreography_spec() -> bs.motion.CameraChoreographySpec {
     }
 }
 
-/// Evaluates ONE continuous C2-smooth cubic B-spline drone fly-through camera for `S01Hook`
+/// Evaluates ONE continuous `Catmull-Rom` spline drone fly-through camera for `S01Hook`
+/// with distance-scaled `breathe` and gate-transit exponential impact shake,
 /// dynamically scaled to `ch01_shot_duration_s(1u64)` (`0.0..duration_s`).
 pub fn eval_s01_choreography_camera(t_s: f64) -> bs.visuals.ShotCamera3D {
     let dur_s = ch01_shot_duration_s(1u64)
     let t = std.num.clamp(t_s, 0.0, dur_s)
     let spec = ch01_s01_choreography_spec()
-    let eye_pts: Vec<bs.visuals.V3> = []
-    let tgt_pts: Vec<bs.visuals.V3> = []
-    let focal_vals: Vec<f64> = []
+    let scaled_wps: Vec<bs.motion.CameraWaypoint> = []
     for wp in spec.waypoints {
-        eye_pts.push(bs.visuals.v3(wp.eye.x, wp.eye.y, wp.eye.z))
-        tgt_pts.push(bs.visuals.v3(wp.target.x, wp.target.y, wp.target.z))
-        focal_vals.push(wp.focal_m)
+        scaled_wps.push(bs.motion.CameraWaypoint {
+            beat: wp.beat,
+            eye: wp.eye,
+            target: wp.target,
+            focal_m: wp.focal_m * 0.05,
+            f_stop: wp.f_stop,
+        })
     }
-    let eye = eval_bspline_v3(eye_pts, dur_s, t)
-    let target = eval_bspline_v3(tgt_pts, dur_s, t)
-    let focal = eval_bspline_f64(focal_vals, dur_s, t)
+    let base_c = bs.engine_bridge.eval_catmull_rom_track(
+        bs.engine_bridge.CameraTrack {
+            waypoints: scaled_wps,
+            duration_s: dur_s,
+            sensor_height_m: 0.024,
+            tension: 0.5,
+        },
+        t,
+    )
+    let br = bs.engine_bridge.BreatheSpec {
+        amp_m: 0.008,
+        slow_freq_hz: 0.24,
+        fast_freq_hz: 1.15,
+        fast_ratio: 0.28,
+        seed: 31u32,
+    }
+    let imp = bs.engine_bridge.ImpactShakeSpec {
+        impact_times_s: [dur_s * 0.5],
+        amp_m: 0.010,
+        tau_s: 0.22,
+        freq_hz: 10.0,
+        seed: 97u32,
+    }
+    let cam = bs.engine_bridge.apply_camera_handheld_fx(base_c, br, imp, t)
+    let eye = bs.visuals.v3(cam.camera.eye.x, cam.camera.eye.y, cam.camera.eye.z)
+    let target = bs.visuals.v3(cam.camera.target.x, cam.camera.target.y, cam.camera.target.z)
+    let focal = cam.camera.focal_m * 20.0
     let vista_mix = std.num.clamp((-eye.z - 6.8) / 14.0, 0.0, 1.0)
     bs.visuals.ShotCamera3D {
         eye,
@@ -308,10 +296,16 @@ pub fn eval_s02_choreography_camera(t_s: f64) -> bs.visuals.ShotCamera3D {
         let t2 = bs.visuals.v3_mix(p_mid_tgt, p_b_tgt, u)
         (bs.visuals.v3_mix(e1, e2, u), bs.visuals.v3_mix(t1, t2, u), 1.56 + 0.10 * u)
     } else if t < 9.5 {
-        let dt = t - 4.0
-        let bx = 0.022 * std.f64.sin(dt * 1.1)
-        let by = 0.012 * std.f64.sin(dt * 0.85)
-        (bs.visuals.v3(p_b_eye.x + bx, p_b_eye.y + by, p_b_eye.z), p_b_tgt, 1.66)
+        let br = bs.engine_bridge.eval_camera_breathe(
+            bs.engine_bridge.BreatheSpec { amp_m: 0.010, slow_freq_hz: 0.24, fast_freq_hz: 1.15, fast_ratio: 0.28, seed: 62u32 },
+            2.75,
+            t_s,
+        )
+        let sh = bs.engine_bridge.eval_impact_shake(
+            bs.engine_bridge.ImpactShakeSpec { impact_times_s: [4.0 * (dur_s / 15.0)], amp_m: 0.008, tau_s: 0.18, freq_hz: 9.0, seed: 194u32 },
+            t_s,
+        )
+        (bs.visuals.v3(p_b_eye.x + br.x + sh.x, p_b_eye.y + br.y + sh.y, p_b_eye.z + br.z + sh.z), p_b_tgt, 1.66)
     } else if t < 10.6 {
         let u = ease_quint_01((t - 9.5) / 1.1)
         let arc_y = 0.24 * std.f64.sin(3.14159265 * u)
@@ -319,10 +313,16 @@ pub fn eval_s02_choreography_camera(t_s: f64) -> bs.visuals.ShotCamera3D {
         let tg = bs.visuals.v3_mix(p_b_tgt, p_c_tgt, u)
         (bs.visuals.v3(e.x, e.y + arc_y, e.z), tg, 1.66 - 0.04 * std.f64.sin(3.14159265 * u))
     } else {
-        let dt = t - 10.6
-        let bx = 0.022 * std.f64.sin(dt * 1.1)
-        let by = 0.012 * std.f64.sin(dt * 0.85)
-        (bs.visuals.v3(p_c_eye.x + bx, p_c_eye.y + by, p_c_eye.z), p_c_tgt, 1.66)
+        let br = bs.engine_bridge.eval_camera_breathe(
+            bs.engine_bridge.BreatheSpec { amp_m: 0.010, slow_freq_hz: 0.24, fast_freq_hz: 1.15, fast_ratio: 0.28, seed: 67u32 },
+            2.75,
+            t_s,
+        )
+        let sh = bs.engine_bridge.eval_impact_shake(
+            bs.engine_bridge.ImpactShakeSpec { impact_times_s: [10.6 * (dur_s / 15.0)], amp_m: 0.008, tau_s: 0.18, freq_hz: 9.0, seed: 199u32 },
+            t_s,
+        )
+        (bs.visuals.v3(p_c_eye.x + br.x + sh.x, p_c_eye.y + br.y + sh.y, p_c_eye.z + br.z + sh.z), p_c_tgt, 1.66)
     }
 
     let leg_mix = std.num.clamp((eye.x - 1.5) / 5.5, 0.0, 1.0)
