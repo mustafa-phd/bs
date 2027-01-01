@@ -1,0 +1,236 @@
+/// Pure-Blood Arabic RTL contextual shaper and visual BiDi run orderer (`bs.engine_bridge`).
+/// Zero `.Process` calls, zero external dependencies: normalizes Arabic NFC pairs and
+/// Eastern Arabic-Indic numerals, assigns contextual joining forms (`Isol`, `Init`, `Medi`,
+/// `Fina`) for OpenType `GSUB` lookup, and emits visual left-to-right glyph order for RTL lines
+/// while preserving embedded LTR numeric/Latin spans.
+namespace bs.engine_bridge
+
+@derive(Copy, Eq)
+pub enum ArabicForm {
+    Isol
+    Init
+    Medi
+    Fina
+}
+
+@derive(Copy, Eq)
+priv enum JoinClass {
+    NonJoin
+    RightOnly
+    Dual
+    Transparent
+}
+
+@derive(Copy)
+pub struct ShapedGlyphSpec {
+    pub cp: u32
+    pub form: ArabicForm
+    pub is_arabic: bool
+}
+
+priv fn is_arabic_letter_or_mark(cp: u32) -> bool {
+    (cp >= 1536u32 && cp <= 1791u32)
+        || (cp >= 1872u32 && cp <= 1919u32)
+        || (cp >= 2208u32 && cp <= 2303u32)
+}
+
+priv fn is_bidi_control(cp: u32) -> bool {
+    cp == 8206u32      // LRM
+        || cp == 8207u32 // RLM
+        || (cp >= 8234u32 && cp <= 8238u32) // LRE..RLO
+        || (cp >= 8294u32 && cp <= 8297u32) // LRI..PDI
+}
+
+priv fn is_ltr_char(cp: u32) -> bool {
+    (cp >= 48u32 && cp <= 57u32)       // 0..9
+        || (cp >= 65u32 && cp <= 90u32)  // A..Z
+        || (cp >= 97u32 && cp <= 122u32) // a..z
+}
+
+priv fn is_ltr_cont(cp: u32) -> bool {
+    is_ltr_char(cp)
+        || cp == 46u32   // '.'
+        || cp == 44u32   // ','
+        || cp == 37u32   // '%'
+        || cp == 43u32   // '+'
+        || cp == 45u32   // '-'
+        || cp == 47u32   // '/'
+        || cp == 58u32   // ':'
+        || cp == 8211u32 // en-dash
+}
+
+priv fn arabic_join_class(cp: u32) -> JoinClass {
+    // Transparent Arabic diacritics / harakat
+    if (cp >= 1611u32 && cp <= 1631u32) || cp == 1648u32 {
+        return .Transparent
+    }
+    // Right-joining Arabic letters (Alef variants, Teh Marbuta, Dal, Thal, Reh, Zain, Waw, Alef Maksura)
+    if cp == 1570u32 || cp == 1571u32 || cp == 1572u32 || cp == 1573u32
+        || cp == 1575u32 || cp == 1577u32
+        || cp == 1583u32 || cp == 1584u32 || cp == 1585u32 || cp == 1586u32
+        || cp == 1608u32 || cp == 1609u32 || cp == 1649u32
+    {
+        return .RightOnly
+    }
+    // Dual-joining Arabic letters (Yeh with Hamza, Beh..Ghain, Tatweel..Yeh)
+    if cp == 1574u32 || cp == 1576u32
+        || (cp >= 1578u32 && cp <= 1582u32)
+        || (cp >= 1587u32 && cp <= 1594u32)
+        || (cp >= 1600u32 && cp <= 1607u32)
+        || cp == 1610u32
+    {
+        return .Dual
+    }
+    .NonJoin
+}
+
+priv fn normalize_scalars(raw: str) -> Vec<u32> {
+    let raw_cps: Vec<u32> = []
+    for ch in raw.chars() {
+        let cp: u32 = ch
+        if is_bidi_control(cp) { continue }
+        // Normalize Eastern Arabic-Indic digits (0660..0669) and Extended (06F0..06F9) to ASCII
+        if cp >= 1632u32 && cp <= 1641u32 {
+            raw_cps.push(48u32 + (cp - 1632u32))
+        } else if cp >= 1776u32 && cp <= 1785u32 {
+            raw_cps.push(48u32 + (cp - 1776u32))
+        } else if cp == 1642u32 {
+            raw_cps.push(37u32)
+        } else if cp == 160u32 {
+            // NBSP -> regular space for glyph lookup
+            raw_cps.push(32u32)
+        } else {
+            raw_cps.push(cp)
+        }
+    }
+    // Compose Arabic NFC pairs (Alef/Waw/Yeh + Hamza/Madda)
+    let out: Vec<u32> = []
+    let i = 0u64
+    while i < raw_cps.len() {
+        let c = raw_cps[i]
+        if i + 1u64 < raw_cps.len() {
+            let nxt = raw_cps[i + 1u64]
+            let merged = 0u32
+            if c == 1575u32 && nxt == 1619u32 { merged = 1570u32 }
+            else if c == 1575u32 && nxt == 1620u32 { merged = 1571u32 }
+            else if c == 1608u32 && nxt == 1620u32 { merged = 1572u32 }
+            else if c == 1575u32 && nxt == 1621u32 { merged = 1573u32 }
+            else if c == 1610u32 && nxt == 1620u32 { merged = 1574u32 }
+            if merged != 0u32 {
+                out.push(merged)
+                i += 2u64
+                continue
+            }
+        }
+        out.push(c)
+        i += 1u64
+    }
+    out
+}
+
+priv fn prev_joining_class(cps: Vec<u32>, idx: u64) -> JoinClass {
+    let k = idx
+    while k > 0u64 {
+        k -= 1u64
+        let jc = arabic_join_class(cps[k])
+        if jc != .Transparent { return jc }
+    }
+    .NonJoin
+}
+
+priv fn next_joining_class(cps: Vec<u32>, idx: u64) -> JoinClass {
+    let k = idx + 1u64
+    while k < cps.len() {
+        let jc = arabic_join_class(cps[k])
+        if jc != .Transparent { return jc }
+        k += 1u64
+    }
+    .NonJoin
+}
+
+priv fn mirror_rtl_punct(cp: u32) -> u32 {
+    if cp == 40u32 { return 41u32 }
+    if cp == 41u32 { return 40u32 }
+    if cp == 91u32 { return 93u32 }
+    if cp == 93u32 { return 91u32 }
+    cp
+}
+
+/// Shapes a UTF-8 string into logical contextual `ShapedGlyphSpec` items (`Isol`/`Init`/`Medi`/`Fina`).
+pub fn shape_arabic_logical(raw: str) -> Vec<ShapedGlyphSpec> {
+    let cps = normalize_scalars(raw)
+    let out: Vec<ShapedGlyphSpec> = Vec.with_capacity(cps.len())
+    for i in 0u64..cps.len() {
+        let cp = cps[i]
+        let jc = arabic_join_class(cp)
+        let form: ArabicForm = match jc {
+            .Dual => {
+                let p = prev_joining_class(cps, i)
+                let n = next_joining_class(cps, i)
+                let join_prev = p == .Dual
+                let join_next = n == .Dual || n == .RightOnly
+                if join_prev && join_next { .Medi }
+                else if join_prev { .Fina }
+                else if join_next { .Init }
+                else { .Isol }
+            }
+            .RightOnly => {
+                let p = prev_joining_class(cps, i)
+                if p == .Dual { .Fina } else { .Isol }
+            }
+            _ => .Isol
+        }
+        out.push(ShapedGlyphSpec {
+            cp,
+            form,
+            is_arabic: is_arabic_letter_or_mark(cp),
+        })
+    }
+    out
+}
+
+/// Reorders shaped logical items into visual left-to-right drawing order for an RTL line,
+/// reversing Arabic runs while keeping embedded LTR numeric/Latin spans left-to-right.
+pub fn reorder_visual_rtl(logical: Vec<ShapedGlyphSpec>) -> Vec<ShapedGlyphSpec> {
+    let n = logical.len()
+    if n == 0u64 { return [] }
+    // Group into segments: LTR runs stay forward, everything else is reversed within RTL line
+    let rev: Vec<ShapedGlyphSpec> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let item = logical[i]
+        if is_ltr_char(item.cp) {
+            let start = i
+            i += 1u64
+            while i < n && is_ltr_cont(logical[i].cp) {
+                i += 1u64
+            }
+            // Trim trailing punctuation from LTR run
+            let end = i
+            while end > start + 1u64 && !is_ltr_char(logical[end - 1u64].cp) && logical[end - 1u64].cp != 37u32 {
+                end -= 1u64
+            }
+            // Push LTR run in reversed order so final full-line reverse restores LTR order!
+            let k = end
+            while k > start {
+                k -= 1u64
+                rev.push(logical[k])
+            }
+            i = end
+        } else {
+            rev.push(ShapedGlyphSpec {
+                cp: mirror_rtl_punct(item.cp),
+                form: item.form,
+                is_arabic: item.is_arabic,
+            })
+            i += 1u64
+        }
+    }
+    let visual: Vec<ShapedGlyphSpec> = Vec.with_capacity(rev.len())
+    let j = rev.len()
+    while j > 0u64 {
+        j -= 1u64
+        visual.push(rev[j])
+    }
+    visual
+}
