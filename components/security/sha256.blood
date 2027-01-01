@@ -99,6 +99,34 @@ priv fn sha256_compress_block(
     st[7] = st[7] + h
 }
 
+@overflow(wrap)
+priv fn sha256_finalize_hex(
+    rem: [u8],
+    total_len: u64,
+    kv: [u32],
+    mut w: Vec<u32>,
+    mut st: Vec<u32>,
+) -> str {
+    let tail = std.bytes.Bytes.with_capacity(128u64)
+    if !rem.is_empty() {
+        tail.push_bytes(rem)
+    }
+    tail.push_byte(0x80u8)
+    while (tail.len() % 64u64) != 56u64 {
+        tail.push_byte(0u8)
+    }
+    tail.push_u64_be(total_len * 8u64)
+    let tbuf = tail.view_of()
+    for blk in 0u64..(tbuf.len() / 64u64) {
+        sha256_compress_block(tbuf, blk * 64u64, kv, mut w, mut st)
+    }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..8u64 {
+        push_u32_hex(mut out, st[i])
+    }
+    out.to_str() catch { std.Malformed { .. } => "0000000000000000000000000000000000000000000000000000000000000000" }
+}
+
 /// Computes the FIPS 180-4 SHA-256 digest of `data` as a 64-character lowercase hex string.
 /// Streams 64-byte blocks directly from `data` without copying the input buffer.
 @overflow(wrap)
@@ -110,36 +138,12 @@ pub fn sha256_bytes(data: [u8]) -> str {
         0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32,
     ]
     let w: Vec<u32> = Vec.filled(64u64, 0u32)
-
     let orig_len = data.len()
     let full_blocks = orig_len / 64u64
     for blk in 0u64..full_blocks {
         sha256_compress_block(data, blk * 64u64, kv, mut w, mut st)
     }
-
-    // Pad only the final remainder (< 64 bytes) into a tiny 64- or 128-byte tail buffer
-    let rem_start = full_blocks * 64u64
-    let tail = std.bytes.Bytes.with_capacity(128u64)
-    if rem_start < orig_len {
-        tail.push_bytes(data[rem_start..orig_len])
-    }
-    tail.push_byte(0x80u8)
-    while (tail.len() % 64u64) != 56u64 {
-        tail.push_byte(0u8)
-    }
-    tail.push_u64_be(orig_len * 8u64)
-
-    let tbuf = tail.view_of()
-    let tail_blocks = tbuf.len() / 64u64
-    for blk in 0u64..tail_blocks {
-        sha256_compress_block(tbuf, blk * 64u64, kv, mut w, mut st)
-    }
-
-    let out = std.bytes.Bytes.with_capacity(64u64)
-    for i in 0u64..8u64 {
-        push_u32_hex(mut out, st[i])
-    }
-    out.to_str() catch { std.Malformed { .. } => "0000000000000000000000000000000000000000000000000000000000000000" }
+    sha256_finalize_hex(data[(full_blocks * 64u64)..orig_len], orig_len, kv, mut w, mut st)
 }
 
 /// Validates a 64-character lowercase hexadecimal SHA-256 digest (trimmed of leading/trailing whitespace).
@@ -164,24 +168,113 @@ pub fn sha256_str(s: str) -> str {
     sha256_bytes(raw.view_of())
 }
 
-/// Maximum file size (128 MiB) read by `sha256_file` before failing closed.
+/// Legacy 128 MiB cap constant retained for explicit `sha256_file_capped` callers.
 pub const MAX_SHA256_FILE_BYTES: u64 = 134217728u64
 
-/// Verifies `path` is a regular file with byte length `<= max_bytes` via `std.sys.Fs.stat`
-/// before reading raw bytes and computing its FIPS 180-4 SHA-256 hex digest.
-pub fn sha256_file_capped(path: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { SecurityError } {
-    let raw = read_bytes_guarded_capped(path, max_bytes) catch {
-        GuardedReadError { kind, message } => {
-            let code = if kind == .TooLarge { "SHA256_SIZE_EXCEEDED" } else { "SHA256_READ_FAIL" }
-            fail SecurityError { code, message: "SHA-256 read failed for $path: $message" }
+@overflow(wrap)
+priv fn sha256_file_stream(
+    path: str,
+    max_bytes_opt: Option<u64>,
+) -> str needs { std.sys.Fs } fails { SecurityError } {
+    if max_bytes_opt is .Some(lim) {
+        if lim == 0u64 {
+            fail SecurityError {
+                code: "SHA256_SIZE_EXCEEDED",
+                message: "SHA-256 read failed for $path: max_bytes limit must be greater than 0",
+            }
         }
     }
-    sha256_bytes(raw.view_of())
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow) catch {
+        std.sys.IoError { .. } => fail SecurityError {
+            code: "SHA256_READ_FAIL",
+            message: "SHA-256 read failed for $path: unable to open regular file",
+        }
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { .. } => fail SecurityError {
+            code: "SHA256_READ_FAIL",
+            message: "SHA-256 read failed for $path: unable to stat open descriptor",
+        }
+    }
+    if st.kind != std.sys.FileKind.File {
+        fail SecurityError {
+            code: "SHA256_READ_FAIL",
+            message: "SHA-256 read failed for $path: not a regular file",
+        }
+    }
+    if max_bytes_opt is .Some(lim) {
+        if st.len > lim {
+            fail SecurityError {
+                code: "SHA256_SIZE_EXCEEDED",
+                message: "SHA-256 read failed for $path: ${st.len} bytes exceeds ${lim}-byte limit",
+            }
+        }
+    }
+
+    let k = sha256_k()
+    let kv = k.view_of()
+    let st_h: Vec<u32> = [
+        0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32,
+        0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32,
+    ]
+    let w: Vec<u32> = Vec.filled(64u64, 0u32)
+    let pending = std.bytes.Bytes.with_capacity(65600u64)
+    let total_len: u64 = 0u64
+
+    while true {
+        let want = if max_bytes_opt is .Some(lim) {
+            let remaining = lim - total_len
+            if remaining >= 65536u64 { 65536u64 } else { remaining + 1u64 }
+        } else {
+            65536u64
+        }
+        let n = std.sys.Fs.read_some_max(fd, mut pending, want) catch {
+            std.sys.IoError { .. } => fail SecurityError {
+                code: "SHA256_READ_FAIL",
+                message: "SHA-256 read failed for $path: I/O error while streaming",
+            }
+        }
+        if n == 0u64 {
+            break
+        }
+        total_len += n
+        if max_bytes_opt is .Some(lim) {
+            if total_len > lim {
+                fail SecurityError {
+                    code: "SHA256_SIZE_EXCEEDED",
+                    message: "SHA-256 read failed for $path: exceeds ${lim}-byte limit during read",
+                }
+            }
+        }
+        let plen = pending.len()
+        let full_blocks = plen / 64u64
+        if full_blocks > 0u64 {
+            let pview = pending.view_of()
+            for blk in 0u64..full_blocks {
+                sha256_compress_block(pview, blk * 64u64, kv, mut w, mut st_h)
+            }
+            let consumed = full_blocks * 64u64
+            let next_pending = std.bytes.Bytes.with_capacity(65600u64)
+            if consumed < plen {
+                next_pending.push_bytes(pview[consumed..plen])
+            }
+            pending = next_pending
+        }
+    }
+
+    sha256_finalize_hex(pending.view_of(), total_len, kv, mut w, mut st_h)
 }
 
-/// Reads raw bytes from `path` (up to `MAX_SHA256_FILE_BYTES`) and computes its FIPS 180-4 SHA-256 hex digest.
+/// Streams `path` in 64 KiB chunks (enforcing `max_bytes`) and computes its FIPS 180-4 SHA-256 hex digest.
+pub fn sha256_file_capped(path: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { SecurityError } {
+    sha256_file_stream(path, .Some(max_bytes))?
+}
+
+/// Streams `path` in 64 KiB chunks without a 128 MiB in-memory cap (supporting full-length
+/// 48 kHz 24-bit WAV masters and 8K60 MP4s) and computes its FIPS 180-4 SHA-256 hex digest.
 pub fn sha256_file(path: str) -> str needs { std.sys.Fs } fails { SecurityError } {
-    sha256_file_capped(path, MAX_SHA256_FILE_BYTES)?
+    sha256_file_stream(path, .None)?
 }
 
 /// Verifies that the on-disk SHA-256 digest of `path` matches `expected_hex` (case-insensitive).

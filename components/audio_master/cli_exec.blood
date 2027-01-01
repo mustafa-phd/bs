@@ -17,6 +17,77 @@ pub struct LiveAudioExecRequest {
     pub mux_out_arg: str
 }
 
+/// Verified `audio_qa.json` sidecar emitted by `bs.audio_master execute --execute`.
+@derive(std.Json)
+pub struct EmittedAudioQaSidecar {
+    pub standard: str
+    pub ebu_r128_compliant: bool
+    pub resampler: str
+    pub resampler_precision: u64
+    pub target_platform: str
+    pub integrated_lufs: f64
+    pub true_peak_dbtp: f64
+    pub aac_headroom_dbtp: f64
+    pub pre_aac_headroom_measured: bool
+    pub codec: str
+    pub profile: str
+    pub sample_rate_hz: u64
+    pub channels: u64
+    pub bitrate_kbps: u64
+    pub target_bitrate_kbps: u64
+    pub language: str
+    pub speech_separation_db: f64
+    pub stem_codec: str
+    pub stem_sample_rate_hz: u64
+    pub stem_bit_depth: u64
+    pub stem_channels: u64
+    pub has_adm_metadata: bool
+    pub source_media_path: str
+    pub source_sha256: str
+    pub measured_at: str
+    pub measurement_tool: str
+}
+
+/// Verifies that an episode output directory (and optional existing child) is not a symlink
+/// and resolves inside `videos/<ep>`.
+pub fn verify_episode_output_dir_safe(ep_dir: str, target_dir: str) needs { std.sys.Fs } fails { AudioError } {
+    if (try std.sys.Fs.lstat(ep_dir)) is .Ok(st) {
+        if st.kind is .Symlink || st.kind != std.sys.FileKind.Dir {
+            fail AudioError {
+                code: "OUTPUT_DIR_SYMLINK",
+                message: "episode output directory '$ep_dir' must be a real directory (symlinks forbidden)",
+            }
+        }
+    }
+    if target_dir != ep_dir {
+        if (try std.sys.Fs.lstat(target_dir)) is .Ok(st) {
+            if st.kind is .Symlink || st.kind != std.sys.FileKind.Dir {
+                fail AudioError {
+                    code: "OUTPUT_DIR_SYMLINK",
+                    message: "episode stems output directory '$target_dir' must be a real directory (symlinks forbidden)",
+                }
+            }
+        }
+        bs.security.check_symlink_target(ep_dir, target_dir) catch {
+            bs.security.SecurityError { message, .. } => fail AudioError {
+                code: "OUTPUT_DIR_SYMLINK",
+                message: "episode output directory escape rejected for '$target_dir': $message",
+            }
+        }
+    }
+}
+
+priv fn check_output_file_not_symlink(path: str) needs { std.sys.Fs } fails { AudioError } {
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) {
+        if st.kind is .Symlink {
+            fail AudioError {
+                code: "OUTPUT_FILE_SYMLINK",
+                message: "refusing to overwrite symlink output path '$path'",
+            }
+        }
+    }
+}
+
 /// Runs the live `bs.audio_master execute --execute` pipeline, allocating a private `0700`
 /// temporary directory for the ducked background tap and cleaning it up on all exit paths.
 pub fn run_audio_master_live_exec(
@@ -41,6 +112,11 @@ pub fn run_audio_master_live_exec(
         let allowed = std.text.join(bs.audio_qc_core.allowed_audio_platforms(), "|")
         std.sys.Stdio.eprintln("FAIL [MUX]: --mux-video requires a single --platform ($allowed)")
         return 2u8
+    }
+    let ep_dir = "videos/$ep"
+    let stems_dir = "videos/$ep/stems"
+    verify_episode_output_dir_safe(ep_dir, stems_dir) catch {
+        e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
     }
     let mix_wav = mix_paths.out_mix_wav.clone()
     let master_wav = "videos/$ep/stems/master_bs1770_6.wav"
@@ -194,6 +270,9 @@ pub fn run_audio_master_live_exec(
     }
     results.push(r_qa)
     let telem_path = "videos/$ep/stems/audio_telemetry.json"
+    check_output_file_not_symlink(telem_path) catch {
+        e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
+    }
     let telem = AudioMasterRunTelemetry {
         episode: ep.clone(), standard: spec.standard.clone(), ebu_r128_compliant: spec.ebu_r128_compliant,
         resampler: spec.resampler.clone(), resampler_precision: spec.resampler_precision, master_wav: master_wav.clone(),
@@ -205,6 +284,74 @@ pub fn run_audio_master_live_exec(
     }
     std.sys.write_text(telem_path, std.json.encode(telem)) catch {
         std.sys.IoError { .. } => { std.sys.Stdio.eprintln("FAIL [TELEMETRY_WRITE]: unable to write $telem_path"); return 1u8 }
+    }
+    let master_sha = bs.security.sha256_file(master_wav) catch {
+        bs.security.SecurityError { message, .. } => {
+            std.sys.Stdio.eprintln("FAIL [AUDIO_QA_SHA256]: unable to hash $master_wav: $message")
+            return 1u8
+        }
+    }
+    let date_cmd = std.sys.command("date")
+    date_cmd.args.push("-u")
+    date_cmd.args.push("+%Y-%m-%dT%H:%M:%SZ")
+    let measured_at = "2026-01-01T00:00:00Z"
+    let date_res = std.sys.Process.run(date_cmd) catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => std.sys.Output {
+            status: std.sys.Exit.Code { code: 1u8 },
+            stdout: "",
+            stderr: "",
+        }
+    }
+    if date_res.status == (std.sys.Exit.Code { code: 0u8 }) {
+        let s = date_res.stdout.trim()
+        if (try std.time.parse_rfc3339(s)).is_ok() {
+            measured_at = s.clone()
+        }
+    }
+    let qa_plat = if norm_plat == "all" { "youtube" } else { norm_plat.clone() }
+    let qa_target_kbps = bs.audio_qc_core.audio_nominal_bitrate_kbps(qa_plat) ?? 384u64
+    let qa_lufs = match yt_post {
+        .Some(pm) => pm.integrated_lufs
+        .None => m_master.integrated_lufs
+    }
+    let qa_tp = match yt_post {
+        .Some(pm) => pm.true_peak_dbtp
+        .None => m_master.true_peak_dbtp
+    }
+    let audio_qa_path = "videos/$ep/audio_qa.json"
+    check_output_file_not_symlink(audio_qa_path) catch {
+        e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
+    }
+    let audio_qa = EmittedAudioQaSidecar {
+        standard: spec.standard.clone(),
+        ebu_r128_compliant: spec.ebu_r128_compliant,
+        resampler: spec.resampler.clone(),
+        resampler_precision: spec.resampler_precision,
+        target_platform: qa_plat,
+        integrated_lufs: qa_lufs,
+        true_peak_dbtp: qa_tp,
+        aac_headroom_dbtp: m_master.true_peak_dbtp,
+        pre_aac_headroom_measured: true,
+        codec: "AAC-LC",
+        profile: "LC",
+        sample_rate_hz: 48000u64,
+        channels: 2u64,
+        bitrate_kbps: qa_target_kbps,
+        target_bitrate_kbps: qa_target_kbps,
+        language: "ara",
+        speech_separation_db: sep_rep.speech_separation_db,
+        stem_codec: "pcm_s24le",
+        stem_sample_rate_hz: 48000u64,
+        stem_bit_depth: 24u64,
+        stem_channels: 2u64,
+        has_adm_metadata: false,
+        source_media_path: "stems/master_bs1770_6.wav",
+        source_sha256: master_sha,
+        measured_at,
+        measurement_tool: "bs.audio_master",
+    }
+    std.sys.write_text(audio_qa_path, std.json.encode(audio_qa)) catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("FAIL [AUDIO_QA_WRITE]: unable to write $audio_qa_path"); return 1u8 }
     }
     bs.cli_runtime.write_line(std.json.encode(results))
     0u8

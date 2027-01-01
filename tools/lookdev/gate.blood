@@ -214,12 +214,15 @@ pub fn run_preflight_lint(params: LookdevParams, timestamps_ns: Vec<u64>) -> bs.
     bs.cli_guard.LintReport { status, defects }
 }
 
-/// Runs the full deterministic 100/100 visual execution gate on `params` using real rendered pixels.
-pub fn evaluate_visual_gate(
+/// Core visual execution gate supporting optional pre-measured Pillar 2 results
+/// (e.g. from real episode clips) so episode mode skips the 4 synthetic Pillar 2
+/// preview renders and 2 redundant SSIM passes.
+priv fn evaluate_visual_gate_core(
     params: LookdevParams,
     timestamps_ns: Vec<u64>,
     preview_w: u64,
     preview_h: u64,
+    external_p2: Option<(GatePillarScore, bs.cli_runtime.MeasureReport, Vec<str>)>,
 ) -> VisualGateScorecard {
     let defects: Vec<str> = []
     let pillars: Vec<GatePillarScore> = []
@@ -236,58 +239,68 @@ pub fn evaluate_visual_gate(
         summary: "status=${lint.status}, frames=${timestamps_ns.len()}, defects=${lint.defects.len()}",
     })
 
-    // Pillar 2 (25 pts): `measure` (baseline vs candidate + multi-frame motion delta + 0 clipped highlights)
+    // Pillar 2 (25 pts): Use supplied episode clip measurement when available,
+    // skipping the 4 synthetic preview renders and 2 redundant SSIM passes.
     let mid_t = if timestamps_ns.is_empty() { 500000000u64 } else { timestamps_ns[timestamps_ns.len() / 2u64] }
-    let baseline_ref = render_calibration_preview(preview_w, preview_h, mid_t, LookdevParams.defaults()) catch {
-        e => {
-            defects.push("baseline render failed: ${e.message}")
-            RgbFrame.new(1u64, 1u64)
+    let cand_frame_opt: Option<RgbFrame> = .None
+    let meas = bs.cli_runtime.MeasureReport { ssim: 0.0, delta_e: 0.0, mean_delta_e: 0.0, max_delta_e: 0.0, pass: false }
+    if external_p2 is .Some((p2_score, p2_meas, p2_defects)) {
+        meas = p2_meas
+        for d in p2_defects { defects.push(d.clone()) }
+        pillars.push(p2_score.clone())
+    } else {
+        let baseline_ref = render_calibration_preview(preview_w, preview_h, mid_t, LookdevParams.defaults()) catch {
+            e => {
+                defects.push("baseline render failed: ${e.message}")
+                RgbFrame.new(1u64, 1u64)
+            }
         }
-    }
-    let cand_frame = render_calibration_preview(preview_w, preview_h, mid_t, params) catch {
-        bs.typography.TypographyError { message, .. } => {
-            defects.push("candidate render failed: $message")
-            RgbFrame.new(1u64, 1u64)
+        let cand_frame = render_calibration_preview(preview_w, preview_h, mid_t, params) catch {
+            bs.typography.TypographyError { message, .. } => {
+                defects.push("candidate render failed: $message")
+                RgbFrame.new(1u64, 1u64)
+            }
         }
-    }
-    let meas = measure_frames(baseline_ref, cand_frame)
-    let motion_ok = true
-    let motion_de = 0.0
-    let t_start = if timestamps_ns.is_empty() { 0u64 } else { timestamps_ns[0] }
-    let t_end = if timestamps_ns.len() >= 2u64 { timestamps_ns[timestamps_ns.len() - 1u64] } else { 1000000000u64 }
-    let f_start = render_calibration_preview(preview_w, preview_h, t_start, params) catch {
-        bs.typography.TypographyError { message, .. } => {
-            defects.push("motion start render failed: $message")
-            RgbFrame.new(1u64, 1u64)
+        meas = measure_frames(baseline_ref, cand_frame)
+        cand_frame_opt = .Some(cand_frame)
+        let motion_ok = true
+        let motion_de = 0.0
+        let t_start = if timestamps_ns.is_empty() { 0u64 } else { timestamps_ns[0] }
+        let t_end = if timestamps_ns.len() >= 2u64 { timestamps_ns[timestamps_ns.len() - 1u64] } else { 1000000000u64 }
+        let f_start = render_calibration_preview(preview_w, preview_h, t_start, params) catch {
+            bs.typography.TypographyError { message, .. } => {
+                defects.push("motion start render failed: $message")
+                RgbFrame.new(1u64, 1u64)
+            }
         }
-    }
-    let f_end = render_calibration_preview(preview_w, preview_h, t_end, params) catch {
-        bs.typography.TypographyError { message, .. } => {
-            defects.push("motion end render failed: $message")
-            RgbFrame.new(1u64, 1u64)
+        let f_end = render_calibration_preview(preview_w, preview_h, t_end, params) catch {
+            bs.typography.TypographyError { message, .. } => {
+                defects.push("motion end render failed: $message")
+                RgbFrame.new(1u64, 1u64)
+            }
         }
+        let m_delta = measure_frames(f_start, f_end)
+        motion_de = m_delta.mean_delta_e
+        if t_start != t_end && m_delta.mean_delta_e <= 0.0 && m_delta.ssim >= 0.99999 {
+            motion_ok = false
+            defects.push("motion FAIL: multi-frame preview is static between first and last timestamp")
+        }
+        if m_delta.clipped_pixels > 0u64 {
+            motion_ok = false
+            defects.push("motion FAIL: clipped_pixels=${m_delta.clipped_pixels} across frame range")
+        }
+        let p2_ok = meas.pass && motion_ok
+        if !meas.pass {
+            defects.push("measure FAIL: ssim=${meas.ssim}, mean_delta_e=${meas.mean_delta_e}, clipped=${meas.clipped_pixels}")
+        }
+        pillars.push(GatePillarScore {
+            name: "measure_ssim_delta_e",
+            score: if p2_ok { 25u64 } else { 0u64 },
+            max_score: 25u64,
+            passed: p2_ok,
+            summary: "ssim=${meas.ssim}, mean_de=${meas.mean_delta_e}, motion_de=$motion_de, clipped=${meas.clipped_pixels}",
+        })
     }
-    let m_delta = measure_frames(f_start, f_end)
-    motion_de = m_delta.mean_delta_e
-    if t_start != t_end && m_delta.mean_delta_e <= 0.0 && m_delta.ssim >= 0.99999 {
-        motion_ok = false
-        defects.push("motion FAIL: multi-frame preview is static between first and last timestamp")
-    }
-    if m_delta.clipped_pixels > 0u64 {
-        motion_ok = false
-        defects.push("motion FAIL: clipped_pixels=${m_delta.clipped_pixels} across frame range")
-    }
-    let p2_ok = meas.pass && motion_ok
-    if !meas.pass {
-        defects.push("measure FAIL: ssim=${meas.ssim}, mean_delta_e=${meas.mean_delta_e}, clipped=${meas.clipped_pixels}")
-    }
-    pillars.push(GatePillarScore {
-        name: "measure_ssim_delta_e",
-        score: if p2_ok { 25u64 } else { 0u64 },
-        max_score: 25u64,
-        passed: p2_ok,
-        summary: "ssim=${meas.ssim}, mean_de=${meas.mean_delta_e}, motion_de=$motion_de, clipped=${meas.clipped_pixels}",
-    })
 
     // Pillar 3 (25 pts): Real rendered-pixel WCAG 2.3.1 general + saturated-red flash audit (<= 2 flashes/sec)
     // Sampled at 24fps across both full-frame and 2x2 sub-region (25% viewport quadrant) luminance.
@@ -317,7 +330,19 @@ pub fn evaluate_visual_gate(
     })
 
     // Pillar 4 (25 pts): Local text-box rendered-pixel + declared overlay token WCAG 2.2 AA/AAA + SC 1.4.11 + APCA
-    let scale = cand_frame.width.to_f64() / bs.visuals.GRID_WIDTH_PT
+    let contrast_frame = if cand_frame_opt is .Some(cf) {
+        cf
+    } else {
+        let cw = std.num.min(preview_w, 160u64)
+        let ch = std.num.min(preview_h, 90u64)
+        render_calibration_preview(cw, ch, mid_t, params) catch {
+            bs.typography.TypographyError { message, .. } => {
+                defects.push("contrast sample render failed: $message")
+                RgbFrame.new(1u64, 1u64)
+            }
+        }
+    }
+    let scale = contrast_frame.width.to_f64() / bs.visuals.GRID_WIDTH_PT
     let (title_box, accent_box) = match try bs.visuals.eval_calibration_shot(
         mid_t,
         params.shot,
@@ -336,8 +361,8 @@ pub fn evaluate_visual_gate(
                 h: 4.0,
             }
             (
-                rect_to_contrast_box("title", tb, scale, cand_frame.width, cand_frame.height),
-                rect_to_contrast_box("accent_rule", rule_r, scale, cand_frame.width, cand_frame.height),
+                rect_to_contrast_box("title", tb, scale, contrast_frame.width, contrast_frame.height),
+                rect_to_contrast_box("accent_rule", rule_r, scale, contrast_frame.width, contrast_frame.height),
             )
         }
         .Err(_) => (
@@ -345,7 +370,7 @@ pub fn evaluate_visual_gate(
             TextContrastBox { label: "accent_rule", x: 0u64, y: 0u64, w: 0u64, h: 0u64 },
         )
     }
-    let (bg_px, fg_px, ui_px) = sample_frame_contrast_colors(cand_frame, title_box, accent_box)
+    let (bg_px, fg_px, ui_px) = sample_frame_contrast_colors(contrast_frame, title_box, accent_box)
     let text_contrast = bs.tokens.evaluate_contrast(fg_px, bg_px)
     let ui_contrast = bs.tokens.evaluate_contrast(ui_px, bg_px)
     let non_text_ok = ui_contrast.wcag_ratio >= 3.0
@@ -386,4 +411,14 @@ pub fn evaluate_visual_gate(
         measure: meas,
         flash,
     }
+}
+
+/// Runs the full deterministic 100/100 visual execution gate on `params` using real rendered pixels.
+pub fn evaluate_visual_gate(
+    params: LookdevParams,
+    timestamps_ns: Vec<u64>,
+    preview_w: u64,
+    preview_h: u64,
+) -> VisualGateScorecard {
+    evaluate_visual_gate_core(params, timestamps_ns, preview_w, preview_h, .None)
 }
