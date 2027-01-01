@@ -1,0 +1,99 @@
+/// Unit tests for audio render provenance, WCAG 2.2 SC 1.4.7 ducking separation (`>= 20.0 dB`),
+/// and `<= 16.7ms` (1 frame at 60fps) beat-lock enforcement in `bs.retention_qa`.
+namespace bs.retention_qa
+
+test "static 7-line audio_qa.json stub without provenance fails closed" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/ep_stub")?
+        std.sys.write_text("/ep_stub/retention_cadence.json", make_minimal_cadence_json("ep_stub"))?
+        std.sys.write_text("/ep_stub/lint_report.json", "{\"status\":\"CLEAN\",\"frames_checked\":30,\"defects\":[]}")?
+        std.sys.write_text("/ep_stub/contrast_qa.json", "{\"min_wcag22_ratio\":12.0,\"min_apca_abs_lc\":95.0,\"require_aaa\":true}")?
+        // Legacy 7-line static stub with only 4 scalar fields and no provenance or ducking separation
+        let static_stub = "{\n  \"integrated_lufs\": -14.0,\n  \"true_peak_dbtp\": -1.5,\n  \"sample_rate_hz\": 48000,\n  \"codec\": \"AAC-LC\"\n}\n"
+        std.sys.write_text("/ep_stub/audio_qa.json", static_stub)?
+
+        let bundle = load_episode_bundle("/ep_stub")?
+        assert(bundle.audio_present)
+        assert(!is_audio_qa_compliant(bundle.audio))
+        let rep = run_retention_qa_gate(bundle)
+        assert(!rep.passed)
+        assert(!rep.audio_compliant)
+        assert(has_error_containing(rep.safety_errors, "AUDIO_PROVENANCE_MISSING_SOURCE"))
+        assert(has_error_containing(rep.safety_errors, "AUDIO_PROVENANCE_INVALID_SHA256"))
+        assert(has_error_containing(rep.safety_errors, "AUDIO_PROVENANCE_INVALID_TIMESTAMP"))
+        assert(has_error_containing(rep.safety_errors, "AUDIO_PROVENANCE_MISSING_TOOL"))
+        assert(has_error_containing(rep.safety_errors, "AUDIO_WCAG_147_DUCKING"))
+    }
+}
+
+test "timeline event drifting more than 16.7ms off 120 BPM BeatGrid fails beat-lock validation" {
+    let b_drift = make_compliant_bundle()
+    // Shift one interrupt_4_8s event by +25.0ms (exceeds 16.7ms 1-frame tolerance at 60fps)
+    let shifted = false
+    for i in 0u64..b_drift.timeline.events.len() {
+        if b_drift.timeline.events[i].kind == "interrupt_4_8s" && !shifted {
+            b_drift.timeline.events[i].t_ns += 25000000u64
+            shifted = true
+        }
+    }
+    assert(shifted)
+    let drift_errs = validate_timeline_beat_lock(b_drift.timeline)
+    assert(!drift_errs.is_empty())
+    assert(has_error_containing(drift_errs, "BEAT_LOCK_DRIFT"))
+
+    let rep = run_retention_qa_gate(b_drift)
+    assert(!rep.passed)
+    assert(has_error_containing(rep.safety_errors, "BEAT_LOCK_DRIFT"))
+
+    // An event within <= 16.7ms (e.g., 16.0ms) stays within 1-frame tolerance and passes
+    let b_tol = make_compliant_bundle()
+    for i in 0u64..b_tol.timeline.events.len() {
+        if b_tol.timeline.events[i].kind == "interrupt_4_8s" {
+            b_tol.timeline.events[i].t_ns += 16000000u64
+            break
+        }
+    }
+    let rep_tol = run_retention_qa_gate(b_tol)
+    assert(rep_tol.passed)
+}
+
+test "provenance-complete audio_qa.json with >= 20 dB ducking separation passes and < 20 dB or hash mismatch fails closed" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/ep_prov/captions")?
+        std.sys.write_text("/ep_prov/retention_cadence.json", make_minimal_cadence_json("ep_prov"))?
+        std.sys.write_text("/ep_prov/lint_report.json", "{\"status\":\"CLEAN\",\"frames_checked\":30,\"defects\":[]}")?
+        std.sys.write_text("/ep_prov/contrast_qa.json", "{\"min_wcag22_ratio\":12.0,\"min_apca_abs_lc\":95.0,\"require_aaa\":true}")?
+        let srt_body = "1\n00:00:00,000 --> 00:00:02,000\nمرحبا\n"
+        std.sys.write_text("/ep_prov/captions/ar.srt", srt_body)?
+        let real_sha = bs.security.sha256_bytes(std.bytes.of_str(srt_body).view_of())
+
+        let valid_audio = "{\"integrated_lufs\":-14.0,\"true_peak_dbtp\":-1.5,\"sample_rate_hz\":48000,\"codec\":\"AAC-LC\",\"speech_separation_db\":22.0,\"source_media_path\":\"captions/ar.srt\",\"source_sha256\":\"${real_sha}\",\"measured_at\":\"2026-12-31T18:45:00Z\",\"measurement_tool\":\"bs_audio_master beat-grid\"}"
+        std.sys.write_text("/ep_prov/audio_qa.json", valid_audio)?
+
+        let bundle = load_episode_bundle("/ep_prov")?
+        assert(bundle.audio_present)
+        assert(is_audio_qa_compliant(bundle.audio))
+        let rep = run_retention_qa_gate(bundle)
+        assert(rep.passed)
+        assert(rep.audio_compliant)
+        assert(rep.cadence_score == 100u64)
+
+        // Ducking separation below 20.0 dB must fail closed
+        let low_duck = valid_audio.replace("\"speech_separation_db\":22.0", "\"speech_separation_db\":18.5")
+        std.sys.write_text("/ep_prov/audio_qa.json", low_duck)?
+        let b_low = load_episode_bundle("/ep_prov")?
+        let r_low = run_retention_qa_gate(b_low)
+        assert(!r_low.passed)
+        assert(!r_low.audio_compliant)
+        assert(has_error_containing(r_low.safety_errors, "AUDIO_WCAG_147_DUCKING"))
+
+        // Mismatched SHA-256 against on-disk source file must fail closed in load_episode_bundle
+        let bad_sha = valid_audio.replace(real_sha, "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")
+        std.sys.write_text("/ep_prov/audio_qa.json", bad_sha)?
+        let r_hash = try load_episode_bundle("/ep_prov")
+        assert(r_hash.is_err())
+        if r_hash is .Err(e) {
+            assert(e.message.contains("AUDIO_PROVENANCE_HASH_MISMATCH"))
+        }
+    }
+}

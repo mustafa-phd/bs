@@ -89,5 +89,103 @@ pub fn validate_bundle_cues(bundle: RetentionQaBundle) -> Vec<str> {
         }
     }
 
+    for berr in validate_timeline_beat_lock(bundle.timeline) {
+        errors.push(berr.clone())
+    }
+
     errors
+}
+
+/// Maximum allowed beat-grid drift (16.7 ms = 1 frame at 60 fps).
+pub const BEAT_LOCK_MAX_DRIFT_NS: u64 = 16700000u64
+
+/// Validates that every event in `tl.events` lands within `<= 16.7 ms` (1 frame at 60 fps)
+/// of the nearest beat on `BeatGrid { bpm: tl.beat_grid_bpm, phase_s: 0.0 }`.
+pub fn validate_timeline_beat_lock(tl: DumpLayoutTimeline) -> Vec<str> {
+    let errors: Vec<str> = []
+    if !std.f64.is_finite(tl.beat_grid_bpm) || tl.beat_grid_bpm <= 0.0 {
+        errors.push("BEAT_LOCK_INVALID_BPM: timeline beat_grid_bpm must be finite and > 0")
+        return errors
+    }
+    let grid = bs.timing.BeatGrid.new(tl.beat_grid_bpm)
+    for ev in tl.events {
+        let snapped = grid.snap_ns(ev.t_ns)
+        let drift_ns = if ev.t_ns >= snapped { ev.t_ns - snapped } else { snapped - ev.t_ns }
+        if drift_ns > BEAT_LOCK_MAX_DRIFT_NS {
+            let drift_ms = drift_ns.to_f64() / 1000000.0
+            errors.push("BEAT_LOCK_DRIFT (t=${ev.t_ns / 1000000u64}ms): event '${ev.id}' (${ev.kind}) drifts ${drift_ms}ms from ${tl.beat_grid_bpm} BPM beat grid (max 16.7ms)")
+        }
+    }
+    errors
+}
+
+priv fn is_hex_sha256(raw: str) -> bool {
+    let s = raw.trim()
+    if s.len() != 64u64 {
+        return false
+    }
+    for i in 0u64..64u64 {
+        let b = s.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 97u8 && b <= 102u8)
+            || (b >= 65u8 && b <= 70u8)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates measured render provenance and WCAG 2.2 SC 1.4.7 ducking separation (`>= 20.0 dB`)
+/// on `AudioQaMetrics`, returning concrete field-level failure diagnostics.
+pub fn audio_qa_provenance_errors(a: AudioQaMetrics) -> Vec<str> {
+    let errors: Vec<str> = []
+    if a.source_media_path.trim().is_empty() {
+        errors.push("AUDIO_PROVENANCE_MISSING_SOURCE: audio_qa.json requires non-empty source_media_path")
+    }
+    if !is_hex_sha256(a.source_sha256) {
+        errors.push("AUDIO_PROVENANCE_INVALID_SHA256: audio_qa.json requires 64-char hex source_sha256")
+    }
+    if (try std.time.parse_rfc3339(a.measured_at.trim())).is_err() {
+        errors.push("AUDIO_PROVENANCE_INVALID_TIMESTAMP: audio_qa.json requires valid RFC 3339 measured_at timestamp")
+    }
+    if a.measurement_tool.trim().is_empty() {
+        errors.push("AUDIO_PROVENANCE_MISSING_TOOL: audio_qa.json requires non-empty measurement_tool")
+    }
+    if !std.f64.is_finite(a.speech_separation_db) || a.speech_separation_db < 20.0 {
+        errors.push("AUDIO_WCAG_147_DUCKING: audio_qa.json requires WCAG 2.2 SC 1.4.7 speech_separation_db >= 20.0 dB (got ${a.speech_separation_db} dB)")
+    }
+    errors
+}
+
+/// When `audio.source_media_path` resolves to an existing file on disk and `source_sha256` is
+/// 64-char hex, verifies its SHA-256 digest matches on disk and fails closed on mismatch.
+pub fn verify_audio_provenance_disk_hash(
+    episode_dir: str,
+    audio: AudioQaMetrics,
+) needs { std.sys.Fs } fails { EpisodeLoadError } {
+    let src = audio.source_media_path.trim()
+    let expected = audio.source_sha256.trim()
+    if src.is_empty() || !is_hex_sha256(expected) {
+        return
+    }
+    let candidate = if (std.sys.Fs.exists(src) ?? false) {
+        src
+    } else {
+        let joined = std.path.join(episode_dir, src)
+        if (std.sys.Fs.exists(joined) ?? false) { joined } else { "" }
+    }
+    if candidate.is_empty() {
+        return
+    }
+    let actual = bs.security.sha256_file(candidate) catch {
+        bs.security.SecurityError { message, .. } => {
+            fail EpisodeLoadError { message: "AUDIO_PROVENANCE_HASH_UNREADABLE: cannot hash $candidate ($message)" }
+        }
+    }
+    if std.text.ascii_lower_str(actual) != std.text.ascii_lower_str(expected) {
+        fail EpisodeLoadError {
+            message: "AUDIO_PROVENANCE_HASH_MISMATCH: $candidate sha256=$actual != audio_qa.json source_sha256=$expected",
+        }
+    }
 }
