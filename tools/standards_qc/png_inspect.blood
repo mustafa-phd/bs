@@ -71,6 +71,70 @@ pub fn inspect_png_bytes(data: [u8]) -> PngInspectReport {
     rep
 }
 
+/// Inspects a PNG byte stream using the shared `.blood-cache/png-qc/` cache when `use_cache` is true.
+/// Always runs header/chunk metadata + C2PA checks on `data`; skips `decode_png_rgb` only when a
+/// verified `(sha256, byte_len, schema_version)` cache entry confirms `idat_decoded` and pixel stats.
+pub fn inspect_png_bytes_cached(data: [u8], use_cache: bool) -> PngInspectReport needs { std.sys.Fs } {
+    let m = bs.png.inspect_png_metadata(data)
+    let rep = PngInspectReport {
+        valid_png: m.valid_signature && m.crc_valid && !m.truncated && m.has_idat && m.error.is_empty(),
+        width: m.width,
+        height: m.height,
+        has_cicp: m.has_cicp,
+        cicp_primaries: m.cicp_primaries.to_u64(),
+        cicp_transfer: m.cicp_transfer.to_u64(),
+        cicp_matrix: m.cicp_matrix.to_u64(),
+        cicp_full_range: m.cicp_full_range.to_u64(),
+        has_iccp: m.has_iccp,
+        has_srgb: m.has_srgb,
+        iccp_valid: m.iccp_valid && m.iccp_is_rgb,
+        iccp_major_version: m.iccp_major_version.to_u64(),
+        color_before_idat: m.color_before_idat,
+        has_c2pa: m.has_c2pa,
+        has_idat: m.has_idat,
+    }
+    if !rep.has_c2pa && bs.security.has_c2pa_jumbf_marker(data) {
+        rep.has_c2pa = true
+    }
+    if rep.valid_png && rep.has_idat {
+        let sha = bs.security.sha256_bytes(data)
+        let blen = data.len()
+        if use_cache {
+            if bs.security.load_png_qc_cache(sha, blen) is .Some(ce) && ce.idat_decoded && ce.has_pixel_stats {
+                rep.idat_decoded = true
+                rep.mean_luminance_milli = ce.mean_luminance_milli
+                rep.clipped_pixels = ce.clipped_pixels
+                return rep
+            }
+        }
+        let dec = try bs.visuals.decode_png_rgb(data)
+        if dec is .Ok(img) {
+            rep.idat_decoded = true
+            let pixel_sha = bs.security.sha256_bytes(img.rgb.view_of())
+            let st = bs.visuals.compute_png_pixel_stats(img)
+            rep.mean_luminance_milli = std.f64.round(st.mean_luminance * 1000.0).to_u64()
+            rep.clipped_pixels = st.clipped_pixels
+            if use_cache {
+                let entry = bs.security.load_png_qc_cache(sha, blen) ?? bs.security.PngQcCacheEntry {
+                    sha256: sha,
+                    byte_len: blen,
+                }
+                entry.width = rep.width
+                entry.height = rep.height
+                entry.idat_decoded = true
+                entry.has_pixel_stats = true
+                entry.mean_luminance_milli = rep.mean_luminance_milli
+                entry.clipped_pixels = rep.clipped_pixels
+                entry.max_wcag_ratio = st.max_wcag_ratio
+                entry.max_apca_abs_lc = st.max_apca_abs_lc
+                entry.pixel_sha256 = pixel_sha
+                bs.security.save_png_qc_cache(entry)
+            }
+        }
+    }
+    rep
+}
+
 /// Inspects a JPEG byte stream via canonical `bs.png.inspect_jpeg_bytes` (ITU-T T.81 +
 /// ISO/IEC 19566-5 JPEG XT multi-segment `APP11` reassembly) and `bs.security.has_c2pa_jumbf_marker`.
 /// Fails closed on malformed markers, invalid `APP11` numbering, or reassembly budget exhaustion.
