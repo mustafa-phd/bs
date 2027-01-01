@@ -81,10 +81,11 @@ def test_deterministic_scoring(tmp_path: Path) -> None:
     assert not cached1
     assert cached2
     assert rec1["embedding"] == rec2["embedding"]
+    assert len(rec1["embedding"]) == 768
     assert sim1 == sim2
     assert neg1 == ""
     assert neg2 == ""
-    assert 0.5 <= sim1 <= 0.995
+    assert 0.0 <= sim1 <= 0.995
 
 
 def test_embedding_cache_hits_mem_and_disk(
@@ -186,20 +187,16 @@ def test_negative_exclusion_matching(tmp_path: Path) -> None:
     assert hit_f == "watermark"
 
 
-def test_truthful_model_version_even_with_dummy_onnx(
+def test_missing_or_corrupted_onnx_weights_fail_closed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    assert not hasattr(vlm_scorer, "_detect_onnx_model_path")
-    assert not hasattr(vlm_scorer, "_onnx_available")
-    assert not hasattr(vlm_scorer, "ONNX_MODEL_VERSION")
+    import vlm_onnx_backend
 
-    dummy_onnx = tmp_path / "siglip-visual.onnx"
-    dummy_onnx.write_bytes(b"not-real-onnx")
-    monkeypatch.setenv("BS_VLM_ONNX_MODEL", str(dummy_onnx))
-    monkeypatch.setitem(sys.modules, "numpy", types.ModuleType("numpy"))
-    monkeypatch.setitem(sys.modules, "onnxruntime", types.ModuleType("onnxruntime"))
+    vlm_onnx_backend.reset_runtime_cache()
+    missing_dir = tmp_path / "no_models_here"
+    monkeypatch.setenv("BS_VLM_MODEL_DIR", str(missing_dir))
 
     img = _make_textured_image(tmp_path / "plate.png")
     cache_dir = str(tmp_path / "cache")
@@ -208,9 +205,16 @@ def test_truthful_model_version_even_with_dummy_onnx(
         image=str(img), prompt="Baghdad daylight", negatives="", seed=20261230,
         cache_dir=cache_dir, repo_root=str(tmp_path), json=True,
     )
-    assert vlm_scorer.run_single(args_single) == 0
-    single_out = json.loads(capsys.readouterr().out)
-    assert single_out["model_version"] == "bs-vlm-visual-semantic-v1"
+    assert vlm_scorer.run_single(args_single) == 1
+    assert "vlm_unavailable" in capsys.readouterr().err
+
+    # Corrupted ONNX file with wrong SHA-256 must also fail closed
+    corrupt_dir = tmp_path / "corrupt_models"
+    corrupt_dir.mkdir()
+    for fname, _url, _sha in vlm_onnx_backend.PINNED_ARTIFACTS:
+        (corrupt_dir / fname).write_bytes(b"corrupted-not-valid-onnx")
+    vlm_onnx_backend.reset_runtime_cache()
+    monkeypatch.setenv("BS_VLM_MODEL_DIR", str(corrupt_dir))
 
     batch_path = tmp_path / "batch.json"
     batch_path.write_text(
@@ -227,9 +231,67 @@ def test_truthful_model_version_even_with_dummy_onnx(
         manifest_batch=str(batch_path), cache_dir="", repo_root=str(tmp_path),
         seed=20261230, json=True,
     )
-    assert vlm_scorer.run_batch(args_batch) == 0
-    batch_out = json.loads(capsys.readouterr().out)
-    assert batch_out["model_version"] == "bs-vlm-visual-semantic-v1"
+    assert vlm_scorer.run_batch(args_batch) == 1
+    err = capsys.readouterr().err
+    assert "vlm_unavailable" in err
+    assert "SHA-256 mismatch" in err
+    vlm_onnx_backend.reset_runtime_cache()
+
+
+def test_adversarial_rubber_duck_prompt_fails_all_unique_plates(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    manifest_path = REPO_ROOT / "videos" / "iraq-digital-govt" / "media_manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    unique_plates = sorted({
+        m["asset_path"]
+        for m in manifest["mappings"]
+        if m["asset_path"].endswith(".png")
+    })
+    assert len(unique_plates) >= 10
+
+    batch_dir = REPO_ROOT / ".blood-cache"
+    batch_dir.mkdir(parents=True, exist_ok=True)
+    batch_path = batch_dir / f"pytest_adv_duck_{tmp_path.name}.json"
+    try:
+        batch_path.write_text(
+            json.dumps({
+                "seed": 20261230,
+                "cache_dir": str(REPO_ROOT / ".blood-cache" / "vlm-embeddings"),
+                "items": [
+                    {
+                        "shot_id": f"adv_{idx}",
+                        "image": plate,
+                        "prompt": (
+                            "a bright yellow rubber duck floating in a bubble bath"
+                        ),
+                        "negatives": [],
+                    }
+                    for idx, plate in enumerate(unique_plates)
+                ],
+            }),
+            encoding="utf-8",
+        )
+        args = argparse.Namespace(
+            manifest_batch=str(batch_path),
+            cache_dir="",
+            repo_root=str(REPO_ROOT),
+            seed=20261230,
+            json=True,
+        )
+        rc = vlm_scorer.run_batch(args)
+        assert rc == 0, capsys.readouterr().err
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["model_version"] == vlm_scorer.OFFLINE_MODEL_VERSION
+        assert len(payload["results"]) == len(unique_plates)
+        for item in payload["results"]:
+            assert item["similarity"] < 0.78, (
+                f"adversarial rubber-duck prompt unexpectedly passed on "
+                f"{item['image']}: sim={item['similarity']}"
+            )
+    finally:
+        batch_path.unlink(missing_ok=True)
 
 
 def test_cli_main_supports_repo_root_flag(
@@ -257,8 +319,8 @@ def test_cli_main_supports_repo_root_flag(
     rc = vlm_scorer.main()
     assert rc == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["model_version"] == "bs-vlm-visual-semantic-v1"
-    assert 0.5 <= out["similarity"] <= 0.995
+    assert out["model_version"] == vlm_scorer.OFFLINE_MODEL_VERSION
+    assert 0.0 <= out["similarity"] <= 0.995
 
 
 def test_subprocess_cross_cwd_single_and_batch_require_repo_root(
@@ -300,7 +362,7 @@ def test_subprocess_cross_cwd_single_and_batch_require_repo_root(
     )
     assert res_with_root.returncode == 0, res_with_root.stderr
     single_payload = json.loads(res_with_root.stdout)
-    assert single_payload["model_version"] == "bs-vlm-visual-semantic-v1"
+    assert single_payload["model_version"] == vlm_scorer.OFFLINE_MODEL_VERSION
 
     # 2. Batch mode from different CWD: fails without --repo-root, passes with it
     batch_path = repo_dir / "cross_cwd_batch.json"
@@ -367,8 +429,7 @@ def test_run_batch_hashes_each_unique_plate_once_and_rejects_forged_hint(
     batch_path = tmp_path / "dedup_batch.json"
     batch_path.write_text(
         json.dumps({
-            "seed": 20261230,
-            "cache_dir": cache_dir,
+            "seed": 20261230, "cache_dir": cache_dir,
             "items": [
                 {"shot_id": "s1", "image": str(img_a), "sha256": sha_a, "prompt": "p1"},
                 {"shot_id": "s2", "image": str(img_a), "sha256": sha_a, "prompt": "p2"},
@@ -379,11 +440,8 @@ def test_run_batch_hashes_each_unique_plate_once_and_rejects_forged_hint(
         encoding="utf-8",
     )
     args = argparse.Namespace(
-        manifest_batch=str(batch_path),
-        cache_dir="",
-        repo_root=str(tmp_path),
-        seed=20261230,
-        json=True,
+        manifest_batch=str(batch_path), cache_dir="",
+        repo_root=str(tmp_path), seed=20261230, json=True,
     )
     assert vlm_scorer.run_batch(args) == 0
     payload = json.loads(capsys.readouterr().out)
@@ -391,29 +449,21 @@ def test_run_batch_hashes_each_unique_plate_once_and_rejects_forged_hint(
     assert len(hash_calls) == 2
 
     # Forged sha256_hint on a repeated path must still be rejected
+    z = "0" * 64
     forged_batch = tmp_path / "forged_batch.json"
     forged_batch.write_text(
         json.dumps({
-            "seed": 20261230,
-            "cache_dir": cache_dir,
+            "seed": 20261230, "cache_dir": cache_dir,
             "items": [
                 {"shot_id": "s1", "image": str(img_a), "sha256": sha_a, "prompt": "p1"},
-                {
-                    "shot_id": "s2",
-                    "image": str(img_a),
-                    "sha256": "0" * 64,
-                    "prompt": "p2",
-                },
+                {"shot_id": "s2", "image": str(img_a), "sha256": z, "prompt": "p2"},
             ],
         }),
         encoding="utf-8",
     )
     forged_args = argparse.Namespace(
-        manifest_batch=str(forged_batch),
-        cache_dir="",
-        repo_root=str(tmp_path),
-        seed=20261230,
-        json=True,
+        manifest_batch=str(forged_batch), cache_dir="",
+        repo_root=str(tmp_path), seed=20261230, json=True,
     )
     assert vlm_scorer.run_batch(forged_args) == 1
     assert "forged or mismatched sha256_hint" in capsys.readouterr().err
@@ -425,20 +475,17 @@ def test_subprocess_manifest_batch_outside_repo_root_rejected(tmp_path: Path) ->
     repo_dir.mkdir()
     img = _make_textured_image(repo_dir / "shot.png")
     cache_dir = repo_dir / ".blood-cache" / "vlm-embeddings"
-
     outside_batch = tmp_path / "outside_batch.json"
     outside_batch.write_text(
         json.dumps({
-            "seed": 20261230,
-            "cache_dir": str(cache_dir),
+            "seed": 20261230, "cache_dir": str(cache_dir),
             "items": [{"shot_id": "s1", "image": str(img), "prompt": "Baghdad"}],
         }),
         encoding="utf-8",
     )
     res = subprocess.run(  # noqa: S603
         [
-            sys.executable, str(scorer),
-            "--manifest-batch", str(outside_batch),
+            sys.executable, str(scorer), "--manifest-batch", str(outside_batch),
             "--repo-root", str(repo_dir), "--json",
         ],
         cwd=repo_dir, capture_output=True, text=True, check=False,

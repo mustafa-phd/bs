@@ -1,0 +1,346 @@
+/// Batched local VLM reranking for `bs.media` manifest assembly via `BS_VLM_SCORER_BIN`.
+namespace bs.media
+
+/// Minimum calibrated VLM similarity required for a photographic plate assignment.
+pub const VLM_RERANK_MIN_SIMILARITY: f64 = 0.78
+
+/// Cached VLM score for a `(shot_id, asset_path)` candidate pair.
+pub struct VlmCandidateScore {
+    pub similarity: f64
+    pub negative_hit: str
+}
+
+/// Selection policy options for `select_best_candidate_with_opts`.
+@derive(Copy)
+pub struct CandidateSelectOpts {
+    pub max_reuse: u64 = 0u64
+    pub require_tag_match: bool = true
+    pub require_cluster_match: bool = false
+    pub min_vlm_similarity: f64 = 0.0
+}
+
+@derive(std.Json)
+priv struct RerankBatchItem {
+    pub shot_id: str
+    pub image: str
+    pub sha256: str
+    pub prompt: str
+    pub negatives: Vec<str>
+}
+
+@derive(std.Json)
+priv struct RerankBatchRequest {
+    pub seed: u64
+    pub cache_dir: str
+    pub items: Vec<RerankBatchItem>
+}
+
+@derive(std.Json)
+priv struct RerankBatchResultItem {
+    pub shot_id: str
+    pub image: str = ""
+    pub similarity: f64 = 0.0
+    pub negative_hit: str = ""
+}
+
+@derive(std.Json)
+priv struct RerankBatchResponse {
+    pub model_version: str = ""
+    pub results: Vec<RerankBatchResultItem> = []
+}
+
+/// Deterministic map key for a `(shot_id, asset_path)` pair.
+pub fn vlm_pair_key(shot_id: str, asset_path: str) -> str {
+    "${shot_id}|${asset_path}"
+}
+
+priv fn default_rerank_negatives(extra: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = [
+        "watermark",
+        "cartoon",
+        "iraqi flag",
+        "flag of iraq",
+        "iraq map",
+        "map of iraq",
+        "budapest",
+        "hungarian parliament",
+        "new york",
+        "hong kong",
+        "watermarked",
+        "stock watermark",
+        "blank screen",
+        "solid color",
+    ]
+    for e in extra {
+        let trimmed = e.trim()
+        if !trimmed.is_empty() && !out.contains(trimmed) {
+            out.push(trimmed.clone())
+        }
+    }
+    out
+}
+
+/// Runs batched local VLM scoring via `scorer_bin --manifest-batch <tmp_json> --repo-root <dir> --json`
+/// for all eligible `(shot, candidate)` pairs in `pool`, failing closed on scorer error.
+pub fn score_candidate_pool_vlm(
+    plan: ShotPlan,
+    pool: Vec<MediaCandidate>,
+    repo_root: str,
+    scorer_bin: str,
+) -> Map<str, VlmCandidateScore> needs { std.sys.Fs, std.sys.Process } fails { bs.security.SecurityError } {
+    let bin = scorer_bin.trim()
+    if bin.is_empty() {
+        fail bs.security.SecurityError {
+            code: "VLM_UNAVAILABLE",
+            message: "BS_VLM_SCORER_BIN is empty",
+        }
+    }
+    let items: Vec<RerankBatchItem> = []
+    let seen_pairs = Set.new<str>()
+
+    for req in plan.shots {
+        if req.role == "environment_hdri" { continue }
+        let negs = default_rerank_negatives(req.negative_tags)
+        for c in pool {
+            if c.role == "environment_hdri" { continue }
+            if filter_candidate(c) is .Some(_) || check_candidate_policy(c) is .Some(_) { continue }
+            let rel_path = cache_path_for_candidate(c)
+            let pair_key = vlm_pair_key(req.shot_id, rel_path)
+            if seen_pairs.contains(pair_key) { continue }
+            seen_pairs.insert(pair_key.clone())
+            items.push(RerankBatchItem {
+                shot_id: pair_key,
+                image: std.path.join(repo_root, rel_path),
+                sha256: c.sha256.clone(),
+                prompt: req.prompt.clone(),
+                negatives: negs.clone(),
+            })
+        }
+    }
+
+    let scores = Map.new<str, VlmCandidateScore>()
+    if items.is_empty() {
+        return scores
+    }
+
+    let tmp_parent = std.path.join(repo_root, ".blood-cache")
+    let tmp_dir = bs.security.create_private_temp_dir_in(tmp_parent, "bs_media_vlm")?
+    defer { let _ = bs.security.remove_private_temp_dir_in(tmp_parent, tmp_dir) }
+    let req_path = std.path.join(tmp_dir, "rerank_batch.json")
+    let cache_dir = std.path.join(repo_root, ".blood-cache/vlm-embeddings")
+    let payload = std.json.encode(RerankBatchRequest {
+        seed: 20260418u64,
+        cache_dir,
+        items,
+    })
+    std.sys.write_text(req_path, payload) catch {
+        std.sys.IoError { .. } => fail bs.security.SecurityError {
+            code: "VLM_BATCH_IO",
+            message: "unable to write VLM rerank batch file at $req_path",
+        }
+    }
+
+    let cmd = std.sys.command(bin)
+    cmd.args.push("--manifest-batch")
+    cmd.args.push(req_path)
+    cmd.args.push("--repo-root")
+    cmd.args.push(repo_root.clone())
+    cmd.args.push("--json")
+    let res = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail bs.security.SecurityError {
+            code: "VLM_UNAVAILABLE",
+            message: "failed to spawn VLM scorer '$bin'",
+        }
+        std.sys.Nonzero { .. } => fail bs.security.SecurityError {
+            code: "VLM_UNAVAILABLE",
+            message: "VLM scorer '$bin' exited with non-zero status",
+        }
+    }
+    let decoded = std.json.decode<RerankBatchResponse>(res.stdout) catch {
+        std.json.Bad { .. } => fail bs.security.SecurityError {
+            code: "VLM_BAD_JSON",
+            message: "VLM scorer '$bin' returned invalid JSON",
+        }
+    }
+    for r in decoded.results {
+        scores.insert(r.shot_id.clone(), VlmCandidateScore {
+            similarity: r.similarity,
+            negative_hit: r.negative_hit.clone(),
+        })
+    }
+    scores
+}
+
+/// Candidate selector combining exact role match, cluster affinity, tag overlap,
+/// optional VLM similarity reranking, 8K preference, and per-plate reuse caps.
+pub fn select_best_candidate_with_opts(
+    req: ShotRequest,
+    candidates: Vec<MediaCandidate>,
+    usage_counts: Map<str, u64>,
+    vlm_scores: Map<str, VlmCandidateScore>,
+    opts: CandidateSelectOpts,
+) -> Option<ShotMapping> {
+    let best_idx: Option<u64> = .None
+    let best_score: f64 = -10.0
+    let (shot_cid, _) = classify_shot_motif(req)
+
+    for i in 0..candidates.len() {
+        let c = candidates[i]
+        if !candidate_matches_shot_role(req.role, c.role) { continue }
+        if filter_candidate(c) is .Some(_) || check_candidate_policy(c) is .Some(_) { continue }
+        if opts.require_cluster_match && c.role != "environment_hdri" && !c.cluster_id.is_empty() && c.cluster_id != shot_cid {
+            continue
+        }
+        let path_key = cache_path_for_candidate(c)
+        let used = usage_counts.lookup(path_key) ?? 0u64
+        if opts.max_reuse > 0u64 && c.role != "environment_hdri" && used >= opts.max_reuse {
+            continue
+        }
+        let excluded = false
+        for neg in req.negative_tags {
+            for t in c.tags {
+                if std.text.eq_ignore_ascii_case(t, neg) { excluded = true }
+            }
+        }
+        if excluded { continue }
+
+        let vlm_bonus = 0.0
+        if c.role != "environment_hdri" {
+            let pkey = vlm_pair_key(req.shot_id, path_key)
+            match vlm_scores.lookup(pkey) {
+                .Some(vs) => {
+                    if !vs.negative_hit.is_empty() { continue }
+                    if opts.min_vlm_similarity > 0.0 && vs.similarity < opts.min_vlm_similarity { continue }
+                    vlm_bonus = vs.similarity * 0.55
+                }
+                .None => {
+                    if opts.min_vlm_similarity > 0.0 { continue }
+                }
+            }
+        }
+
+        let hits = count_tag_overlap(req.required_tags, c.tags)
+        if opts.require_tag_match && !req.required_tags.is_empty() && hits == 0u64 { continue }
+        let tag_ratio = if req.required_tags.is_empty() { 1.0 } else { hits.to_f64() / req.required_tags.len().to_f64() }
+        let cluster_bonus = if c.role == "environment_hdri" || c.cluster_id.is_empty() {
+            0.0
+        } else if c.cluster_id == shot_cid {
+            0.35
+        } else {
+            -0.35
+        }
+        let res_bonus = if req.prefer_8k && c.width == 7680u64 && c.height == 4320u64 { 0.25 } else { 0.0 }
+        let diversity_penalty = if opts.max_reuse > 0u64 && c.role != "environment_hdri" {
+            (used.to_f64() / opts.max_reuse.to_f64()) * 0.12
+        } else {
+            0.0
+        }
+        let score = tag_ratio * 0.45 + vlm_bonus + cluster_bonus + c.sharpness_score * 0.15 + res_bonus - diversity_penalty
+        if score > best_score {
+            best_score = score
+            best_idx = .Some(i)
+        }
+    }
+
+    let .Some(idx) = best_idx else { return .None }
+    let chosen = candidates[idx]
+    .Some(ShotMapping {
+        shot_id: req.shot_id.clone(),
+        asset_path: cache_path_for_candidate(chosen),
+        bloodshot_interface: bloodshot_interface_for_role(chosen.role),
+        provider: chosen.provider.clone(),
+        source_url: chosen.source_url.clone(),
+        creator: chosen.creator.clone(),
+        license: chosen.license.clone(),
+        sha256: chosen.sha256.clone(),
+        width: chosen.width,
+        height: chosen.height,
+        color_space: chosen.color_space.clone(),
+        is_8k: chosen.width == 7680u64 && chosen.height == 4320u64,
+    })
+}
+
+/// Builds a `MediaManifest` using VLM similarity scores and cluster isolation,
+/// rejecting any candidate below `min_vlm_similarity` or with a `negative_hit`.
+pub fn build_media_manifest_with_vlm(
+    plan: ShotPlan,
+    pool: Vec<MediaCandidate>,
+    vlm_scores: Map<str, VlmCandidateScore>,
+    min_vlm_similarity: f64,
+) -> MediaManifest {
+    let mappings: Vec<ShotMapping> = []
+    let res_ok: u64 = 0u64
+    let prov_ok: u64 = 0u64
+    let usage_counts = Map.new<str, u64>()
+
+    let plate_shots: u64 = 0u64
+    for req in plan.shots {
+        if req.role != "environment_hdri" {
+            plate_shots += 1u64
+        }
+    }
+    let unique_plate_paths = Set.new<str>()
+    for c in pool {
+        if c.role != "environment_hdri" && filter_candidate(c) is .None && check_candidate_policy(c) is .None {
+            unique_plate_paths.insert(cache_path_for_candidate(c))
+        }
+    }
+    let max_reuse = compute_plate_reuse_cap(plate_shots, unique_plate_paths.len())
+
+    for req in plan.shots {
+        let is_hdri = req.role == "environment_hdri"
+        let chosen_opt = select_best_candidate_with_opts(
+            req,
+            pool,
+            usage_counts,
+            vlm_scores,
+            CandidateSelectOpts {
+                max_reuse,
+                require_tag_match: is_hdri,
+                require_cluster_match: true,
+                min_vlm_similarity,
+            },
+        )
+        let final_opt: Option<ShotMapping> = if chosen_opt is .Some(m) {
+            .Some(m)
+        } else {
+            select_best_candidate_with_opts(
+                req,
+                pool,
+                usage_counts,
+                vlm_scores,
+                CandidateSelectOpts {
+                    max_reuse,
+                    require_tag_match: false,
+                    require_cluster_match: false,
+                    min_vlm_similarity,
+                },
+            )
+        }
+        if final_opt is .Some(m) {
+            let prev = usage_counts.lookup(m.asset_path) ?? 0u64
+            usage_counts.insert(m.asset_path.clone(), prev + 1u64)
+            if (m.width >= 3840u64 && m.height >= 2160u64 && is_aspect_16_9(m.width, m.height))
+                || m.bloodshot_interface == "Color2D.upload_env_hdr"
+            {
+                res_ok += 1u64
+            }
+            if is_allowed_open_license(m.license) && is_valid_sha256_hex(m.sha256) && !m.source_url.is_empty() {
+                prov_ok += 1u64
+            }
+            mappings.push(m)
+        }
+    }
+
+    let total = plan.shots.len()
+    let res_pct = if total == 0u64 { 0.0 } else { (res_ok.to_f64() / total.to_f64()) * 100.0 }
+    let prov_pct = if total == 0u64 { 0.0 } else { (prov_ok.to_f64() / total.to_f64()) * 100.0 }
+
+    MediaManifest {
+        schema_version: "1.0.0",
+        video_slug: plan.video_slug.clone(),
+        mappings,
+        resolution_compliance_pct: res_pct,
+        provenance_coverage_pct: prov_pct,
+    }
+}

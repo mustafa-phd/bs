@@ -98,6 +98,66 @@ priv fn format_hdr_box_tags(boxes: bs.standards.SharedMp4Boxes) -> str {
     }
 }
 
+priv fn has_forbidden_hdr_boxes(boxes: bs.standards.SharedMp4Boxes) -> bool {
+    boxes.has_dolby_vision_box || boxes.has_hdr10_box || !boxes.forbidden_hdr_boxes.is_empty()
+}
+
+priv fn has_required_mp4_telemetry(boxes: bs.standards.SharedMp4Boxes) -> bool {
+    boxes.has_codec_config && boxes.has_stss && boxes.duration_ms > 0u64
+        && boxes.video_width > 0u64 && boxes.video_height > 0u64 && boxes.video_fps > 0u64
+}
+
+priv fn is_bt709_colr_ok(boxes: bs.standards.SharedMp4Boxes) -> bool {
+    !boxes.colr_conflict && boxes.has_colr_nclx && boxes.colr_primaries == 1u64
+        && boxes.colr_transfer == 1u64 && boxes.colr_matrix == 1u64 && boxes.colr_full_range == 0u64
+}
+
+priv fn is_cabac_ok(boxes: bs.standards.SharedMp4Boxes) -> bool {
+    !boxes.avcc_cabac_conflict && boxes.avcc_cabac_enabled == .Some(true)
+}
+
+priv fn validate_preview_360p15_profile(boxes: bs.standards.SharedMp4Boxes) -> (str, bool, str) {
+    let colr_ok = is_bt709_colr_ok(boxes)
+    let cabac_ok = is_cabac_ok(boxes)
+    let ok = boxes.video_codec == "h264" && boxes.video_sample_entry_fourcc == "avc1"
+        && boxes.video_width == 640u64 && boxes.video_height == 360u64 && boxes.video_fps == 15u64
+        && colr_ok && cabac_ok && boxes.codec_profile_idc == 100u64 && boxes.codec_level_idc == 30u64
+        && boxes.max_gop_frames > 0u64 && boxes.max_gop_frames <= 30u64
+        && mp4_bitrate_within_limits(boxes, "preview_360p15")
+    let note = if ok { "" } else {
+        "preview_360p15 violation: got ${boxes.video_codec}/${boxes.video_sample_entry_fourcc} ${boxes.video_width}x${boxes.video_height}@${boxes.video_fps}fps profile=${boxes.codec_profile_idc} level=${boxes.codec_level_idc} colr=${boxes.has_colr_nclx}:${boxes.colr_primaries}/${boxes.colr_transfer}/${boxes.colr_matrix}/${boxes.colr_full_range} cabac=${cabac_ok} max_gop=${boxes.max_gop_frames} video_br=${boxes.video_bitrate_bps}bps avg_br=${boxes.avg_bitrate_bps}bps (required h264/avc1 640x360@15fps High@30, BT.709 colr 1/1/1/0, CABAC=true, <=30 GOP, video<=3Mbps, avg 500k-3.3Mbps)"
+    }
+    ("preview_360p15", ok, note)
+}
+
+priv fn validate_mobile_preview_720p_profile(boxes: bs.standards.SharedMp4Boxes) -> (str, bool, str) {
+    let colr_ok = is_bt709_colr_ok(boxes)
+    let cabac_ok = is_cabac_ok(boxes)
+    let ok = boxes.video_codec == "h264" && boxes.video_sample_entry_fourcc == "avc1"
+        && boxes.video_width == 1280u64 && boxes.video_height == 720u64 && boxes.video_fps == 60u64
+        && colr_ok && cabac_ok && boxes.codec_profile_idc == 100u64 && boxes.codec_level_idc == 32u64
+        && boxes.max_gop_frames > 0u64 && boxes.max_gop_frames <= 120u64
+        && mp4_bitrate_within_limits(boxes, "mobile_preview_720p")
+    let note = if ok { "" } else {
+        "mobile_preview_720p violation: got ${boxes.video_codec}/${boxes.video_sample_entry_fourcc} ${boxes.video_width}x${boxes.video_height}@${boxes.video_fps}fps profile=${boxes.codec_profile_idc} level=${boxes.codec_level_idc} colr=${boxes.has_colr_nclx}:${boxes.colr_primaries}/${boxes.colr_transfer}/${boxes.colr_matrix}/${boxes.colr_full_range} cabac=${cabac_ok} max_gop=${boxes.max_gop_frames} video_br=${boxes.video_bitrate_bps}bps avg_br=${boxes.avg_bitrate_bps}bps (required h264/avc1 640x360@15fps High@30 <=30 GOP video<=3Mbps for preview_360p15 or 1280x720@60fps High@32 <=120 GOP video<=6Mbps avg 3-6.4Mbps for mobile_preview_720p)"
+    }
+    ("mobile_preview_720p", ok, note)
+}
+
+priv fn export_preview_profile_for_filename(filename: str) -> Option<str> {
+    let norm = std.path.normalize(filename)
+    let parts = norm.split("/")
+    let base = if parts.is_empty() { norm } else { parts[parts.len() - 1u64].clone() }
+    let lower = std.text.ascii_lower_str(base)
+    if lower == "mobile_preview_720p.mp4" || lower.ends_with("_mobile_preview_720p.mp4") {
+        .Some("mobile_preview_720p")
+    } else if lower == "preview_360p15.mp4" || lower.ends_with("_preview_360p15.mp4") {
+        .Some("preview_360p15")
+    } else {
+        .None
+    }
+}
+
 /// Validates binary MP4 stream profile limits (zero HDR/Dolby Vision boxes, codec, FourCC,
 /// dimensions, frame rate, profile_idc, level_idc, colr nclx, H.264 CABAC, stss max GOP,
 /// video-only bitrate ceiling, and container bitrate ceiling with audio/mux headroom) against
@@ -106,7 +166,7 @@ pub fn validate_mp4_stream_profile(boxes: bs.standards.SharedMp4Boxes, is_export
     let is_360p15_dispatch = (boxes.video_width == 640u64 && boxes.video_height == 360u64)
         || boxes.video_fps == 15u64
         || (boxes.video_codec == "h264" && boxes.codec_level_idc == 30u64)
-    if boxes.has_dolby_vision_box || boxes.has_hdr10_box || !boxes.forbidden_hdr_boxes.is_empty() {
+    if has_forbidden_hdr_boxes(boxes) {
         let prof = if is_export_dir {
             if boxes.video_codec == "hevc" { "youtube_8k60" }
             else if boxes.video_codec == "h264" { "facebook_1080p60" }
@@ -123,13 +183,7 @@ pub fn validate_mp4_stream_profile(boxes: bs.standards.SharedMp4Boxes, is_export
             "forbidden HDR/Dolby Vision box(es) detected: $tags (dv=${boxes.has_dolby_vision_box} hdr10=${boxes.has_hdr10_box})",
         )
     }
-    if !boxes.has_codec_config
-        || !boxes.has_stss
-        || boxes.duration_ms == 0u64
-        || boxes.video_width == 0u64
-        || boxes.video_height == 0u64
-        || boxes.video_fps == 0u64
-    {
+    if !has_required_mp4_telemetry(boxes) {
         let prof = if is_export_dir { "export" } else { "mobile_preview_720p" }
         return (
             prof,
@@ -137,13 +191,8 @@ pub fn validate_mp4_stream_profile(boxes: bs.standards.SharedMp4Boxes, is_export
             "missing required binary stream telemetry (codec_config=${boxes.has_codec_config} stss=${boxes.has_stss} duration_ms=${boxes.duration_ms} geom=${boxes.video_width}x${boxes.video_height}@${boxes.video_fps}fps)",
         )
     }
-    let colr_ok = !boxes.colr_conflict
-        && boxes.has_colr_nclx
-        && boxes.colr_primaries == 1u64
-        && boxes.colr_transfer == 1u64
-        && boxes.colr_matrix == 1u64
-        && boxes.colr_full_range == 0u64
-    let cabac_ok = !boxes.avcc_cabac_conflict && boxes.avcc_cabac_enabled == .Some(true)
+    let colr_ok = is_bt709_colr_ok(boxes)
+    let cabac_ok = is_cabac_ok(boxes)
     if is_export_dir {
         if boxes.video_codec == "hevc" {
             let ok = boxes.video_sample_entry_fourcc == "hvc1"
@@ -185,43 +234,44 @@ pub fn validate_mp4_stream_profile(boxes: bs.standards.SharedMp4Boxes, is_export
         return ("export", false, "unsupported export video codec '${boxes.video_codec}' (expected hevc or h264)")
     }
     if is_360p15_dispatch {
-        let ok = boxes.video_codec == "h264"
-            && boxes.video_sample_entry_fourcc == "avc1"
-            && boxes.video_width == 640u64
-            && boxes.video_height == 360u64
-            && boxes.video_fps == 15u64
-            && colr_ok
-            && cabac_ok
-            && boxes.codec_profile_idc == 100u64
-            && boxes.codec_level_idc == 30u64
-            && boxes.max_gop_frames > 0u64
-            && boxes.max_gop_frames <= 30u64
-            && mp4_bitrate_within_limits(boxes, "preview_360p15")
-        let note = if ok {
-            ""
-        } else {
-            "preview_360p15 violation: got ${boxes.video_codec}/${boxes.video_sample_entry_fourcc} ${boxes.video_width}x${boxes.video_height}@${boxes.video_fps}fps profile=${boxes.codec_profile_idc} level=${boxes.codec_level_idc} colr=${boxes.has_colr_nclx}:${boxes.colr_primaries}/${boxes.colr_transfer}/${boxes.colr_matrix}/${boxes.colr_full_range} cabac=${cabac_ok} max_gop=${boxes.max_gop_frames} video_br=${boxes.video_bitrate_bps}bps avg_br=${boxes.avg_bitrate_bps}bps (required h264/avc1 640x360@15fps High@30, BT.709 colr 1/1/1/0, CABAC=true, <=30 GOP, video<=3Mbps, avg 500k-3.3Mbps)"
+        return validate_preview_360p15_profile(boxes)
+    }
+    validate_mobile_preview_720p_profile(boxes)
+}
+
+/// Filename-aware binary MP4 stream profile validator.
+/// In `exports/` (`is_export_dir == true`), explicit preview suffixes (`_mobile_preview_720p.mp4` /
+/// `mobile_preview_720p.mp4` and `_preview_360p15.mp4` / `preview_360p15.mp4`) are validated strictly
+/// against their exact preview profile; all other files fail closed to `validate_mp4_stream_profile`.
+pub fn validate_mp4_stream_profile_for_filename(
+    boxes: bs.standards.SharedMp4Boxes,
+    filename: str,
+    is_export_dir: bool,
+) -> (str, bool, str) {
+    if is_export_dir {
+        if export_preview_profile_for_filename(filename) is .Some(expected_prof) {
+            if has_forbidden_hdr_boxes(boxes) {
+                let tags = format_hdr_box_tags(boxes)
+                return (
+                    expected_prof,
+                    false,
+                    "forbidden HDR/Dolby Vision box(es) detected: $tags (dv=${boxes.has_dolby_vision_box} hdr10=${boxes.has_hdr10_box})",
+                )
+            }
+            if !has_required_mp4_telemetry(boxes) {
+                return (
+                    expected_prof,
+                    false,
+                    "missing required binary stream telemetry (codec_config=${boxes.has_codec_config} stss=${boxes.has_stss} duration_ms=${boxes.duration_ms} geom=${boxes.video_width}x${boxes.video_height}@${boxes.video_fps}fps)",
+                )
+            }
+            if expected_prof == "mobile_preview_720p" {
+                return validate_mobile_preview_720p_profile(boxes)
+            }
+            return validate_preview_360p15_profile(boxes)
         }
-        return ("preview_360p15", ok, note)
     }
-    let ok = boxes.video_codec == "h264"
-        && boxes.video_sample_entry_fourcc == "avc1"
-        && boxes.video_width == 1280u64
-        && boxes.video_height == 720u64
-        && boxes.video_fps == 60u64
-        && colr_ok
-        && cabac_ok
-        && boxes.codec_profile_idc == 100u64
-        && boxes.codec_level_idc == 32u64
-        && boxes.max_gop_frames > 0u64
-        && boxes.max_gop_frames <= 120u64
-        && mp4_bitrate_within_limits(boxes, "mobile_preview_720p")
-    let note = if ok {
-        ""
-    } else {
-        "mobile_preview_720p violation: got ${boxes.video_codec}/${boxes.video_sample_entry_fourcc} ${boxes.video_width}x${boxes.video_height}@${boxes.video_fps}fps profile=${boxes.codec_profile_idc} level=${boxes.codec_level_idc} colr=${boxes.has_colr_nclx}:${boxes.colr_primaries}/${boxes.colr_transfer}/${boxes.colr_matrix}/${boxes.colr_full_range} cabac=${cabac_ok} max_gop=${boxes.max_gop_frames} video_br=${boxes.video_bitrate_bps}bps avg_br=${boxes.avg_bitrate_bps}bps (required h264/avc1 640x360@15fps High@30 <=30 GOP video<=3Mbps for preview_360p15 or 1280x720@60fps High@32 <=120 GOP video<=6Mbps avg 3-6.4Mbps for mobile_preview_720p)"
-    }
-    ("mobile_preview_720p", ok, note)
+    validate_mp4_stream_profile(boxes, is_export_dir)
 }
 
 priv fn audit_mp4_dir(
@@ -256,7 +306,7 @@ priv fn audit_mp4_dir(
         let raw_q3 = eval_gate_q3(boxes)
         let hdr_ok = !boxes.has_dolby_vision_box && !boxes.has_hdr10_box && boxes.forbidden_hdr_boxes.is_empty()
         let container_ok = raw_q3.passed && !boxes.has_c2pa_jumbf && !boxes.scan_error && hdr_ok
-        let (prof_name, stream_ok, stream_note) = validate_mp4_stream_profile(shared, is_export_dir)
+        let (prof_name, stream_ok, stream_note) = validate_mp4_stream_profile_for_filename(shared, it.name, is_export_dir)
         let waived = false
         let waiver_reason = ""
         let ok = if container_ok && stream_ok {

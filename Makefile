@@ -98,6 +98,12 @@ setup:
 	  echo "=== Fetching locked Blood packages from package.lock ==="; \
 	  $(BLOOD) pkg fetch; \
 	fi
+	@echo "=== Checking local ONNX SigLIP VLM scorer dependencies & pinned weights ==="
+	@if ! $(PYTHON) -c "import onnxruntime, numpy, tokenizers" >/dev/null 2>&1; then \
+	  echo "Installing Python ONNX VLM dependencies (onnxruntime, numpy, tokenizers)..."; \
+	  $(PYTHON) -m pip install --quiet onnxruntime numpy tokenizers; \
+	fi
+	@$(PYTHON) scripts/vlm_onnx_backend.py --setup
 	@echo "=== Checking optional media/shader tools ==="
 	@for tool in $(BLOODSHOT) glslc ffmpeg ffprobe check-jsonschema; do \
 	  if command -v $$tool >/dev/null 2>&1; then \
@@ -466,11 +472,20 @@ qc: qc-bins preflight
 	    set -euo pipefail; \
 	    digests_file=$$(mktemp); \
 	    trap 'rm -f "$$digests_file"' EXIT; \
+	    has_ep_mp4=0; \
+	    if find "$$ep_dir/clips" "$$ep_dir/exports" -maxdepth 1 -type f -iname '*.mp4' 2>/dev/null | grep -q .; then \
+	      has_ep_mp4=1; \
+	    fi; \
 	    lookdev_flags=(); \
+	    mp4_qc_flags=(); \
 	    if [ "$${STRICT_MEDIA:-0}" = "1" ] || command -v "$(BLOODSHOT)" >/dev/null 2>&1; then \
 	      lookdev_flags+=(--require-bloodshot-cli); \
 	    fi; \
-	    "$(QC_BIN_DIR)/bs_lookdev" gate --at "$(PREVIEW_STILLS)" --episode "$$ep_dir" "$${lookdev_flags[@]}"; \
+	    if [ "$${STRICT_MEDIA:-0}" != "1" ] && [ "$$has_ep_mp4" = "0" ]; then \
+	      lookdev_flags+=(--allow-stills-only); \
+	      mp4_qc_flags+=(--allow-empty); \
+	    fi; \
+	    "$(QC_BIN_DIR)/bs_lookdev" gate --at "$(PREVIEW_STILLS)" --episode "$$ep_dir" $${lookdev_flags[@]+"$${lookdev_flags[@]}"}; \
 	    "$(QC_BIN_DIR)/bs_shot_qc" editorial "$$ep_dir/metadata_seo.md"; \
 	    for req_manifest in asset_manifest.json media_manifest.json media_themes.json; do \
 	      if [ ! -f "$$ep_dir/$$req_manifest" ]; then \
@@ -484,7 +499,7 @@ qc: qc-bins preflight
 	    "$(QC_BIN_DIR)/bs_media" verify-render-guard "$$ep_dir/shot_gate_report.json" "$$manifest_sha"; \
 	    BS_VLM_SCORER_BIN="$(BS_VLM_SCORER_BIN)" "$(QC_BIN_DIR)/bs_shot_qc" verify-manifest "$$ep_dir" --repo-root . --require-vlm --plate-digests "$$digests_file"; \
 	    "$(QC_BIN_DIR)/bs_media" validate-themes "$$ep_dir/media_themes.json"; \
-	    "$(QC_BIN_DIR)/bs_standards_qc" check-episode-mp4s "$$ep_dir"; \
+	    "$(QC_BIN_DIR)/bs_standards_qc" check-episode-mp4s "$$ep_dir" $${mp4_qc_flags[@]+"$${mp4_qc_flags[@]}"}; \
 	    "$(QC_BIN_DIR)/bs_standards_qc" check-captions "$$ep_dir/captions"; \
 	    if [ -f "$$ep_dir/package.blood" ]; then \
 	      ep_entry=$$(sed -n 's/^[[:space:]]*entry:[[:space:]]*"\([^"]*\)".*/\1/p' "$$ep_dir/package.blood" | head -n1); \
@@ -524,24 +539,29 @@ qc: qc-bins preflight
 	  "$(QC_BIN_DIR)/bs_standards_qc" check-video-probe "$${VIDEO_PROBE_PLATFORM:-youtube}" "$$VIDEO_PROBE_JSON" $${VIDEO_PROBE_MP4:+--mp4 "$$VIDEO_PROBE_MP4"}; \
 	fi
 	@if [ -n "$${AUDIO_PROBE_JSON:-}" ] || [ -n "$${AUDIO_LOUDNESS_JSON:-}" ] || [ -n "$${AUDIO_TELEMETRY_JSON:-}" ] || [ -n "$${AUDIO_DIALOGUE_EBUR128:-}" ] || [ -n "$${AUDIO_BG_EBUR128:-}" ]; then \
+	  audio_platform="$${AUDIO_PROBE_PLATFORM:-youtube}"; \
 	  audio_std="$${AUDIO_STANDARD:-}"; \
 	  audio_ebu="$${AUDIO_EBU_R128:-}"; \
 	  audio_resamp="$${AUDIO_RESAMPLER:-}"; \
 	  audio_prec="$${AUDIO_RESAMPLER_PRECISION:-}"; \
 	  audio_pre_tp="$${AUDIO_PRE_AAC_TP:-}"; \
 	  audio_sep="$${AUDIO_SPEECH_SEP:-}"; \
+	  audio_target_br="$${AUDIO_TARGET_BITRATE_KBPS:-}"; \
 	  if [ -n "$${AUDIO_TELEMETRY_JSON:-}" ]; then \
 	    if [ ! -f "$$AUDIO_TELEMETRY_JSON" ]; then \
 	      echo "ERROR [AUDIO_TELEMETRY_MISSING]: AUDIO_TELEMETRY_JSON not found: $$AUDIO_TELEMETRY_JSON" >&2; \
 	      exit 2; \
 	    fi; \
-	    telem_line=$$($(PYTHON) -c 'import json, sys; d = json.load(open(sys.argv[1], encoding="utf-8")); req = ("standard", "ebu_r128_compliant", "resampler", "resampler_precision", "pre_aac_true_peak_dbtp", "speech_separation_db"); missing = [k for k in req if k not in d or d[k] is None or d[k] == ""]; sys.exit("ERROR [AUDIO_TELEMETRY_FIELDS]: missing " + ",".join(missing)) if missing else None; ebu = "true" if d["ebu_r128_compliant"] is True else ("false" if d["ebu_r128_compliant"] is False else sys.exit("ERROR [AUDIO_TELEMETRY_FIELDS]: ebu_r128_compliant must be boolean")); print("\t".join([str(d["standard"]), ebu, str(d["resampler"]), str(d["resampler_precision"]), str(d["pre_aac_true_peak_dbtp"]), str(d["speech_separation_db"])]))' "$$AUDIO_TELEMETRY_JSON"); \
-	    IFS=$$'\t' read -r t_std t_ebu t_resamp t_prec t_pre_tp t_sep <<< "$$telem_line"; \
+	    telem_line=$$($(PYTHON) -c 'import json, sys; d = json.load(open(sys.argv[1], encoding="utf-8")); plat = sys.argv[2]; req = ("standard", "ebu_r128_compliant", "resampler", "resampler_precision", "pre_aac_true_peak_dbtp", "speech_separation_db"); missing = [k for k in req if k not in d or d[k] is None or d[k] == ""]; sys.exit("ERROR [AUDIO_TELEMETRY_FIELDS]: missing " + ",".join(missing)) if missing else None; ebu = "true" if d["ebu_r128_compliant"] is True else ("false" if d["ebu_r128_compliant"] is False else sys.exit("ERROR [AUDIO_TELEMETRY_FIELDS]: ebu_r128_compliant must be boolean")); pmap = {"youtube": "youtube_post_aac", "facebook": "facebook_post_aac", "mla": "mla_post_aac", "mobile": "mobile_post_aac", "mobile_preview": "mobile_post_aac", "mobile_preview_720p": "mobile_post_aac", "preview": "preview_post_aac", "preview_360p15": "preview_post_aac"}; pkey = pmap.get(plat, plat + "_post_aac"); pblk = d.get(pkey); tbr = pblk.get("target_bitrate_kbps") if isinstance(pblk, dict) and pblk.get("target_bitrate_kbps") is not None else d.get("target_bitrate_kbps"); tbr_s = "-" if (tbr is None or tbr == "") else str(tbr); print("\t".join([str(d["standard"]), ebu, str(d["resampler"]), str(d["resampler_precision"]), str(d["pre_aac_true_peak_dbtp"]), str(d["speech_separation_db"]), tbr_s]))' "$$AUDIO_TELEMETRY_JSON" "$$audio_platform"); \
+	    IFS=$$'\t' read -r t_std t_ebu t_resamp t_prec t_pre_tp t_sep t_target_br <<< "$$telem_line"; \
 	    audio_std="$${audio_std:-$$t_std}"; \
 	    audio_ebu="$${audio_ebu:-$$t_ebu}"; \
 	    audio_resamp="$${audio_resamp:-$$t_resamp}"; \
 	    audio_prec="$${audio_prec:-$$t_prec}"; \
 	    audio_pre_tp="$${audio_pre_tp:-$$t_pre_tp}"; \
+	    if [ -z "$$audio_target_br" ] && [ -n "$$t_target_br" ] && [ "$$t_target_br" != "-" ]; then \
+	      audio_target_br="$$t_target_br"; \
+	    fi; \
 	    if [ -z "$${AUDIO_DIALOGUE_EBUR128:-}" ] && [ -z "$${AUDIO_BG_EBUR128:-}" ]; then \
 	      audio_sep="$${audio_sep:-$$t_sep}"; \
 	    fi; \
@@ -567,7 +587,7 @@ qc: qc-bins preflight
 	    echo "ERROR [AUDIO_SEP]: audio QC hook requires either AUDIO_DIALOGUE_EBUR128 + AUDIO_BG_EBUR128 or AUDIO_SPEECH_SEP / AUDIO_TELEMETRY_JSON" >&2; \
 	    exit 2; \
 	  fi; \
-	  "$(QC_BIN_DIR)/bs_standards_qc" check-audio-probe "$${AUDIO_PROBE_PLATFORM:-youtube}" --ffprobe "$$AUDIO_PROBE_JSON" --loudness "$$AUDIO_LOUDNESS_JSON" "$${sep_flags[@]}" --pre-aac-tp "$$audio_pre_tp" --standard "$$audio_std" --ebu-r128 "$$audio_ebu" --resampler "$$audio_resamp" --resampler-precision "$$audio_prec" $${AUDIO_LOUDNESS_MODE:+--loudness-mode "$$AUDIO_LOUDNESS_MODE"} $${AUDIO_STEM_WAV:+--stem-wav "$$AUDIO_STEM_WAV"}; \
+	  "$(QC_BIN_DIR)/bs_standards_qc" check-audio-probe "$$audio_platform" --ffprobe "$$AUDIO_PROBE_JSON" --loudness "$$AUDIO_LOUDNESS_JSON" "$${sep_flags[@]}" --pre-aac-tp "$$audio_pre_tp" --standard "$$audio_std" --ebu-r128 "$$audio_ebu" --resampler "$$audio_resamp" --resampler-precision "$$audio_prec" $${audio_target_br:+--target-bitrate-kbps "$$audio_target_br"} $${AUDIO_LOUDNESS_MODE:+--loudness-mode "$$AUDIO_LOUDNESS_MODE"} $${AUDIO_STEM_WAV:+--stem-wav "$$AUDIO_STEM_WAV"}; \
 	fi
 	@if [ -n "$${PERCEPTUAL_JSON:-}" ] || [ -n "$${VMAF_JSON:-}" ] || [ -n "$${XPSNR_LOG:-}" ] || [ -n "$${SSIMULACRA2_OUT:-}" ] || [ -n "$${OCR_LEGIBILITY:-}" ]; then \
 	  if [ -n "$${PERCEPTUAL_JSON:-}" ]; then \

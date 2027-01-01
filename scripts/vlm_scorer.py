@@ -13,7 +13,8 @@ keyed by `(model_version, image_sha256)` so warm and cold manifest runs encode e
 unique plate at most once per SHA-256 hash.
 
 Backend:
-  Deterministic local Pillow visual-semantic backend (`bs-vlm-visual-semantic-v1`).
+  Pinned offline ONNX Runtime SigLIP vision-language encoder
+  (`bs-vlm-siglip-base-patch16-224-int8-v2`).
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
+from vlm_onnx_backend import ONNX_MODEL_VERSION, VlmUnavailableError  # noqa: E402
 from vlm_scorer_features import (  # noqa: E402
     DEFAULT_MAX_IMAGE_BYTES,
     GRID_H,
@@ -57,7 +59,7 @@ __all__ = [
 
 DEFAULT_SEED = 20261230
 DEFAULT_CACHE_DIR = ".blood-cache/vlm-embeddings"
-OFFLINE_MODEL_VERSION = "bs-vlm-visual-semantic-v1"
+OFFLINE_MODEL_VERSION = ONNX_MODEL_VERSION
 MAX_MANIFEST_JSON_BYTES = 10 * 1024 * 1024
 MAX_CACHE_RECORD_BYTES = 10 * 1024 * 1024
 
@@ -256,7 +258,9 @@ def get_or_encode(
     if disk_rec is not None:
         mem_cache[key] = disk_rec
         return disk_rec, True
-    rec = encode_image_visual_features(resolved_image, sha, model_version)
+    rec = encode_image_visual_features(
+        resolved_image, sha, model_version, repo_root=repo_root
+    )
     _save_cached_record(
         resolved_cache, model_version, sha, rec, repo_root=repo_root
     )
@@ -286,13 +290,14 @@ def run_single(args: argparse.Namespace) -> int:
             repo_root=repo_root,
         )
         sim, neg_hit = score_features_against_prompt(
-            rec, image_path, args.prompt, negatives, args.seed
+            rec, image_path, args.prompt, negatives, args.seed, repo_root=repo_root
         )
     except (
         OSError,
         ValueError,
         TypeError,
         KeyError,
+        VlmUnavailableError,
         Image.DecompressionBombError,
         UnidentifiedImageError,
     ) as exc:
@@ -399,7 +404,7 @@ def run_batch(args: argparse.Namespace) -> int:
             else:
                 unique_encoded += 1
             sim, neg_hit = score_features_against_prompt(
-                rec, resolved_image, prompt, negatives, seed
+                rec, resolved_image, prompt, negatives, seed, repo_root=repo_root
             )
             results.append({
                 "shot_id": shot_id,
@@ -413,6 +418,7 @@ def run_batch(args: argparse.Namespace) -> int:
             ValueError,
             TypeError,
             KeyError,
+            VlmUnavailableError,
             Image.DecompressionBombError,
             UnidentifiedImageError,
         ) as exc:
