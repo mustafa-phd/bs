@@ -1,0 +1,220 @@
+/// `jackdnl/free-range` cinematography helpers (`bs.engine_bridge`):
+/// - `breathe`: dual-frequency `noise.Noise.simplex3` handheld camera motion scaled by subject distance
+/// - Exponential impact camera shake (`exp(-|t - t0| / tau)`) for dramatic transitions/impacts
+/// - Continuous `Catmull-Rom` (`track`/`path`) camera spline interpolation (zero smoothstep/soft easing)
+namespace bs.engine_bridge
+
+/// Dual-frequency `noise.Noise.simplex3` handheld camera breathing specification.
+@derive(Copy, std.Json)
+pub struct BreatheSpec {
+    pub amp_m: f64 = 0.014
+    pub slow_freq_hz: f64 = 0.24
+    pub fast_freq_hz: f64 = 1.15
+    pub fast_ratio: f64 = 0.28
+    pub seed: u32 = 17u32
+}
+
+pub fn BreatheSpec.studio_handheld(seed: u32) -> BreatheSpec {
+    BreatheSpec { seed }
+}
+
+/// Exponential impact camera shake specification (`exp(-|t - t0| / tau)`).
+@derive(std.Json)
+pub struct ImpactShakeSpec {
+    pub impact_times_s: Vec<f64> = []
+    pub amp_m: f64 = 0.026
+    pub tau_s: f64 = 0.22
+    pub freq_hz: f64 = 14.0
+    pub seed: u32 = 91u32
+}
+
+/// Catmull-Rom camera spline track specification (`track`/`path`).
+@derive(std.Json)
+pub struct CameraTrack {
+    pub waypoints: Vec<bs.motion.CameraWaypoint>
+    pub duration_s: f64 = 15.0
+    pub sensor_height_m: f64 = 0.024
+    pub tension: f64 = 0.5
+}
+
+/// Evaluates dual-frequency `noise.Noise.simplex3` handheld camera motion (`breathe`)
+/// scaled proportionally by subject distance (`subject_dist_m`).
+pub fn eval_camera_breathe(
+    spec: BreatheSpec,
+    subject_dist_m: f64,
+    t_s: f64,
+) -> bs.scene.Vec3 {
+    let ngen = noise.Noise { seed: spec.seed }
+    let t_slow = (t_s * spec.slow_freq_hz).to_f32()
+    let t_fast = (t_s * spec.fast_freq_hz).to_f32()
+    let dist_scale = std.num.clamp(subject_dist_m, 0.5, 12.0) * 0.25 * spec.amp_m
+
+    let sx = ngen.simplex3(t_slow, 0.37f32, 1.13f32).value.to_f64()
+        + spec.fast_ratio * ngen.simplex3(t_fast, 4.19f32, 2.71f32).value.to_f64()
+    let sy = ngen.simplex3(1.73f32, t_slow, 3.11f32).value.to_f64()
+        + spec.fast_ratio * ngen.simplex3(5.41f32, t_fast, 0.83f32).value.to_f64()
+    let sz = ngen.simplex3(2.93f32, 1.57f32, t_slow).value.to_f64()
+        + spec.fast_ratio * ngen.simplex3(0.61f32, 6.23f32, t_fast).value.to_f64()
+
+    bs.scene.Vec3.new(sx * dist_scale, sy * dist_scale * 0.72, sz * dist_scale * 0.35)
+}
+
+/// Evaluates exponential impact camera shake (`exp(-|t_s - t0| / tau)`) across all declared
+/// impact timestamps using deterministic high-frequency `noise.Noise.simplex3` impulses.
+pub fn eval_impact_shake(spec: ImpactShakeSpec, t_s: f64) -> bs.scene.Vec3 {
+    if spec.impact_times_s.is_empty() || spec.amp_m <= 0.0 {
+        return bs.scene.Vec3.zero()
+    }
+    let safe_tau = if spec.tau_s > 0.01 { spec.tau_s } else { 0.22 }
+    let env_sum = 0.0
+    for t0 in spec.impact_times_s {
+        env_sum += std.f64.exp(-std.f64.abs(t_s - t0) / safe_tau)
+    }
+    let env = std.num.clamp(env_sum, 0.0, 1.5)
+    if env < 1e-4 {
+        return bs.scene.Vec3.zero()
+    }
+    let ngen = noise.Noise { seed: spec.seed }
+    let tf = (t_s * spec.freq_hz).to_f32()
+    let ix = ngen.simplex3(tf, 2.13f32, 0.47f32).value.to_f64()
+    let iy = ngen.simplex3(3.71f32, tf, 1.89f32).value.to_f64()
+    let iz = ngen.simplex3(0.91f32, 5.17f32, tf).value.to_f64()
+    let gain = spec.amp_m * env
+    bs.scene.Vec3.new(ix * gain, iy * gain * 0.85, iz * gain * 0.30)
+}
+
+priv fn catmull_rom_scalar(p0: f64, p1: f64, p2: f64, p3: f64, u: f64, tau: f64) -> f64 {
+    let u2 = u * u
+    let u3 = u2 * u
+    let m1 = tau * (p2 - p0)
+    let m2 = tau * (p3 - p1)
+    let h00 = 2.0 * u3 - 3.0 * u2 + 1.0
+    let h10 = u3 - 2.0 * u2 + u
+    let h01 = -2.0 * u3 + 3.0 * u2
+    let h11 = u3 - u2
+    h00 * p1 + h10 * m1 + h01 * p2 + h11 * m2
+}
+
+priv fn catmull_rom_vec3(
+    p0: bs.scene.Vec3,
+    p1: bs.scene.Vec3,
+    p2: bs.scene.Vec3,
+    p3: bs.scene.Vec3,
+    u: f64,
+    tau: f64,
+) -> bs.scene.Vec3 {
+    bs.scene.Vec3.new(
+        catmull_rom_scalar(p0.x, p1.x, p2.x, p3.x, u, tau),
+        catmull_rom_scalar(p0.y, p1.y, p2.y, p3.y, u, tau),
+        catmull_rom_scalar(p0.z, p1.z, p2.z, p3.z, u, tau),
+    )
+}
+
+priv fn reflect_phantom_vec3(anchor: bs.scene.Vec3, neighbor: bs.scene.Vec3) -> bs.scene.Vec3 {
+    bs.scene.Vec3.new(
+        2.0 * anchor.x - neighbor.x,
+        2.0 * anchor.y - neighbor.y,
+        2.0 * anchor.z - neighbor.z,
+    )
+}
+
+/// Evaluates a continuous `Catmull-Rom` (`track`/`path`) camera spline over `t_s in [0, duration_s]`.
+/// Passes smoothly through every waypoint with continuous velocity and zero smoothstep/soft easing.
+pub fn eval_catmull_rom_track(track: CameraTrack, t_s: f64) -> bs.motion.CameraChoreographySample {
+    let safe_dur = if track.duration_s > 1e-6 { track.duration_s } else { 1.0 }
+    let t = std.num.clamp(t_s, 0.0, safe_dur)
+    let t_ns = std.f64.round(t * 1000000000.0).to_u64()
+    let n = track.waypoints.len()
+    if n == 0u64 {
+        let cam = bs.motion.Camera3D.photograph(
+            bs.scene.Vec3.new(0.0, 2.0, 6.0),
+            bs.scene.Vec3.zero(),
+            bs.scene.Vec3.zero(),
+            track.sensor_height_m,
+            0.060,
+            2.8,
+        )
+        return bs.motion.CameraChoreographySample { t_ns, segment_index: 0u64, segment_progress: 0.0, camera: cam }
+    }
+    if n == 1u64 {
+        let w0 = track.waypoints[0]
+        let stop = if w0.f_stop > 0.0 { w0.f_stop } else { 2.8 }
+        let cam = bs.motion.Camera3D.photograph(w0.eye, w0.target, w0.target, track.sensor_height_m, w0.focal_m, stop)
+        return bs.motion.CameraChoreographySample { t_ns, segment_index: 0u64, segment_progress: 1.0, camera: cam }
+    }
+
+    let seg_count = n - 1u64
+    let s = (t / safe_dur) * seg_count.to_f64()
+    let seg_raw = std.f64.floor(s).to_u64()
+    let seg = if seg_raw >= seg_count { seg_count - 1u64 } else { seg_raw }
+    let u = std.num.clamp(s - seg.to_f64(), 0.0, 1.0)
+    let tau = std.num.clamp(track.tension, 0.0, 1.0)
+
+    let w1 = track.waypoints[seg]
+    let w2 = track.waypoints[seg + 1u64]
+    let e0 = if seg > 0u64 { track.waypoints[seg - 1u64].eye } else { reflect_phantom_vec3(w1.eye, w2.eye) }
+    let e3 = if seg + 2u64 < n { track.waypoints[seg + 2u64].eye } else { reflect_phantom_vec3(w2.eye, w1.eye) }
+    let t0 = if seg > 0u64 { track.waypoints[seg - 1u64].target } else { reflect_phantom_vec3(w1.target, w2.target) }
+    let t3 = if seg + 2u64 < n { track.waypoints[seg + 2u64].target } else { reflect_phantom_vec3(w2.target, w1.target) }
+
+    let f0 = if seg > 0u64 { track.waypoints[seg - 1u64].focal_m } else { 2.0 * w1.focal_m - w2.focal_m }
+    let f3 = if seg + 2u64 < n { track.waypoints[seg + 2u64].focal_m } else { 2.0 * w2.focal_m - w1.focal_m }
+    let s1 = if w1.f_stop > 0.0 { w1.f_stop } else { 2.8 }
+    let s2 = if w2.f_stop > 0.0 { w2.f_stop } else { 2.8 }
+    let s0 = if seg > 0u64 && track.waypoints[seg - 1u64].f_stop > 0.0 { track.waypoints[seg - 1u64].f_stop } else { 2.0 * s1 - s2 }
+    let s3 = if seg + 2u64 < n && track.waypoints[seg + 2u64].f_stop > 0.0 { track.waypoints[seg + 2u64].f_stop } else { 2.0 * s2 - s1 }
+
+    let eye = catmull_rom_vec3(e0, w1.eye, w2.eye, e3, u, tau)
+    let target = catmull_rom_vec3(t0, w1.target, w2.target, t3, u, tau)
+    let focal = std.num.clamp(catmull_rom_scalar(f0, w1.focal_m, w2.focal_m, f3, u, tau), 0.018, 0.200)
+    let stop = std.num.clamp(catmull_rom_scalar(s0, s1, s2, s3, u, tau), 1.2, 16.0)
+    let cam = bs.motion.Camera3D.photograph(eye, target, target, track.sensor_height_m, focal, stop)
+    bs.motion.CameraChoreographySample {
+        t_ns,
+        segment_index: seg,
+        segment_progress: u,
+        camera: cam,
+    }
+}
+
+/// Applies `breathe` handheld camera motion (scaled by subject distance) and exponential
+/// impact camera shake onto a `CameraChoreographySample`.
+pub fn apply_camera_handheld_fx(
+    sample: bs.motion.CameraChoreographySample,
+    breathe: BreatheSpec,
+    impact: ImpactShakeSpec,
+    t_s: f64,
+) -> bs.motion.CameraChoreographySample {
+    let dx = sample.camera.target.x - sample.camera.eye.x
+    let dy = sample.camera.target.y - sample.camera.eye.y
+    let dz = sample.camera.target.z - sample.camera.eye.z
+    let dist = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+
+    let br = eval_camera_breathe(breathe, dist, t_s)
+    let imp = eval_impact_shake(impact, t_s)
+    let eye = bs.scene.Vec3.new(
+        sample.camera.eye.x + br.x + imp.x,
+        sample.camera.eye.y + br.y + imp.y,
+        sample.camera.eye.z + br.z + imp.z,
+    )
+    let target = bs.scene.Vec3.new(
+        sample.camera.target.x + imp.x * 0.25,
+        sample.camera.target.y + imp.y * 0.25,
+        sample.camera.target.z,
+    )
+    let safe_stop = if sample.camera.f_stop > 0.0 { sample.camera.f_stop } else { 2.8 }
+    let cam = bs.motion.Camera3D.photograph(
+        eye,
+        target,
+        target,
+        sample.camera.sensor_height_m,
+        sample.camera.focal_m,
+        safe_stop,
+    )
+    bs.motion.CameraChoreographySample {
+        t_ns: sample.t_ns,
+        segment_index: sample.segment_index,
+        segment_progress: sample.segment_progress,
+        camera: cam,
+    }
+}

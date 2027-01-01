@@ -273,7 +273,23 @@ pub fn render_native_still_png(
 ) -> Vec<u8> {
     let w = if width > 0u64 { width } else { 1u64 }
     let h = if height > 0u64 { height } else { 1u64 }
-    let choreo = bs.motion.eval_camera_choreography(desc.grid, desc.choreography, t_ns)
+    let t_s = t_ns.to_f64() / 1000000000.0
+    let base_choreo = if desc.choreography.waypoints.len() >= 2u64 {
+        let last_beat = desc.choreography.waypoints[desc.choreography.waypoints.len() - 1u64].beat
+        let track_dur = std.num.max(1.0, last_beat * desc.grid.period_s())
+        eval_catmull_rom_track(
+            CameraTrack {
+                waypoints: desc.choreography.waypoints.clone(),
+                duration_s: track_dur,
+                sensor_height_m: desc.choreography.sensor_height_m,
+                tension: 0.5,
+            },
+            t_s,
+        )
+    } else {
+        bs.motion.eval_camera_choreography(desc.grid, desc.choreography, t_ns)
+    }
+    let choreo = apply_camera_handheld_fx(base_choreo, desc.breathe, desc.impact_shake, t_s)
     let focal = std.num.clamp(choreo.camera.focal_m / 0.036, 0.85, 3.8)
     let cam = bs.visuals.ShotCamera3D {
         eye: bs.visuals.v3(choreo.camera.eye.x, choreo.camera.eye.y, choreo.camera.eye.z),
@@ -353,14 +369,8 @@ pub fn render_native_still_png(
                     sub_pw = if desc.facility.is_some() { 0.80 } else { 1.0 }
                     if desc.facility.is_some() {
                         let env_sky = bs.visuals.eval_arch_env(rd, env_mode, acc)
-                        if has_hdri {
-                            bs.visuals.v3_scale(bs.visuals.v3_mix(env_sky, bs.visuals.sample_hdri_equirect(desc.studio_hdri, rd), 0.55), 0.65 * ev_sky)
-                        } else {
-                            bs.visuals.v3_scale(env_sky, 0.72 * ev_sky)
-                        }
-                    } else {
-                        bs.visuals.v3(0.0, 0.0, 0.0)
-                    }
+                        if has_hdri { bs.visuals.v3_scale(bs.visuals.v3_mix(env_sky, bs.visuals.sample_hdri_equirect(desc.studio_hdri, rd), 0.55), 0.65 * ev_sky) } else { bs.visuals.v3_scale(env_sky, 0.72 * ev_sky) }
+                    } else { bs.visuals.v3(0.0, 0.0, 0.0) }
                 } else if has_hdri {
                     bs.visuals.v3_scale(bs.visuals.sample_hdri_equirect(desc.studio_hdri, rd), 0.55 * ev_sky)
                 } else {
@@ -385,8 +395,13 @@ pub fn render_native_still_png(
         add_linear_dust_motes(mut lin_buf, w, h, desc.controls.seed, desc.dust_t_s, acc)
     }
 
+    let frame_seed = desc.controls.seed + (t_ns / 16666667u64) + 1u64
+    let print_spec = bs.visuals.CinemaPrintSpec {
+        grain_seed: if desc.print_grade.grain_seed > 0u64 { desc.print_grade.grain_seed } else { frame_seed },
+        ..desc.print_grade.clone()
+    }
     if desc.canvas.deep {
-        let rgb16 = desc.grade.grade_linear_buffer_u16(lin_buf)
+        let rgb16 = bs.visuals.apply_cinema_grade_print_linear_u16(print_spec, lin_buf, desc.grade)
         if has_plate {
             for y in 0u64..h {
                 let py = std.num.min((y * desc.plate_height) / h, desc.plate_height - 1u64)
@@ -397,12 +412,10 @@ pub fn render_native_still_png(
                         let px = std.num.min((x * desc.plate_width) / w, desc.plate_width - 1u64)
                         let p_off = (py * desc.plate_width + px) * 3u64
                         let r_off = pix_i * 3u64
-                        let pr = std.num.min(desc.bg_plate_rgb[p_off], 248u8).to_f64() * 257.0
-                        let pg = std.num.min(desc.bg_plate_rgb[p_off + 1u64], 248u8).to_f64() * 257.0
-                        let pb = std.num.min(desc.bg_plate_rgb[p_off + 2u64], 248u8).to_f64() * 257.0
-                        rgb16[r_off] = std.f64.round(std.num.clamp(rgb16[r_off].to_f64() * (1.0 - pw) + pr * pw, 0.0, 63736.0)).to_u16()
-                        rgb16[r_off + 1u64] = std.f64.round(std.num.clamp(rgb16[r_off + 1u64].to_f64() * (1.0 - pw) + pg * pw, 0.0, 63736.0)).to_u16()
-                        rgb16[r_off + 2u64] = std.f64.round(std.num.clamp(rgb16[r_off + 2u64].to_f64() * (1.0 - pw) + pb * pw, 0.0, 63736.0)).to_u16()
+                        for c in 0u64..3u64 {
+                            let pc = std.num.min(desc.bg_plate_rgb[p_off + c], 248u8).to_f64() * 257.0
+                            rgb16[r_off + c] = std.f64.round(std.num.clamp(rgb16[r_off + c].to_f64() * (1.0 - pw) + pc * pw, 0.0, 63736.0)).to_u16()
+                        }
                     }
                 }
             }
@@ -411,7 +424,7 @@ pub fn render_native_still_png(
         return bs.png.encode_rgb16_png(w, h, rgb16)
     }
 
-    let rgb = desc.grade.grade_linear_buffer(lin_buf)
+    let rgb = bs.visuals.apply_cinema_grade_print_linear_u8(print_spec, lin_buf, desc.grade)
     if has_plate {
         for y in 0u64..h {
             let py = std.num.min((y * desc.plate_height) / h, desc.plate_height - 1u64)
@@ -422,12 +435,10 @@ pub fn render_native_still_png(
                     let px = std.num.min((x * desc.plate_width) / w, desc.plate_width - 1u64)
                     let p_off = (py * desc.plate_width + px) * 3u64
                     let r_off = pix_i * 3u64
-                    let pr = std.num.min(desc.bg_plate_rgb[p_off], 248u8).to_f64()
-                    let pg = std.num.min(desc.bg_plate_rgb[p_off + 1u64], 248u8).to_f64()
-                    let pb = std.num.min(desc.bg_plate_rgb[p_off + 2u64], 248u8).to_f64()
-                    rgb[r_off] = std.f64.round(std.num.clamp(rgb[r_off].to_f64() * (1.0 - pw) + pr * pw, 0.0, 248.0)).to_u8()
-                    rgb[r_off + 1u64] = std.f64.round(std.num.clamp(rgb[r_off + 1u64].to_f64() * (1.0 - pw) + pg * pw, 0.0, 248.0)).to_u8()
-                    rgb[r_off + 2u64] = std.f64.round(std.num.clamp(rgb[r_off + 2u64].to_f64() * (1.0 - pw) + pb * pw, 0.0, 248.0)).to_u8()
+                    for c in 0u64..3u64 {
+                        let pc = std.num.min(desc.bg_plate_rgb[p_off + c], 248u8).to_f64()
+                        rgb[r_off + c] = std.f64.round(std.num.clamp(rgb[r_off + c].to_f64() * (1.0 - pw) + pc * pw, 0.0, 248.0)).to_u8()
+                    }
                 }
             }
         }

@@ -1,0 +1,373 @@
+/// Filmic print finishing (`CinemaGrade` print pass) adopted from `jackdnl/free-range` (`bs.visuals`):
+/// - Dynamic exposure `timing_ev` adaptation around beat/cut transitions
+/// - Separable multi-scale `pyramid_bloom` + warm film `halation` (`threshold: 1.35`, `intensity: 0.06`)
+/// - OCIO AgX tone mapping -> `log_contrast` (`1.30–1.50`) -> `subtractive_sat` (`0.30`)
+/// - Subtle radial `vignette` (`0.20`) preserving bright 10% safe-margin Arabic typography zones
+/// - Deterministic per-frame film `grain` (`0.012` keyed by `grain_seed`)
+namespace bs.visuals
+
+/// Declarative `CinemaGrade` filmic print finishing parameters.
+@derive(std.Json)
+pub struct CinemaPrintSpec {
+    pub log_contrast: f64 = 1.36
+    pub subtractive_sat: f64 = 0.30
+    pub vignette: f64 = 0.20
+    pub grain: f64 = 0.012
+    pub grain_seed: u64 = 0u64
+    pub pyramid_bloom: bool = true
+    pub bloom_threshold: f64 = 1.10
+    pub bloom_intensity: f64 = 0.05
+    pub halation_threshold: f64 = 1.35
+    pub halation_intensity: f64 = 0.06
+    pub timing_ev: f64 = 0.0
+}
+
+/// Balanced studio print preset calibrated for Arabic editorial scenes: rich filmic contrast
+/// (`log_contrast: 1.36`, `subtractive_sat: 0.30`, `vignette: 0.20`, `grain: 0.012`,
+/// `halation_threshold: 1.35`, `halation_intensity: 0.06`) without washing out UI/text zones.
+pub fn CinemaPrintSpec.studio_arabic_editorial(grain_seed: u64, timing_ev: f64) -> CinemaPrintSpec {
+    CinemaPrintSpec {
+        log_contrast: 1.36,
+        subtractive_sat: 0.30,
+        vignette: 0.20,
+        grain: 0.012,
+        grain_seed,
+        pyramid_bloom: true,
+        bloom_threshold: 1.10,
+        bloom_intensity: 0.05,
+        halation_threshold: 1.35,
+        halation_intensity: 0.06,
+        timing_ev: std.num.clamp(timing_ev, -0.35, 0.35),
+    }
+}
+
+/// Higher-contrast dramatic print preset (`log_contrast: 1.46`) for reveal/verdict beats.
+pub fn CinemaPrintSpec.filmic_dramatic(grain_seed: u64, timing_ev: f64) -> CinemaPrintSpec {
+    CinemaPrintSpec {
+        log_contrast: 1.46,
+        subtractive_sat: 0.30,
+        vignette: 0.20,
+        grain: 0.012,
+        grain_seed,
+        pyramid_bloom: true,
+        bloom_threshold: 1.05,
+        bloom_intensity: 0.06,
+        halation_threshold: 1.35,
+        halation_intensity: 0.06,
+        timing_ev: std.num.clamp(timing_ev, -0.35, 0.35),
+    }
+}
+
+/// Evaluates bounded dynamic exposure `timing` (in EV) using exponential adaptation around
+/// impact/transition timestamps (`flash_ev * exp(-|t_s - t0| / tau_s)`), clamped to `[-0.35, 0.35]` EV
+/// so transitions feel physically iris-adapted while remaining WCAG 2.3.1 flash-safe.
+pub fn eval_cinema_grade_timing_ev(
+    t_s: f64,
+    impact_times_s: Vec<f64>,
+    flash_ev: f64,
+    tau_s: f64,
+) -> f64 {
+    let safe_tau = if tau_s > 0.02 { tau_s } else { 0.30 }
+    let sum = 0.0
+    for t0 in impact_times_s {
+        let dt = std.f64.abs(t_s - t0)
+        sum += flash_ev * std.f64.exp(-dt / safe_tau)
+    }
+    std.num.clamp(sum, -0.35, 0.35)
+}
+
+priv fn blur_grid_horiz(src: Vec<f64>, gw: u64, gh: u64) -> Vec<f64> {
+    let dst = Vec.filled(gw * gh * 3u64, 0.0)
+    for y in 0u64..gh {
+        for x in 0u64..gw {
+            let sr = 0.0
+            let sg = 0.0
+            let sb = 0.0
+            let wsum = 0.0
+            for dx_i in 0u64..5u64 {
+                let sx = if x + dx_i >= 2u64 {
+                    std.num.min(x + dx_i - 2u64, gw - 1u64)
+                } else {
+                    0u64
+                }
+                let wt = if dx_i == 2u64 { 0.30 } else if dx_i == 1u64 || dx_i == 3u64 { 0.22 } else { 0.13 }
+                let off = (y * gw + sx) * 3u64
+                sr += src[off] * wt
+                sg += src[off + 1u64] * wt
+                sb += src[off + 2u64] * wt
+                wsum += wt
+            }
+            let out_off = (y * gw + x) * 3u64
+            dst[out_off] = sr / wsum
+            dst[out_off + 1u64] = sg / wsum
+            dst[out_off + 2u64] = sb / wsum
+        }
+    }
+    dst
+}
+
+priv fn blur_grid_vert(src: Vec<f64>, gw: u64, gh: u64) -> Vec<f64> {
+    let dst = Vec.filled(gw * gh * 3u64, 0.0)
+    for y in 0u64..gh {
+        for x in 0u64..gw {
+            let sr = 0.0
+            let sg = 0.0
+            let sb = 0.0
+            let wsum = 0.0
+            for dy_i in 0u64..5u64 {
+                let sy = if y + dy_i >= 2u64 {
+                    std.num.min(y + dy_i - 2u64, gh - 1u64)
+                } else {
+                    0u64
+                }
+                let wt = if dy_i == 2u64 { 0.30 } else if dy_i == 1u64 || dy_i == 3u64 { 0.22 } else { 0.13 }
+                let off = (sy * gw + x) * 3u64
+                sr += src[off] * wt
+                sg += src[off + 1u64] * wt
+                sb += src[off + 2u64] * wt
+                wsum += wt
+            }
+            let out_off = (y * gw + x) * 3u64
+            dst[out_off] = sr / wsum
+            dst[out_off + 1u64] = sg / wsum
+            dst[out_off + 2u64] = sb / wsum
+        }
+    }
+    dst
+}
+
+/// Builds a downsampled 2-pass separable pyramid glow buffer combining neutral `pyramid_bloom`
+/// and warm red-orange film `halation` (`halation_threshold`, `halation_intensity`).
+priv fn build_bloom_halation_grid(
+    lin_rgb: Vec<f64>,
+    w: u64,
+    h: u64,
+    spec: CinemaPrintSpec,
+) -> (Vec<f64>, u64, u64) {
+    let gw = std.num.max(1u64, w / 4u64)
+    let gh = std.num.max(1u64, h / 4u64)
+    let grid: Vec<f64> = Vec.filled(gw * gh * 3u64, 0.0)
+    if (!spec.pyramid_bloom || spec.bloom_intensity <= 0.0) && spec.halation_intensity <= 0.0 {
+        return (grid, gw, gh)
+    }
+    for gy in 0u64..gh {
+        let sy = std.num.min((gy * h) / gh, h - 1u64)
+        for gx in 0u64..gw {
+            let sx = std.num.min((gx * w) / gw, w - 1u64)
+            let s_off = (sy * w + sx) * 3u64
+            let r = lin_rgb[s_off]
+            let g = lin_rgb[s_off + 1u64]
+            let b = lin_rgb[s_off + 2u64]
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            let gr = 0.0
+            let gg = 0.0
+            let gb = 0.0
+            if spec.pyramid_bloom && spec.bloom_intensity > 0.0 && luma > spec.bloom_threshold {
+                let excess = (luma - spec.bloom_threshold) * spec.bloom_intensity
+                let scale = excess / std.num.max(luma, 1e-4)
+                gr += r * scale
+                gg += g * scale
+                gb += b * scale
+            }
+            if spec.halation_intensity > 0.0 && luma > spec.halation_threshold {
+                let hal = (luma - spec.halation_threshold) * spec.halation_intensity
+                gr += hal * 1.00
+                gg += hal * 0.34
+                gb += hal * 0.08
+            }
+            let d_off = (gy * gw + gx) * 3u64
+            grid[d_off] = gr
+            grid[d_off + 1u64] = gg
+            grid[d_off + 2u64] = gb
+        }
+    }
+    let pass1 = blur_grid_vert(blur_grid_horiz(grid, gw, gh), gw, gh)
+    let pass2 = blur_grid_vert(blur_grid_horiz(pass1, gw, gh), gw, gh)
+    (pass2, gw, gh)
+}
+
+/// Deterministic per-pixel zero-mean film grain in `[-1.0, 1.0]` keyed by `(x, y, grain_seed)`.
+pub fn eval_film_grain_sample(x: u64, y: u64, grain_seed: u64) -> f64 {
+    let h0 = (x * 374761393u64 + y * 668265263u64 + grain_seed * 2246822519u64) % 1000003u64
+    let h1 = ((h0 * 1597334677u64) + 1013904223u64) % 65536u64
+    (h1.to_f64() / 32767.5) - 1.0
+}
+
+/// Applies log-domain print contrast, filmic subtractive saturation, radial vignette, and
+/// per-frame film grain to an AgX display-referred `[0.0, 1.0]` RGB triplet.
+pub fn apply_print_finishing_pixel(
+    r_in: f64,
+    g_in: f64,
+    b_in: f64,
+    nx: f64,
+    ny: f64,
+    x: u64,
+    y: u64,
+    spec: CinemaPrintSpec,
+) -> V3 {
+    // 1. Log-domain contrast around mid-gray pivot (0.48) preserving crisp shadow/highlight roll-off
+    let k = std.num.clamp(spec.log_contrast, 1.0, 1.65)
+    let pivot = 0.48
+    let cr = std.num.clamp(pivot + (r_in - pivot) * (1.0 + (k - 1.0) * 0.45), 0.0, 1.0)
+    let cg = std.num.clamp(pivot + (g_in - pivot) * (1.0 + (k - 1.0) * 0.45), 0.0, 1.0)
+    let cb = std.num.clamp(pivot + (b_in - pivot) * (1.0 + (k - 1.0) * 0.45), 0.0, 1.0)
+
+    // 2. Filmic subtractive saturation (photochemical dye density deepens saturated hues)
+    let sub_s = std.num.clamp(spec.subtractive_sat, 0.0, 1.0)
+    let max_c = std.num.max(cr, std.num.max(cg, cb))
+    let min_c = std.num.min(cr, std.num.min(cg, cb))
+    let chroma = max_c - min_c
+    let dye_density = 1.0 - sub_s * chroma * 0.24
+    let luma = 0.2126 * cr + 0.7152 * cg + 0.0722 * cb
+    let sat_boost = 1.0 + sub_s * 0.22
+    let sr = std.num.clamp((luma + (cr - luma) * sat_boost) * dye_density, 0.0, 1.0)
+    let sg = std.num.clamp((luma + (cg - luma) * sat_boost) * dye_density, 0.0, 1.0)
+    let sb = std.num.clamp((luma + (cb - luma) * sat_boost) * dye_density, 0.0, 1.0)
+
+    // 3. Subtle radial vignette (keeps center & 10% safe-margin typography zones bright)
+    let vig_amt = std.num.clamp(spec.vignette, 0.0, 0.45)
+    let r2 = std.num.clamp(nx * nx + ny * ny, 0.0, 2.0)
+    let vig = std.num.clamp(1.0 - vig_amt * std.f64.pow(r2 * 0.5, 1.35), 0.55, 1.0)
+
+    // 4. Deterministic per-frame film grain attenuated in deep shadows and peak whites
+    let g_amt = std.num.clamp(spec.grain, 0.0, 0.05)
+    let g_weight = 4.0 * luma * (1.0 - luma)
+    let g_delta = eval_film_grain_sample(x, y, spec.grain_seed) * g_amt * (0.35 + 0.65 * g_weight)
+
+    v3(
+        std.num.clamp(sr * vig + g_delta, 0.0, 1.0),
+        std.num.clamp(sg * vig + g_delta, 0.0, 1.0),
+        std.num.clamp(sb * vig + g_delta, 0.0, 1.0),
+    )
+}
+
+/// Applies `CinemaGrade` filmic print finishing onto a `bs.scene.LinearFrame16` buffer,
+/// returning a 16-bit RGB48 display buffer (`0..65535`).
+pub fn apply_cinema_grade_print_linear_u16(
+    spec: CinemaPrintSpec,
+    buf: bs.scene.LinearFrame16,
+    grade: bs.scene.CinemaGrade,
+) -> Vec<u16> {
+    let w = buf.width
+    let h = buf.height
+    let n_pix = w * h
+    let timing_gain = std.f64.pow(2.0, spec.timing_ev)
+    let ev_gain = std.f64.pow(2.0, grade.exposure_ev) * timing_gain
+    let scale = buf.peak_linear / 65535.0
+    let lin: Vec<f64> = Vec.filled(n_pix * 3u64, 0.0)
+    for i in 0u64..n_pix {
+        let off = i * 3u64
+        lin[off] = buf.samples_u16[off].to_f64() * scale * ev_gain
+        lin[off + 1u64] = buf.samples_u16[off + 1u64].to_f64() * scale * ev_gain
+        lin[off + 2u64] = buf.samples_u16[off + 2u64].to_f64() * scale * ev_gain
+    }
+    let (glow, gw, gh) = build_bloom_halation_grid(lin, w, h, spec)
+    let work = bs.scene.LinearFrame16.new(w, h, buf.peak_linear)
+    let inv_ev = if ev_gain > 1e-6 { 1.0 / std.f64.pow(2.0, grade.exposure_ev) } else { 1.0 }
+    for y in 0u64..h {
+        let gy = std.num.min((y * gh) / h, gh - 1u64)
+        for x in 0u64..w {
+            let gx = std.num.min((x * gw) / w, gw - 1u64)
+            let off = (y * w + x) * 3u64
+            let g_off = (gy * gw + gx) * 3u64
+            work.set_rgb_linear(
+                x,
+                y,
+                (lin[off] + glow[g_off]) * inv_ev,
+                (lin[off + 1u64] + glow[g_off + 1u64]) * inv_ev,
+                (lin[off + 2u64] + glow[g_off + 2u64]) * inv_ev,
+            )
+        }
+    }
+    let agx16 = grade.grade_linear_buffer_u16(work)
+    let out = Vec.filled(n_pix * 3u64, 0u16)
+    let fw = std.num.max(1.0, w.to_f64())
+    let fh = std.num.max(1.0, h.to_f64())
+    for y in 0u64..h {
+        let ny = (2.0 * ((y.to_f64() + 0.5) / fh)) - 1.0
+        for x in 0u64..w {
+            let nx = (2.0 * ((x.to_f64() + 0.5) / fw)) - 1.0
+            let off = (y * w + x) * 3u64
+            let fin = apply_print_finishing_pixel(
+                agx16[off].to_f64() / 65535.0,
+                agx16[off + 1u64].to_f64() / 65535.0,
+                agx16[off + 2u64].to_f64() / 65535.0,
+                nx,
+                ny,
+                x,
+                y,
+                spec,
+            )
+            out[off] = std.f64.round(fin.x * 65535.0).to_u16()
+            out[off + 1u64] = std.f64.round(fin.y * 65535.0).to_u16()
+            out[off + 2u64] = std.f64.round(fin.z * 65535.0).to_u16()
+        }
+    }
+    out
+}
+
+/// Applies `CinemaGrade` filmic print finishing onto a `bs.scene.LinearFrame16` buffer,
+/// returning an 8-bit RGB24 display buffer (`0..255`).
+pub fn apply_cinema_grade_print_linear_u8(
+    spec: CinemaPrintSpec,
+    buf: bs.scene.LinearFrame16,
+    grade: bs.scene.CinemaGrade,
+) -> Vec<u8> {
+    let u16_buf = apply_cinema_grade_print_linear_u16(spec, buf, grade)
+    let out = Vec.filled(u16_buf.len(), 0u8)
+    for i in 0u64..u16_buf.len() {
+        out[i] = std.f64.round(u16_buf[i].to_f64() / 257.0).to_u8()
+    }
+    out
+}
+
+/// Applies `CinemaGrade` filmic print finishing directly onto a linear `Vec<f64>` RGB buffer
+/// (`chapter_renderer.blood`), returning an 8-bit RGB24 buffer clamped to `[0..248]` studio ceiling.
+pub fn apply_cinema_grade_print_f64_rgb8(
+    spec: CinemaPrintSpec,
+    lin_rgb: Vec<f64>,
+    width: u64,
+    height: u64,
+) -> Vec<u8> {
+    let w = std.num.max(1u64, width)
+    let h = std.num.max(1u64, height)
+    let n_pix = w * h
+    let timing_gain = std.f64.pow(2.0, spec.timing_ev)
+    let scaled: Vec<f64> = Vec.filled(n_pix * 3u64, 0.0)
+    for i in 0u64..(n_pix * 3u64) {
+        scaled[i] = lin_rgb[i] * timing_gain
+    }
+    let (glow, gw, gh) = build_bloom_halation_grid(scaled, w, h, spec)
+    let out = Vec.filled(n_pix * 3u64, 0u8)
+    let fw = w.to_f64()
+    let fh = h.to_f64()
+    for y in 0u64..h {
+        let gy = std.num.min((y * gh) / h, gh - 1u64)
+        let ny = (2.0 * ((y.to_f64() + 0.5) / fh)) - 1.0
+        for x in 0u64..w {
+            let gx = std.num.min((x * gw) / w, gw - 1u64)
+            let nx = (2.0 * ((x.to_f64() + 0.5) / fw)) - 1.0
+            let off = (y * w + x) * 3u64
+            let g_off = (gy * gw + gx) * 3u64
+            let srgb = agx_tonemap_to_srgb(v3(
+                scaled[off] + glow[g_off],
+                scaled[off + 1u64] + glow[g_off + 1u64],
+                scaled[off + 2u64] + glow[g_off + 2u64],
+            ))
+            let fin = apply_print_finishing_pixel(
+                srgb.r.to_f64() / 255.0,
+                srgb.g.to_f64() / 255.0,
+                srgb.b.to_f64() / 255.0,
+                nx,
+                ny,
+                x,
+                y,
+                spec,
+            )
+            out[off] = std.f64.round(std.num.clamp(fin.x * 248.0, 0.0, 248.0)).to_u8()
+            out[off + 1u64] = std.f64.round(std.num.clamp(fin.y * 248.0, 0.0, 248.0)).to_u8()
+            out[off + 2u64] = std.f64.round(std.num.clamp(fin.z * 248.0, 0.0, 248.0)).to_u8()
+        }
+    }
+    out
+}
