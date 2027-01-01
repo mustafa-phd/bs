@@ -134,26 +134,50 @@ pub fn audio_qa_provenance_errors(a: AudioQaMetrics) -> Vec<str> {
     errors
 }
 
-/// Verifies that `audio.source_media_path` resolves to an existing audio file on disk and that
-/// its SHA-256 digest matches `audio.source_sha256`. Fails closed when the file is missing or mismatched.
+/// Verifies that `audio` has valid provenance metadata, that `audio.source_media_path` is strictly
+/// confined inside `episode_dir` (rejecting raw absolute paths, `..` traversal, and escaping symlinks),
+/// and that its streaming SHA-256 digest matches `audio.source_sha256`. Fails closed when invoked directly
+/// with empty or malformed provenance fields, missing files, escaping symlinks, or hash mismatches.
 pub fn verify_audio_provenance_disk_hash(
     episode_dir: str,
     audio: AudioQaMetrics,
 ) needs { std.sys.Fs } fails { EpisodeLoadError } {
+    let prov_errs = bs.audio_qc_core.validate_audio_provenance(bs.audio_qc_core.AudioProvenance {
+        source_media_path: audio.source_media_path.clone(),
+        source_sha256: audio.source_sha256.clone(),
+        measured_at: audio.measured_at.clone(),
+        measurement_tool: audio.measurement_tool.clone(),
+    })
+    if !prov_errs.is_empty() {
+        fail EpisodeLoadError {
+            message: prov_errs[0].clone(),
+        }
+    }
+    let root = episode_dir.trim()
+    if root.is_empty() {
+        fail EpisodeLoadError {
+            message: "AUDIO_PROVENANCE_PATH_ESCAPE: episode_dir cannot be empty",
+        }
+    }
     let src = audio.source_media_path.trim()
     let expected = audio.source_sha256.trim()
-    if src.is_empty() || !bs.audio_qc_core.is_hex_sha256(expected) || !bs.audio_qc_core.is_allowed_audio_media_path(src) {
-        return
+    let candidate = bs.security.check_contained_path(root, src) catch {
+        bs.security.SecurityError { message, .. } => {
+            fail EpisodeLoadError {
+                message: "AUDIO_PROVENANCE_PATH_ESCAPE: source_media_path '$src' escapes episode_dir ($message)",
+            }
+        }
     }
-    let candidate = if (std.sys.Fs.exists(src) ?? false) {
-        src
-    } else {
-        let joined = std.path.join(episode_dir, src)
-        if (std.sys.Fs.exists(joined) ?? false) { joined } else { "" }
-    }
-    if candidate.is_empty() {
+    if !(std.sys.Fs.exists(candidate) ?? false) {
         fail EpisodeLoadError {
-            message: "AUDIO_PROVENANCE_SOURCE_MISSING: audio_qa.json source_media_path '$src' does not exist on disk",
+            message: "AUDIO_PROVENANCE_SOURCE_MISSING: audio_qa.json source_media_path '$src' does not exist inside $root",
+        }
+    }
+    bs.security.check_symlink_target(root, candidate) catch {
+        bs.security.SecurityError { message, .. } => {
+            fail EpisodeLoadError {
+                message: "AUDIO_PROVENANCE_PATH_ESCAPE: source_media_path '$src' symlink escapes episode_dir ($message)",
+            }
         }
     }
     let actual = bs.security.sha256_file(candidate) catch {
