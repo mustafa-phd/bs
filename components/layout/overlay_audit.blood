@@ -1,0 +1,384 @@
+/// Shared generic HTML/CSS overlay parser, card detector, portrait parity,
+/// Kufam text-width estimator, scaleX floor, and title alignment audits (`bs.layout`).
+namespace bs.layout
+
+/// Counts non-overlapping occurrences of `needle` in `haystack`.
+pub fn count_str_occurrences_in(haystack: str, needle: str) -> u64 {
+    if needle.is_empty() { return 0u64 }
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos + needle.len() <= haystack.len() {
+        let found = haystack.find_from(needle, pos) catch { NotFound => break }
+        count += 1u64
+        pos = found + needle.len()
+    }
+    count
+}
+
+/// Extracts the inner `{ ... }` declaration block for a CSS selector in `html`.
+pub fn find_css_rule_block(html: str, selector: str) -> Option<str> {
+    let needle = "$selector {"
+    let pos = html.find(needle) catch { NotFound => return .None }
+    let start = pos + needle.len()
+    let end = html.find_from("}", start) catch { NotFound => return .None }
+    .Some(html[start..end].clone())
+}
+
+/// Parses a numeric `px` value for `prop_name:` (e.g. `"top"`, `"height"`, `"font-size"`) inside `css`.
+pub fn parse_css_px_value(css: str, prop_name: str) -> Option<f64> {
+    let needle = "$prop_name:"
+    let search_from: u64 = 0u64
+    while search_from < css.len() {
+        let pos = css.find_from(needle, search_from) catch { NotFound => return .None }
+        let valid_prefix = if pos == 0u64 {
+            true
+        } else {
+            let prev = css.byte(pos - 1u64)
+            prev == 32u8 || prev == 59u8 || prev == 123u8 || prev == 10u8 || prev == 34u8
+        }
+        if valid_prefix {
+            let i = pos + needle.len()
+            while i < css.len() && css.byte(i) == 32u8 { i += 1u64 }
+            let num_start = i
+            while i < css.len() {
+                let b = css.byte(i)
+                if (b >= 48u8 && b <= 57u8) || b == 46u8 {
+                    i += 1u64
+                } else {
+                    break
+                }
+            }
+            if i > num_start && i + 2u64 <= css.len() && css[i..(i + 2u64)] == "px" {
+                let num_s = css[num_start..i]
+                let parsed = std.num.parse_f64(num_s) catch { std.Malformed { .. } => return .None }
+                return .Some(parsed)
+            }
+        }
+        search_from = pos + needle.len()
+    }
+    .None
+}
+
+/// Extracts all CSS `font-size: Npx` / `font-size: Npt` declarations across `html` as points.
+pub fn extract_all_css_font_sizes_pt(html: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let pos: u64 = 0u64
+    while pos < html.len() {
+        let found = html.find_from("font-size:", pos) catch { NotFound => break }
+        let i = found + 10u64
+        while i < html.len() && html.byte(i) == 32u8 { i += 1u64 }
+        let num_start = i
+        while i < html.len() && ((html.byte(i) >= 48u8 && html.byte(i) <= 57u8) || html.byte(i) == 46u8) { i += 1u64 }
+        if i > num_start && i + 2u64 <= html.len() {
+            let unit = html[i..(i + 2u64)]
+            if (try std.num.parse_f64(html[num_start..i])) is .Ok(v) {
+                if unit == "px" { out.push(css_px_to_pt(v)) } else if unit == "pt" { out.push(v) }
+            }
+        }
+        pos = i
+    }
+    out
+}
+
+/// Extracts all CSS `font-size` declarations in pixels (`pt / 0.75`).
+pub fn extract_all_css_font_sizes_px(html: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for pt in extract_all_css_font_sizes_pt(html) { out.push(pt / CSS_PX_TO_PT) }
+    out
+}
+
+priv fn parse_svg_attr_f64(tag: str, attr_name: str) -> Option<f64> {
+    let needle = "$attr_name=\""
+    let pos = tag.find(needle) catch { NotFound => return .None }
+    let start = pos + needle.len()
+    let end = tag.find_from("\"", start) catch { NotFound => return .None }
+    let raw = tag[start..end].trim()
+    let trimmed = if raw.ends_with("px") { raw[0..(raw.len() - 2u64)].clone() } else { raw.clone() }
+    if (try std.num.parse_f64(trimmed)) is .Ok(v) { .Some(v) } else { .None }
+}
+
+priv fn parse_svg_viewbox_w(tag: str) -> Option<f64> {
+    let pos = tag.find("viewBox=\"") catch { NotFound => return .None }
+    let start = pos + 9u64
+    let end = tag.find_from("\"", start) catch { NotFound => return .None }
+    let nums: Vec<f64> = []
+    for tok in tag[start..end].trim().split(" ") {
+        let t = tok.trim()
+        if !t.is_empty() { if (try std.num.parse_f64(t)) is .Ok(v) { nums.push(v) } }
+    }
+    if nums.len() >= 3u64 && nums[2] > 0.0 { .Some(nums[2]) } else { .None }
+}
+
+/// Extracts effective rendered `pt` sizes (`svg_font_size * (svg_width / viewBox_width) * 0.75`) for SVG `<text>`.
+pub fn extract_svg_effective_font_sizes_pt(html: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let pos: u64 = 0u64
+    while pos < html.len() {
+        let svg_start = html.find_from("<svg", pos) catch { NotFound => break }
+        let tag_end = html.find_from(">", svg_start) catch { NotFound => break }
+        let svg_end = html.find_from("</svg>", tag_end) catch { NotFound => break }
+        let open_tag = html[svg_start..(tag_end + 1u64)]
+        let scale = match (parse_svg_attr_f64(open_tag, "width"), parse_svg_viewbox_w(open_tag)) {
+            (.Some(w), .Some(vbw)) => w / vbw,
+            _ => 1.0,
+        }
+        let body = html[(tag_end + 1u64)..svg_end]
+        let tpos: u64 = 0u64
+        while tpos < body.len() {
+            let text_idx = body.find_from("<text", tpos) catch { NotFound => break }
+            let text_end = body.find_from(">", text_idx) catch { NotFound => break }
+            if parse_svg_attr_f64(body[text_idx..(text_end + 1u64)], "font-size") is .Some(fs) {
+                out.push(css_px_to_pt(fs * scale))
+            }
+            tpos = text_end + 1u64
+        }
+        pos = svg_end + 6u64
+    }
+    out
+}
+
+/// Computes a `1280x720` pixel bounding box `(x, y, w, h)` from a CSS rule block with fallback size.
+pub fn parse_css_box_rect(html: str, selector: str, fallback_w: f64, fallback_h: f64) -> Option<(f64, f64, f64, f64)> {
+    let .Some(blk) = find_css_rule_block(html, selector) else { return .None }
+    let left_o = parse_css_px_value(blk, "left")
+    let right_o = parse_css_px_value(blk, "right")
+    let width_o = parse_css_px_value(blk, "width")
+    let top_o = parse_css_px_value(blk, "top")
+    let bottom_o = parse_css_px_value(blk, "bottom")
+    let height_o = parse_css_px_value(blk, "height")
+    let (x, w): (f64, f64) = match (left_o, right_o, width_o) {
+        (.Some(l), .Some(r), _) => (l, 1280.0 - l - r),
+        (_, .Some(r), .Some(wd)) => (1280.0 - r - wd, wd),
+        (.Some(l), .None, .Some(wd)) => (l, wd),
+        (_, .Some(r), .None) => (1280.0 - r - fallback_w, fallback_w),
+        (.Some(l), .None, .None) => (l, fallback_w),
+        _ => (128.0, fallback_w),
+    }
+    let h = height_o ?? fallback_h
+    let y = match (top_o, bottom_o) {
+        (.Some(t), _) => t,
+        (.None, .Some(b)) => 720.0 - b - h,
+        _ => 72.0,
+    }
+    .Some((x, y, w, h))
+}
+
+/// Strictly parses a `1280x720` CSS box (`left`/`right`, `top`, `width`, `height`) without fallbacks.
+pub fn parse_css_box_strict_px(html: str, selector: str) -> Option<(f64, f64, f64, f64)> {
+    let .Some(blk) = find_css_rule_block(html, selector) else { return .None }
+    let .Some(top) = parse_css_px_value(blk, "top") else { return .None }
+    let .Some(h) = parse_css_px_value(blk, "height") else { return .None }
+    let (x, w) = match (parse_css_px_value(blk, "left"), parse_css_px_value(blk, "right"), parse_css_px_value(blk, "width")) {
+        (.Some(l), _, .Some(wv)) => (l, wv)
+        (.Some(l), .Some(r), .None) => (l, 1280.0 - l - r)
+        (.None, .Some(r), .Some(wv)) => (1280.0 - r - wv, wv)
+        _ => return .None
+    }
+    .Some((x, top, w, h))
+}
+
+/// Returns `true` when `sel` defines a framed card container (background/border + non-zero radius).
+pub fn css_is_framed_card(html: str, sel: str) -> bool {
+    match find_css_rule_block(html, sel) {
+        .Some(blk) => (blk.contains("background: rgba(") || blk.contains("border:"))
+            && blk.contains("border-radius:")
+            && !blk.contains("border-radius: 0"),
+        .None => false,
+    }
+}
+
+/// Counts framed card containers rendered in `<body>` from `(css_selector, html_marker)` pairs or `data-card=`.
+pub fn count_overlay_cards(html: str, checks: Vec<(str, str)>) -> u64 {
+    let body_start = html.find("<body>") catch { NotFound => 0u64 }
+    let body = html[body_start..html.len()]
+    let css_total: u64 = 0u64
+    for (sel, marker) in checks {
+        if css_is_framed_card(html, sel) {
+            css_total += count_str_occurrences_in(body, marker)
+        }
+    }
+    let data_total = count_str_occurrences_in(body, "data-card=\"")
+    if data_total > css_total { data_total } else { css_total }
+}
+
+/// Computes total overlay card area fraction on `(stage_w, stage_h)` from `.hdr` and `.analysis-card`.
+pub fn compute_overlay_card_coverage(html: str, stage_w: f64, stage_h: f64) -> f64 {
+    let area = 0.0
+    if html.contains("class=\"hdr\"") {
+        if parse_css_box_strict_px(html, ".hdr") is .Some((_, _, hw, hh)) { area += hw * hh }
+    }
+    if parse_css_box_strict_px(html, ".analysis-card") is .Some((_, _, aw, ah)) { area += aw * ah }
+    if stage_w > 0.0 && stage_h > 0.0 { area / (stage_w * stage_h) } else { 0.0 }
+}
+
+/// Returns `true` if any UAX #9 LRI isolate (`\u{2066}...\u{2069}`) wraps two numbers separated by `:`.
+pub fn has_multi_number_colon_lri(text: str) -> bool {
+    let in_lri = false
+    let d_pre = false
+    let colon = false
+    let d_post = false
+    for c in text.chars() {
+        let cp: u32 = c
+        if cp == 0x2066u32 {
+            in_lri = true; d_pre = false; colon = false; d_post = false
+        } else if cp == 0x2069u32 {
+            if in_lri && d_pre && colon && d_post { return true }
+            in_lri = false
+        } else if in_lri {
+            if cp >= 0x30u32 && cp <= 0x39u32 {
+                if colon { d_post = true } else { d_pre = true }
+            } else if cp == 0x3Au32 && d_pre {
+                colon = true
+            }
+        }
+    }
+    false
+}
+
+/// Estimates Kufam rendered width in CSS px for an Arabic/BiDi string at `font_px`.
+pub fn estimate_kufam_text_px(text: str, font_px: f64) -> f64 {
+    let w = 0.0
+    for c in text.chars() {
+        let cp: u32 = c
+        if cp == 0x2066u32 || cp == 0x2069u32 || cp == 0x200Eu32 || cp == 0x200Fu32 { continue }
+        if cp >= 0x064Bu32 && cp <= 0x065Fu32 { continue }
+        if cp == 0x20u32 {
+            w += font_px * 0.28
+        } else if cp == 0x0627u32 || cp == 0x0623u32 || cp == 0x0625u32 || cp == 0x0622u32 || cp == 0x0644u32 || cp == 0x0631u32 || cp == 0x0632u32 || cp == 0x0648u32 {
+            w += font_px * 0.42
+        } else if cp >= 0x0600u32 && cp <= 0x06FFu32 {
+            w += font_px * 0.62
+        } else if cp >= 0x30u32 && cp <= 0x39u32 {
+            w += font_px * 0.60
+        } else if (cp >= 0x41u32 && cp <= 0x5Au32) || (cp >= 0x61u32 && cp <= 0x7Au32) {
+            w += font_px * 0.68
+        } else {
+            w += font_px * 0.54
+        }
+    }
+    w
+}
+
+/// Scans `<style>...</style>` for EVERY title selector rule and enforces `64..=72px` (`48..=54pt`).
+pub fn audit_all_title_css_rules(shot_id: str, html: str, mut errs: Vec<str>) {
+    let style_start = html.find("<style>") catch { NotFound => return }
+    let style_end = html.find_from("</style>", style_start) catch { NotFound => html.len() }
+    let css = html[(style_start + 7u64)..style_end]
+    let pos: u64 = 0u64
+    while pos < css.len() {
+        let open = css.find_from("{", pos) catch { NotFound => break }
+        let close = css.find_from("}", open + 1u64) catch { NotFound => break }
+        let sel = css[pos..open].trim()
+        let blk = css[(open + 1u64)..close]
+        let is_title_sel = sel.ends_with(".title") || sel.ends_with(".s08-title") || sel.ends_with(".s06-ministry") || sel.contains(".title,")
+        if is_title_sel {
+            if parse_css_px_value(blk, "font-size") is .Some(px) {
+                if px < TITLE_MIN_PX - 0.01 || px > TITLE_MAX_PX + 0.01 {
+                    errs.push("$shot_id: title selector '$sel' font-size ${px}px outside uniform 64..72px (48..54pt)")
+                }
+            }
+        }
+        pos = close + 1u64
+    }
+}
+
+/// Audits all `scaleX(...)` directives in CSS and inline JS, failing closed below `MIN_OVERLAY_SCALE_X`.
+pub fn audit_overlay_scale_x(shot_id: str, html: str, mut errs: Vec<str>) {
+    let script_pos = html.find("<script>") catch { NotFound => html.len() }
+    let css_part = html[0u64..script_pos]
+    let pos: u64 = 0u64
+    while pos + 7u64 <= css_part.len() {
+        let found = css_part.find_from("scaleX(", pos) catch { NotFound => break }
+        let after = found + 7u64
+        let close = css_part.find_from(")", after) catch { NotFound => break }
+        let expr = css_part[after..close].trim()
+        let val_opt: Option<f64> = if expr.starts_with("calc(") {
+            let inner = expr[5u64..expr.len()].trim()
+            let slash = inner.find("/") catch { NotFound => inner.len() }
+            let pct = std.num.parse_f64(inner[0u64..slash].trim()) catch { std.Malformed { .. } => -1.0 }
+            if pct >= 0.0 { .Some(pct / 100.0) } else { .None }
+        } else {
+            let parsed = std.num.parse_f64(expr) catch { std.Malformed { .. } => -1.0 }
+            if parsed >= 0.0 { .Some(parsed) } else { .None }
+        }
+        match val_opt {
+            .Some(sx) => {
+                if sx < MIN_OVERLAY_SCALE_X - 0.0001 {
+                    errs.push("$shot_id: CSS scaleX($sx) falls below minimum legibility floor $MIN_OVERLAY_SCALE_X")
+                }
+            }
+            .None => errs.push("$shot_id: unparseable CSS scaleX($expr) directive"),
+        }
+        pos = close + 1u64
+    }
+    if script_pos < html.len() {
+        let js_part = html[script_pos..html.len()]
+        if js_part.contains("scaleX(") && !js_part.contains("Math.max(0.90") && !js_part.contains("Math.max(0.9,") {
+            errs.push("$shot_id: inline JS scaleX() lacks >= 0.90 legibility floor")
+        }
+    }
+}
+
+/// Audits standalone title box selectors to enforce top-right alignment (`right: 128px; text-align: right;`).
+pub fn audit_standalone_hdr_top_right(shot_id: str, html: str, sel: str, max_allowed_w: f64, mut errs: Vec<str>) {
+    let .Some(blk) = find_css_rule_block(html, sel) else { return }
+    if blk.contains("left: 50%") || blk.contains("translateX(-50%)") || blk.contains("margin: 0 auto") || blk.contains("text-align: center") {
+        errs.push("$shot_id: standalone title box $sel uses forbidden centered alignment (must start top-right)")
+    }
+    if !blk.contains("right: 128px;") || !blk.contains("text-align: right;") {
+        errs.push("$shot_id: standalone title box $sel must anchor to top-right (right: 128px; text-align: right;)")
+    }
+    if parse_css_px_value(blk, "width") is .Some(w) {
+        if w > max_allowed_w + 0.01 {
+            errs.push("$shot_id: standalone title box $sel width (${w}px) exceeds top-right ceiling ${max_allowed_w}px (appears centered)")
+        }
+        let x = 1280.0 - 128.0 - w
+        if (x + w * 0.5) < 700.0 {
+            errs.push("$shot_id: standalone title box $sel horizontal center (${x + w * 0.5}px) is too close to center (must stay top-right)")
+        }
+    }
+    if parse_css_px_value(blk, "max-width") is .Some(mw) {
+        if mw > max_allowed_w + 0.01 {
+            errs.push("$shot_id: standalone title box $sel max-width (${mw}px) exceeds top-right ceiling ${max_allowed_w}px")
+        }
+    }
+}
+
+/// Parameters for auditing portrait-to-card top/height parity and formal `2:3` prominence.
+pub struct PortraitParitySpec {
+    pub card_sel: str
+    pub port_sel: str
+    pub min_w: f64
+    pub min_h: f64
+    pub tol_px: f64
+}
+
+/// Audits portrait-to-card top/height parity and formal `2:3` portrait prominence.
+pub fn audit_portrait_card_parity(
+    shot_id: str,
+    html: str,
+    spec: PortraitParitySpec,
+    mut errs: Vec<str>,
+) {
+    match (
+        parse_css_box_rect(html, spec.card_sel, 768.0, 360.0),
+        parse_css_box_rect(html, spec.port_sel, 240.0, 360.0),
+    ) {
+        (.Some((_, ay, _, ah)), .Some((_, py, pw, ph))) => {
+            if pw < spec.min_w || ph < spec.min_h {
+                errs.push("$shot_id: ${spec.port_sel} (${pw}x${ph}) is too small; must be prominent >= ${spec.min_w}x${spec.min_h}")
+            }
+            let ratio = if ph > 0.0 { pw / ph } else { 0.0 }
+            if std.f64.abs(ratio - (2.0 / 3.0)) > 0.03 {
+                errs.push("$shot_id: ${spec.port_sel} aspect ratio $ratio violates formal 2:3 portrait proportion")
+            }
+            if std.f64.abs(ay - py) > spec.tol_px {
+                errs.push("$shot_id: ${spec.card_sel} top (${ay}px) must match ${spec.port_sel} top (${py}px)")
+            }
+            if std.f64.abs(ah - ph) > spec.tol_px {
+                errs.push("$shot_id: ${spec.card_sel} height (${ah}px) must match ${spec.port_sel} height (${ph}px)")
+            }
+        }
+        _ => errs.push("$shot_id: missing ${spec.card_sel} or ${spec.port_sel} CSS box for height parity audit"),
+    }
+}
