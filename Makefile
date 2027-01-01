@@ -6,7 +6,7 @@ BLOOD ?= blood
 BLOODSHOT ?= bloodshot
 BLOOD_VER ?= 0.0.28
 BLOOD_DB ?= $(CURDIR)/.blood-db
-BLOOD_DB_LOCK ?= $(BLOOD_DB)/.blood-db.lock
+BLOOD_DB_LOCK ?= $(BLOOD_DB)/.blood.lock
 QC_BIN_DIR ?= $(CURDIR)/target/qc-bin
 HOST_ARCH := $(shell uname -m 2>/dev/null)
 BLOOD_CPU ?= $(if $(filter x86_64,$(HOST_ARCH)),x86-64-v3,)
@@ -25,7 +25,8 @@ BS_VLM_SCORER_BIN ?= $(CURDIR)/scripts/vlm_scorer.py
 ifneq ($(strip $(BLOOD_CPU)),)
 export BLOOD_CPU
 endif
-export BLOOD_JOBS BLOOD_THREADS BLOODSHOT BLOODSHOT_TRACE BLOODSHOT_CACHE_DIR BS_VLM_SCORER_BIN
+export BLOODSHOT
+export BLOOD_JOBS BLOOD_THREADS BLOODSHOT_TRACE BLOODSHOT_CACHE_DIR BS_VLM_SCORER_BIN
 MAX_GB ?= 4
 PREVIEW_SIZE ?= 1280x720
 PREVIEW_VIDEO_SIZE ?= 640x360
@@ -46,7 +47,7 @@ BMD := $(QC_BIN_DIR)/bs_media
 BPF := $(QC_BIN_DIR)/bs_preflight
 
 define RUN_WITH_DB_LOCK
-mkdir -p "$(BLOOD_DB)"; if command -v flock >/dev/null 2>&1; then flock "$(BLOOD_DB_LOCK)" bash -euo pipefail -c '$(1)'; else bash -euo pipefail -c '$(1)'; fi
+mkdir -p "$(BLOOD_DB)"; if command -v flock >/dev/null 2>&1; then flock "$(BLOOD_DB_LOCK)" bash -euo pipefail -c '$(1)'; else echo "WARN: flock not found; running without $(BLOOD_DB_LOCK)" >&2; bash -euo pipefail -c '$(1)'; fi
 endef
 
 define _LOCKED_BLOOD_BUILD
@@ -217,10 +218,11 @@ preflight: standards test geom-qa
 	          "$(QC_BIN_DIR)/bs_audio_master" beat-grid --manifest "$$live_beat_grid" >/dev/null; \
 	          for f in "$$ll" "$$ly" "$$lt"; do [ -s "$$f" ] || { echo "ERROR: empty $$f" >&2; exit 1; }; done; \
 	          "$(QC_BIN_DIR)/bs_retention_qa" audit --episode "$$ep_dir" --live-lint "$$ll" --live-layout "$$ly" --live-timeline "$$lt"; \
-	          [ -n "$${FILM:-}" ] || "$(QC_BIN_DIR)/bs_preflight" preflight "$$ep_bin" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)" $${sb[@]+"$${sb[@]}"}; \
+	          [ -n "$${FILM:-}" ] || "$(QC_BIN_DIR)/bs_preflight" preflight "$$ep_bin" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)" --lint-file "$$ll" --skip-dump-layout $${sb[@]+"$${sb[@]}"}; \
+	          "$(QC_BIN_DIR)/bs_lookdev" preflight --at "$(PREVIEW_STILLS)" --episode "$$ep_dir"; \
 	          vc=false; command -v "$(BLOODSHOT)" >/dev/null 2>&1 && vc=true; \
 	          ld=$$($(PYTHON) -c 'import json,sys; d=json.load(open(sys.argv[1])); ds=d.get("defects",[]); print(len(ds) if d.get("status")=="CLEAN" else max(1,len(ds)))' "$$ll"); \
-	          printf '{"verify_clean":%s,"lint_defects":%s,"qa_clean":true,"measure_ok":true}\n' "$$vc" "$$ld" >"$$pf_tmp"; mv -f "$$pf_tmp" "$$ep_dir/preflight_report.json"; ); fi; fi; \
+	          printf '{"verify_clean":%s,"lint_defects":%s,"qa_clean":%s,"measure_ok":%s}\n' "$$vc" "$$ld" "$$vc" "$$vc" >"$$pf_tmp"; mv -f "$$pf_tmp" "$$ep_dir/preflight_report.json"; ); fi; fi; \
 	    "$(SQC)" check-episode-pngs "$$ep_dir"; "$(QC_BIN_DIR)/bs_shot_qc" episode-live "$$ep_dir" --strict-cicp; done; \
 	  "$(QC_BIN_DIR)/bs_shot_qc" audit-workspace . --qc-bin-dir "$(QC_BIN_DIR)" "$${ocr_flags[@]}"; \
 	  [ -z "$${FILM:-}" ] || "$(QC_BIN_DIR)/bs_preflight" preflight "$$FILM" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)" $${sb[@]+"$${sb[@]}"}
@@ -244,7 +246,8 @@ tune: standards test
 qc: qc-bins preflight
 	@for ep in videos/*/episode.json; do [ -f "$$ep" ] || continue; ep_dir=$$(dirname "$$ep"); \
 	  ( set -euo pipefail; dig=$$(mktemp); trap 'rm -f "$$dig"' EXIT; \
-	    has_mp4=0; find "$$ep_dir/clips" "$$ep_dir/exports" -maxdepth 1 -type f -iname '*.mp4' 2>/dev/null | grep -q . && has_mp4=1 || true; \
+	    has_mp4=0; mp4_dirs=(); [ -d "$$ep_dir/clips" ] && mp4_dirs+=("$$ep_dir/clips"); [ -d "$$ep_dir/exports" ] && mp4_dirs+=("$$ep_dir/exports"); \
+	    if [ "$${#mp4_dirs[@]}" -gt 0 ] && [ -n "$$(find "$${mp4_dirs[@]}" -maxdepth 1 -type f -iname '*.mp4' -print -quit)" ]; then has_mp4=1; fi; \
 	    lookdev_flags=(); mp4_f=(); std_f=(); sb=(); \
 	    if [ "$${ALLOW_INCOMPLETE_SANDBOX:-0}" = "1" ]; then echo "NON-RELEASE SANDBOX BYPASS [ALLOW_INCOMPLETE_SANDBOX=1]: qc $$ep_dir" >&2; lookdev_flags+=(--allow-incomplete-sandbox); sb+=(--allow-incomplete-sandbox); else lookdev_flags+=(--require-bloodshot-cli); fi; \
 	    if [ "$${STRICT_MEDIA:-0}" != "1" ] && [ "$$has_mp4" = "0" ]; then lookdev_flags+=(--allow-stills-only); mp4_f+=(--allow-empty); std_f+=(--allow-stills-only); fi; \
@@ -284,8 +287,12 @@ qc: qc-bins preflight
 	@"$(QC_BIN_DIR)/bs_retention_qa" audit-all --repo-root . --cadence-only
 	@"$(QC_BIN_DIR)/bs_seo_qc" validate --all --repo-root .
 	@if [ -n "$${MEDIA:-}" ]; then "$(QC_BIN_DIR)/bs_preflight" qa "$$MEDIA" --audio --strict-peak; \
-	else for ep in videos/*/episode.json; do [ -f "$$ep" ] || continue; ep_dir=$$(dirname "$$ep"); ep_media=$$(find "$$ep_dir/exports" "$$ep_dir/clips" -maxdepth 1 -type f -iname '*.mp4' 2>/dev/null | sort | head -n1 || true); \
-	  if [ -n "$$ep_media" ]; then if command -v "$(BLOODSHOT)" >/dev/null 2>&1; then "$(QC_BIN_DIR)/bs_preflight" qa "$$ep_media" --audio --strict-peak; elif [ "$${ALLOW_INCOMPLETE_SANDBOX:-0}" = "1" ]; then echo "NON-RELEASE SANDBOX BYPASS [ALLOW_INCOMPLETE_SANDBOX=1]: skip qa $$ep_media" >&2; else echo "ERROR: $(BLOODSHOT) not found" >&2; exit 1; fi; fi; done; fi
+	else for ep in videos/*/episode.json; do [ -f "$$ep" ] || continue; ep_dir=$$(dirname "$$ep"); \
+	  mp4_dirs=(); [ -d "$$ep_dir/exports" ] && mp4_dirs+=("$$ep_dir/exports"); [ -d "$$ep_dir/clips" ] && mp4_dirs+=("$$ep_dir/clips"); \
+	  [ "$${#mp4_dirs[@]}" -gt 0 ] || continue; \
+	  while IFS= read -r ep_media; do [ -n "$$ep_media" ] || continue; \
+	    if command -v "$(BLOODSHOT)" >/dev/null 2>&1; then "$(QC_BIN_DIR)/bs_preflight" qa "$$ep_media" --audio --strict-peak; elif [ "$${ALLOW_INCOMPLETE_SANDBOX:-0}" = "1" ]; then echo "NON-RELEASE SANDBOX BYPASS [ALLOW_INCOMPLETE_SANDBOX=1]: skip qa $$ep_media" >&2; else echo "ERROR: $(BLOODSHOT) not found" >&2; exit 1; fi; \
+	  done < <(find "$${mp4_dirs[@]}" -maxdepth 1 -type f -iname '*.mp4' | sort); done; fi
 
 cache-prune:
 	@$(call RUN_WITH_DB_LOCK,$(BLOOD) --db "$(BLOOD_DB)" cache prune --max-gb $(MAX_GB) $(if $(filter 1,$(DRY_RUN)),--dry-run,))

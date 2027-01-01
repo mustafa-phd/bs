@@ -103,46 +103,6 @@ priv fn test_hdri_manifest(rel: str, w: u64, sha: str, h: u64) -> MediaManifest 
     }
 }
 
-/// Simulates TOCTOU mutation between the initial `Fs.stat` and `read_bytes_guarded_capped`:
-/// on the first `stat(target)`, records `marker` and returns normal metadata; on subsequent
-/// `stat(target)` calls, injects `mode`: 1 = TooLarge (`grown_len`), 2 = NonRegular (`.Dir`),
-/// 3 = IoError on `read(target)`.
-priv layer ToctouGuardedReadFs(
-    target: str,
-    marker: str,
-    mode: u64,
-    grown_len: u64,
-): std.sys.Fs needs { std.sys.Fs } {
-    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
-        let st = std.sys.Fs.stat(path)?
-        if path == target {
-            if std.sys.Fs.exists(marker) ?? false {
-                if mode == 1u64 {
-                    st.kind = .File
-                    st.len = grown_len
-                } else if mode == 2u64 {
-                    st.kind = .Dir
-                }
-            } else {
-                std.sys.write_text(marker, "1")?
-            }
-        }
-        st
-    }
-    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
-        if path == target && (std.sys.Fs.exists(marker) ?? false) {
-            if mode == 1u64 {
-                fail std.sys.IoError { kind: .Denied, path: "UNEXPECTED_READ_AFTER_GROWTH" }
-            }
-            if mode == 3u64 {
-                fail std.sys.IoError { kind: .Denied, path: "INJECTED_GUARDED_READ_IO" }
-            }
-        }
-        std.sys.Fs.read(path)?
-    }
-    ..
-}
-
 test "inspect_radiance_hdr_header validates magic, format, orientation, and bounded dimensions" {
     let ok1 = inspect_radiance_hdr_header(test_valid_hdr(2048u64, 1024u64).view_of())
     assert(ok1.valid && ok1.width == 2048u64 && ok1.height == 1024u64 && ok1.format == "HDR")
@@ -270,17 +230,33 @@ test "validate_asset_entry_secure inspects .hdr and emits fail-closed diagnostic
 
         // 2. Fail-closed diagnostics for read_bytes_guarded_capped Err (TooLarge, NonRegular, Io)
         let ok_entry = test_hdr_asset_entry("ok_hdr", "assets/hdri/ok.hdr", 2048u64, 1024u64, ok_sha)
-        let d_large = provide { ToctouGuardedReadFs("repo/assets/hdri/ok.hdr", "repo/m_large", 1u64, 8192u64) } {
+        let r_large = bs.security.FdMockRule {
+            target_path: "repo/assets/hdri/ok.hdr",
+            fake_len: .Some(8192u64),
+            toctou_marker: "repo/m_large",
+            toctou_mode: .GrowOnSecondStat,
+        }
+        let d_large = provide { bs.security.FdTrackingMockFs(r_large, bs.security.new_fd_mock_state()) } {
             validate_asset_entry_secure("repo", ok_entry, list, true)
         }
         assert(has_diag_code(d_large, "IMAGE_ADMISSION_FAIL"))
 
-        let d_nonreg = provide { ToctouGuardedReadFs("repo/assets/hdri/ok.hdr", "repo/m_nonreg", 2u64, 0u64) } {
+        let r_nonreg = bs.security.FdMockRule {
+            target_path: "repo/assets/hdri/ok.hdr",
+            toctou_marker: "repo/m_nonreg",
+            toctou_mode: .SwitchToDir,
+        }
+        let d_nonreg = provide { bs.security.FdTrackingMockFs(r_nonreg, bs.security.new_fd_mock_state()) } {
             validate_asset_entry_secure("repo", ok_entry, list, true)
         }
         assert(has_diag_code(d_nonreg, "PATH_SECURITY_FAIL"))
 
-        let d_io = provide { ToctouGuardedReadFs("repo/assets/hdri/ok.hdr", "repo/m_io", 3u64, 0u64) } {
+        let r_io = bs.security.FdMockRule {
+            target_path: "repo/assets/hdri/ok.hdr",
+            toctou_marker: "repo/m_io",
+            toctou_mode: .InjectReadIoError,
+        }
+        let d_io = provide { bs.security.FdTrackingMockFs(r_io, bs.security.new_fd_mock_state()) } {
             validate_asset_entry_secure("repo", ok_entry, list, true)
         }
         assert(has_diag_code(d_io, "PATH_SECURITY_FAIL"))
@@ -308,7 +284,13 @@ test "validate_asset_entry_secure inspects .hdr and emits fail-closed diagnostic
                 sha256: bs.security.sha256_bytes(svg_raw.view_of()),
             },
         }
-        let d_svg_large = provide { ToctouGuardedReadFs("repo/assets/icons/clean.svg", "repo/m_svg_large", 1u64, 8192u64) } {
+        let r_svg_large = bs.security.FdMockRule {
+            target_path: "repo/assets/icons/clean.svg",
+            fake_len: .Some(8192u64),
+            toctou_marker: "repo/m_svg_large",
+            toctou_mode: .GrowOnSecondStat,
+        }
+        let d_svg_large = provide { bs.security.FdTrackingMockFs(r_svg_large, bs.security.new_fd_mock_state()) } {
             validate_asset_entry_secure("repo", svg_entry, list, true)
         }
         assert(has_diag_code(d_svg_large, "SVG_SECURITY_FAIL"))
@@ -327,7 +309,13 @@ test "scan_plates_directory_verified_opts enforces caller max_bytes during read_
         assert(grown_len < bs.security.DEFAULT_MAX_IMAGE_BYTES)
 
         let pcache = Map.new<str, VerifiedPlateEntry>()
-        let (diags, checked) = provide { ToctouGuardedReadFs(plate_path, "repo/m_plate_grow", 1u64, grown_len) } {
+        let r_plate_grow = bs.security.FdMockRule {
+            target_path: plate_path.clone(),
+            fake_len: .Some(grown_len),
+            toctou_marker: "repo/m_plate_grow",
+            toctou_mode: .GrowOnSecondStat,
+        }
+        let (diags, checked) = provide { bs.security.FdTrackingMockFs(r_plate_grow, bs.security.new_fd_mock_state()) } {
             scan_plates_directory_verified_opts(plates_dir, caller_cap, false, mut pcache)
         }
         assert(checked == 1u64)

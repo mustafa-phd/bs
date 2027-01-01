@@ -1,0 +1,239 @@
+/// Shared FD-aware `std.sys.Fs` mock helper for guarded-read and TOCTOU regression tests.
+/// Tracks `open` -> `stat_fd`, `read_some_max`, and `close` / `close_quiet` by descriptor ID.
+namespace bs.security
+
+/// TOCTOU fault-injection mode applied after `toctou_marker` is recorded on initial `stat`.
+@derive(Copy, Eq)
+pub enum FdMockToctouMode {
+    None
+    GrowOnSecondStat
+    SwitchToDir
+    InjectReadIoError
+}
+
+/// Configuration for `FdTrackingMockFs`.
+pub struct FdMockRule {
+    pub target_path: str
+    pub fake_len: Option<u64> = .None
+    pub fake_kind: Option<std.sys.FileKind> = .None
+    pub only_when_actual_len: Option<u64> = .None
+    pub forbid_reads: bool = false
+    pub trap_assert_on_forbid: bool = false
+    pub forbid_error_tag: str = "FORBIDDEN_UNBOUNDED_READ"
+    pub fake_resolve_target: Option<str> = .None
+    pub toctou_marker: str = ""
+    pub toctou_mode: FdMockToctouMode = .None
+}
+
+/// Mutable descriptor table shared across `FdTrackingMockFs` operations.
+pub struct FdMockState {
+    pub open_fds: Map<i32, str>
+    pub actual_lens: Map<i32, u64>
+    pub open_count: u64
+    pub close_count: u64
+}
+
+pub fn new_fd_mock_state() -> std.sync.Mutex<FdMockState> {
+    std.sync.Mutex.new(FdMockState {
+        open_fds: Map.new(),
+        actual_lens: Map.new(),
+        open_count: 0u64,
+        close_count: 0u64,
+    })
+}
+
+priv fn should_apply_len_filter(rule: FdMockRule, actual_len: u64) -> bool {
+    match rule.only_when_actual_len {
+        .Some(expected) => actual_len == expected
+        .None => true
+    }
+}
+
+priv fn apply_stat_override(
+    rule: FdMockRule,
+    mut st: std.sys.Stat,
+    marker_exists: bool,
+) -> std.sys.Stat {
+    if rule.toctou_mode != .None {
+        if marker_exists {
+            match rule.toctou_mode {
+                .GrowOnSecondStat => {
+                    st.kind = .File
+                    if rule.fake_len is .Some(n) { st.len = n }
+                }
+                .SwitchToDir => {
+                    st.kind = .Dir
+                }
+                .InjectReadIoError | .None => {}
+            }
+        }
+        return st
+    }
+    if !should_apply_len_filter(rule, st.len) {
+        return st
+    }
+    if rule.fake_kind is .Some(k) { st.kind = k }
+    if rule.fake_len is .Some(n) {
+        st.kind = match rule.fake_kind { .Some(k) => k, .None => .File }
+        st.len = n
+    }
+    st
+}
+
+priv fn check_forbid_read(
+    rule: FdMockRule,
+    actual_len: u64,
+    marker_exists: bool,
+) fails { std.sys.IoError } {
+    if rule.toctou_mode != .None {
+        if marker_exists {
+            match rule.toctou_mode {
+                .GrowOnSecondStat => fail std.sys.IoError {
+                    kind: .Denied,
+                    path: "UNEXPECTED_READ_AFTER_GROWTH",
+                }
+                .InjectReadIoError => fail std.sys.IoError {
+                    kind: .Denied,
+                    path: "INJECTED_GUARDED_READ_IO",
+                }
+                .SwitchToDir | .None => {}
+            }
+        }
+        return
+    }
+    if rule.forbid_reads && should_apply_len_filter(rule, actual_len) {
+        if rule.trap_assert_on_forbid {
+            assert(false)
+        }
+        fail std.sys.IoError {
+            kind: .Denied,
+            path: rule.forbid_error_tag.clone(),
+        }
+    }
+}
+
+/// Reusable descriptor-tracking `std.sys.Fs` test layer intercepting both path operations
+/// (`stat`, `read`, `read_text`, `resolve`) and descriptor operations (`open`, `stat_fd`,
+/// `read_some_max`, `close` / `close_quiet`).
+pub layer FdTrackingMockFs(
+    rule: FdMockRule,
+    move state: std.sync.Mutex<FdMockState>,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        if path == rule.target_path {
+            if rule.fake_resolve_target is .Some(out) {
+                return out.clone()
+            }
+        }
+        std.sys.Fs.resolve(path)?
+    }
+
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let pre_len = if path == rule.target_path {
+            match try std.sys.Fs.stat(path) {
+                .Ok(st) => st.len
+                .Err(_) => 0u64
+            }
+        } else {
+            0u64
+        }
+        let fd = std.sys.Fs.open(path, how)?
+        let raw_id = fd.borrow().raw_fd()
+        std.sync.Mutex.with(state, { mut s =>
+            s.open_fds.insert(raw_id, path.clone())
+            s.actual_lens.insert(raw_id, pre_len)
+            s.open_count += 1u64
+        })
+        fd
+    }
+
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat(path)?
+        if path == rule.target_path {
+            if rule.toctou_mode != .None && !rule.toctou_marker.is_empty() {
+                let exists = std.sys.Fs.exists(rule.toctou_marker) ?? false
+                if !exists {
+                    std.sys.write_text(rule.toctou_marker, "1")?
+                    return st
+                }
+                return apply_stat_override(rule, mut st, true)
+            }
+            return apply_stat_override(rule, mut st, false)
+        }
+        st
+    }
+
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let raw_id = fd.borrow().raw_fd()
+        let st = std.sys.Fs.stat_fd(fd)?
+        let tracked = std.sync.Mutex.with(state, { mut s => s.open_fds.lookup(raw_id) })
+        if tracked is .Some(p) && p == rule.target_path {
+            let marker_exists = if !rule.toctou_marker.is_empty() {
+                std.sys.Fs.exists(rule.toctou_marker) ?? false
+            } else {
+                false
+            }
+            return apply_stat_override(rule, mut st, marker_exists)
+        }
+        st
+    }
+
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        if path == rule.target_path {
+            let actual_len = match try std.sys.Fs.stat(path) {
+                .Ok(st) => st.len
+                .Err(_) => 0u64
+            }
+            let marker_exists = if !rule.toctou_marker.is_empty() {
+                std.sys.Fs.exists(rule.toctou_marker) ?? false
+            } else {
+                false
+            }
+            check_forbid_read(rule, actual_len, marker_exists)?
+        }
+        std.sys.Fs.read(path)?
+    }
+
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if path == rule.target_path {
+            let actual_len = match try std.sys.Fs.stat(path) {
+                .Ok(st) => st.len
+                .Err(_) => 0u64
+            }
+            let marker_exists = if !rule.toctou_marker.is_empty() {
+                std.sys.Fs.exists(rule.toctou_marker) ?? false
+            } else {
+                false
+            }
+            check_forbid_read(rule, actual_len, marker_exists)?
+        }
+        std.sys.Fs.read_text(path)?
+    }
+
+    fn read_some_max(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let raw_id = fd.borrow().raw_fd()
+        let (tracked, actual_len) = std.sync.Mutex.with(state, { mut s =>
+            (s.open_fds.lookup(raw_id), s.actual_lens.lookup(raw_id) ?? 0u64)
+        })
+        if tracked is .Some(p) && p == rule.target_path {
+            let marker_exists = if !rule.toctou_marker.is_empty() {
+                std.sys.Fs.exists(rule.toctou_marker) ?? false
+            } else {
+                false
+            }
+            check_forbid_read(rule, actual_len, marker_exists)?
+        }
+        std.sys.Fs.read_some_max(fd, mut into, max_bytes)?
+    }
+
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw_id = fd.borrow().raw_fd()
+        std.sync.Mutex.with(state, { mut s =>
+            let _ = s.open_fds.remove(raw_id)
+            let _ = s.actual_lens.remove(raw_id)
+            s.close_count += 1u64
+        })
+        std.sys.Fs.close(move fd)?
+    }
+    ..
+}

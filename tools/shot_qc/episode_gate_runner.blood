@@ -1,17 +1,70 @@
 /// Live episode-level 100/100 `ShotQcInput` bundle assembler and CLI runner for `bs.shot_qc episode-gate`.
 namespace bs.shot_qc
 
-/// Returns true only when `full_path` matches a frozen Chapter 1 clip MP4 by exact path and SHA-256.
-pub fn is_pinned_frozen_ch01_mp4(full_path: str) -> bool needs { std.sys.Fs } {
-    let lower = std.text.ascii_lower_str(std.path.normalize(full_path))
-    if !lower.contains("iraq-digital-govt/clips/") { return false }
-    let expected = if lower.ends_with("/ch01_s02_no_law.mp4") {
-        "e1d99cf9905c9c77d382fad93ced2a99e32df04fba3e7d88cd8d03dcdaffadbc"
-    } else if lower.ends_with("/ch01_s01_hook.mp4") {
-        "db946f70d35ba1c8ad5d2992d61bcbdda4d706c277c4edc5a2d90b562c309449"
-    } else { return false }
-    let digest = bs.security.sha256_file(full_path) catch { bs.security.SecurityError { .. } => return false }
-    digest == expected
+priv fn measure_decoded_pngs(
+    ref_img: bs.visuals.DecodedPng,
+    cand_img: bs.visuals.DecodedPng,
+) -> bs.cli_runtime.MeasureReport {
+    let n_pix = ref_img.width * ref_img.height
+    if n_pix == 0u64 || ref_img.width != cand_img.width || ref_img.height != cand_img.height
+        || ref_img.rgb.len() < n_pix * 3u64 || cand_img.rgb.len() < n_pix * 3u64 {
+        return bs.cli_runtime.MeasureReport {
+            ssim: 0.0, delta_e: 100.0, mean_delta_e: 100.0, max_delta_e: 100.0,
+            clipped_pixels: 0u64, total_pixels: n_pix, pass: false,
+        }
+    }
+    let stride = if n_pix > 4096u64 { 4u64 } else { 1u64 }
+    let count = 0u64
+    let sum_x = 0.0
+    let sum_y = 0.0
+    let sum_x2 = 0.0
+    let sum_y2 = 0.0
+    let sum_xy = 0.0
+    let sum_de = 0.0
+    let max_de = 0.0
+    let clipped = 0u64
+    let p = 0u64
+    while p < n_pix {
+        let i = p * 3u64
+        let r1 = ref_img.rgb[i].to_f64()
+        let g1 = ref_img.rgb[i + 1u64].to_f64()
+        let b1 = ref_img.rgb[i + 2u64].to_f64()
+        let r2 = cand_img.rgb[i].to_f64()
+        let g2 = cand_img.rgb[i + 1u64].to_f64()
+        let b2 = cand_img.rgb[i + 2u64].to_f64()
+        if cand_img.rgb[i] == 255u8 || cand_img.rgb[i + 1u64] == 255u8 || cand_img.rgb[i + 2u64] == 255u8 {
+            clipped += 1u64
+        }
+        let l1 = 0.2126 * r1 + 0.7152 * g1 + 0.0722 * b1
+        let l2 = 0.2126 * r2 + 0.7152 * g2 + 0.0722 * b2
+        sum_x += l1
+        sum_y += l2
+        sum_x2 += l1 * l1
+        sum_y2 += l2 * l2
+        sum_xy += l1 * l2
+        let dr = (r1 - r2) / 2.55
+        let dg = (g1 - g2) / 2.55
+        let db = (b1 - b2) / 2.55
+        let de = std.f64.sqrt(0.30 * dr * dr + 0.59 * dg * dg + 0.11 * db * db)
+        sum_de += de
+        if de > max_de { max_de = de }
+        count += 1u64
+        p += stride
+    }
+    let nf = count.to_f64()
+    let mu_x = sum_x / nf
+    let mu_y = sum_y / nf
+    let var_x = std.num.max(0.0, sum_x2 / nf - mu_x * mu_x)
+    let var_y = std.num.max(0.0, sum_y2 / nf - mu_y * mu_y)
+    let cov_xy = sum_xy / nf - mu_x * mu_y
+    let ssim = ((2.0 * mu_x * mu_y + 6.5025) * (2.0 * cov_xy + 58.5225))
+        / ((mu_x * mu_x + mu_y * mu_y + 6.5025) * (var_x + var_y + 58.5225))
+    let mean_de = sum_de / nf
+    let pass = ssim >= MEASURE_MIN_SSIM && mean_de <= MEASURE_MAX_DELTA_E
+    bs.cli_runtime.MeasureReport {
+        ssim, delta_e: mean_de, mean_delta_e: mean_de, max_delta_e: max_de,
+        clipped_pixels: clipped, total_pixels: count, pass,
+    }
 }
 
 @derive(Copy, std.Json)
@@ -95,34 +148,21 @@ priv fn build_contrast_picks_for_clip(
     layout_opt: Option<bs.rtl_qc.DumpLayoutFrame>,
 ) -> Vec<PickContrastSample> {
     let picks: Vec<PickContrastSample> = []
-    let stats = bs.visuals.compute_png_pixel_stats(img)
-    let tier = "body"
     if layout_opt is .Some(lfr) {
-        let lc = evaluate_layout_text_box_contrast(img, lfr, 4.5, 60.0)
-        if lc.passed && lc.boxes_checked > 0u64 {
+        let lc = evaluate_layout_text_box_contrast(img, lfr, 7.0, 75.0)
+        let ntc = evaluate_layout_nontext_box_contrast(img, lfr, WCAG_NON_TEXT_CONTRAST)
+        if lc.passed && lc.boxes_checked > 0u64 && ntc.passed {
+            let stats = bs.visuals.compute_png_pixel_stats(img)
             picks.push(PickContrastSample {
                 label: "${shot_id}_local",
                 fg: fmt_rgb(stats.light_fg),
                 bg: fmt_rgb(stats.dark_bg),
-                tier,
+                tier: "body",
             })
-            return picks
         }
-        // Fail-closed low-contrast sample when local text-box contrast or edge clipping failed
-        picks.push(PickContrastSample {
-            label: "${shot_id}_local_fail",
-            fg: "120,120,120",
-            bg: "128,128,128",
-            tier,
-        })
         return picks
     }
-    picks.push(PickContrastSample {
-        label: "${shot_id}_frame",
-        fg: fmt_rgb(stats.light_fg),
-        bg: fmt_rgb(stats.dark_bg),
-        tier,
-    })
+    // Fail closed when layout metadata is missing (empty picks fails dual_wcag_apca_contrast)
     picks
 }
 
@@ -179,17 +219,35 @@ pub fn assemble_episode_shot_qc_inputs(
         let lfr_opt = find_layout_for_shot(shot_id, idx, frames)
         let shot_frames: Vec<bs.rtl_qc.DumpLayoutFrame> = if lfr_opt is .Some(lf) { [lf.clone()] } else { [] }
         let picks: Vec<PickContrastSample> = []
-        let meas_ok = false
+        let meas = bs.cli_runtime.MeasureReport {
+            ssim: 0.0,
+            delta_e: 99.0,
+            mean_delta_e: 99.0,
+            max_delta_e: 99.0,
+            clipped_pixels: 0u64,
+            total_pixels: 0u64,
+            pass: false,
+        }
         if (try bs.security.read_bytes_guarded_capped(cp, bs.security.DEFAULT_MAX_IMAGE_BYTES)) is .Ok(raw) {
             if (try bs.visuals.decode_png_rgb(raw.view_of())) is .Ok(img) {
                 picks = build_contrast_picks_for_clip(shot_id, img, lfr_opt)
-                meas_ok = preview.verified && img.width == 1280u64 && img.height == 720u64
+                let golden_path = std.path.join(std.path.join(episode_dir, "golden"), cname)
+                if (try bs.security.read_bytes_guarded_capped(golden_path, bs.security.DEFAULT_MAX_IMAGE_BYTES)) is .Ok(g_raw) {
+                    if (try bs.visuals.decode_png_rgb(g_raw.view_of())) is .Ok(g_img) {
+                        let m = measure_decoded_pngs(g_img, img)
+                        let dim_ok = preview.verified && img.width == 1280u64 && img.height == 720u64
+                        meas = bs.cli_runtime.MeasureReport {
+                            ssim: m.ssim,
+                            delta_e: m.delta_e,
+                            mean_delta_e: m.mean_delta_e,
+                            max_delta_e: m.max_delta_e,
+                            clipped_pixels: m.clipped_pixels,
+                            total_pixels: m.total_pixels,
+                            pass: m.pass && dim_ok,
+                        }
+                    }
+                }
             }
-        }
-        let meas = bs.cli_runtime.MeasureReport {
-            ssim: if meas_ok { 1.0 } else { 0.0 },
-            delta_e: if meas_ok { 0.0 } else { 99.0 },
-            pass: meas_ok,
         }
         inputs.push(ShotQcInput {
             shot_id,

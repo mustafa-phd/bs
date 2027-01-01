@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import shlex
@@ -24,6 +25,7 @@ from instant_merge_helpers import (  # noqa: E402
 )
 
 
+@functools.lru_cache(maxsize=16)
 def get_job_script(job_name: str) -> str:
     _, workflow = _load_workflow()
     scripts = [

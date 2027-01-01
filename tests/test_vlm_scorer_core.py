@@ -244,29 +244,38 @@ def test_adversarial_rubber_duck_prompt_fails_all_unique_plates(
 ) -> None:
     manifest_path = REPO_ROOT / "videos" / "iraq-digital-govt" / "media_manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    unique_plates = sorted({
-        m["asset_path"]
-        for m in manifest["mappings"]
-        if m["asset_path"].endswith(".png")
-    })
+    plate_shas: dict[str, str] = {}
+    for m in manifest["mappings"]:
+        if m["asset_path"].endswith(".png"):
+            plate_shas[m["asset_path"]] = m["sha256"]
+    unique_plates = sorted(plate_shas)
     assert len(unique_plates) >= 10
 
     batch_dir = REPO_ROOT / ".blood-cache"
     batch_dir.mkdir(parents=True, exist_ok=True)
     batch_path = batch_dir / f"pytest_adv_duck_{tmp_path.name}.json"
+    digests_path = batch_dir / f"pytest_adv_digests_{tmp_path.name}.json"
     try:
+        digests_map = {
+            plate: {
+                "sha256": plate_shas[plate],
+                "st_size": (st := (REPO_ROOT / plate).lstat()).st_size,
+                "st_mtime_ns": st.st_mtime_ns,
+                "st_ino": st.st_ino,
+            }
+            for plate in unique_plates
+        }
+        digests_path.write_text(json.dumps({"plates": digests_map}), encoding="utf-8")
+        adv_prompt = "a bright yellow rubber duck floating in a bubble bath"
         batch_path.write_text(
             json.dumps({
                 "seed": 20261230,
                 "cache_dir": str(REPO_ROOT / ".blood-cache" / "vlm-embeddings"),
+                "plate_digests": str(digests_path),
                 "items": [
                     {
-                        "shot_id": f"adv_{idx}",
-                        "image": plate,
-                        "prompt": (
-                            "a bright yellow rubber duck floating in a bubble bath"
-                        ),
-                        "negatives": [],
+                        "shot_id": f"adv_{idx}", "image": plate,
+                        "prompt": adv_prompt, "negatives": [],
                     }
                     for idx, plate in enumerate(unique_plates)
                 ],
@@ -274,11 +283,8 @@ def test_adversarial_rubber_duck_prompt_fails_all_unique_plates(
             encoding="utf-8",
         )
         args = argparse.Namespace(
-            manifest_batch=str(batch_path),
-            cache_dir="",
-            repo_root=str(REPO_ROOT),
-            seed=20261230,
-            json=True,
+            manifest_batch=str(batch_path), cache_dir="",
+            repo_root=str(REPO_ROOT), seed=20261230, json=True,
         )
         rc = vlm_scorer.run_batch(args)
         assert rc == 0, capsys.readouterr().err
@@ -292,6 +298,7 @@ def test_adversarial_rubber_duck_prompt_fails_all_unique_plates(
             )
     finally:
         batch_path.unlink(missing_ok=True)
+        digests_path.unlink(missing_ok=True)
 
 
 def test_cli_main_supports_repo_root_flag(
@@ -325,6 +332,8 @@ def test_cli_main_supports_repo_root_flag(
 
 def test_subprocess_cross_cwd_single_and_batch_require_repo_root(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     scorer = REPO_ROOT / "scripts" / "vlm_scorer.py"
     repo_dir = tmp_path / "fake_repo"
@@ -335,10 +344,9 @@ def test_subprocess_cross_cwd_single_and_batch_require_repo_root(
     img = _make_textured_image(repo_dir / "shot.png")
     cache_dir = repo_dir / ".blood-cache" / "vlm-embeddings"
 
-    # 1. Single-image mode from different CWD: fails without --repo-root, passes with it
+    # 1. Single-image mode from different CWD (in-process monkeypatch.chdir)
     base_single = [
-        sys.executable,
-        str(scorer),
+        "vlm_scorer.py",
         "--image",
         str(img),
         "--prompt",
@@ -347,24 +355,17 @@ def test_subprocess_cross_cwd_single_and_batch_require_repo_root(
         str(cache_dir),
         "--json",
     ]
-    res_no_root = subprocess.run(  # noqa: S603
-        base_single, cwd=other_cwd, capture_output=True, text=True, check=False
-    )
-    assert res_no_root.returncode == 1
-    assert "escapes repo-root" in res_no_root.stderr
+    monkeypatch.chdir(other_cwd)
+    monkeypatch.setattr(sys, "argv", base_single)
+    assert vlm_scorer.main() == 1
+    assert "escapes repo-root" in capsys.readouterr().err
 
-    res_with_root = subprocess.run(  # noqa: S603
-        [*base_single, "--repo-root", str(repo_dir)],
-        cwd=other_cwd,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert res_with_root.returncode == 0, res_with_root.stderr
-    single_payload = json.loads(res_with_root.stdout)
+    monkeypatch.setattr(sys, "argv", [*base_single, "--repo-root", str(repo_dir)])
+    assert vlm_scorer.main() == 0
+    single_payload = json.loads(capsys.readouterr().out)
     assert single_payload["model_version"] == vlm_scorer.OFFLINE_MODEL_VERSION
 
-    # 2. Batch mode from different CWD: fails without --repo-root, passes with it
+    # 2. Batch mode from different CWD: in-process fail + 1 smoke subprocess pass
     batch_path = repo_dir / "cross_cwd_batch.json"
     batch_path.write_text(
         json.dumps({
@@ -381,21 +382,22 @@ def test_subprocess_cross_cwd_single_and_batch_require_repo_root(
         }),
         encoding="utf-8",
     )
-    base_batch = [
-        sys.executable,
-        str(scorer),
-        "--manifest-batch",
-        str(batch_path),
-        "--json",
-    ]
-    batch_no_root = subprocess.run(  # noqa: S603
-        base_batch, cwd=other_cwd, capture_output=True, text=True, check=False
+    monkeypatch.setattr(
+        sys, "argv", ["vlm_scorer.py", "--manifest-batch", str(batch_path), "--json"]
     )
-    assert batch_no_root.returncode == 1
-    assert "escapes repo-root" in batch_no_root.stderr
+    assert vlm_scorer.main() == 1
+    assert "escapes repo-root" in capsys.readouterr().err
 
     batch_with_root = subprocess.run(  # noqa: S603
-        [*base_batch, "--repo-root", str(repo_dir)],
+        [
+            sys.executable,
+            str(scorer),
+            "--manifest-batch",
+            str(batch_path),
+            "--repo-root",
+            str(repo_dir),
+            "--json",
+        ],
         cwd=other_cwd,
         capture_output=True,
         text=True,

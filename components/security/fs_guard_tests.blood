@@ -395,3 +395,53 @@ test "read_bytes_guarded_capped and read_text_guarded_capped fail closed on max_
         }
     }
 }
+
+test "FdTrackingMockFs tracks open/stat_fd/read_some_max/close/close_quiet and TOCTOU overrides" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("fd_mock")?
+        std.sys.write_text("fd_mock/big.bin", "abcd")?
+        std.sys.write_text("fd_mock/other.bin", "xy")?
+        let big_rule = FdMockRule {
+            target_path: "fd_mock/big.bin",
+            fake_len: .Some(9999u64),
+            forbid_reads: true,
+            trap_assert_on_forbid: true,
+        }
+        provide { FdTrackingMockFs(big_rule, new_fd_mock_state()) } {
+            assert (try read_bytes_guarded_capped("fd_mock/big.bin", 1024u64))
+                is .Err(GuardedReadError { kind: .TooLarge, .. })
+            let other = read_bytes_guarded_capped("fd_mock/other.bin", 64u64)?
+            assert other.len() == 2u64
+            let fd1 = std.sys.Fs.open("fd_mock/big.bin", std.sys.OpenHow.ReadNonBlockNoFollow)?
+            let st1 = try std.sys.Fs.stat_fd(fd1)
+            std.sys.Fs.close(move fd1)?
+            assert st1 is .Ok(m) && m.len == 9999u64
+            let fd2 = std.sys.Fs.open("fd_mock/big.bin", std.sys.OpenHow.ReadNonBlockNoFollow)?
+            std.sys.Fs.close_quiet(move fd2)
+            let fd3 = std.sys.Fs.open("fd_mock/other.bin", std.sys.OpenHow.ReadNonBlockNoFollow)?
+            let st3 = try std.sys.Fs.stat_fd(fd3)
+            std.sys.Fs.close(move fd3)?
+            assert st3 is .Ok(m) && m.len == 2u64
+        }
+        let forbid_rule = FdMockRule {
+            target_path: "fd_mock/big.bin",
+            forbid_reads: true,
+            forbid_error_tag: "BLOCKED_FD_READ",
+        }
+        provide { FdTrackingMockFs(forbid_rule, new_fd_mock_state()) } {
+            assert (try read_bytes_guarded_capped("fd_mock/big.bin", 64u64))
+                is .Err(GuardedReadError { kind: .Io, .. })
+        }
+        let toctou_rule = FdMockRule {
+            target_path: "fd_mock/big.bin",
+            fake_len: .Some(8192u64),
+            toctou_marker: "fd_mock/m1",
+            toctou_mode: .GrowOnSecondStat,
+        }
+        provide { FdTrackingMockFs(toctou_rule, new_fd_mock_state()) } {
+            assert std.sys.Fs.stat("fd_mock/big.bin")?.len == 4u64
+            assert (try read_bytes_guarded_capped("fd_mock/big.bin", 64u64))
+                is .Err(GuardedReadError { kind: .TooLarge, .. })
+        }
+    }
+}

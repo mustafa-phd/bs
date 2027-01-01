@@ -15,6 +15,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _load_vlm_onnx() -> types.ModuleType:
+    existing = sys.modules.get("vlm_onnx_backend")
+    if isinstance(existing, types.ModuleType):
+        return existing
     module_path = REPO_ROOT / "scripts" / "vlm_onnx_backend.py"
     spec = importlib.util.spec_from_file_location("vlm_onnx_backend", module_path)
     assert spec is not None and spec.loader is not None
@@ -106,11 +109,31 @@ def test_verified_on_topic_episode_plates_pass_under_v4() -> None:
         "cuneiform",
         "gavel",
     )
+    cache_dir = REPO_ROOT / ".blood-cache" / "vlm-embeddings"
+    embs_by_shot: dict[str, list[float]] = {}
+    uncached: list[tuple[str, Path]] = []
     for shot_id in sample_shots:
-        asset_path = REPO_ROOT / by_id[shot_id]["asset_path"]
+        m = by_id[shot_id]
+        asset_path = REPO_ROOT / m["asset_path"]
         assert asset_path.is_file(), f"missing verified plate: {asset_path}"
-        with Image.open(asset_path) as im:
-            emb = rt.encode_image_pil(im.convert("RGB"))
+        cache_p = cache_dir / f"{vlm_onnx.ONNX_MODEL_VERSION}_{m['sha256']}.json"
+        if cache_p.is_file():
+            rec = json.loads(cache_p.read_text(encoding="utf-8"))
+            if isinstance(rec, dict) and isinstance(rec.get("embedding"), list):
+                embs_by_shot[shot_id] = rec["embedding"]
+                continue
+        uncached.append((shot_id, asset_path))
+    if uncached:
+        rgbs = []
+        for _sid, ap in uncached:
+            with Image.open(ap) as im:
+                rgbs.append(im.convert("RGB"))
+        for (sid, _ap), emb in zip(
+            uncached, rt.encode_images_pil(rgbs), strict=True
+        ):
+            embs_by_shot[sid] = emb
+    for shot_id in sample_shots:
+        emb = embs_by_shot[shot_id]
         prompt = themes[shot_id]["query"]
         sim, neg_hit = vlm_onnx.score_embedding_against_prompt(
             emb, prompt, negatives, repo_root=str(REPO_ROOT)

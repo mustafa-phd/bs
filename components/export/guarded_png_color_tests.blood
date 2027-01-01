@@ -21,63 +21,6 @@ priv fn make_minimal_untagged_png_bytes() -> Vec<u8> {
     std.bytes.Bytes.into_vec(move raw)
 }
 
-priv layer PngColorSymlinkEscapeFs(link_path: str, outside_target: str): std.sys.Fs needs { std.sys.Fs } {
-    fn resolve(path: str) -> str fails { std.sys.IoError } {
-        if path == link_path {
-            return outside_target.clone()
-        }
-        std.sys.Fs.resolve(path)?
-    }
-    ..
-}
-
-priv layer PngColorOversizedNoReadFs(
-    big_path: str,
-    fake_size: u64,
-    move big_open: std.sync.Atomic<bool>,
-): std.sys.Fs needs { std.sys.Fs } {
-    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
-        let fd = std.sys.Fs.open(path, how)?
-        if path == big_path {
-            std.sync.Atomic.store(big_open, true, std.sync.Ordering.SeqCst)
-        }
-        fd
-    }
-    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
-        let st = std.sys.Fs.stat(path)?
-        if path == big_path {
-            st.kind = .File
-            st.len = fake_size
-        }
-        st
-    }
-    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
-        let st = std.sys.Fs.stat_fd(fd)?
-        if std.sync.Atomic.load(big_open, std.sync.Ordering.SeqCst) {
-            st.kind = .File
-            st.len = fake_size
-        }
-        st
-    }
-    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
-        if path == big_path {
-            assert(false)
-        }
-        std.sys.Fs.read(path)?
-    }
-    fn read_some_max(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
-        if std.sync.Atomic.load(big_open, std.sync.Ordering.SeqCst) {
-            assert(false)
-        }
-        std.sys.Fs.read_some_max(fd, mut into, max_bytes)?
-    }
-    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
-        std.sync.Atomic.store(big_open, false, std.sync.Ordering.SeqCst)
-        std.sys.Fs.close(move fd)?
-    }
-    ..
-}
-
 test "png_color tag_png_file_in_place and tag_preview_png_atomic reject symlink escape, oversized file, and directory" {
     provide { std.sys.MemFs } {
         let root = "ws_png_guard"
@@ -87,7 +30,11 @@ test "png_color tag_png_file_in_place and tag_preview_png_atomic reject symlink 
         std.sys.Fs.write(png_full, make_minimal_untagged_png_bytes())?
 
         // 1. Symlink pointing outside workspace root is rejected by validate_safe_media_path_fs
-        provide { PngColorSymlinkEscapeFs(png_full, "/etc/passwd") } {
+        let sym_rule = bs.security.FdMockRule {
+            target_path: png_full.clone(),
+            fake_resolve_target: .Some("/etc/passwd"),
+        }
+        provide { bs.security.FdTrackingMockFs(sym_rule, bs.security.new_fd_mock_state()) } {
             let r_in_place = try tag_png_file_in_place_in_root(root, png_rel, true, bs.security.DEFAULT_MAX_IMAGE_BYTES)
             assert(r_in_place is .Err(e) && e.code == "SYMLINK_ESCAPE")
 
@@ -96,8 +43,13 @@ test "png_color tag_png_file_in_place and tag_preview_png_atomic reject symlink 
         }
 
         // 2. Oversized PNG rejected before Fs.read() / Fs.read_some_max() is ever invoked
-        let big_open = std.sync.Atomic.new(false)
-        provide { PngColorOversizedNoReadFs(png_full, 2048u64, move big_open) } {
+        let big_rule = bs.security.FdMockRule {
+            target_path: png_full.clone(),
+            fake_len: .Some(2048u64),
+            forbid_reads: true,
+            trap_assert_on_forbid: true,
+        }
+        provide { bs.security.FdTrackingMockFs(big_rule, bs.security.new_fd_mock_state()) } {
             let r_big1 = try tag_png_file_in_place_in_root(root, png_rel, true, 1024u64)
             assert(r_big1 is .Err(e) && e.code == "PNG_TOO_LARGE")
 
