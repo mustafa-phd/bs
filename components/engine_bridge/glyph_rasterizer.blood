@@ -106,44 +106,62 @@ priv fn flatten_outline_edges(
     edges
 }
 
-priv fn shape_text_to_visual_gids(font: TtfFont, text: str) -> Vec<u64> {
+priv fn map_spec_to_gid(font: TtfFont, item: ShapedGlyphSpec, mirror_punct: bool) -> u64 {
+    let cp = if mirror_punct { mirror_rtl_punct(item.cp) } else { item.cp }
+    let bg = ttf_cmap_lookup(font, cp)
+    match item.form {
+        .Init => ttf_gsub_single(font, font.init_lookup_off, bg)
+        .Medi => ttf_gsub_single(font, font.medi_lookup_off, bg)
+        .Fina => ttf_gsub_single(font, font.fina_lookup_off, bg)
+        .Isol => bg
+    }
+}
+
+/// Shapes a UTF-8 Arabic/mixed RTL line into visual left-to-right glyph IDs.
+/// Applies `ttf_apply_rlig` (e.g. Lam-Alef ligatures) strictly inside RTL runs while
+/// preserving embedded LTR digit/Latin spans (including multi-word LTR phrases) in
+/// left-to-right order and mirroring brackets in RTL runs.
+pub fn shape_text_to_visual_gids(font: TtfFont, text: str) -> Vec<u64> {
     let logical = shape_arabic_logical(text)
-    if logical.is_empty() { return [] }
-    // Map logical scalars to contextual GSUB glyph IDs
-    let gids_log: Vec<u64> = Vec.with_capacity(logical.len())
-    for item in logical {
-        let base_gid = ttf_cmap_lookup(font, item.cp)
-        let shaped_gid = match item.form {
-            .Init => ttf_gsub_single(font, font.init_lookup_off, base_gid)
-            .Medi => ttf_gsub_single(font, font.medi_lookup_off, base_gid)
-            .Fina => ttf_gsub_single(font, font.fina_lookup_off, base_gid)
-            .Isol => base_gid
-        }
-        gids_log.push(shaped_gid)
-    }
-    // Apply rlig ligatures (e.g. Lam-Alef) in logical order, then reorder visually RTL
-    let lig_gids = ttf_apply_rlig(font, gids_log)
-    if lig_gids.len() == logical.len() {
-        let vis_specs = reorder_visual_rtl(logical)
-        let out: Vec<u64> = Vec.with_capacity(vis_specs.len())
-        for item in vis_specs {
-            let bg = ttf_cmap_lookup(font, item.cp)
-            let sg = match item.form {
-                .Init => ttf_gsub_single(font, font.init_lookup_off, bg)
-                .Medi => ttf_gsub_single(font, font.medi_lookup_off, bg)
-                .Fina => ttf_gsub_single(font, font.fina_lookup_off, bg)
-                .Isol => bg
+    let n = logical.len()
+    if n == 0u64 { return [] }
+    let runs: Vec<Vec<u64>> = []
+    let i = 0u64
+    while i < n {
+        if is_ltr_char(logical[i].cp) {
+            let end = find_ltr_span_end(logical, i)
+            let ltr_gids: Vec<u64> = Vec.with_capacity(end - i)
+            for k in i..end {
+                ltr_gids.push(map_spec_to_gid(font, logical[k], false))
             }
-            out.push(sg)
+            runs.push(ltr_gids)
+            i = end
+        } else {
+            let start = i
+            while i < n && !is_ltr_char(logical[i].cp) {
+                i += 1u64
+            }
+            let rtl_log: Vec<u64> = Vec.with_capacity(i - start)
+            for k in start..i {
+                rtl_log.push(map_spec_to_gid(font, logical[k], true))
+            }
+            let lig = ttf_apply_rlig(font, rtl_log)
+            let rtl_vis: Vec<u64> = Vec.with_capacity(lig.len())
+            let m = lig.len()
+            while m > 0u64 {
+                m -= 1u64
+                rtl_vis.push(lig[m])
+            }
+            runs.push(rtl_vis)
         }
-        return out
     }
-    // Reverse ligature-folded Arabic run to visual left-to-right order
-    let out: Vec<u64> = Vec.with_capacity(lig_gids.len())
-    let k = lig_gids.len()
-    while k > 0u64 {
-        k -= 1u64
-        out.push(lig_gids[k])
+    let out: Vec<u64> = Vec.with_capacity(n)
+    let r = runs.len()
+    while r > 0u64 {
+        r -= 1u64
+        for gid in runs[r] {
+            out.push(gid)
+        }
     }
     out
 }
@@ -248,6 +266,48 @@ pub struct KufamRenderMetrics {
     pub effective_pt: f64
 }
 
+priv fn measure_gids_width(font: TtfFont, gids: Vec<u64>, scale: f64) -> f64 {
+    let w = 0.0
+    for gid in gids {
+        w += ttf_advance_width(font, gid) * scale
+    }
+    w
+}
+
+/// Wraps UTF-8 text at word boundaries so each line fits within `max_text_w` at `scale`,
+/// keeping rendered glyphs at `>= MIN_SAFE_TEXT_PT` whenever possible.
+priv fn wrap_text_lines(font: TtfFont, text: str, scale: f64, max_text_w: f64) -> Vec<str> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return [] }
+    let raw_lines = trimmed.split("\n")
+    let out: Vec<str> = []
+    for raw_line in raw_lines {
+        let words = raw_line.trim().split(" ")
+        let cur = ""
+        for w in words {
+            let wt = w.trim()
+            if wt.is_empty() { continue }
+            if cur.is_empty() {
+                cur = wt.clone()
+            } else {
+                let cand = "$cur $wt"
+                let cw = measure_gids_width(font, shape_text_to_visual_gids(font, cand), scale)
+                if cw <= max_text_w {
+                    cur = cand
+                } else {
+                    out.push(cur)
+                    cur = wt.clone()
+                }
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur)
+        }
+    }
+    if out.is_empty() { out.push(trimmed) }
+    out
+}
+
 priv fn layout_card_edges(
     font: TtfFont,
     text: str,
@@ -260,45 +320,60 @@ priv fn layout_card_edges(
     sy: f64,
 ) -> (Vec<EdgeSeg>, u64, u64, u64, u64, f64) {
     let clamped_pt = std.num.max(size_pt, MIN_SAFE_TEXT_PT)
-    let gids = shape_text_to_visual_gids(font, text)
     let px_size = clamped_pt * sy
     let scale = px_size / font.units_per_em.to_f64()
-    let total_adv = 0.0
-    for gid in gids {
-        total_adv += ttf_advance_width(font, gid) * scale
+    let max_text_w = std.num.max(16.0, (safe_right - safe_left) * 0.78)
+    let lines = wrap_text_lines(font, text, scale, max_text_w)
+    let line_gids: Vec<Vec<u64>> = []
+    let max_line_w = 0.0
+    for ln in lines {
+        let gids = shape_text_to_visual_gids(font, ln)
+        let lw = measure_gids_width(font, gids, scale)
+        if lw > max_line_w { max_line_w = lw }
+        line_gids.push(gids)
     }
-    let max_text_w = std.num.max(16.0, (safe_right - safe_left) * 0.72)
-    if total_adv > max_text_w && total_adv > 1.0 {
-        let fit = max_text_w / total_adv
+    if max_line_w > max_text_w && max_line_w > 1.0 {
+        let fit = max_text_w / max_line_w
         scale *= fit
-        total_adv = max_text_w
+        max_line_w = max_text_w
     }
-    let pad_x = std.num.max(8.0, px_size * 0.34)
-    let pad_y = std.num.max(6.0, px_size * 0.32)
+    let eff_px = scale * font.units_per_em.to_f64()
+    let effective_pt = if sy > 0.0001 { eff_px / sy } else { clamped_pt }
+    let pad_x = std.num.max(8.0, eff_px * 0.34)
+    let pad_y = std.num.max(6.0, eff_px * 0.30)
     let ascent_px = font.ascender.to_f64() * scale
     let descent_px = std.f64.abs(font.descender.to_f64()) * scale
-    let card_h = ascent_px + descent_px + 2.0 * pad_y
-    let card_w = total_adv + 2.0 * pad_x
+    let line_gap = std.num.max(3.0, eff_px * 0.22)
+    let line_h = ascent_px + descent_px
+    let n_lines = line_gids.len()
+    let total_text_h = line_h * n_lines.to_f64() + (if n_lines > 1u64 { line_gap * (n_lines - 1u64).to_f64() } else { 0.0 })
+    let card_h = total_text_h + 2.0 * pad_y
+    let card_w = max_line_w + 2.0 * pad_x
     let x1_f = safe_right
     let x0_f = std.num.max(safe_left, x1_f - card_w)
     let y0_f = card_top
     let y1_f = std.num.min(safe_bottom, y0_f + card_h)
-    let baseline_y = y0_f + pad_y + ascent_px
-    let cursor_x = x1_f - pad_x - total_adv
 
     let all_edges: Vec<EdgeSeg> = []
-    for gid in gids {
-        let outline = ttf_decode_glyph(font, gid, 0u64)
-        let g_edges = flatten_outline_edges(outline, cursor_x, baseline_y, scale)
-        for e in g_edges { all_edges.push(e) }
-        cursor_x += outline.advance * scale
+    for li in 0u64..n_lines {
+        let gids = line_gids[li]
+        let lw = measure_gids_width(font, gids, scale)
+        let baseline_y = y0_f + pad_y + ascent_px + li.to_f64() * (line_h + line_gap)
+        if baseline_y > safe_bottom { break }
+        let cursor_x = std.num.max(x0_f + pad_x, x1_f - pad_x - lw)
+        for gid in gids {
+            let outline = ttf_decode_glyph(font, gid, 0u64)
+            let g_edges = flatten_outline_edges(outline, cursor_x, baseline_y, scale)
+            for e in g_edges { all_edges.push(e) }
+            cursor_x += outline.advance * scale
+        }
     }
     let bx0 = std.f64.floor(std.num.max(0.0, x0_f)).to_u64()
     let by0 = std.f64.floor(std.num.max(0.0, y0_f)).to_u64()
     let bx1 = std.f64.ceil(std.num.max(x0_f, x1_f)).to_u64()
     let by1 = std.f64.ceil(std.num.max(y0_f, y1_f)).to_u64()
     let _ = bold
-    (all_edges, bx0, by0, bx1, by1, clamped_pt)
+    (all_edges, bx0, by0, bx1, by1, effective_pt)
 }
 
 priv struct RasterizedCard {

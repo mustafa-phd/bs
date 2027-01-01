@@ -26,6 +26,7 @@ export BLOOD_CPU
 endif
 export BLOOD_JOBS
 export BLOOD_THREADS
+export BLOODSHOT
 export BLOODSHOT_TRACE
 export BLOODSHOT_CACHE_DIR
 MAX_GB ?= 4
