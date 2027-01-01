@@ -34,34 +34,32 @@ priv fn is_arabic_letter_or_mark(cp: u32) -> bool {
         || (cp >= 2208u32 && cp <= 2303u32)
 }
 
-priv fn is_bidi_control(cp: u32) -> bool {
+priv const SHAPER_LRI: u32 = 8294u32
+priv const SHAPER_RLI: u32 = 8295u32
+priv const SHAPER_FSI: u32 = 8296u32
+priv const SHAPER_PDI: u32 = 8297u32
+
+priv fn is_bidi_isolate_ctrl(cp: u32) -> bool {
+    cp == SHAPER_LRI || cp == SHAPER_RLI || cp == SHAPER_FSI || cp == SHAPER_PDI
+}
+
+priv fn is_dropped_bidi_control(cp: u32) -> bool {
     cp == 8206u32      // LRM
         || cp == 8207u32 // RLM
         || (cp >= 8234u32 && cp <= 8238u32) // LRE..RLO
-        || (cp >= 8294u32 && cp <= 8297u32) // LRI..PDI
 }
 
 priv fn is_ltr_char(cp: u32) -> bool {
-    (cp >= 48u32 && cp <= 57u32)       // 0..9
-        || (cp >= 65u32 && cp <= 90u32)  // A..Z
-        || (cp >= 97u32 && cp <= 122u32) // a..z
+    bs.visuals.is_ascii_digit_cp(cp) || bs.visuals.is_ascii_latin_cp(cp)
 }
 
 priv fn is_ltr_cont(cp: u32) -> bool {
-    is_ltr_char(cp)
-        || cp == 46u32   // '.'
-        || cp == 44u32   // ','
-        || cp == 37u32   // '%'
-        || cp == 43u32   // '+'
-        || cp == 45u32   // '-'
-        || cp == 47u32   // '/'
-        || cp == 58u32   // ':'
-        || cp == 8211u32 // en-dash
+    bs.visuals.is_ltr_run_cont_cp(cp)
 }
 
 priv fn arabic_join_class(cp: u32) -> JoinClass {
-    // Transparent Arabic diacritics / harakat
-    if (cp >= 1611u32 && cp <= 1631u32) || cp == 1648u32 {
+    // Transparent Arabic diacritics / harakat and BiDi isolate controls
+    if (cp >= 1611u32 && cp <= 1631u32) || cp == 1648u32 || is_bidi_isolate_ctrl(cp) {
         return .Transparent
     }
     // Right-joining Arabic letters (Alef variants, Teh Marbuta, Dal, Thal, Reh, Zain, Waw, Alef Maksura)
@@ -88,7 +86,7 @@ priv fn normalize_scalars(raw: str) -> Vec<u32> {
     let raw_cps: Vec<u32> = []
     for ch in raw.chars() {
         let cp: u32 = ch
-        if is_bidi_control(cp) { continue }
+        if is_dropped_bidi_control(cp) { continue }
         // Normalize Eastern Arabic-Indic digits (0660..0669) and Extended (06F0..06F9) to ASCII
         if cp >= 1632u32 && cp <= 1641u32 {
             raw_cps.push(48u32 + (cp - 1632u32))
@@ -190,25 +188,22 @@ pub fn shape_arabic_logical(raw: str) -> Vec<ShapedGlyphSpec> {
 }
 
 /// Returns true when `logical[idx]` begins an LTR run: an ASCII digit/Latin letter,
-/// or a leading `+`/`-` sign immediately followed by an ASCII digit/Latin letter.
+/// or a leading sign/currency (`+`, `-`, `−`, `$`, `€`, `£`, `¥`) immediately followed by an LTR char.
 pub fn is_ltr_span_start(logical: Vec<ShapedGlyphSpec>, idx: u64) -> bool {
     if idx >= logical.len() { return false }
-    let cp = logical[idx].cp
-    if is_ltr_char(cp) { return true }
-    if (cp == 43u32 || cp == 45u32) && idx + 1u64 < logical.len() {
-        return is_ltr_char(logical[idx + 1u64].cp)
-    }
-    false
+    let next_cp: Option<u32> = if idx + 1u64 < logical.len() { .Some(logical[idx + 1u64].cp) } else { .None }
+    bs.visuals.is_ltr_run_start_pair(logical[idx].cp, next_cp)
 }
 
 /// Finds the exclusive end index of an LTR span starting at `start` (where `is_ltr_span_start(logical, start)`),
-/// keeping leading `+`/`-` signs attached to numbers and multi-word LTR phrases in left-to-right order across spaces.
+/// keeping leading signs/currency attached to numbers and multi-word LTR phrases in left-to-right order across spaces.
 pub fn find_ltr_span_end(logical: Vec<ShapedGlyphSpec>, start: u64) -> u64 {
     let n = logical.len()
     let i = start + 1u64
     let last_ltr_end = i
     while i < n {
         let cp = logical[i].cp
+        if is_bidi_isolate_ctrl(cp) { break }
         if is_ltr_char(cp) {
             i += 1u64
             last_ltr_end = i
@@ -236,17 +231,39 @@ pub fn find_ltr_span_end(logical: Vec<ShapedGlyphSpec>, start: u64) -> u64 {
 }
 
 /// Reorders shaped logical items into visual left-to-right drawing order for an RTL line,
-/// reversing Arabic runs while keeping embedded LTR numeric/signed/Latin spans (including
-/// multi-word LTR phrases across spaces) left-to-right.
+/// preserving explicit caller `LRI..PDI` isolates as LTR spans, reversing Arabic runs, and
+/// keeping embedded LTR numeric/signed/currency/Latin spans left-to-right.
 pub fn reorder_visual_rtl(logical: Vec<ShapedGlyphSpec>) -> Vec<ShapedGlyphSpec> {
     let n = logical.len()
     if n == 0u64 { return [] }
-    // Group into segments: LTR runs stay forward, everything else is reversed within RTL line
+    // Group into segments: LTR runs (and explicit LRI..PDI isolates) stay forward, everything else is reversed within RTL line
     let rev: Vec<ShapedGlyphSpec> = Vec.with_capacity(n)
     let i = 0u64
     while i < n {
         let item = logical[i]
-        if is_ltr_span_start(logical, i) {
+        if item.cp == SHAPER_LRI {
+            // Preserve explicit caller LRI..PDI isolate as an intact LTR run (stripping control scalars)
+            let depth = 1u64
+            let j = i + 1u64
+            while j < n && depth > 0u64 {
+                if logical[j].cp == SHAPER_LRI || logical[j].cp == SHAPER_RLI || logical[j].cp == SHAPER_FSI {
+                    depth += 1u64
+                } else if logical[j].cp == SHAPER_PDI {
+                    depth -= 1u64
+                }
+                if depth > 0u64 { j += 1u64 }
+            }
+            let k = j
+            while k > i + 1u64 {
+                k -= 1u64
+                if !is_bidi_isolate_ctrl(logical[k].cp) {
+                    rev.push(logical[k])
+                }
+            }
+            i = if j < n && logical[j].cp == SHAPER_PDI { j + 1u64 } else { j }
+        } else if is_bidi_isolate_ctrl(item.cp) {
+            i += 1u64
+        } else if is_ltr_span_start(logical, i) {
             let end = find_ltr_span_end(logical, i)
             // Push LTR run in reversed order so final full-line reverse restores LTR order!
             let k = end

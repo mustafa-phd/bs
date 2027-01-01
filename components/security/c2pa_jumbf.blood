@@ -1,0 +1,200 @@
+/// ISO/IEC 19566-5 JUMBF superbox parser for C2PA provenance detection (`bs.security`).
+namespace bs.security
+
+priv fn read_be_u32(data: [u8], off: u64) -> u64 {
+    data[off].to_u64() * 16777216u64
+        + data[off + 1u64].to_u64() * 65536u64
+        + data[off + 2u64].to_u64() * 256u64
+        + data[off + 3u64].to_u64()
+}
+
+priv fn read_be_u64(data: [u8], off: u64) -> u64 {
+    let hi = read_be_u32(data, off)
+    let lo = read_be_u32(data, off + 4u64)
+    (hi << 32u64) | lo
+}
+
+priv fn eq_fourcc(data: [u8], off: u64, b0: u8, b1: u8, b2: u8, b3: u8) -> bool {
+    data[off] == b0 && data[off + 1u64] == b1 && data[off + 2u64] == b2 && data[off + 3u64] == b3
+}
+
+/// Parses an ISO BMFF / JUMBF box header at `off` within `limit`, supporting standard 32-bit
+/// sizes, extended 64-bit sizes (`size == 1`), and unbounded container-end boxes (`size == 0`,
+/// ISO/IEC 19566-5 §B.1.1 / ISO/IEC 14496-12 §4.2). Requires `box_size >= 24` and within bounds.
+priv fn parse_jumbf_box_header(data: [u8], off: u64, limit: u64) -> (bool, u64, u64) {
+    if off + 8u64 > limit {
+        return (false, 0u64, 0u64)
+    }
+    let size32 = read_be_u32(data, off)
+    if size32 == 0u64 {
+        let box_size = limit - off
+        if box_size < 24u64 {
+            return (false, 0u64, 0u64)
+        }
+        return (true, 8u64, box_size)
+    }
+    if size32 == 1u64 {
+        if off + 16u64 > limit {
+            return (false, 0u64, 0u64)
+        }
+        let xlbox = read_be_u64(data, off + 8u64)
+        if xlbox < 24u64 || xlbox > limit - off {
+            return (false, 0u64, 0u64)
+        }
+        return (true, 16u64, xlbox)
+    }
+    if size32 < 24u64 || size32 > limit - off {
+        return (false, 0u64, 0u64)
+    }
+    (true, 8u64, size32)
+}
+
+priv fn bytes_match_16(data: [u8], off: u64, expected: [u8]) -> bool {
+    for i in 0u64..16u64 {
+        if data[off + i] != expected[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Checks whether the 16-byte UUID at `off` matches the C2PA manifest store UUID
+/// (`63327061-0011-0010-8000-00aa00389b71`) or C2PA claim UUID (`d8fec3d6-1b0e-483c-9297-5828877ec481`).
+priv fn is_c2pa_jumbf_uuid(data: [u8], off: u64) -> bool {
+    let manifest_store_uuid: Vec<u8> = [
+        0x63u8, 0x32u8, 0x70u8, 0x61u8, 0x00u8, 0x11u8, 0x00u8, 0x10u8,
+        0x80u8, 0x00u8, 0x00u8, 0xaau8, 0x00u8, 0x38u8, 0x9bu8, 0x71u8,
+    ]
+    let claim_uuid: Vec<u8> = [
+        0xd8u8, 0xfeu8, 0xc3u8, 0xd6u8, 0x1bu8, 0x0eu8, 0x48u8, 0x3cu8,
+        0x92u8, 0x97u8, 0x58u8, 0x28u8, 0x87u8, 0x7eu8, 0xc4u8, 0x81u8,
+    ]
+    bytes_match_16(data, off, manifest_store_uuid.view_of())
+        || bytes_match_16(data, off, claim_uuid.view_of())
+}
+
+priv fn range_contains_c2pa_ascii(data: [u8], start: u64, end: u64) -> bool {
+    if end < start + 4u64 {
+        return false
+    }
+    let lim = end - 3u64
+    for i in start..lim {
+        let b0 = data[i]
+        let b1 = data[i + 1u64]
+        let b2 = data[i + 2u64]
+        let b3 = data[i + 3u64]
+        if (b0 == 99u8 || b0 == 67u8)
+            && b1 == 50u8
+            && (b2 == 112u8 || b2 == 80u8)
+            && (b3 == 97u8 || b3 == 65u8)
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_valid_c2pa_jumd_at(data: [u8], off: u64, limit: u64) -> bool {
+    // 'jumd' description box = 0x6A 0x75 0x6D 0x64
+    if off + 8u64 > limit || !eq_fourcc(data, off + 4u64, 0x6Au8, 0x75u8, 0x6Du8, 0x64u8) {
+        return false
+    }
+    let (jumd_ok, jumd_hdr, jumd_size) = parse_jumbf_box_header(data, off, limit)
+    if !jumd_ok {
+        return false
+    }
+    let jumd_end = off + jumd_size
+    let uuid_off = off + jumd_hdr
+    if uuid_off + 16u64 > jumd_end {
+        return false
+    }
+    if is_c2pa_jumbf_uuid(data, uuid_off) {
+        return true
+    }
+    // Check optional JUMBF label (toggles bit 1 = 0x02) for C2PA label
+    if uuid_off + 17u64 < jumd_end {
+        let toggles = data[uuid_off + 16u64]
+        if (toggles & 0x02u8) != 0u8 && range_contains_c2pa_ascii(data, uuid_off + 17u64, jumd_end) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_valid_c2pa_jumbf_at(data: [u8], off: u64) -> bool {
+    // 'jumb' = 0x6A 0x75 0x6D 0x62
+    if off + 8u64 > data.len() || !eq_fourcc(data, off + 4u64, 0x6Au8, 0x75u8, 0x6Du8, 0x62u8) {
+        return false
+    }
+    let (jumb_ok, jumb_hdr, jumb_size) = parse_jumbf_box_header(data, off, data.len())
+    if !jumb_ok {
+        return false
+    }
+    is_valid_c2pa_jumd_at(data, off + jumb_hdr, off + jumb_size)
+}
+
+priv fn has_png_sig(data: [u8]) -> bool {
+    data.len() >= 8u64
+        && data[0] == 0x89u8 && data[1] == 0x50u8 && data[2] == 0x4Eu8 && data[3] == 0x47u8
+        && data[4] == 0x0Du8 && data[5] == 0x0Au8 && data[6] == 0x1Au8 && data[7] == 0x0Au8
+}
+
+priv fn scan_raw_c2pa_jumbf(data: [u8]) -> bool {
+    if data.len() < 32u64 {
+        return false
+    }
+    let limit = data.len() - 31u64
+    for off in 0u64..limit {
+        if data[off + 4u64] == 0x6Au8 && is_valid_c2pa_jumbf_at(data, off) {
+            return true
+        }
+    }
+    false
+}
+
+/// ISO/IEC 19566-5 JUMBF superbox parser for C2PA provenance detection.
+/// When `data` starts with a PNG signature, parses PNG chunks and skips `IDAT` pixel payloads
+/// while scanning all non-`IDAT` chunks (`caBX`, `jumb` including direct `jumd` payloads >= 24 B,
+/// `iTXt`, `zTXt`, `tEXt`, unknown ancillary chunks) and any trailing bytes after `IEND`.
+/// Falls back to full-buffer scanning for non-PNG inputs or malformed PNG framing.
+pub fn has_c2pa_jumbf_marker(data: [u8]) -> bool {
+    if data.len() < 24u64 {
+        return false
+    }
+    if has_png_sig(data) {
+        let pos: u64 = 8u64
+        let n = data.len()
+        while pos + 12u64 <= n {
+            let clen = read_be_u32(data, pos)
+            let tag_off = pos + 4u64
+            let body_off = pos + 8u64
+            if clen > n - body_off || body_off + clen + 4u64 > n {
+                return scan_raw_c2pa_jumbf(data)
+            }
+            let chunk_end = body_off + clen + 4u64
+            // Skip IDAT pixel payloads ('I','D','A','T')
+            let is_idat = eq_fourcc(data, tag_off, 73u8, 68u8, 65u8, 84u8)
+            if !is_idat {
+                let is_jumb_or_cabx = eq_fourcc(data, tag_off, 106u8, 117u8, 109u8, 98u8)
+                    || eq_fourcc(data, tag_off, 99u8, 97u8, 66u8, 88u8)
+                if is_jumb_or_cabx && clen >= 24u64 && is_valid_c2pa_jumd_at(data, body_off, body_off + clen) {
+                    return true
+                }
+                if clen >= 32u64 && scan_raw_c2pa_jumbf(data[body_off..(body_off + clen)]) {
+                    return true
+                }
+            }
+            // If IEND, also scan any trailing bytes appended after IEND
+            if eq_fourcc(data, tag_off, 73u8, 69u8, 78u8, 68u8) {
+                if chunk_end < n && scan_raw_c2pa_jumbf(data[chunk_end..n]) {
+                    return true
+                }
+                return false
+            }
+            pos = chunk_end
+        }
+        // Missing IEND or truncated tail: fall back to full-buffer scan
+        return scan_raw_c2pa_jumbf(data)
+    }
+    scan_raw_c2pa_jumbf(data)
+}

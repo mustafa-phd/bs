@@ -231,8 +231,42 @@ priv fn parse_svg_viewbox(svg_text: str) -> (f64, f64, f64, f64) {
     (0.0, 0.0, 128.0, 128.0)
 }
 
-/// Rasterizes an SVG document's `<path>`, `<rect>`, `<circle>`, and `<polygon>` fill shapes
-/// into a clean RGB24 `bs.visuals.Texture2D` of size `out_w x out_h`.
+priv fn apply_cov_to_target(
+    mut rgb: Vec<u8>,
+    mut mask_buf: Vec<f64>,
+    in_mask: bool,
+    active_mask: Option<Vec<f64>>,
+    cov: Vec<f64>,
+    w: u64,
+    h: u64,
+    col: bs.tokens.Srgb,
+) -> bool {
+    let drew = false
+    let is_knockout = col.r < 32u8 && col.g < 32u8 && col.b < 32u8
+    for py in 0u64..h {
+        let ro = py * w
+        for px in 0u64..w {
+            let a = std.num.clamp(cov[ro + px], 0.0, 1.0)
+            if a <= 0.02 { continue }
+            if in_mask {
+                if is_knockout {
+                    mask_buf[ro + px] *= 1.0 - a
+                }
+            } else {
+                let eff_a = if active_mask is .Some(m) { a * std.num.clamp(m[ro + px], 0.0, 1.0) } else { a }
+                if eff_a > 0.02 {
+                    blend_px_u8(mut rgb, w, h, px, py, col, eff_a)
+                    drew = true
+                }
+            }
+        }
+    }
+    drew
+}
+
+/// Rasterizes an SVG document's `<rect>`, `<circle>`, `<polygon>`, and `<path>` (fill & stroke,
+/// including elliptical arcs, `<g transform="translate(...)">`, and `<defs><mask>`) into a clean
+/// RGB24 `bs.visuals.Texture2D` of size `out_w x out_h`.
 pub fn rasterize_svg_rgb(svg_text: str, out_w: u64, out_h: u64) -> bs.visuals.Texture2D {
     let w = std.num.clamp(out_w, 16u64, 512u64)
     let h = std.num.clamp(out_h, 16u64, 512u64)
@@ -241,6 +275,17 @@ pub fn rasterize_svg_rgb(svg_text: str, out_w: u64, out_h: u64) -> bs.visuals.Te
     let scale = std.num.min(w.to_f64() / vw, h.to_f64() / vh)
     let off_x = (w.to_f64() - vw * scale) * 0.5
     let off_y = (h.to_f64() - vh * scale) * 0.5
+
+    let masks: Map<str, Vec<f64>> = Map.new()
+    let in_defs = false
+    let in_mask = false
+    let cur_mask_id = ""
+    let cur_mask_buf: Vec<f64> = []
+    let g_stack: Vec<(f64, f64, str)> = []
+    let cur_tx: f64 = 0.0
+    let cur_ty: f64 = 0.0
+    let cur_active_mask: str = ""
+
     let pos = 0u64
     let n = svg_text.len()
     let drew_any = false
@@ -249,21 +294,114 @@ pub fn rasterize_svg_rgb(svg_text: str, out_w: u64, out_h: u64) -> bs.visuals.Te
         let .Ok(gt) = (try svg_text.find_from(">", lt)) else { break }
         let tag = svg_text[lt..(gt + 1u64)]
         pos = gt + 1u64
-        if tag.starts_with("<path") {
+
+        if tag.starts_with("<defs") { in_defs = true; continue }
+        if tag.starts_with("</defs") { in_defs = false; continue }
+        if tag.starts_with("<mask") {
+            in_mask = true
+            cur_mask_id = extract_xml_attr(tag, "id")
+            cur_mask_buf = Vec.filled(w * h, 1.0)
+            continue
+        }
+        if tag.starts_with("</mask") {
+            if !cur_mask_id.is_empty() {
+                masks.insert(cur_mask_id.clone(), cur_mask_buf.clone())
+            }
+            in_mask = false
+            cur_mask_id = ""
+            cur_mask_buf = []
+            continue
+        }
+        if in_defs && !in_mask { continue }
+        if tag.starts_with("<g") {
+            g_stack.push((cur_tx, cur_ty, cur_active_mask.clone()))
+            let (dtx, dty) = parse_svg_translate(extract_xml_attr(tag, "transform"))
+            cur_tx += dtx
+            cur_ty += dty
+            let mid = parse_svg_mask_url(extract_xml_attr(tag, "mask"))
+            if !mid.is_empty() { cur_active_mask = mid }
+            continue
+        }
+        if tag.starts_with("</g") {
+            if !g_stack.is_empty() {
+                let (ptx, pty, pmask): (f64, f64, str) = g_stack.pop() catch { NotFound => (0.0, 0.0, "") }
+                cur_tx = ptx; cur_ty = pty; cur_active_mask = pmask
+            }
+            continue
+        }
+
+        let active_mask: Option<Vec<f64>> = if !in_mask && !cur_active_mask.is_empty() {
+            masks.lookup(cur_active_mask)
+        } else {
+            .None
+        }
+
+        if tag.starts_with("<rect") {
+            let fill_opt = parse_svg_hex_color(extract_xml_attr(tag, "fill"))
+            let (rx, _, _) = read_svg_f64(extract_xml_attr(tag, "x"), 0u64)
+            let (ry, _, _) = read_svg_f64(extract_xml_attr(tag, "y"), 0u64)
+            let (rw, _, okw) = read_svg_f64(extract_xml_attr(tag, "width"), 0u64)
+            let (rh, _, okh) = read_svg_f64(extract_xml_attr(tag, "height"), 0u64)
+            if okw && okh && rw > 0.0 && rh > 0.0 && fill_opt is .Some(col) {
+                let x0 = std.f64.floor(std.num.max(0.0, off_x + (rx + cur_tx - vx) * scale)).to_u64()
+                let y0 = std.f64.floor(std.num.max(0.0, off_y + (ry + cur_ty - vy) * scale)).to_u64()
+                let x1 = std.num.min(w, std.f64.ceil(std.num.max(0.0, off_x + (rx + rw + cur_tx - vx) * scale)).to_u64())
+                let y1 = std.num.min(h, std.f64.ceil(std.num.max(0.0, off_y + (ry + rh + cur_ty - vy) * scale)).to_u64())
+                if !in_mask {
+                    for py in y0..y1 {
+                        for px in x0..x1 {
+                            blend_px_u8(mut rgb, w, h, px, py, col, 1.0)
+                            drew_any = true
+                        }
+                    }
+                }
+            }
+        } else if tag.starts_with("<polygon") {
+            let pts = parse_svg_points(extract_xml_attr(tag, "points"))
+            if pts.len() >= 3u64 {
+                let px_pts: Vec<(f64, f64)> = []
+                for (px0, py0) in pts {
+                    px_pts.push((off_x + (px0 + cur_tx - vx) * scale, off_y + (py0 + cur_ty - vy) * scale))
+                }
+                let stroke_opt = parse_svg_hex_color(extract_xml_attr(tag, "stroke"))
+                let (sw_raw, _, ok_sw) = read_svg_f64(extract_xml_attr(tag, "stroke-width"), 0u64)
+                if stroke_opt is .Some(scol) {
+                    let half_w = std.num.max(0.5, (if ok_sw { sw_raw } else { 1.0 }) * scale * 0.5)
+                    let scov = rasterize_stroke_polyline(px_pts, true, half_w, w, h)
+                    if apply_cov_to_target(mut rgb, mut cur_mask_buf, in_mask, active_mask, scov, w, h, scol) { drew_any = true }
+                }
+                let fill_s = extract_xml_attr(tag, "fill")
+                let fill_opt: Option<bs.tokens.Srgb> = if fill_s.is_empty() { .Some(bs.tokens.Srgb.rgb(240u8, 240u8, 245u8)) } else { parse_svg_hex_color(fill_s) }
+                if fill_opt is .Some(fcol) {
+                    let edges: Vec<EdgeSeg> = []
+                    for pi in 0u64..px_pts.len() {
+                        let (ax, ay) = px_pts[pi]
+                        let (bx, by) = px_pts[(pi + 1u64) % px_pts.len()]
+                        push_edge(mut edges, ax, ay, bx, by)
+                    }
+                    let fcov = rasterize_edges_mask(edges, 0u64, 0u64, w, h, false)
+                    if apply_cov_to_target(mut rgb, mut cur_mask_buf, in_mask, active_mask, fcov, w, h, fcol) { drew_any = true }
+                }
+            }
+        } else if tag.starts_with("<path") {
             let d = extract_xml_attr(tag, "d")
             let fill_s = extract_xml_attr(tag, "fill")
             let fill_opt: Option<bs.tokens.Srgb> = if fill_s.is_empty() { .Some(bs.tokens.Srgb.rgb(240u8, 240u8, 245u8)) } else { parse_svg_hex_color(fill_s) }
             if !d.is_empty() && fill_opt is .Some(col) {
-                let edges = flatten_svg_path_edges(d, vx - off_x / scale, vy - off_y / scale, scale, scale)
+                let edges = flatten_svg_path_edges(d, vx - cur_tx - off_x / scale, vy - cur_ty - off_y / scale, scale, scale)
                 if !edges.is_empty() {
                     let cov = rasterize_edges_mask(edges, 0u64, 0u64, w, h, false)
-                    for py in 0u64..h {
-                        let ro = py * w
-                        for px in 0u64..w {
-                            let a = std.num.clamp(cov[ro + px], 0.0, 1.0)
-                            if a > 0.02 { blend_px_u8(mut rgb, w, h, px, py, col, a); drew_any = true }
-                        }
-                    }
+                    if apply_cov_to_target(mut rgb, mut cur_mask_buf, in_mask, active_mask, cov, w, h, col) { drew_any = true }
+                }
+            }
+            let stroke_opt = parse_svg_hex_color(extract_xml_attr(tag, "stroke"))
+            let (sw_raw, _, ok_sw) = read_svg_f64(extract_xml_attr(tag, "stroke-width"), 0u64)
+            if !d.is_empty() && stroke_opt is .Some(scol) {
+                let half_w = std.num.max(0.5, (if ok_sw { sw_raw } else { 1.0 }) * scale * 0.5)
+                let polys = flatten_svg_path_polylines(d, cur_tx, cur_ty, vx, vy, scale, off_x, off_y)
+                for (ppts, closed) in polys {
+                    let scov = rasterize_stroke_polyline(ppts, closed, half_w, w, h)
+                    if apply_cov_to_target(mut rgb, mut cur_mask_buf, in_mask, active_mask, scov, w, h, scol) { drew_any = true }
                 }
             }
         } else if tag.starts_with("<circle") {
@@ -272,20 +410,22 @@ pub fn rasterize_svg_rgb(svg_text: str, out_w: u64, out_h: u64) -> bs.visuals.Te
             let (cy, _, ok2) = read_svg_f64(extract_xml_attr(tag, "cy"), 0u64)
             let (cr, _, ok3) = read_svg_f64(extract_xml_attr(tag, "r"), 0u64)
             if ok1 && ok2 && ok3 && cr > 0.0 && fill_opt is .Some(col) {
-                let scx = off_x + (cx - vx) * scale
-                let scy = off_y + (cy - vy) * scale
+                let scx = off_x + (cx + cur_tx - vx) * scale
+                let scy = off_y + (cy + cur_ty - vy) * scale
                 let sr = cr * scale
+                let ccov: Vec<f64> = Vec.filled(w * h, 0.0)
                 for py in 0u64..h {
                     let dy = py.to_f64() + 0.5 - scy
+                    let ro = py * w
                     for px in 0u64..w {
                         let dx = px.to_f64() + 0.5 - scx
                         let dist = std.f64.sqrt(dx * dx + dy * dy)
                         if dist <= sr + 0.5 {
-                            blend_px_u8(mut rgb, w, h, px, py, col, std.num.clamp(sr + 0.5 - dist, 0.0, 1.0))
-                            drew_any = true
+                            ccov[ro + px] = std.num.clamp(sr + 0.5 - dist, 0.0, 1.0)
                         }
                     }
                 }
+                if apply_cov_to_target(mut rgb, mut cur_mask_buf, in_mask, active_mask, ccov, w, h, col) { drew_any = true }
             }
         }
     }
