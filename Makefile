@@ -174,7 +174,9 @@ BS_EXPORT_PKGS := \
 
 BS_AUDIO_MASTER_PKGS := \
 	components/audio_master components/audio_qc_core \
-	components/cli_runtime components/security
+	components/cli_runtime components/params components/png \
+	components/scene components/security components/timing \
+	components/tokens standards
 
 BS_MEDIA_PKGS := \
 	components/cli_runtime components/editorial_core components/media \

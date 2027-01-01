@@ -1,0 +1,98 @@
+/// Live FFmpeg integration tests for pure-Blood MP4 `udta` stripping in `bs.export`
+/// covering `direct_pipe.blood`, `runner.blood` (`build_strip_mp4_meta_cmd`), and `execute_export_plan`.
+namespace bs.export
+
+priv fn verify_ffmpeg_zero_decode_errors(ffmpeg_bin: str, media_path: str) needs { std.sys.Process } fails { ExportError } {
+    let args: Vec<str> = ["-v", "error"]
+    bs.security.push_ffmpeg_input_path(mut args, media_path, false)
+    args.push("-f")
+    args.push("null")
+    args.push("-")
+    let res = execute_export_command(
+        ExportCommand { stage: "ffmpeg_decode_verify", program: ffmpeg_bin.clone(), args },
+        true,
+    )?
+    if !res.exit_ok || !res.stderr.trim().is_empty() {
+        fail ExportError {
+            code: "DECODE_ERROR",
+            message: "ffmpeg decode verification failed for '$media_path': ${res.stderr}",
+        }
+    }
+}
+
+test "live FFmpeg direct_pipe encode and strip-mp4-meta pass verify_export_mp4_boxes with zero udta/meta/ilst and zero decode errors" {
+    provide { std.sys.Host } {
+        let bins = resolve_toolchain_bins()
+        let out_dir = "target/bs_test_live_mp4_strip_export"
+        defer { let _ = try std.sys.Fs.remove_tree(out_dir) }
+        std.sys.Fs.make_dir_all(out_dir)?
+
+        // 1. Generate a tiny 1-second 640x360@15fps synthetic BT.709 source MKV via FFmpeg lavfi
+        let src_mkv = "$out_dir/src_preview.mkv"
+        let gen_res = execute_export_command(
+            ExportCommand {
+                stage: "ffmpeg_gen_src",
+                program: bins.ffmpeg_bin.clone(),
+                args: [
+                    "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=15:duration=1",
+                    "-c:v", "ffv1", "-pix_fmt", "yuv420p", src_mkv.clone(),
+                ],
+            },
+            true,
+        )?
+        assert(gen_res.exit_ok)
+
+        // 2. Encode with direct_pipe.blood flags (`preview_360p15`) directly via execute_export_command
+        //    to confirm FFmpeg 6.1.1 emits a non-zero empty udta/meta/ilst shell before stripping.
+        let prof = preview_360p15()
+        let raw_mp4 = "$out_dir/raw_preview.mp4"
+        let enc_cmd = build_ffmpeg_encode_cmd(bins.ffmpeg_bin, prof, src_mkv, "", raw_mp4)?
+        let enc_res = execute_export_command(enc_cmd, true)?
+        assert(enc_res.exit_ok)
+
+        let raw_boxes = inspect_mp4_boxes_file(raw_mp4)?
+        assert(raw_boxes.udta_count > 0u64)
+        let raw_verify = try verify_export_mp4_boxes(raw_boxes)
+        assert(raw_verify is .Err(e) && e.code == "PROBE_METADATA")
+
+        // 3. Run execute_export_plan with `ffmpeg_encode_preview_360p15` + `ffprobe_verify`
+        //    and verify automatic atomic stripping makes verify_export_mp4_boxes pass!
+        let plan_mp4 = "$out_dir/plan_preview.mp4"
+        let plan_enc = build_ffmpeg_encode_cmd(bins.ffmpeg_bin, prof, src_mkv, "", plan_mp4)?
+        let plan = ExportPlan {
+            episode: "ep_live_strip",
+            clean_rebuild: true,
+            direct_pipe: false,
+            mezzanine_path: "",
+            commands: [
+                plan_enc,
+                build_ffprobe_cmd(bins.ffprobe_bin, plan_mp4)?,
+            ],
+        }
+        let plan_res = execute_export_plan(plan, true)?
+        assert(plan_res.len() == 2u64 && plan_res[0].exit_ok && plan_res[1].exit_ok)
+
+        let plan_boxes = inspect_mp4_boxes_file(plan_mp4)?
+        assert(!plan_boxes.scan_error)
+        assert(plan_boxes.udta_count == 0u64 && plan_boxes.meta_count == 0u64 && plan_boxes.ilst_count == 0u64)
+        assert(plan_boxes.moov_before_mdat && plan_boxes.elst_count == 0u64)
+        assert(plan_boxes.has_colr_nclx && plan_boxes.colr_primaries == 1u64 && plan_boxes.colr_transfer == 1u64 && plan_boxes.colr_matrix == 1u64 && plan_boxes.colr_full_range == 0u64)
+        assert(plan_boxes.mdhd_language == "ara")
+        verify_export_mp4_boxes(plan_boxes)?
+        verify_ffmpeg_zero_decode_errors(bins.ffmpeg_bin, plan_mp4)?
+
+        // 4. Run runner.blood `build_strip_mp4_meta_cmd` + atomic stripper (matching strip-mp4-meta --execute)
+        let remux_mp4 = "$out_dir/remux_clean.mp4"
+        let strip_cmd = build_strip_mp4_meta_cmd(bins.ffmpeg_bin, raw_mp4, remux_mp4, false)?
+        let strip_res = execute_export_command(strip_cmd, true)?
+        assert(strip_res.exit_ok)
+        let strip_rep = strip_export_mp4_udta_atomic(remux_mp4)?
+        assert(strip_rep.udta_removed > 0u64 && strip_rep.moov_before_mdat)
+
+        let remux_boxes = inspect_mp4_boxes_file(remux_mp4)?
+        assert(!remux_boxes.scan_error)
+        assert(remux_boxes.udta_count == 0u64 && remux_boxes.meta_count == 0u64 && remux_boxes.ilst_count == 0u64)
+        verify_export_mp4_boxes(remux_boxes)?
+        verify_ffmpeg_zero_decode_errors(bins.ffmpeg_bin, remux_mp4)?
+    }
+}

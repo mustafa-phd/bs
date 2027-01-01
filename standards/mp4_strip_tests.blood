@@ -1,0 +1,320 @@
+/// Unit tests for pure-Blood ISO BMFF `udta` metadata stripper (`standards/mp4_strip.blood`).
+namespace bs.standards
+
+priv fn mk_box32(kind: str, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be((8u64 + body.len()).to_u32())
+    b.push_str(kind)
+    b.push_bytes(body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn mk_box64(kind: str, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(1u32)
+    b.push_str(kind)
+    b.push_u64_be(16u64 + body.len())
+    b.push_bytes(body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn mk_ffmpeg_empty_udta() -> Vec<u8> {
+    let ilst = mk_box32("ilst", [])
+    let hdlr_body = std.bytes.Bytes.new()
+    hdlr_body.push_u32_be(0u32)
+    hdlr_body.push_u32_be(0u32)
+    hdlr_body.push_str("mdir")
+    hdlr_body.push_str("appl")
+    hdlr_body.push_u32_be(0u32)
+    hdlr_body.push_u32_be(0u32)
+    hdlr_body.push_u32_be(0u32)
+    hdlr_body.push_byte(0u8)
+    let hdlr = mk_box32("hdlr", hdlr_body.view_of())
+    let meta_body = std.bytes.Bytes.new()
+    meta_body.push_u32_be(0u32)
+    meta_body.push_bytes(hdlr.view_of())
+    meta_body.push_bytes(ilst.view_of())
+    let meta = mk_box32("meta", meta_body.view_of())
+    mk_box32("udta", meta.view_of())
+}
+
+priv fn mk_stco_box(offsets: [u32]) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_be(0u32)
+    body.push_u32_be(offsets.len().to_u32())
+    for o in offsets {
+        body.push_u32_be(o)
+    }
+    mk_box32("stco", body.view_of())
+}
+
+priv fn mk_co64_box(offsets: [u64]) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_be(0u32)
+    body.push_u32_be(offsets.len().to_u32())
+    for o in offsets {
+        body.push_u64_be(o)
+    }
+    mk_box32("co64", body.view_of())
+}
+
+priv fn mk_mdhd_ara() -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_be(0u32) // version 0 + flags
+    body.push_u32_be(0u32) // creation_time
+    body.push_u32_be(0u32) // modification_time
+    body.push_u32_be(60000u32) // timescale
+    body.push_u32_be(60000u32) // duration
+    // 'ara' = (1<<10)|(18<<5)|1 = 0x0641
+    body.push_u16_be(0x0641u16)
+    body.push_u16_be(0u16)
+    mk_box32("mdhd", body.view_of())
+}
+
+priv fn mk_colr_bt709() -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_str("nclx")
+    body.push_u16_be(1u16)
+    body.push_u16_be(1u16)
+    body.push_u16_be(1u16)
+    body.push_byte(0u8)
+    mk_box32("colr", body.view_of())
+}
+
+priv fn find_box_in(data: [u8], target_kind: str) -> Option<(u64, u64, u64)> {
+    let off: u64 = 0u64
+    while off + 8u64 <= data.len() {
+        let size32 = mp4_be_u32(data, off)
+        let kind = mp4_fourcc(data, off + 4u64)
+        let hdr_len: u64 = if size32 == 1u64 { 16u64 } else { 8u64 }
+        let sz: u64 = if size32 == 0u64 {
+            data.len() - off
+        } else if size32 == 1u64 {
+            mp4_be_u64(data, off + 8u64)
+        } else {
+            size32
+        }
+        if kind == target_kind {
+            return .Some((off, hdr_len, sz))
+        }
+        if kind == "moov" || kind == "trak" || kind == "mdia" || kind == "minf" || kind == "stbl" {
+            if find_box_in(data[(off + hdr_len)..(off + sz)], target_kind) is .Some(inner) {
+                return .Some((off + hdr_len + inner.0, inner.1, inner.2))
+            }
+        }
+        off += sz
+    }
+    .None
+}
+
+test "strip_mp4_udta_bytes removes moov and trak udta, updates sizes, and rewrites stco/co64 when moov precedes mdat" {
+    let udta_moov = mk_ffmpeg_empty_udta()
+    let udta_trak = mk_box32("udta", [1u8, 2u8, 3u8, 4u8])
+    let delta_expected = udta_moov.len() + udta_trak.len()
+
+    let ftyp = mk_box32("ftyp", std.bytes.of_str("isom").view_of())
+    let colr = mk_colr_bt709()
+    let stco = mk_stco_box([1000u32, 2000u32])
+    let co64 = mk_co64_box([5000000000u64, 5000004096u64])
+    let stbl_body = std.bytes.Bytes.new()
+    stbl_body.push_bytes(stco.view_of())
+    stbl_body.push_bytes(co64.view_of())
+    stbl_body.push_bytes(colr.view_of())
+    let stbl = mk_box32("stbl", stbl_body.view_of())
+    let minf = mk_box32("minf", stbl.view_of())
+    let mdia_body = std.bytes.Bytes.new()
+    mdia_body.push_bytes(mk_mdhd_ara().view_of())
+    mdia_body.push_bytes(minf.view_of())
+    let mdia = mk_box32("mdia", mdia_body.view_of())
+    let trak_body = std.bytes.Bytes.new()
+    trak_body.push_bytes(mdia.view_of())
+    trak_body.push_bytes(udta_trak.view_of())
+    let trak = mk_box32("trak", trak_body.view_of())
+    let moov_body = std.bytes.Bytes.new()
+    moov_body.push_bytes(trak.view_of())
+    moov_body.push_bytes(udta_moov.view_of())
+    let moov = mk_box32("moov", moov_body.view_of())
+    let mdat = mk_box32("mdat", [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8])
+
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes(ftyp.view_of())
+    raw.push_bytes(moov.view_of())
+    raw.push_bytes(mdat.view_of())
+    let raw_vec = std.bytes.Bytes.into_vec(move raw)
+
+    let before = inspect_mp4_bytes(raw_vec.view_of())
+    assert(before.udta_count == 2u64 && before.meta_count == 1u64 && before.ilst_count == 1u64)
+
+    let (stripped, rep) = strip_mp4_udta_bytes(raw_vec.view_of())?
+    assert(rep.udta_removed == 2u64)
+    assert(rep.bytes_removed == delta_expected)
+    assert(rep.moov_before_mdat)
+    assert(rep.stco_entries_updated == 2u64)
+    assert(rep.co64_entries_updated == 2u64)
+    assert(stripped.len() == raw_vec.len() - delta_expected)
+
+    let after = inspect_mp4_bytes(stripped.view_of())
+    assert(!after.scan_error)
+    assert(after.has_ftyp && after.has_moov && after.has_mdat && after.moov_before_mdat)
+    assert(after.udta_count == 0u64 && after.meta_count == 0u64 && after.ilst_count == 0u64)
+    assert(after.has_colr_nclx && after.colr_primaries == 1u64 && after.colr_transfer == 1u64 && after.colr_matrix == 1u64 && after.colr_full_range == 0u64)
+    assert(after.mdhd_language == "ara")
+
+    let .Some(stco_loc) = find_box_in(stripped.view_of(), "stco") else { assert(false); return }
+    let stco_entries = stco_loc.0 + stco_loc.1 + 8u64
+    assert(mp4_be_u32(stripped.view_of(), stco_entries) == 1000u64 - delta_expected)
+    assert(mp4_be_u32(stripped.view_of(), stco_entries + 4u64) == 2000u64 - delta_expected)
+
+    let .Some(co64_loc) = find_box_in(stripped.view_of(), "co64") else { assert(false); return }
+    let co64_entries = co64_loc.0 + co64_loc.1 + 8u64
+    assert(mp4_be_u64(stripped.view_of(), co64_entries) == 5000000000u64 - delta_expected)
+    assert(mp4_be_u64(stripped.view_of(), co64_entries + 8u64) == 5000004096u64 - delta_expected)
+}
+
+test "strip_mp4_udta_bytes supports 64-bit box headers and leaves stco/co64 unchanged when mdat precedes moov" {
+    let udta = mk_ffmpeg_empty_udta()
+    let stco = mk_stco_box([32u32, 64u32])
+    let co64 = mk_co64_box([128u64])
+    let stbl_body = std.bytes.Bytes.new()
+    stbl_body.push_bytes(stco.view_of())
+    stbl_body.push_bytes(co64.view_of())
+    let stbl = mk_box32("stbl", stbl_body.view_of())
+    let minf = mk_box32("minf", stbl.view_of())
+    let mdia = mk_box32("mdia", minf.view_of())
+    let trak_body = std.bytes.Bytes.new()
+    trak_body.push_bytes(mdia.view_of())
+    trak_body.push_bytes(udta.view_of())
+    // Use 64-bit headers (size32 == 1) on both trak and moov
+    let trak64 = mk_box64("trak", trak_body.view_of())
+    let moov_body = std.bytes.Bytes.new()
+    moov_body.push_bytes(trak64.view_of())
+    moov_body.push_bytes(udta.view_of())
+    let moov64 = mk_box64("moov", moov_body.view_of())
+    let ftyp = mk_box32("ftyp", std.bytes.of_str("isom").view_of())
+    let mdat = mk_box64("mdat", [0x11u8, 0x22u8, 0x33u8, 0x44u8])
+
+    // mdat BEFORE moov -> offsets must NOT change
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes(ftyp.view_of())
+    raw.push_bytes(mdat.view_of())
+    raw.push_bytes(moov64.view_of())
+    let raw_vec = std.bytes.Bytes.into_vec(move raw)
+
+    let (stripped, rep) = strip_mp4_udta_bytes(raw_vec.view_of())?
+    assert(rep.udta_removed == 2u64)
+    assert(!rep.moov_before_mdat)
+    assert(rep.stco_entries_updated == 0u64 && rep.co64_entries_updated == 0u64)
+    let after = inspect_mp4_bytes(stripped.view_of())
+    assert(!after.scan_error && after.udta_count == 0u64 && !after.moov_before_mdat)
+
+    let .Some(stco_loc) = find_box_in(stripped.view_of(), "stco") else { assert(false); return }
+    let stco_entries = stco_loc.0 + stco_loc.1 + 8u64
+    assert(mp4_be_u32(stripped.view_of(), stco_entries) == 32u64)
+    assert(mp4_be_u32(stripped.view_of(), stco_entries + 4u64) == 64u64)
+
+    let .Some(co64_loc) = find_box_in(stripped.view_of(), "co64") else { assert(false); return }
+    let co64_entries = co64_loc.0 + co64_loc.1 + 8u64
+    assert(mp4_be_u64(stripped.view_of(), co64_entries) == 128u64)
+}
+
+test "strip_mp4_udta_bytes fails closed on truncated headers, malformed boxes, and stco/co64 underflow" {
+    // 1. Truncated header
+    let r_trunc = try strip_mp4_udta_bytes([0u8, 0u8, 0u8, 12u8, 102u8])
+    assert(r_trunc is .Err(e) && e.code == "MP4_TRUNCATED_HEADER")
+
+    // 2. Malformed box size > buffer
+    let r_oob = try strip_mp4_udta_bytes([0u8, 0u8, 0u8, 99u8, 109u8, 111u8, 111u8, 118u8])
+    assert(r_oob is .Err(e) && e.code == "MP4_MALFORMED_BOX")
+
+    // 3. stco offset underflow when moov precedes mdat
+    let udta = mk_ffmpeg_empty_udta()
+    let bad_stco = mk_stco_box([10u32]) // 10 < 61
+    let stbl = mk_box32("stbl", bad_stco.view_of())
+    let minf = mk_box32("minf", stbl.view_of())
+    let mdia = mk_box32("mdia", minf.view_of())
+    let trak = mk_box32("trak", mdia.view_of())
+    let moov_body = std.bytes.Bytes.new()
+    moov_body.push_bytes(trak.view_of())
+    moov_body.push_bytes(udta.view_of())
+    let moov = mk_box32("moov", moov_body.view_of())
+    let mdat = mk_box32("mdat", [0u8, 1u8])
+    let raw_stco = std.bytes.Bytes.new()
+    raw_stco.push_bytes(moov.view_of())
+    raw_stco.push_bytes(mdat.view_of())
+    let r_uf1 = try strip_mp4_udta_bytes(raw_stco.view_of())
+    assert(r_uf1 is .Err(e) && e.code == "MP4_OFFSET_UNDERFLOW")
+
+    // 4. co64 offset underflow when moov precedes mdat
+    let bad_co64 = mk_co64_box([5u64]) // 5 < 61
+    let stbl2 = mk_box32("stbl", bad_co64.view_of())
+    let minf2 = mk_box32("minf", stbl2.view_of())
+    let mdia2 = mk_box32("mdia", minf2.view_of())
+    let trak2 = mk_box32("trak", mdia2.view_of())
+    let moov_body2 = std.bytes.Bytes.new()
+    moov_body2.push_bytes(trak2.view_of())
+    moov_body2.push_bytes(udta.view_of())
+    let moov2 = mk_box32("moov", moov_body2.view_of())
+    let raw_co64 = std.bytes.Bytes.new()
+    raw_co64.push_bytes(moov2.view_of())
+    raw_co64.push_bytes(mdat.view_of())
+    let r_uf2 = try strip_mp4_udta_bytes(raw_co64.view_of())
+    assert(r_uf2 is .Err(e) && e.code == "MP4_OFFSET_UNDERFLOW")
+}
+
+test "strip_mp4_udta_atomic_in_root streams >256KiB mdat atomically and enforces path/frozen guards" {
+    provide { std.sys.MemFs } {
+        let root = "ws_mp4_strip"
+        std.sys.Fs.make_dir_all("$root/videos/ep_test/exports")?
+        let rel = "videos/ep_test/exports/big_mdat.mp4"
+        let full = "$root/$rel"
+
+        let ftyp = mk_box32("ftyp", std.bytes.of_str("isom").view_of())
+        let udta = mk_ffmpeg_empty_udta()
+        let stco = mk_stco_box([500u32])
+        let stbl = mk_box32("stbl", stco.view_of())
+        let minf = mk_box32("minf", stbl.view_of())
+        let mdia_b = std.bytes.Bytes.new()
+        mdia_b.push_bytes(mk_mdhd_ara().view_of())
+        mdia_b.push_bytes(minf.view_of())
+        let mdia = mk_box32("mdia", mdia_b.view_of())
+        let trak = mk_box32("trak", mdia.view_of())
+        let moov_b = std.bytes.Bytes.new()
+        moov_b.push_bytes(trak.view_of())
+        moov_b.push_bytes(udta.view_of())
+        let moov = mk_box32("moov", moov_b.view_of())
+        // 300 KiB mdat (> MP4_STRIP_CHUNK_BYTES = 256 KiB) to test multi-chunk streaming
+        let payload = Vec.filled(307200u64, 0x5Au8)
+        payload[0] = 0x12u8
+        payload[307199] = 0x34u8
+        let mdat = mk_box32("mdat", payload.view_of())
+
+        let raw = std.bytes.Bytes.new()
+        raw.push_bytes(ftyp.view_of())
+        raw.push_bytes(moov.view_of())
+        raw.push_bytes(mdat.view_of())
+        let orig_len = raw.len()
+        std.sys.Fs.write(full, std.bytes.Bytes.into_vec(move raw))?
+
+        let rep = strip_mp4_udta_atomic_in_root(root, rel)?
+        assert(rep.udta_removed == 1u64 && rep.bytes_removed == udta.len())
+        assert(rep.output_bytes == orig_len - udta.len())
+
+        let (scanned, scanned_len) = inspect_mp4_file(full)?
+        assert(!scanned.scan_error && scanned_len == rep.output_bytes)
+        assert(scanned.udta_count == 0u64 && scanned.meta_count == 0u64 && scanned.ilst_count == 0u64)
+        assert(scanned.mdhd_language == "ara")
+
+        // Verify mdat payload bytes preserved verbatim
+        let out_bytes = std.sys.Fs.read(full)?
+        assert(out_bytes[out_bytes.len() - 307200u64] == 0x12u8)
+        assert(out_bytes[out_bytes.len() - 1u64] == 0x34u8)
+
+        // Frozen Chapter 1 path is refused
+        let r_frozen = try strip_mp4_udta_atomic_in_root(root, "videos/iraq-digital-govt/clips/ch01_s01.mp4")
+        assert(r_frozen is .Err(e) && e.code == "FROZEN_OUTPUT")
+
+        // Path traversal is refused
+        let r_trav = try strip_mp4_udta_atomic_in_root(root, "../outside.mp4")
+        assert(r_trav is .Err(e) && e.code == "PATH_TRAVERSAL")
+    }
+}
