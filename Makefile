@@ -230,7 +230,7 @@ preflight: standards test geom-qa
 	            fi; \
 	          done; \
 	          if [ "$${#bg_wavs[@]}" -gt 0 ]; then \
-	            for wf in "$${bg_wavs[@]}"; do "$(QC_BIN_DIR)/bs_audio_master" beat-grid --manifest "$$live_beat_grid" --wav "$$wf" >/dev/null; done; \
+	            for wf in "$${bg_wavs[@]}"; do "$(QC_BIN_DIR)/bs_audio_master" beat-grid --manifest "$$live_beat_grid" --wav "$$wf" --stem-role auto >/dev/null; done; \
 	          elif [ "$${STRICT_MEDIA:-0}" != "1" ]; then \
 	            "$(QC_BIN_DIR)/bs_audio_master" beat-grid --manifest "$$live_beat_grid" --allow-stills-only >/dev/null; \
 	          else \
@@ -240,8 +240,8 @@ preflight: standards test geom-qa
 	          ret_flags=(); \
 	          if [ "$${STRICT_MEDIA:-0}" != "1" ]; then \
 	            has_media=0; \
-	            for md in "$$ep_dir/clips" "$$ep_dir/exports"; do [ -d "$$md" ] && find "$$md" -maxdepth 1 -type f -name '*.mp4' -print -quit | grep -q . && has_media=1; done; \
-	            for ad in "$$ep_dir/stems" "$$ep_dir/clips" "$$ep_dir/exports"; do [ -d "$$ad" ] && find "$$ad" -maxdepth 1 -type f \( -name '*.wav' -o -name '*.m4a' \) -print -quit | grep -q . && has_media=1; done; \
+	            for md in "$$ep_dir/clips" "$$ep_dir/exports"; do [ -d "$$md" ] && find "$$md" -maxdepth 1 -type f -iname '*.mp4' -print -quit | grep -q . && has_media=1; done; \
+	            for ad in "$$ep_dir/stems" "$$ep_dir/clips" "$$ep_dir/exports"; do [ -d "$$ad" ] && find "$$ad" -maxdepth 1 -type f \( -iname '*.wav' -o -iname '*.m4a' \) -print -quit | grep -q . && has_media=1; done; \
 	            [ "$$has_media" -eq 0 ] && ret_flags+=(--allow-stills-only); \
 	          fi; \
 	          "$(QC_BIN_DIR)/bs_retention_qa" audit --episode "$$ep_dir" --live-lint "$$ll" --live-layout "$$ly" --live-timeline "$$lt" $${ret_flags[@]+"$${ret_flags[@]}"}; \

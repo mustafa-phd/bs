@@ -192,3 +192,150 @@ test "wave5c run_beat_grid_cli enforces fail-closed default and supports --allow
         }
     }
 }
+
+test "stem-role-aware verification enforces role-specific PCM checks for dialogue, music, mix, and auto" {
+    let ns_s = bs.retention.NS_PER_SEC
+    let sr = 48000u64
+    let total_samples = 4u64 * sr
+    let manifest = build_beat_grid_manifest(
+        "ep_stem_roles",
+        120.0,
+        4u64 * ns_s,
+        [
+            bs.retention.DialogueSpan { start_ns: 500000000u64, end_ns: 1500000000u64 },
+            bs.retention.DialogueSpan { start_ns: 2500000000u64, end_ns: 3500000000u64 },
+        ],
+        [
+            bs.retention.ChapterSpan { id: "ch01", start_ns: 0u64, duration_ns: 2u64 * ns_s },
+            bs.retention.ChapterSpan { id: "ch02", start_ns: 2u64 * ns_s, duration_ns: 2u64 * ns_s },
+        ],
+        BeatGridBuildOptions { loop_beats: 2u64 },
+    )
+
+    // 1. Dialogue WAV: digital silence in silence_windows, but sharp step discontinuity at loop_window edges
+    let dlg_pcm: Vec<f64> = Vec.filled(total_samples, 0.0)
+    for sw in manifest.speech_windows {
+        for k in sw.start_sample..sw.end_sample {
+            dlg_pcm[k] = 0.25
+        }
+    }
+    // Put a step discontinuity right at end of loop_window[0] (within active speech [0.5s..1.5s), loop_window[0] ends at 1.0s)
+    let lw0_end = manifest.loop_windows[0].start_sample + manifest.loop_windows[0].length_samples - 1u64
+    dlg_pcm[lw0_end] = 0.85
+    let dlg_wav = encode_pcm16_mono_wav(48000u32, dlg_pcm)
+    let dlg_dec = decode_wav_pcm_channels(dlg_wav.view_of())?
+    let rep_dlg = verify_beat_grid_manifest_with_role(manifest, .Some(dlg_dec), .Some(.Dialogue))?
+    assert(rep_dlg.wav_checked && rep_dlg.silence_windows_checked == 3u64 && rep_dlg.loop_windows_checked == 0u64)
+
+    // Noisy dialogue fails BEAT_GRID_SILENCE
+    let noisy_dlg_pcm = dlg_pcm.clone()
+    noisy_dlg_pcm[manifest.silence_windows[0].start_sample + 5u64] = 0.3
+    let noisy_dlg_dec = decode_wav_pcm_channels(encode_pcm16_mono_wav(48000u32, noisy_dlg_pcm).view_of())?
+    assert((try verify_beat_grid_manifest_with_role(manifest, .Some(noisy_dlg_dec), .Some(.Dialogue))) is .Err(AudioError { code: "BEAT_GRID_SILENCE", .. }))
+
+    // 2. Continuous music WAV: non-silent everywhere (would fail BEAT_GRID_SILENCE), seamless 48 Hz sine on loop windows
+    let mus_pcm: Vec<f64> = Vec.filled(total_samples, 0.0)
+    for k in 0u64..total_samples {
+        let phase = 6.283185307179586 * 48.0 * (k.to_f64() / sr.to_f64())
+        mus_pcm[k] = 0.25 * std.f64.sin(phase)
+    }
+    let mus_wav = encode_pcm16_mono_wav(48000u32, mus_pcm)
+    let mus_dec = decode_wav_pcm_channels(mus_wav.view_of())?
+    let rep_mus = verify_beat_grid_manifest_with_role(manifest, .Some(mus_dec), .Some(.Music))?
+    assert(rep_mus.wav_checked && rep_mus.silence_windows_checked == 0u64 && rep_mus.loop_windows_checked == 2u64)
+
+    // Discontinuous music loop fails BEAT_GRID_LOOP
+    let bad_mus_pcm = mus_pcm.clone()
+    bad_mus_pcm[lw0_end] = 0.9
+    let bad_mus_dec = decode_wav_pcm_channels(encode_pcm16_mono_wav(48000u32, bad_mus_pcm).view_of())?
+    assert((try verify_beat_grid_manifest_with_role(manifest, .Some(bad_mus_dec), .Some(.Music))) is .Err(AudioError { code: "BEAT_GRID_LOOP", .. }))
+
+    // 3. Master mix WAV: non-silent pauses and non-looping edges pass Mix, but 44.1 kHz or truncated WAV fails closed
+    let mix_pcm: Vec<f64> = Vec.filled(total_samples, 0.35)
+    mix_pcm[lw0_end] = -0.8
+    let mix_wav = encode_pcm16_mono_wav(48000u32, mix_pcm)
+    let mix_dec = decode_wav_pcm_channels(mix_wav.view_of())?
+    let rep_mix = verify_beat_grid_manifest_with_role(manifest, .Some(mix_dec), .Some(.Mix))?
+    assert(rep_mix.wav_checked && rep_mix.silence_windows_checked == 0u64 && rep_mix.loop_windows_checked == 0u64)
+
+    let bad_sr_dec = decode_wav_pcm_channels(encode_pcm16_mono_wav(44100u32, mix_pcm).view_of())?
+    assert((try verify_beat_grid_manifest_with_role(manifest, .Some(bad_sr_dec), .Some(.Mix))) is .Err(AudioError { code: "BEAT_GRID_SAMPLE_RATE", .. }))
+
+    let short_dec = decode_wav_pcm_channels(encode_pcm16_mono_wav(48000u32, Vec.filled(1000u64, 0.1)).view_of())?
+    assert((try verify_beat_grid_manifest_with_role(manifest, .Some(short_dec), .Some(.Mix))) is .Err(AudioError { code: "BEAT_GRID_DURATION", .. }))
+
+    // 4. CLI end-to-end with --stem-role dialogue|music|mix|auto, manifest stem_roles override, and fail-closed unknown stem
+    let manifest_with_map = manifest.clone()
+    manifest_with_map.stem_roles = [StemRoleEntry { stem: "custom_track_01.wav", role: "music" }]
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/tmp/bg_roles")?
+            std.sys.write_text("/tmp/bg_roles/cues.json", std.json.encode(manifest_with_map))?
+            std.sys.Fs.write("/tmp/bg_roles/dialogue_ar_iq.wav", dlg_wav)?
+            std.sys.Fs.write("/tmp/bg_roles/music_bed_48khz.wav", mus_wav)?
+            std.sys.Fs.write("/tmp/bg_roles/master_bs1770_6.wav", mix_wav)?
+            std.sys.Fs.write("/tmp/bg_roles/me_stem_48khz.wav", mix_wav)?
+            std.sys.Fs.write("/tmp/bg_roles/custom_track_01.wav", mus_wav)?
+            std.sys.Fs.write("/tmp/bg_roles/mystery_99.wav", mix_wav)?
+
+            assert(run_beat_grid_cli(["beat-grid", "--manifest", "/tmp/bg_roles/cues.json", "--wav", "/tmp/bg_roles/dialogue_ar_iq.wav", "--stem-role", "dialogue"]) == 0u8)
+            assert(run_beat_grid_cli(["beat-grid", "--manifest", "/tmp/bg_roles/cues.json", "--wav", "/tmp/bg_roles/dialogue_ar_iq.wav", "--stem-role", "auto"]) == 0u8)
+            assert(run_beat_grid_cli(["beat-grid", "--manifest", "/tmp/bg_roles/cues.json", "--wav", "/tmp/bg_roles/music_bed_48khz.wav", "--stem-role", "music"]) == 0u8)
+            assert(run_beat_grid_cli(["beat-grid", "--manifest", "/tmp/bg_roles/cues.json", "--wav", "/tmp/bg_roles/music_bed_48khz.wav", "--stem-role", "auto"]) == 0u8)
+            assert(run_beat_grid_cli(["beat-grid", "--manifest", "/tmp/bg_roles/cues.json", "--wav", "/tmp/bg_roles/master_bs1770_6.wav", "--stem-role", "mix"]) == 0u8)
+            assert(run_beat_grid_cli(["beat-grid", "--manifest", "/tmp/bg_roles/cues.json", "--wav", "/tmp/bg_roles/master_bs1770_6.wav", "--stem-role", "auto"]) == 0u8)
+            assert(run_beat_grid_cli(["beat-grid", "--manifest", "/tmp/bg_roles/cues.json", "--wav", "/tmp/bg_roles/me_stem_48khz.wav", "--stem-role", "auto"]) == 0u8)
+            assert(run_beat_grid_cli(["beat-grid", "--manifest", "/tmp/bg_roles/cues.json", "--wav", "/tmp/bg_roles/custom_track_01.wav", "--stem-role", "auto"]) == 0u8)
+            // Unclassifiable stem fails closed with BEAT_GRID_STEM_ROLE (exit 1)
+            assert(run_beat_grid_cli(["beat-grid", "--manifest", "/tmp/bg_roles/cues.json", "--wav", "/tmp/bg_roles/mystery_99.wav", "--stem-role", "auto"]) == 1u8)
+            // Invalid --stem-role flag value fails with exit 2
+            assert(run_beat_grid_cli(["beat-grid", "--manifest", "/tmp/bg_roles/cues.json", "--wav", "/tmp/bg_roles/dialogue_ar_iq.wav", "--stem-role", "invalid"]) == 2u8)
+        }
+    }
+}
+
+test "derive_missing_manifest_windows preserves empty loop_windows when check_whole_file_loop is true and rejects discontinuous tail" {
+    let sr = 48000u64
+    // 3.0s at 120 BPM (6 beats = 144,000 samples); 4-beat prefix is 2.0s = 96,000 samples
+    let total_samples = 3u64 * sr
+    let minimal_manifest = BeatGridManifest {
+        bpm: 120.0,
+        sample_rate_hz: sr,
+        cues: [BeatGridCueSpec { name: "bed", bus: "music", beat: 0u64, gain_db: -12.0 }],
+        silence_windows: [],
+        loop_windows: [],
+        max_loop_step_delta: 0.01,
+        check_whole_file_loop: true,
+        ducking: .Some(BeatGridDuckingSpec { speech_bus_db: 0.0, music_ducked_db: -22.0, speech_separation_db: 22.0 }),
+        speech_windows: [],
+    }
+    let derived = derive_missing_manifest_windows(minimal_manifest, 3u64 * bs.retention.NS_PER_SEC)
+    assert(derived.loop_windows.is_empty())
+    assert(derived.silence_windows.is_empty())
+
+    // Seamless 48 Hz sine wave across all 3.0s (both 4-beat prefix AND full file loop cleanly)
+    let clean_pcm: Vec<f64> = Vec.filled(total_samples, 0.0)
+    for k in 0u64..total_samples {
+        let phase = 6.283185307179586 * 48.0 * (k.to_f64() / sr.to_f64())
+        clean_pcm[k] = 0.25 * std.f64.sin(phase)
+    }
+    // Discontinuous tail: first 4 beats are untouched & seamless, but final sample has a click (+0.85)
+    let click_tail_pcm = clean_pcm.clone()
+    click_tail_pcm[total_samples - 1u64] = 0.85
+
+    let clean_wav = encode_pcm16_mono_wav(48000u32, clean_pcm)
+    let click_tail_wav = encode_pcm16_mono_wav(48000u32, click_tail_pcm)
+    let manifest_json = std.json.encode(minimal_manifest)
+
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/tmp/bg_wloop")?
+            std.sys.write_text("/tmp/bg_wloop/cues.json", manifest_json)?
+            std.sys.Fs.write("/tmp/bg_wloop/music_clean.wav", clean_wav)?
+            std.sys.Fs.write("/tmp/bg_wloop/music_click_tail.wav", click_tail_wav)?
+
+            assert(run_beat_grid_cli(["beat-grid", "--manifest", "/tmp/bg_wloop/cues.json", "--wav", "/tmp/bg_wloop/music_clean.wav", "--stem-role", "music"]) == 0u8)
+            assert(run_beat_grid_cli(["beat-grid", "--manifest", "/tmp/bg_wloop/cues.json", "--wav", "/tmp/bg_wloop/music_click_tail.wav", "--stem-role", "music"]) == 1u8)
+        }
+    }
+}
