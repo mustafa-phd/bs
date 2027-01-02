@@ -25,94 +25,251 @@ priv fn audit_text_size_caps(path: str, content: str, mut report: GuardrailRepor
     }
 }
 
-/// Returns true if `b` is an ASCII identifier byte (`[A-Za-z0-9_]`).
-priv fn is_py_ident_byte(b: u8) -> bool {
-    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
-}
+priv struct PyTok { kind: u8, text: str, line: u64 }
+priv struct PyAuditCtx { path: str, base: str }
 
-/// Returns true when `path` refers to a Python script under `scripts/`.
-priv fn is_scripts_python_path(path: str) -> bool {
-    path.ends_with(".py") && (path.starts_with("scripts/") || path.contains("/scripts/"))
-}
+priv fn is_py_ident_start(b: u8) -> bool { (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || b == 95u8 }
+priv fn is_py_ident_byte(b: u8) -> bool { is_py_ident_start(b) || (b >= 48u8 && b <= 57u8) }
+priv fn is_scripts_python_path(path: str) -> bool { path.ends_with(".py") && (path.starts_with("scripts/") || path.contains("/scripts/")) }
+priv fn is_py_banned_os_proc(a: str) -> bool { a == "system" || a == "popen" || a.starts_with("exec") || a.starts_with("spawn") }
+priv fn is_py_banned_dyn_builtin(s: str) -> bool { s == "eval" || s == "exec" || s == "compile" || s == "__import__" }
+priv fn is_py_banned_path_io(a: str) -> bool { a == "read_text" || a == "write_text" || a == "read_bytes" || a == "write_bytes" }
 
-/// Replaces single/double-quoted string contents with spaces and strips trailing `#` comments.
-priv fn strip_py_strings_and_comment(line: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(line.len())
-    let n = line.len()
+/// Tokenizes Python source (kind: 1=ident, 2=str, else ASCII byte), stripping comments/strings.
+priv fn tokenize_py_source(content: str, path: str, mut report: GuardrailReport) -> Vec<PyTok> {
+    let toks: Vec<PyTok> = []
+    let n = content.len()
     let i: u64 = 0u64
-    let quote: u8 = 0u8
-    let escaped = false
+    let line_no: u64 = 1u64
     while i < n {
-        let b = line.byte(i)
-        if quote != 0u8 {
-            if escaped {
-                escaped = false
-            } else if b == 92u8 {
-                escaped = true
-            } else if b == quote {
-                quote = 0u8
-            }
-            out.push_byte(32u8)
+        let b = content.byte(i)
+        if b == 10u8 {
+            toks.push(PyTok { kind: 10u8, text: "", line: line_no })
+            line_no += 1u64
+            i += 1u64
+        } else if b == 32u8 || b == 9u8 || b == 13u8 {
+            i += 1u64
         } else if b == 35u8 {
-            break
+            while i < n && content.byte(i) != 10u8 { i += 1u64 }
         } else if b == 34u8 || b == 39u8 {
-            quote = b
-            out.push_byte(32u8)
+            let start_line = line_no
+            let triple = i + 2u64 < n && content.byte(i + 1u64) == b && content.byte(i + 2u64) == b
+            i += if triple { 3u64 } else { 1u64 }
+            let inner_start = i
+            let escaped = false
+            while i < n {
+                let c = content.byte(i)
+                if c == 10u8 { line_no += 1u64 }
+                if escaped { escaped = false; i += 1u64 }
+                else if c == 92u8 { escaped = true; i += 1u64 }
+                else if triple && c == b && i + 2u64 < n && content.byte(i + 1u64) == b && content.byte(i + 2u64) == b { break }
+                else if !triple && c == b { break }
+                else { i += 1u64 }
+            }
+            let inner = content[inner_start..i]
+            if inner.contains(".tmp.") {
+                report.errors.push("$path:$start_line: banned predictable .tmp. temporary filename pattern in scripts/; use vlm_io atomic temp helpers")
+            }
+            toks.push(PyTok { kind: 2u8, text: if inner == "O_NOFOLLOW" { "O_NOFOLLOW" } else { "" }, line: start_line })
+            if i < n { i += if triple { 3u64 } else { 1u64 } }
+        } else if is_py_ident_start(b) {
+            let start = i
+            i += 1u64
+            while i < n && is_py_ident_byte(content.byte(i)) { i += 1u64 }
+            toks.push(PyTok { kind: 1u8, text: content[start..i].clone(), line: line_no })
         } else {
-            out.push_byte(b)
+            toks.push(PyTok { kind: b, text: "", line: line_no })
+            i += 1u64
         }
-        i += 1u64
     }
-    out.to_str() ?? ""
+    toks
 }
 
-/// Returns true if `code` (strings/comments stripped) contains a raw `open(` or `io.open(` call.
-priv fn has_banned_raw_open_call(code: str) -> bool {
-    if code.contains("io.open(") || code.contains("builtins.open(") {
-        return true
+priv fn check_py_banned_module(mod_name: str, ctx: PyAuditCtx, line: u64, mut report: GuardrailReport) {
+    let root = if (try mod_name.find(".")) is .Ok(d) { mod_name[0..d] } else { mod_name }
+    if root == "subprocess" {
+        report.errors.push("${ctx.path}:$line: unapproved subprocess execution in scripts/")
+    } else if root == "urllib" && ctx.base != "vlm_onnx_artifacts.py" {
+        report.errors.push("${ctx.path}:$line: unapproved urllib network import/call in scripts/")
+    } else if root == "importlib" {
+        report.errors.push("${ctx.path}:$line: banned dynamic execution/import '$mod_name' in scripts/")
+    } else if root == "pickle" || root == "marshal" {
+        report.errors.push("${ctx.path}:$line: banned unsafe deserialization '$mod_name' in scripts/")
+    } else if root == "socket" || root == "ftplib" || root == "requests" || root == "httpx" || mod_name == "http.client" || mod_name.starts_with("http.client.") {
+        report.errors.push("${ctx.path}:$line: unapproved network API '$mod_name' in scripts/")
     }
-    let pos: u64 = 0u64
-    while pos < code.len() {
-        let found = code.find_from("open(", pos) catch { NotFound => return false }
-        if found == 0u64 {
-            return true
-        }
-        let prev = code.byte(found - 1u64)
-        if !is_py_ident_byte(prev) && prev != 46u8 {
-            return true
-        }
-        pos = found + 5u64
+}
+
+priv fn call_tokens_have_nofollow(toks: Vec<PyTok>, lp_idx: u64) -> bool {
+    let depth: u64 = 1u64
+    let k = lp_idx + 1u64
+    while k < toks.len() && depth > 0u64 {
+        let tk = toks[k].kind
+        if tk == 40u8 { depth += 1u64 } else if tk == 41u8 { depth -= 1u64 } else if toks[k].text == "O_NOFOLLOW" { return true }
+        k += 1u64
     }
     false
 }
 
-/// Pure, `MemFs`-compatible security boundary audit for `scripts/*.py` files.
+priv fn resolve_py_mod_chain(raw: str, mod_aliases: Map<str, str>) -> str {
+    if (try raw.find(".")) is .Ok(d) {
+        let rest = raw[d + 1u64..raw.len()]
+        if mod_aliases.lookup(raw[0..d]) is .Some(m) { return "$m.$rest" }
+        return raw.clone()
+    }
+    mod_aliases.lookup(raw) ?? raw.clone()
+}
+
+priv fn collect_py_imports_and_aliases(
+    toks: Vec<PyTok>, ctx: PyAuditCtx,
+    mut mod_aliases: Map<str, str>, mut sym_aliases: Map<str, str>, mut report: GuardrailReport,
+) {
+    let n = toks.len()
+    let i: u64 = 0u64
+    while i < n {
+        let line = toks[i].line
+        if toks[i].kind == 1u8 && toks[i].text == "import" {
+            i += 1u64
+            while i < n && toks[i].kind != 10u8 && toks[i].kind != 59u8 {
+                if toks[i].kind != 1u8 { i += 1u64; continue }
+                let mod_name = toks[i].text.clone()
+                let root = toks[i].text.clone()
+                i += 1u64
+                while i + 1u64 < n && toks[i].kind == 46u8 && toks[i + 1u64].kind == 1u8 {
+                    mod_name.push("."); mod_name.push(toks[i + 1u64].text); i += 2u64
+                }
+                check_py_banned_module(mod_name, ctx, line, mut report)
+                if i + 1u64 < n && toks[i].kind == 1u8 && toks[i].text == "as" && toks[i + 1u64].kind == 1u8 {
+                    mod_aliases.insert(toks[i + 1u64].text.clone(), mod_name); i += 2u64
+                } else {
+                    mod_aliases.insert(root.clone(), root)
+                }
+                if i < n && toks[i].kind == 44u8 { i += 1u64 }
+            }
+        } else if toks[i].kind == 1u8 && toks[i].text == "from" {
+            i += 1u64
+            let mod_name = ""
+            while i < n && toks[i].kind == 46u8 { i += 1u64 }
+            if i < n && toks[i].kind == 1u8 {
+                mod_name = toks[i].text.clone(); i += 1u64
+                while i + 1u64 < n && toks[i].kind == 46u8 && toks[i + 1u64].kind == 1u8 {
+                    mod_name.push("."); mod_name.push(toks[i + 1u64].text); i += 2u64
+                }
+            }
+            if i < n && toks[i].kind == 1u8 && toks[i].text == "import" {
+                check_py_banned_module(mod_name, ctx, line, mut report)
+                i += 1u64
+                let in_paren = i < n && toks[i].kind == 40u8
+                if in_paren { i += 1u64 }
+                while i < n {
+                    let tk = toks[i].kind
+                    if in_paren && tk == 41u8 { i += 1u64; break }
+                    if !in_paren && (tk == 10u8 || tk == 59u8) { break }
+                    if tk != 1u8 { i += 1u64; continue }
+                    let sym = toks[i].text.clone(); i += 1u64
+                    let bound = sym.clone()
+                    if i + 1u64 < n && toks[i].kind == 1u8 && toks[i].text == "as" && toks[i + 1u64].kind == 1u8 {
+                        bound = toks[i + 1u64].text.clone(); i += 2u64
+                    }
+                    if mod_name == "http" && sym == "client" {
+                        check_py_banned_module("http.client", ctx, line, mut report)
+                        mod_aliases.insert(bound, "http.client")
+                    } else if mod_name == "os" && is_py_banned_os_proc(sym) {
+                        report.errors.push("${ctx.path}:$line: unapproved subprocess execution os.$sym in scripts/")
+                        sym_aliases.insert(bound, "os.$sym")
+                    } else if mod_name == "builtins" && is_py_banned_dyn_builtin(sym) {
+                        report.errors.push("${ctx.path}:$line: banned dynamic execution builtins.$sym in scripts/")
+                        sym_aliases.insert(bound, "builtins.$sym")
+                    } else if (mod_name == "builtins" || mod_name == "io") && sym == "open" {
+                        report.errors.push("${ctx.path}:$line: banned raw open() in scripts/; use vlm_io helpers")
+                        sym_aliases.insert(bound, "$mod_name.open")
+                    } else {
+                        sym_aliases.insert(bound, "$mod_name.$sym")
+                    }
+                }
+            }
+        } else if toks[i].kind == 1u8 && i + 2u64 < n && toks[i + 1u64].kind == 61u8 && toks[i + 2u64].kind == 1u8 {
+            let at_start = i == 0u64 || toks[i - 1u64].kind == 10u8 || toks[i - 1u64].kind == 59u8
+            if at_start && !(i + 3u64 < n && toks[i + 3u64].kind == 40u8) {
+                let lhs = toks[i].text.clone()
+                let rhs = toks[i + 2u64].text
+                if rhs == "open" || is_py_banned_dyn_builtin(rhs) { sym_aliases.insert(lhs, "builtins.$rhs") }
+                else if sym_aliases.lookup(rhs) is .Some(t) { sym_aliases.insert(lhs, t) }
+                else if mod_aliases.lookup(rhs) is .Some(m) { mod_aliases.insert(lhs, m) }
+            }
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn check_py_resolved_call(
+    mod_name: str, attr: str, ctx: PyAuditCtx, line: u64,
+    toks: Vec<PyTok>, lp_idx: u64, mut report: GuardrailReport,
+) {
+    if (mod_name == "builtins" || mod_name == "io") && attr == "open" {
+        report.errors.push("${ctx.path}:$line: banned raw open() in scripts/; use vlm_io helpers")
+    } else if mod_name == "builtins" && is_py_banned_dyn_builtin(attr) {
+        report.errors.push("${ctx.path}:$line: banned dynamic execution builtins.$attr() in scripts/")
+    } else if mod_name == "os" && is_py_banned_os_proc(attr) {
+        report.errors.push("${ctx.path}:$line: unapproved subprocess execution os.$attr() in scripts/")
+    } else if mod_name == "os" && attr == "open" {
+        if ctx.base != "vlm_io.py" && !call_tokens_have_nofollow(toks, lp_idx) {
+            report.errors.push("${ctx.path}:$line: banned os.open() without O_NOFOLLOW outside vlm_io.py")
+        }
+    } else {
+        check_py_banned_module(mod_name, ctx, line, mut report)
+    }
+}
+
+/// Pure, `MemFs`-compatible token-aware security boundary audit for `scripts/*.py` files.
 priv fn audit_scripts_python_security(path: str, content: str, mut report: GuardrailReport) {
-    let base = std.path.file_name(path) ?? path
-    let allow_urllib = base == "vlm_onnx_artifacts.py"
-    let line_no: u64 = 0u64
-    for line in content.lines() {
-        line_no += 1u64
-        let trimmed = line.trim()
-        if trimmed.is_empty() || trimmed.starts_with("#") {
-            continue
+    let ctx = PyAuditCtx { path: path.clone(), base: (std.path.file_name(path) ?? path).clone() }
+    let toks = tokenize_py_source(content, path, mut report)
+    let mod_aliases = Map.new<str, str>()
+    let sym_aliases = Map.new<str, str>()
+    collect_py_imports_and_aliases(toks, ctx, mut mod_aliases, mut sym_aliases, mut report)
+    let i: u64 = 0u64
+    while i + 1u64 < toks.len() {
+        if toks[i].kind != 1u8 || toks[i + 1u64].kind != 40u8 { i += 1u64; continue }
+        let name = toks[i].text
+        let line = toks[i].line
+        if i >= 1u64 && toks[i - 1u64].kind == 46u8 {
+            if is_py_banned_path_io(name) {
+                report.errors.push("$path:$line: banned unbounded Path I/O helper in scripts/; use vlm_io helpers")
+            } else if i >= 2u64 && toks[i - 2u64].kind == 1u8 {
+                let raw_recv = toks[i - 2u64].text.clone()
+                if i >= 4u64 && toks[i - 3u64].kind == 46u8 && toks[i - 4u64].kind == 1u8 {
+                    let prev_seg = toks[i - 4u64].text
+                    raw_recv = "$prev_seg.$raw_recv"
+                }
+                let resolved = resolve_py_mod_chain(raw_recv, mod_aliases)
+                if name == "open" {
+                    let ok_open = resolved == "Image" || raw_recv == "Image" || (ctx.base == "vlm_onnx_artifacts.py" && raw_recv == "opener")
+                    if resolved == "os" {
+                        check_py_resolved_call("os", "open", ctx, line, toks, i + 1u64, mut report)
+                    } else if !ok_open {
+                        report.errors.push("$path:$line: banned raw open() in scripts/; use vlm_io helpers")
+                    }
+                } else {
+                    check_py_resolved_call(resolved, name, ctx, line, toks, i + 1u64, mut report)
+                }
+            } else if name == "open" {
+                report.errors.push("$path:$line: banned raw open() in scripts/; use vlm_io helpers")
+            }
+        } else if !(i >= 1u64 && toks[i - 1u64].kind == 1u8 && toks[i - 1u64].text == "def") {
+            if name == "open" {
+                report.errors.push("$path:$line: banned raw open() in scripts/; use vlm_io helpers")
+            } else if is_py_banned_dyn_builtin(name) {
+                report.errors.push("$path:$line: banned dynamic execution $name() in scripts/")
+            } else if sym_aliases.lookup(name) is .Some(target) {
+                if (try target.find(".")) is .Ok(d) {
+                    check_py_resolved_call(target[0..d], target[d + 1u64..target.len()], ctx, line, toks, i + 1u64, mut report)
+                }
+            }
         }
-        let code = strip_py_strings_and_comment(line)
-        if has_banned_raw_open_call(code) {
-            report.errors.push("$path:$line_no: banned raw open() in scripts/; use vlm_io helpers")
-        }
-        if code.contains(".read_text(") || code.contains(".write_text(") || code.contains(".read_bytes(") || code.contains(".write_bytes(") {
-            report.errors.push("$path:$line_no: banned unbounded Path I/O helper in scripts/; use vlm_io helpers")
-        }
-        if line.contains(".tmp.") {
-            report.errors.push("$path:$line_no: banned predictable .tmp. temporary filename pattern in scripts/; use vlm_io atomic temp helpers")
-        }
-        if code.contains("import subprocess") || code.contains("from subprocess ") || code.contains("subprocess.") || code.contains("os.system(") || code.contains("os.popen(") {
-            report.errors.push("$path:$line_no: unapproved subprocess execution in scripts/")
-        }
-        if !allow_urllib && (code.contains("import urllib") || code.contains("from urllib ") || code.contains("urllib.")) {
-            report.errors.push("$path:$line_no: unapproved urllib network import/call in scripts/")
-        }
+        i += 1u64
     }
 }
 
@@ -127,22 +284,7 @@ pub fn audit_python_file(path: str, content: str, mut report: GuardrailReport) {
 
 /// Canonical list of directory names skipped during workspace source scans.
 priv fn scan_skip_dirs() -> Vec<str> {
-    [
-        ".git",
-        "target",
-        ".blood",
-        ".blood-db",
-        ".blood-cache",
-        ".cache",
-        ".toolchain",
-        "assets",
-        "clips",
-        "thumbnails",
-        ".venv",
-        "venv",
-        "__pycache__",
-        ".pytest_cache",
-    ]
+    [".git", "target", ".blood", ".blood-db", ".blood-cache", ".cache", ".toolchain", "assets", "clips", "thumbnails", ".venv", "venv", "__pycache__", ".pytest_cache"]
 }
 
 /// Safely walks `dir` for regular source files with extension `ext` using `bs.security.walk_files_guarded`.
@@ -231,98 +373,40 @@ priv fn audit_workspace_makefile_and_scripts(repo_root: str, mut report: Guardra
 /// Parses a single `Makefile` variable assignment (`?=`, `:=`, `=`),
 /// ignoring recipe lines (leading tab) and `#` comments.
 priv fn parse_makefile_assignment(line: str) -> Option<MakefileAssign> {
-    if line.starts_with("\t") {
-        return .None
-    }
+    if line.starts_with("\t") { return .None }
     let trimmed = line.trim()
-    if trimmed.is_empty() || trimmed.starts_with("#") {
-        return .None
-    }
-    let clean = if (try trimmed.find("#")) is .Ok(hash_pos) {
-        trimmed[0..hash_pos].trim()
-    } else {
-        trimmed
-    }
-    if clean.is_empty() {
-        return .None
-    }
+    if trimmed.is_empty() || trimmed.starts_with("#") { return .None }
+    let clean = if (try trimmed.find("#")) is .Ok(hp) { trimmed[0..hp].trim() } else { trimmed }
+    if clean.is_empty() { return .None }
     let eq = clean.find("=") catch { NotFound => return .None }
-    if eq == 0u64 {
-        return .None
-    }
-    if eq + 1u64 < clean.len() && clean.byte(eq + 1u64) == 61u8 {
-        return .None
-    }
+    if eq == 0u64 || (eq + 1u64 < clean.len() && clean.byte(eq + 1u64) == 61u8) { return .None }
     let prev = clean.byte(eq - 1u64)
-    if prev == 33u8 {
-        return .None
-    }
-    let lhs_end = if prev == 63u8 || prev == 58u8 {
-        eq - 1u64
-    } else {
-        eq
-    }
-    if prev == 58u8 && lhs_end > 0u64 && clean.byte(lhs_end - 1u64) == 58u8 {
-        lhs_end -= 1u64
-    }
-    if lhs_end == 0u64 {
-        return .None
-    }
+    if prev == 33u8 { return .None }
+    let lhs_end = if prev == 63u8 || prev == 58u8 { eq - 1u64 } else { eq }
+    if prev == 58u8 && lhs_end > 0u64 && clean.byte(lhs_end - 1u64) == 58u8 { lhs_end -= 1u64 }
+    if lhs_end == 0u64 { return .None }
     let raw_lhs = clean[0..lhs_end].trim()
-    let lhs = if raw_lhs.starts_with("export ") {
-        raw_lhs[7..raw_lhs.len()].trim()
-    } else {
-        raw_lhs
-    }
-    if lhs.is_empty() || lhs.contains(" ") || lhs.contains("\t") || lhs.contains(":") {
-        return .None
-    }
-    let rhs = clean[eq + 1u64..clean.len()].trim()
-    .Some(MakefileAssign { name: lhs.clone(), value: rhs.clone() })
+    let lhs = if raw_lhs.starts_with("export ") { raw_lhs[7..raw_lhs.len()].trim() } else { raw_lhs }
+    if lhs.is_empty() || lhs.contains(" ") || lhs.contains("\t") || lhs.contains(":") { return .None }
+    .Some(MakefileAssign { name: lhs.clone(), value: clean[eq + 1u64..clean.len()].trim().clone() })
 }
 
 /// Checks `Makefile` text line-by-line so comments and recipe echo strings
 /// cannot mask missing or drifted compiler/Bloodshot acceleration assignments.
 priv fn check_render_accel_makefile_text(mk: str, mut report: GuardrailReport) {
-    let has_blood_cpu_avx2 = false
-    let has_blood_jobs = false
-    let has_release = false
-    let has_opt = false
-    let has_lto = false
-    let has_bloodshot_trace_auto = false
-
+    let has_cpu = false; let has_jobs = false; let has_rel = false
+    let has_opt = false; let has_lto = false; let has_trace = false
     for line in mk.lines() {
-        let .Some(assign) = parse_makefile_assignment(line) else { continue }
-        if assign.name == "BLOOD_CPU" && assign.value.contains("x86-64-v3") {
-            has_blood_cpu_avx2 = true
-        }
-        if assign.name == "BLOOD_JOBS" && !assign.value.is_empty() {
-            has_blood_jobs = true
-        }
-        if assign.name == "BLOODSHOT_TRACE" && assign.value.contains("auto") {
-            has_bloodshot_trace_auto = true
-        }
-        if assign.value.contains("--release") {
-            has_release = true
-        }
-        if assign.value.contains("--opt=") {
-            has_opt = true
-        }
-        if assign.value.contains("--lto=") {
-            has_lto = true
-        }
+        let .Some(a) = parse_makefile_assignment(line) else { continue }
+        if a.name == "BLOOD_CPU" && a.value.contains("x86-64-v3") { has_cpu = true }
+        if a.name == "BLOOD_JOBS" && !a.value.is_empty() { has_jobs = true }
+        if a.name == "BLOODSHOT_TRACE" && a.value.contains("auto") { has_trace = true }
+        if a.value.contains("--release") { has_rel = true }
+        if a.value.contains("--opt=") { has_opt = true }
+        if a.value.contains("--lto=") { has_lto = true }
     }
-
-    if !has_blood_cpu_avx2 {
-        report.errors.push("Makefile must wire BLOOD_CPU=x86-64-v3 for clean AVX2/FMA codegen")
-    }
-    if !has_blood_jobs {
-        report.errors.push("Makefile must wire BLOOD_JOBS parallelism")
-    }
-    if !has_release || !has_opt || !has_lto {
-        report.errors.push("Makefile must wire blood build --release --opt=3 --lto=thin")
-    }
-    if !has_bloodshot_trace_auto {
-        report.errors.push("Makefile must wire BLOODSHOT_TRACE=auto")
-    }
+    if !has_cpu { report.errors.push("Makefile must wire BLOOD_CPU=x86-64-v3 for clean AVX2/FMA codegen") }
+    if !has_jobs { report.errors.push("Makefile must wire BLOOD_JOBS parallelism") }
+    if !has_rel || !has_opt || !has_lto { report.errors.push("Makefile must wire blood build --release --opt=3 --lto=thin") }
+    if !has_trace { report.errors.push("Makefile must wire BLOODSHOT_TRACE=auto") }
 }

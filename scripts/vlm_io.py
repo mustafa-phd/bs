@@ -17,6 +17,47 @@ from typing import IO, Any
 CHUNK_SIZE_BYTES = 1024 * 1024
 
 
+@contextlib.contextmanager
+def open_regular_nofollow_reader(
+    path: str | os.PathLike[str],
+    max_bytes: int,
+    *,
+    label: str = "file",
+) -> Iterator[IO[bytes]]:
+    """Open a regular file once via O_NOFOLLOW|O_NONBLOCK and os.fstat byte cap."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(os.fspath(path), flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"symlink not allowed for {label}: {path}") from exc
+        raise
+    fp: IO[bytes] | None = None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{label} is not a regular file: {path}")
+        if st.st_size > max_bytes:
+            raise ValueError(
+                f"{label} ({st.st_size} B) exceeds byte cap ({max_bytes} B): {path}"
+            )
+        fp = os.fdopen(fd, "rb")
+    except BaseException:
+        if fp is None:
+            os.close(fd)
+        else:
+            fp.close()
+        raise
+    try:
+        yield fp
+    finally:
+        fp.close()
+
+
 def open_regular_nofollow_bytes(
     path: str | os.PathLike[str],
     max_bytes: int,
