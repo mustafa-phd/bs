@@ -218,6 +218,7 @@ def test_triage_uses_github_token_only_and_merge_keeps_auto_merge_token() -> Non
         merge_env["GH_TOKEN"]
         == "${{ secrets.AUTO_MERGE_TOKEN || secrets.GITHUB_TOKEN }}"  # noqa: S105
     )
+    assert merge_env["COMMENT_GH_TOKEN"] == "${{ secrets.GITHUB_TOKEN }}"  # noqa: S105
 
 
 def _extract_shared_helper_block(script: str, job_name: str) -> str:
@@ -252,6 +253,7 @@ def test_shared_helper_blocks_match_byte_for_byte_and_zero_checkout() -> None:
         "is_auth_error()",
         "fail_auth_error()",
         "run_gh_with_retry()",
+        "run_gh_with_token()",
         "set_commit_status()",
         "ensure_success_status()",
         "upsert_conflict_comment()",
