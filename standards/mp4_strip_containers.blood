@@ -1,0 +1,341 @@
+/// Shared container-rewriting and `free`/`skip` metadata-classification helpers for
+/// in-memory and streaming MP4 strippers (`bs.standards`, Tier 3).
+/// Split from `mp4_strip.blood` and `mp4_strip_file.blood` to stay under the 450-line / 25 KB guardrail.
+namespace bs.standards
+
+priv struct ParsedBoxHeader {
+    kind: str
+    hdr_len: u64
+    box_size: u64
+    is_64bit: bool
+    is_size0: bool
+}
+
+priv fn parse_box_header_slice(
+    data: [u8],
+    off: u64,
+    end: u64,
+) -> ParsedBoxHeader fails { Mp4StripError } {
+    if end < off || end - off < 8u64 {
+        fail Mp4StripError {
+            code: "MP4_TRUNCATED_HEADER",
+            message: "truncated MP4 box header at offset $off",
+        }
+    }
+    let size32 = mp4_be_u32(data, off)
+    let kind = mp4_fourcc(data, off + 4u64)
+    if size32 == 0u64 {
+        let box_size = end - off
+        return ParsedBoxHeader { kind, hdr_len: 8u64, box_size, is_64bit: false, is_size0: true }
+    }
+    if size32 == 1u64 {
+        if end - off < 16u64 {
+            fail Mp4StripError {
+                code: "MP4_TRUNCATED_HEADER",
+                message: "truncated 64-bit MP4 box '$kind' header at offset $off",
+            }
+        }
+        let box_size = mp4_be_u64(data, off + 8u64)
+        if box_size < 16u64 || box_size > end - off {
+            fail Mp4StripError {
+                code: "MP4_MALFORMED_BOX",
+                message: "malformed 64-bit MP4 box '$kind' size $box_size at offset $off",
+            }
+        }
+        return ParsedBoxHeader { kind, hdr_len: 16u64, box_size, is_64bit: true, is_size0: false }
+    }
+    if size32 < 8u64 || size32 > end - off {
+        fail Mp4StripError {
+            code: "MP4_MALFORMED_BOX",
+            message: "malformed MP4 box '$kind' size $size32 at offset $off",
+        }
+    }
+    ParsedBoxHeader { kind, hdr_len: 8u64, box_size: size32, is_64bit: false, is_size0: false }
+}
+
+priv fn push_rewritten_box(
+    mut out: std.bytes.Bytes,
+    hdr: ParsedBoxHeader,
+    body: [u8],
+) fails { Mp4StripError } {
+    let total_size = hdr.hdr_len + body.len()
+    if hdr.is_64bit {
+        out.push_u32_be(1u32)
+        out.push_str(hdr.kind)
+        out.push_u64_be(total_size)
+    } else if hdr.is_size0 {
+        out.push_u32_be(0u32)
+        out.push_str(hdr.kind)
+    } else {
+        if total_size > 4294967295u64 {
+            fail Mp4StripError {
+                code: "MP4_SIZE_OVERFLOW",
+                message: "rewritten 32-bit MP4 box '${hdr.kind}' exceeds u32 max ($total_size)",
+            }
+        }
+        out.push_u32_be(total_size.to_u32())
+        out.push_str(hdr.kind)
+    }
+    out.push_bytes(body)
+}
+
+@derive(Copy, Eq)
+priv enum FreeSkipMetaKind {
+    None
+    Udta
+    Meta
+}
+
+priv fn is_visual_sample_entry(kind: str) -> bool {
+    kind == "hvc1" || kind == "hev1" || kind == "avc1" || kind == "avc3"
+        || kind == "dvhe" || kind == "dvh1" || kind == "dva1" || kind == "dvav"
+}
+
+priv fn is_recursive_strip_container(kind: str) -> bool {
+    kind == "trak" || kind == "mdia" || kind == "minf"
+        || kind == "stbl" || kind == "edts" || kind == "iprp"
+        || kind == "ipco"
+}
+
+priv fn is_top_rewritable_container(kind: str) -> bool {
+    kind == "iprp" || kind == "ipco"
+}
+
+priv fn strip_prefixed_container_box(
+    data: [u8],
+    off: u64,
+    hdr: ParsedBoxHeader,
+    prefix_len: u64,
+    depth: u64,
+    mut rep: Mp4StripReport,
+    mut out: std.bytes.Bytes,
+) fails { Mp4StripError } {
+    let body_start = off + hdr.hdr_len
+    let body_end = off + hdr.box_size
+    let body_len = body_end - body_start
+    if body_len < prefix_len {
+        out.push_bytes(data[off..body_end])
+        return
+    }
+    let trailing = strip_container_udta(data, body_start + prefix_len, body_end, depth + 1u64, mut rep)?
+    let combined = std.bytes.Bytes.with_capacity(prefix_len + trailing.len())
+    combined.push_bytes(data[body_start..(body_start + prefix_len)])
+    combined.push_bytes(trailing.view_of())
+    push_rewritten_box(mut out, hdr, combined.view_of())?
+}
+
+priv fn rewrite_top_container_box(
+    box_bytes: [u8],
+    expected_kind: str,
+) -> (Vec<u8>, Mp4StripReport, u64) fails { Mp4StripError } {
+    let hdr = parse_box_header_slice(box_bytes, 0u64, box_bytes.len())?
+    if hdr.kind != expected_kind || hdr.box_size != box_bytes.len() {
+        fail Mp4StripError {
+            code: "MP4_MALFORMED_BOX",
+            message: "expected top-level $expected_kind box (${box_bytes.len()} B)",
+        }
+    }
+    let rep = Mp4StripReport {}
+    let body = strip_container_udta(box_bytes, hdr.hdr_len, box_bytes.len(), 1u64, mut rep)?
+    let out = std.bytes.Bytes.with_capacity(hdr.hdr_len + body.len())
+    push_rewritten_box(mut out, hdr, body.view_of())?
+    let rewritten = std.bytes.Bytes.into_vec(move out)
+    if rewritten.len() > box_bytes.len() {
+        fail Mp4StripError {
+            code: "MP4_CONTAINER_GREW",
+            message: "rewritten top-level '$expected_kind' grew from ${box_bytes.len()} B to ${rewritten.len()} B",
+        }
+    }
+    let delta = box_bytes.len() - rewritten.len()
+    (rewritten, rep, delta)
+}
+
+priv fn slice_range_free_skip_meta_kind(
+    data: [u8],
+    start: u64,
+    end: u64,
+    depth: u64,
+) -> FreeSkipMetaKind fails { Mp4StripError } {
+    if depth > 10u64 {
+        fail Mp4StripError {
+            code: "MP4_MAX_DEPTH",
+            message: "MP4 box nesting depth exceeds maximum (10) during free/skip metadata scan",
+        }
+    }
+    let off = start
+    while off < end {
+        let hdr = parse_box_header_slice(data, off, end)?
+        let body_start = off + hdr.hdr_len
+        let body_end = off + hdr.box_size
+        let body_len = body_end - body_start
+        if hdr.kind == "udta" {
+            return .Udta
+        }
+        if hdr.kind == "meta" || hdr.kind == "meco" || hdr.kind == "ilst" {
+            return .Meta
+        }
+        if hdr.kind == "free" || hdr.kind == "skip" {
+            let nested = classify_free_skip_meta_slice(data, hdr.kind, body_start, body_end, depth)?
+            if nested != .None {
+                return nested
+            }
+        } else if hdr.kind == "stsd" {
+            if body_len >= 8u64 {
+                let nested = slice_range_free_skip_meta_kind(data, body_start + 8u64, body_end, depth + 1u64)?
+                if nested != .None {
+                    return nested
+                }
+            }
+        } else if is_visual_sample_entry(hdr.kind) {
+            if body_len >= 78u64 {
+                let nested = slice_range_free_skip_meta_kind(data, body_start + 78u64, body_end, depth + 1u64)?
+                if nested != .None {
+                    return nested
+                }
+            }
+        } else if is_c2pa_nested_container(hdr.kind) {
+            let nested = slice_range_free_skip_meta_kind(data, body_start, body_end, depth + 1u64)?
+            if nested != .None {
+                return nested
+            }
+        }
+        off = body_end
+    }
+    .None
+}
+
+priv fn classify_free_skip_meta_slice(
+    data: [u8],
+    kind: str,
+    body_start: u64,
+    body_end: u64,
+    depth: u64,
+) -> FreeSkipMetaKind fails { Mp4StripError } {
+    if kind != "free" && kind != "skip" {
+        return .None
+    }
+    let body_len = body_end - body_start
+    if body_len > MP4_UUID_SCAN_CAP {
+        fail Mp4StripError {
+            code: "MP4_C2PA_SCAN_CAP",
+            message: "MP4 '$kind' payload ($body_len B) exceeds ${MP4_UUID_SCAN_CAP}-byte scan cap",
+        }
+    }
+    if body_len >= 8u64 {
+        let probe_len = if body_len >= 16u64 { 16u64 } else { 8u64 }
+        if mp4_looks_like_box_header(data[body_start..(body_start + probe_len)], body_len) {
+            return slice_range_free_skip_meta_kind(data, body_start, body_end, depth + 1u64)?
+        }
+    }
+    .None
+}
+
+priv fn fd_range_free_skip_meta_kind(
+    fd: std.os.Fd,
+    start: u64,
+    end: u64,
+    depth: u64,
+) -> FreeSkipMetaKind needs { std.sys.Fs } fails { Mp4StripError } {
+    if depth > 10u64 {
+        fail Mp4StripError {
+            code: "MP4_MAX_DEPTH",
+            message: "MP4 box nesting depth exceeds maximum (10) during streaming free/skip metadata scan",
+        }
+    }
+    let off = start
+    while off < end {
+        if end - off < 8u64 {
+            fail Mp4StripError {
+                code: "MP4_TRUNCATED_HEADER",
+                message: "truncated nested MP4 box header at offset $off",
+            }
+        }
+        let hdr8 = fd_read_exact_strip(fd, off, 8u64, "nested free/skip header")?
+        let size32 = mp4_be_u32(hdr8.view_of(), 0u64)
+        let kind = mp4_fourcc(hdr8.view_of(), 4u64)
+        let hdr_len: u64 = 8u64
+        let box_size: u64 = if size32 == 0u64 {
+            end - off
+        } else if size32 == 1u64 {
+            if end - off < 16u64 {
+                fail Mp4StripError {
+                    code: "MP4_TRUNCATED_HEADER",
+                    message: "truncated 64-bit nested MP4 box '$kind' header at offset $off",
+                }
+            }
+            let ext8 = fd_read_exact_strip(fd, off + 8u64, 8u64, "64-bit nested free/skip header")?
+            hdr_len = 16u64
+            mp4_be_u64(ext8.view_of(), 0u64)
+        } else {
+            size32
+        }
+        if box_size < hdr_len || box_size > end - off {
+            fail Mp4StripError {
+                code: "MP4_MALFORMED_BOX",
+                message: "malformed nested MP4 box '$kind' size $box_size at offset $off",
+            }
+        }
+        let body_start = off + hdr_len
+        let body_len = box_size - hdr_len
+        let body_end = off + box_size
+        if kind == "udta" {
+            return .Udta
+        }
+        if kind == "meta" || kind == "meco" || kind == "ilst" {
+            return .Meta
+        }
+        if kind == "free" || kind == "skip" {
+            let nested = classify_free_skip_meta_fd(fd, kind, body_start, body_len, depth)?
+            if nested != .None {
+                return nested
+            }
+        } else if kind == "stsd" {
+            if body_len >= 8u64 {
+                let nested = fd_range_free_skip_meta_kind(fd, body_start + 8u64, body_end, depth + 1u64)?
+                if nested != .None {
+                    return nested
+                }
+            }
+        } else if is_visual_sample_entry(kind) {
+            if body_len >= 78u64 {
+                let nested = fd_range_free_skip_meta_kind(fd, body_start + 78u64, body_end, depth + 1u64)?
+                if nested != .None {
+                    return nested
+                }
+            }
+        } else if is_c2pa_nested_container(kind) {
+            let nested = fd_range_free_skip_meta_kind(fd, body_start, body_end, depth + 1u64)?
+            if nested != .None {
+                return nested
+            }
+        }
+        off = body_end
+    }
+    .None
+}
+
+priv fn classify_free_skip_meta_fd(
+    fd: std.os.Fd,
+    kind: str,
+    body_start: u64,
+    body_len: u64,
+    depth: u64,
+) -> FreeSkipMetaKind needs { std.sys.Fs } fails { Mp4StripError } {
+    if kind != "free" && kind != "skip" {
+        return .None
+    }
+    if body_len > MP4_UUID_SCAN_CAP {
+        fail Mp4StripError {
+            code: "MP4_C2PA_SCAN_CAP",
+            message: "MP4 '$kind' payload ($body_len B) exceeds ${MP4_UUID_SCAN_CAP}-byte streaming scan cap",
+        }
+    }
+    if body_len >= 8u64 {
+        let probe_len = if body_len >= 16u64 { 16u64 } else { 8u64 }
+        let fh = fd_read_exact_strip(fd, body_start, probe_len, kind)?
+        if mp4_looks_like_box_header(fh.view_of(), body_len) {
+            return fd_range_free_skip_meta_kind(fd, body_start, body_start + body_len, depth + 1u64)?
+        }
+    }
+    .None
+}
