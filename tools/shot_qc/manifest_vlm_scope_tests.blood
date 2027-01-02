@@ -132,3 +132,62 @@ test "manifest_vlm_gate scopes VLM failures to active_chapters, logs paused tele
         assert has_warning_containing(rep_bad_sha.errors, "SHA-256 mismatch")
     }
 }
+
+test "manifest_vlm_gate fails closed when active_chapters has missing, invalid, unreadable shot_theme_map or zero active matches" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Random.Fixed } {
+        let root = "repo"
+        let ep_dir = "repo/videos/ep_clean_checkout"
+        std.sys.Fs.make_dir_all("$ep_dir/clips")?
+        std.sys.Fs.make_dir_all("$root/assets/plates")?
+
+        let plate_png = make_rich_1280x720_png()
+        let plate_sha = bs.security.sha256_bytes(plate_png.view_of())
+        std.sys.Fs.write("$root/assets/plates/p1.png", plate_png)?
+        std.sys.write_text(
+            "$ep_dir/media_themes.json",
+            "{\"ziggurat_first\":{\"query\":\"Babylonian gate\",\"context_ar\":\"\",\"motif\":\"arch\",\"accent\":\"GOLD\"}}",
+        )?
+        let manifest_json = "{\"schema_version\":\"1.0.0\",\"video_slug\":\"ep_clean_checkout\",\"mappings\":[{\"shot_id\":\"ziggurat_first\",\"asset_path\":\"assets/plates/p1.png\",\"sha256\":\"$plate_sha\",\"width\":1280,\"height\":720}]}"
+        std.sys.write_text("$ep_dir/media_manifest.json", manifest_json)?
+        std.sys.write_text("$ep_dir/episode.json", "{\"slug\":\"ep_clean_checkout\",\"active_chapters\":[\"ch01\"]}")?
+
+        // 1. Clean checkout: active_chapters=["ch01"], clips/ empty, shot_theme_map.json missing -> fail closed
+        let rep_missing = verify_episode_media_manifest_scoped(ep_dir, root, ManifestVerifyOpts {})
+        assert !rep_missing.passed
+        assert has_warning_containing(rep_missing.errors, "matched 0")
+        assert has_warning_containing(rep_missing.shot_failures, "matched 0")
+
+        // 2. shot_theme_map.json contains invalid JSON -> fail closed with explicit invalid JSON error
+        std.sys.write_text("$ep_dir/shot_theme_map.json", "{not valid json")?
+        let rep_invalid = verify_episode_media_manifest_scoped(ep_dir, root, ManifestVerifyOpts {})
+        assert !rep_invalid.passed
+        assert has_warning_containing(rep_invalid.errors, "invalid JSON in shot_theme_map.json")
+        assert has_warning_containing(rep_invalid.shot_failures, "invalid JSON in shot_theme_map.json")
+
+        // 3. shot_theme_map.json is unreadable -> fail closed with explicit unreadable error
+        std.sys.write_text("$ep_dir/shot_theme_map.json", "{\"ch01_s01_hook\":\"ziggurat_first\"}")?
+        let unreadable_rule = bs.security.FdMockRule {
+            target_path: "$ep_dir/shot_theme_map.json",
+            forbid_reads: true,
+        }
+        provide { bs.security.FdTrackingMockFs(unreadable_rule, bs.security.new_fd_mock_state()) } {
+            let rep_unreadable = verify_episode_media_manifest_scoped(ep_dir, root, ManifestVerifyOpts {})
+            assert !rep_unreadable.passed
+            assert has_warning_containing(rep_unreadable.errors, "unreadable shot_theme_map.json")
+            assert has_warning_containing(rep_unreadable.shot_failures, "unreadable shot_theme_map.json")
+        }
+
+        // 4. Valid shot_theme_map.json mapping only ch02 while active_chapters=["ch01"] -> zero active matches -> fail closed
+        std.sys.write_text("$ep_dir/shot_theme_map.json", "{\"ch02_s01_other\":\"ziggurat_first\"}")?
+        let rep_zero_scope = verify_episode_media_manifest_scoped(ep_dir, root, ManifestVerifyOpts {})
+        assert !rep_zero_scope.passed
+        assert has_warning_containing(rep_zero_scope.errors, "matched 0")
+        assert has_warning_containing(rep_zero_scope.shot_failures, "matched 0")
+
+        // 5. --all-chapters bypass succeeds on the same valid plate when active_chapters is ignored
+        let rep_all_chapters = verify_episode_media_manifest_scoped(ep_dir, root, ManifestVerifyOpts { all_chapters: true })
+        assert rep_all_chapters.passed
+        assert rep_all_chapters.active_chapters.is_empty()
+        assert rep_all_chapters.errors.is_empty()
+    }
+}

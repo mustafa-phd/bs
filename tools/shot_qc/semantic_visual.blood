@@ -34,13 +34,6 @@ pub struct MediaManifestMapping {
     pub is_8k: bool = false
 }
 
-@derive(std.Json)
-priv struct MediaManifestDoc {
-    pub schema_version: str = ""
-    pub video_slug: str = ""
-    pub mappings: Vec<MediaManifestMapping> = []
-}
-
 /// Entry inside `<episode_dir>/shot_plan.json`.
 @derive(std.Json)
 pub struct ShotPlanEntry {
@@ -48,13 +41,6 @@ pub struct ShotPlanEntry {
     pub prompt: str = ""
     pub required_tags: Vec<str> = []
     pub negative_tags: Vec<str> = []
-}
-
-@derive(std.Json)
-priv struct ShotPlanDoc {
-    pub schema_version: str = ""
-    pub video_slug: str = ""
-    pub shots: Vec<ShotPlanEntry> = []
 }
 
 /// Aggregated result of verifying all `media_manifest.json` shot-to-plate mappings.
@@ -291,154 +277,4 @@ pub fn evaluate_theme_visual_alignment(
     let dyn_range = stats.max_luminance - stats.min_luminance
     let feat = extract_visual_features(img)
     evaluate_features_for_theme(img.width, img.height, dyn_range, feat, theme)
-}
-
-priv fn is_hdri_mapping(m: MediaManifestMapping) -> bool {
-    let p_lo = std.text.ascii_lower_str(m.asset_path)
-    m.bloodshot_interface == "Color2D.upload_env_hdr"
-        || m.binding_api == "Color2D.upload_env_hdr"
-        || p_lo.ends_with(".hdr")
-        || p_lo.ends_with(".exr")
-}
-
-/// Verifies all shot-to-plate mappings in `<episode_dir>/media_manifest.json` against
-/// `media_themes.json`, `shot_plan.json` (if present), and on-disk plate files under `repo_root`.
-pub fn verify_episode_media_manifest(
-    episode_dir: str,
-    repo_root: str,
-) -> ManifestVerificationReport needs { std.sys.Fs } {
-    let errors: Vec<str> = []
-    let manifest_path = std.path.join(episode_dir, "media_manifest.json")
-    let raw = bs.security.read_text_guarded(manifest_path) catch {
-        bs.security.GuardedReadError { message, .. } => {
-            errors.push("missing or unreadable media_manifest.json at $manifest_path: $message")
-            return ManifestVerificationReport {
-                episode_dir: episode_dir.clone(),
-                mappings_checked: 0u64,
-                themes_matched: 0u64,
-                plates_verified: 0u64,
-                passed: false,
-                errors,
-            }
-        }
-    }
-    let doc = std.json.decode<MediaManifestDoc>(raw) catch {
-        std.json.Bad { .. } => {
-            errors.push("invalid JSON in $manifest_path")
-            return ManifestVerificationReport {
-                episode_dir: episode_dir.clone(),
-                mappings_checked: 0u64,
-                themes_matched: 0u64,
-                plates_verified: 0u64,
-                passed: false,
-                errors,
-            }
-        }
-    }
-    if doc.mappings.is_empty() {
-        errors.push("media_manifest.json has 0 mappings in $manifest_path")
-    }
-
-    let themes = load_episode_media_themes(episode_dir)
-    let theme_ids: Map<str, LocalThemeRecord> = Map.new()
-    for t in themes {
-        theme_ids.insert(t.theme_id.clone(), t.clone())
-    }
-
-    let plan_path = std.path.join(episode_dir, "shot_plan.json")
-    let plan_ids: Map<str, bool> = Map.new()
-    let has_plan = false
-    if (std.sys.Fs.exists(plan_path) ?? false) {
-        let plan_opt: Option<str> = try bs.security.read_text_guarded(plan_path)
-        if plan_opt is .Some(plan_raw) {
-            if (try std.json.decode<ShotPlanDoc>(plan_raw)) is .Ok(pdoc) {
-                has_plan = !pdoc.shots.is_empty()
-                for sp in pdoc.shots {
-                    plan_ids.insert(sp.shot_id.clone(), true)
-                }
-            }
-        }
-    }
-
-    // Cache plate SHA-256 and PNG header checks by asset_path to avoid re-hashing 40MB plates repeatedly
-    let plate_sha_cache: Map<str, str> = Map.new()
-    let plate_dim_cache: Map<str, str> = Map.new()
-
-    let themes_matched = 0u64
-    let plates_verified = 0u64
-    for m in doc.mappings {
-        if theme_ids.lookup(m.shot_id) is .Some(th) {
-            themes_matched += 1u64
-            let neg = find_negative_term_in_text("${th.theme_id} ${th.query} ${th.context_ar}")
-            if !neg.is_empty() {
-                errors.push("shot '${m.shot_id}' theme contains negative term '$neg'")
-            }
-        } else {
-            errors.push("shot '${m.shot_id}' in media_manifest.json has no exact entry in media_themes.json")
-        }
-        if has_plan && !plan_ids.contains(m.shot_id) {
-            errors.push("shot '${m.shot_id}' in media_manifest.json is missing from shot_plan.json")
-        }
-
-        let full_plate = std.path.join(repo_root, m.asset_path)
-        let cached_sha = plate_sha_cache.lookup(m.asset_path)
-        let actual_sha = ""
-        let actual_dim = ""
-        if cached_sha is .Some(s) {
-            actual_sha = s
-            actual_dim = plate_dim_cache.lookup(m.asset_path) ?? ""
-        } else {
-            let max_cap = if is_hdri_mapping(m) {
-                bs.security.DEFAULT_MAX_IMAGE_BYTES
-            } else {
-                bs.security.DEFAULT_MAX_PLATE_BYTES
-            }
-            let pbytes = bs.security.read_bytes_guarded_capped(full_plate, max_cap) catch {
-                bs.security.GuardedReadError { message, .. } => {
-                    errors.push("shot '${m.shot_id}' plate missing or unreadable: $full_plate ($message)")
-                    continue
-                }
-            }
-            if is_hdri_mapping(m) {
-                if pbytes.is_empty() {
-                    errors.push("shot '${m.shot_id}' HDRI '$full_plate' is empty")
-                    continue
-                }
-                actual_sha = bs.security.sha256_bytes(pbytes.view_of())
-                actual_dim = "${m.width}x${m.height}"
-            } else {
-                let info = bs.png.inspect_png_color_chunks(pbytes.view_of())
-                if !info.valid_signature || !info.has_idat || info.width < 1280u64 || info.height < 720u64 {
-                    errors.push("shot '${m.shot_id}' plate '$full_plate' invalid PNG or below 1280x720 (${info.width}x${info.height})")
-                    continue
-                }
-                actual_sha = bs.security.sha256_bytes(pbytes.view_of())
-                actual_dim = "${info.width}x${info.height}"
-            }
-            plate_sha_cache.insert(m.asset_path.clone(), actual_sha.clone())
-            plate_dim_cache.insert(m.asset_path.clone(), actual_dim.clone())
-        }
-        if m.sha256.len() != 64u64 || actual_sha != m.sha256 {
-            errors.push("shot '${m.shot_id}' plate SHA-256 mismatch for '${m.asset_path}': manifest=${m.sha256}, disk=$actual_sha")
-            continue
-        }
-        let expected_dim = "${m.width}x${m.height}"
-        if !is_hdri_mapping(m) && m.width > 0u64 && m.height > 0u64 && actual_dim != expected_dim {
-            errors.push("shot '${m.shot_id}' plate dimensions mismatch: manifest=$expected_dim, disk=$actual_dim")
-            continue
-        }
-        plates_verified += 1u64
-    }
-
-    ManifestVerificationReport {
-        episode_dir: episode_dir.clone(),
-        mappings_checked: doc.mappings.len(),
-        themes_matched,
-        plates_verified,
-        model_version: LOCAL_SEMANTIC_MODEL_VERSION,
-        plates_semantically_verified: 0u64,
-        shot_failures: [],
-        passed: !doc.mappings.is_empty() && errors.is_empty(),
-        errors,
-    }
 }
