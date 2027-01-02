@@ -242,39 +242,72 @@ def _run_merge_with_custom_gh(
     return proc, calls
 
 
+_POSIX_GH_LOG_PREAMBLE = r"""#!/bin/sh
+set -eu
+_NL='
+'
+_TAB='	'
+_esc_rep() {
+  _in="$1"; _pat="$2"; _rep="$3"; _out=""
+  while :; do
+    case "$_in" in
+      *"$_pat"*) _out="${_out}${_in%%"$_pat"*}${_rep}"; _in="${_in#*"$_pat"}" ;;
+      *) _out="${_out}${_in}"; break ;;
+    esac
+  done
+}
+_json_esc() {
+  _esc_rep "$1" '\' '\\'; _esc_rep "$_out" '"' '\"'
+  _esc_rep "$_out" "$_NL" '\n'; _esc_rep "$_out" "$_TAB" '\t'
+  _esc="$_out"
+}
+_log_buf='['; _first=1
+for _arg in "$@"; do
+  [ "$_first" -eq 0 ] && _log_buf="${_log_buf},"
+  _first=0
+  _json_esc "$_arg"
+  _log_buf="${_log_buf}\"${_esc}\""
+done
+printf '%s]\n' "$_log_buf" >> "$CUSTOM_GH_LOG"
+"""
+
+
 def test_strategy_not_allowed_405_advances_to_next_strategy(tmp_path: Path) -> None:
-    gh_script = r"""#!/usr/bin/env python3
-import json, os, sys
-from pathlib import Path
-
-args = sys.argv[1:]
-with open(os.environ["CUSTOM_GH_LOG"], "a", encoding="utf-8") as fh:
-    fh.write(json.dumps(args) + "\n")
-
-state_file = Path(os.environ["CUSTOM_GH_STATE"])
-merged = state_file.exists()
-
-if args[:2] == ["pr", "view"]:
-    st = "MERGED" if merged else "OPEN"
-    print(f"{st}\tfalse\tMERGEABLE\tCLEAN\tstrat115sha\tfeat/pr-115\tmain\tfalse")
-    sys.exit(0)
-if args[:2] == ["pr", "list"]:
-    sys.exit(0)
-if args[:2] == ["pr", "merge"]:
-    if "--squash" in args:
-        msg = "gh: Squash merges are not allowed on this repository (HTTP 405)"
-        print(msg, file=sys.stderr)
-        sys.exit(1)
-    if "--merge" in args:
-        state_file.write_text("merged", encoding="utf-8")
-        print("Merged pull request")
-        sys.exit(0)
-if args[0] == "api":
-    if "repos/mustafa-phd/bs" in args:
-        print("false\t--squash --merge")
-        sys.exit(0)
-    sys.exit(0)
-sys.exit(1)
+    gh_script = _POSIX_GH_LOG_PREAMBLE + r"""
+merged=0
+[ -f "$CUSTOM_GH_STATE" ] && merged=1
+case "${1:-} ${2:-}" in
+  "pr view")
+    st="OPEN"; [ "$merged" -eq 1 ] && st="MERGED"
+    printf '%s\tfalse\tMERGEABLE\tCLEAN\tstrat115sha\tfeat/pr-115\tmain\tfalse\n' "$st"
+    exit 0 ;;
+  "pr list")
+    exit 0 ;;
+  "pr merge")
+    for _a in "$@"; do
+      if [ "$_a" = "--squash" ]; then
+        msg="gh: Squash merges are not allowed on this repository (HTTP 405)"
+        printf '%s\n' "$msg" >&2
+        exit 1
+      fi
+    done
+    for _a in "$@"; do
+      if [ "$_a" = "--merge" ]; then
+        printf '%s' "merged" > "$CUSTOM_GH_STATE"
+        printf '%s\n' "Merged pull request"
+        exit 0
+      fi
+    done ;;
+  api\ *)
+    for _a in "$@"; do
+      if [ "$_a" = "repos/mustafa-phd/bs" ]; then
+        printf 'false\t--squash --merge\n'
+        exit 0
+      fi
+    done
+    exit 0 ;;
+esac
+exit 1
 """
     proc, calls = _run_merge_with_custom_gh(
         tmp_path,
@@ -297,33 +330,30 @@ sys.exit(1)
 def test_merge_succeeds_but_delete_branch_fails_422_still_verifies_merged_and_cleans_up(
     tmp_path: Path,
 ) -> None:
-    gh_script = r"""#!/usr/bin/env python3
-import json, os, sys
-from pathlib import Path
-
-args = sys.argv[1:]
-with open(os.environ["CUSTOM_GH_LOG"], "a", encoding="utf-8") as fh:
-    fh.write(json.dumps(args) + "\n")
-
-state_file = Path(os.environ["CUSTOM_GH_STATE"])
-merged = state_file.exists()
-
-if args[:2] == ["pr", "view"]:
-    st = "MERGED" if merged else "OPEN"
-    print(f"{st}\tfalse\tMERGEABLE\tCLEAN\tdel115sha\tfeat/pr-115\tmain\tfalse")
-    sys.exit(0)
-if args[:2] == ["pr", "list"]:
-    sys.exit(0)
-if args[:2] == ["pr", "merge"]:
-    state_file.write_text("merged", encoding="utf-8")
-    print("gh: Validation Failed (HTTP 422)", file=sys.stderr)
-    sys.exit(1)
-if args[0] == "api":
-    if "repos/mustafa-phd/bs" in args:
-        print("false\t--squash --merge")
-        sys.exit(0)
-    sys.exit(0)
-sys.exit(1)
+    gh_script = _POSIX_GH_LOG_PREAMBLE + r"""
+merged=0
+[ -f "$CUSTOM_GH_STATE" ] && merged=1
+case "${1:-} ${2:-}" in
+  "pr view")
+    st="OPEN"; [ "$merged" -eq 1 ] && st="MERGED"
+    printf '%s\tfalse\tMERGEABLE\tCLEAN\tdel115sha\tfeat/pr-115\tmain\tfalse\n' "$st"
+    exit 0 ;;
+  "pr list")
+    exit 0 ;;
+  "pr merge")
+    printf '%s' "merged" > "$CUSTOM_GH_STATE"
+    printf '%s\n' "gh: Validation Failed (HTTP 422)" >&2
+    exit 1 ;;
+  api\ *)
+    for _a in "$@"; do
+      if [ "$_a" = "repos/mustafa-phd/bs" ]; then
+        printf 'false\t--squash --merge\n'
+        exit 0
+      fi
+    done
+    exit 0 ;;
+esac
+exit 1
 """
     proc, calls = _run_merge_with_custom_gh(
         tmp_path,

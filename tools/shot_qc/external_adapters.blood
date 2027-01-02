@@ -79,6 +79,123 @@ pub fn run_tesseract_ocr(
     }
 }
 
+/// Active clip target queued for concurrent `tesseract` OCR execution.
+priv struct OcrTarget {
+    pub image_path: str
+    pub shot_id: str
+    pub clip_idx: u64
+}
+
+/// Runs `tesseract` OCR across `targets` concurrently via `std.sys.run_batch` when native spawning is enabled,
+/// falling back to sequential `run_tesseract_ocr` under mock `Process` layers.
+priv fn run_tesseract_ocr_batch(
+    targets: Vec<OcrTarget>,
+    lang: str,
+    max_workers: u64,
+) -> Vec<Result<OcrSubprocessResult, str>> needs { std.sys.Process } {
+    let eff_lang = if lang.trim().is_empty() { "ara+eng" } else { lang }
+    let results: Vec<Result<OcrSubprocessResult, str>> = []
+    if targets.is_empty() { return results }
+    if !std.sys.allows_native_spawn() {
+        for t in targets {
+            let r = run_tesseract_ocr("tesseract", t.image_path, eff_lang) catch {
+                SubprocessError { message, .. } => {
+                    results.push(.Err(message))
+                    continue
+                }
+            }
+            results.push(.Ok(r))
+        }
+        return results
+    }
+    let cmds: Vec<std.sys.Command> = []
+    for t in targets {
+        let spec = build_tesseract_ocr_cmd("tesseract", t.image_path, eff_lang)
+        let cmd = std.sys.command(spec.program)
+        for a in spec.args { cmd.args.push(a.clone()) }
+        cmds.push(cmd)
+    }
+    let eff_workers = if max_workers == 0u64 { 4u64 } else { max_workers }
+    let outputs = std.sys.run_batch(cmds, eff_workers) catch {
+        std.sys.IoError { .. } => {
+            for t in targets { results.push(.Err("failed to spawn tesseract batch for ${t.image_path}")) }
+            return results
+        }
+    }
+    for i in 0u64..targets.len() {
+        let img_path = targets[i].image_path
+        if i >= outputs.len() {
+            results.push(.Err("missing tesseract batch output for $img_path"))
+            continue
+        }
+        let ok_exit = match outputs[i].status {
+            std.sys.Exit.Code { code } => code == 0u8
+            std.sys.Exit.Signal { .. } | std.sys.Exit.Unknown => false
+        }
+        if !ok_exit {
+            results.push(.Err("tesseract exited non-zero for $img_path"))
+            continue
+        }
+        let out_str = std.bytes.to_str(outputs[i].stdout.clone()) catch {
+            std.Malformed { .. } => {
+                results.push(.Err("non-UTF8 stdout from tesseract for $img_path"))
+                continue
+            }
+        }
+        let trimmed = out_str.trim()
+        results.push(.Ok(OcrSubprocessResult {
+            image_path: img_path.clone(),
+            lang: eff_lang.clone(),
+            recognized_text: trimmed.clone(),
+            passed: !trimmed.is_empty(),
+        }))
+    }
+    results
+}
+
+/// Evaluates concurrent `tesseract` OCR results for `targets` against `frame_texts`,
+/// returning `(all_ocr_passed, min_ocr_accuracy_pct)`.
+priv fn evaluate_episode_ocr_targets(
+    targets: Vec<OcrTarget>,
+    frame_texts: Vec<DumpLayoutFrameText>,
+    max_workers: u64,
+) -> (bool, f64) needs { std.sys.Stdio, std.sys.Process } {
+    let min_clip_ocr: f64 = 100.0
+    let ok = true
+    if targets.is_empty() { return (ok, min_clip_ocr) }
+    let ocr_batch = run_tesseract_ocr_batch(targets, "ara+eng", max_workers)
+    for oi in 0u64..targets.len() {
+        let tgt = targets[oi]
+        let ocr_raw = match ocr_batch[oi] {
+            .Ok(r) => r.clone()
+            .Err(message) => {
+                std.sys.Stdio.eprintln("FAIL [shot_qc ocr] $message")
+                OcrSubprocessResult { image_path: tgt.image_path.clone(), lang: "ara+eng", recognized_text: "", accuracy_pct: 0.0, passed: false }
+            }
+        }
+        let (expected_ar, text_box_count) = extract_frame_rendered_ocr_text(frame_texts, tgt.shot_id, tgt.clip_idx)
+        let ocr_eval = if text_box_count > 0u64 && expected_ar.trim().is_empty() {
+            OcrSubprocessResult {
+                image_path: ocr_raw.image_path, lang: ocr_raw.lang, recognized_text: ocr_raw.recognized_text,
+                accuracy_pct: 0.0, passed: false,
+            }
+        } else if !expected_ar.trim().is_empty() {
+            evaluate_ocr_against_expected(ocr_raw, expected_ar)
+        } else {
+            OcrSubprocessResult {
+                image_path: ocr_raw.image_path, lang: ocr_raw.lang, recognized_text: ocr_raw.recognized_text,
+                accuracy_pct: if ocr_raw.passed { 100.0 } else { 0.0 }, passed: ocr_raw.passed,
+            }
+        }
+        if ocr_eval.accuracy_pct < min_clip_ocr { min_clip_ocr = ocr_eval.accuracy_pct }
+        if !ocr_eval.passed {
+            ok = false
+            std.sys.Stdio.eprintln("FAIL [shot_qc ocr] accuracy=${ocr_eval.accuracy_pct}% (< 95%) for ${tgt.image_path}")
+        }
+    }
+    (ok, min_clip_ocr)
+}
+
 // ── Native PNG `--pick` Pixel Contrast Sampling ─────────────────────────────
 
 /// Maximum PNG file size (50 MiB, matching `bs.security.DEFAULT_MAX_IMAGE_BYTES`) enforced

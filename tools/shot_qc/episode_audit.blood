@@ -215,13 +215,14 @@ pub fn dump_episode_all_layouts(
 }
 
 /// Runs the full `audit-workspace` gate across all episodes under `<repo_root>/videos`
-/// with explicit `qc_bin_dir` and PNG cache control.
+/// with explicit `qc_bin_dir`, PNG cache control, and optional precomputed lint/layout paths.
 priv fn run_audit_workspace_with_bin_opts(
     repo_root: str,
     require_ocr: bool,
     qc_bin_dir: str,
     use_cache: bool,
     allow_incomplete_sandbox: bool,
+    precomputed: AuditWorkspacePrecomputed,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let videos_dir = std.path.join(repo_root, "videos")
     let entries = std.sys.Fs.list(videos_dir) catch {
@@ -243,6 +244,15 @@ priv fn run_audit_workspace_with_bin_opts(
     let ep_names: Vec<str> = []
     for e in entries { ep_names.push(e.name.clone()) }
     ep_names.sort()
+    let ep_with_json: u64 = 0u64
+    for en in ep_names {
+        if (std.sys.Fs.exists(std.path.join(std.path.join(videos_dir, en), "episode.json")) ?? false) {
+            ep_with_json += 1u64
+        }
+    }
+    let use_precomputed = ep_with_json == 1u64
+    let eff_lint_path = if use_precomputed { precomputed.lint_path.clone() } else { "" }
+    let eff_layouts_path = if use_precomputed { precomputed.dump_all_layouts_path.clone() } else { "" }
     for ep_name in ep_names {
         let ep_dir = std.path.join(videos_dir, ep_name)
         if !(std.sys.Fs.exists(std.path.join(ep_dir, "episode.json")) ?? false) {
@@ -276,18 +286,11 @@ priv fn run_audit_workspace_with_bin_opts(
             std.sys.Stdio.eprintln("FAIL [shot_gate_report] $se")
         }
         if discover_episode_entry(ep_dir) is .Some(entry) {
-            let (lint_cmd, _) = build_ep_command(repo_root, qc_bin_dir, entry, ["--lint", "--json"])
-            let lint_res = std.sys.Process.run(lint_cmd) catch {
-                _ => {
+            let ep_target = EpBinTarget { repo_root: repo_root.clone(), qc_bin_dir: qc_bin_dir.clone() }
+            let lint_out = load_episode_lint_raw(ep_target, entry, eff_lint_path) catch {
+                SubprocessError { message, .. } => {
                     all_ok = false
-                    std.sys.Stdio.eprintln("FAIL [shot_qc] $entry --lint --json exited non-zero")
-                    continue
-                }
-            }
-            let lint_out = std.bytes.to_str(lint_res.stdout) catch {
-                _ => {
-                    all_ok = false
-                    std.sys.Stdio.eprintln("FAIL [shot_qc] non-UTF8 stdout from $entry --lint --json")
+                    std.sys.Stdio.eprintln("FAIL [shot_qc] $message")
                     continue
                 }
             }
@@ -304,11 +307,25 @@ priv fn run_audit_workspace_with_bin_opts(
             }
             let expected_shots = parse_expected_episode_shots(lint_out)
             let (frames, frame_texts): (Vec<bs.rtl_qc.DumpLayoutFrame>, Vec<DumpLayoutFrameText>) =
-                dump_episode_all_layouts_raw_with_bin(EpBinTarget { repo_root: repo_root.clone(), qc_bin_dir: qc_bin_dir.clone() }, entry, "f30") catch {
-                    SubprocessError { message, .. } => {
-                        all_ok = false
-                        std.sys.Stdio.eprintln("FAIL [shot_qc] $message")
-                        ([], [])
+                if !eff_layouts_path.is_empty() {
+                    load_precomputed_layouts(eff_layouts_path) catch {
+                        SubprocessError { message, .. } => {
+                            all_ok = false
+                            std.sys.Stdio.eprintln("FAIL [shot_qc] $message")
+                            ([], [])
+                        }
+                    }
+                } else {
+                    dump_episode_all_layouts_raw_with_bin(
+                        EpBinTarget { repo_root: repo_root.clone(), qc_bin_dir: qc_bin_dir.clone() },
+                        entry,
+                        "f30",
+                    ) catch {
+                        SubprocessError { message, .. } => {
+                            all_ok = false
+                            std.sys.Stdio.eprintln("FAIL [shot_qc] $message")
+                            ([], [])
+                        }
                     }
                 }
             if frames.is_empty() {
@@ -336,6 +353,7 @@ priv fn run_audit_workspace_with_bin_opts(
             let min_clip_wcag = 21.0
             let min_clip_ocr = 100.0
             let decoded_clips: u64 = 0u64
+            let ocr_targets: Vec<OcrTarget> = []
             for ci in 0u64..clip_names.len() {
                 let cname = clip_names[ci]
                 let shot_id = strip_png_ext(cname)
@@ -365,32 +383,13 @@ priv fn run_audit_workspace_with_bin_opts(
                     }
                 }
                 if have_tess {
-                    let ocr_raw = run_tesseract_ocr("tesseract", cp, "ara+eng") catch {
-                        SubprocessError { message, .. } => {
-                            std.sys.Stdio.eprintln("FAIL [shot_qc ocr] $message")
-                            OcrSubprocessResult { image_path: cp.clone(), lang: "ara+eng", recognized_text: "", accuracy_pct: 0.0, passed: false }
-                        }
-                    }
-                    let (expected_ar, text_box_count) = extract_frame_rendered_ocr_text(frame_texts, shot_id, ci)
-                    let ocr_eval = if text_box_count > 0u64 && expected_ar.trim().is_empty() {
-                        OcrSubprocessResult {
-                            image_path: ocr_raw.image_path, lang: ocr_raw.lang, recognized_text: ocr_raw.recognized_text,
-                            accuracy_pct: 0.0, passed: false,
-                        }
-                    } else if !expected_ar.trim().is_empty() {
-                        evaluate_ocr_against_expected(ocr_raw, expected_ar)
-                    } else {
-                        OcrSubprocessResult {
-                            image_path: ocr_raw.image_path, lang: ocr_raw.lang, recognized_text: ocr_raw.recognized_text,
-                            accuracy_pct: if ocr_raw.passed { 100.0 } else { 0.0 }, passed: ocr_raw.passed,
-                        }
-                    }
-                    if ocr_eval.accuracy_pct < min_clip_ocr { min_clip_ocr = ocr_eval.accuracy_pct }
-                    if !ocr_eval.passed {
-                        all_ok = false
-                        std.sys.Stdio.eprintln("FAIL [shot_qc ocr] accuracy=${ocr_eval.accuracy_pct}% (< 95%) for $cp")
-                    }
+                    ocr_targets.push(OcrTarget { image_path: cp, shot_id, clip_idx: ci })
                 }
+            }
+            if have_tess && !ocr_targets.is_empty() {
+                let (ocr_ok, ocr_min) = evaluate_episode_ocr_targets(ocr_targets, frame_texts, precomputed.ocr_workers)
+                min_clip_ocr = ocr_min
+                if !ocr_ok { all_ok = false }
             }
             let eff_apca = if decoded_clips > 0u64 { min_clip_apca } else { 0.0 }
             let eff_wcag = if decoded_clips > 0u64 { min_clip_wcag } else { 1.0 }
@@ -431,7 +430,9 @@ pub struct SandboxAuditOpts {
 
 /// Runs `audit-workspace` with explicit `require_ocr` and `allow_incomplete_sandbox` controls.
 pub fn run_audit_workspace_with_sandbox(repo_root: str, opts: SandboxAuditOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
-    run_audit_workspace_with_bin_opts(repo_root, opts.require_ocr, "", !bs.security.is_png_qc_cache_bypassed(), opts.allow_incomplete_sandbox)
+    run_audit_workspace_with_bin_opts(
+        repo_root, opts.require_ocr, "", !bs.security.is_png_qc_cache_bypassed(), opts.allow_incomplete_sandbox, AuditWorkspacePrecomputed {},
+    )
 }
 
 /// Runs the full `audit-workspace` gate across all episodes under `<repo_root>/videos`.

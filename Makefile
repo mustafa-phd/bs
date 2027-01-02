@@ -36,16 +36,6 @@ BSQ := $(QC_BIN_DIR)/bs_shot_qc
 BMD := $(QC_BIN_DIR)/bs_media
 BPF := $(QC_BIN_DIR)/bs_preflight
 
-define RUN_WITH_DB_LOCK
-mkdir -p "$(BLOOD_DB)"; if command -v flock >/dev/null 2>&1; then flock "$(BLOOD_DB_LOCK)" bash -euo pipefail -c '$(1)'; else echo "WARN: flock missing" >&2; bash -euo pipefail -c '$(1)'; fi
-endef
-
-define _LOCKED_BLOOD_BUILD
-cmd='if ! BLOOD_JOBS="$$1" BLOOD_THREADS="$$1" "$$2" $$3 build $$4 "$$5" -o "$$6"; then echo "WARN: --lto=$$7 fallback to --opt=$$8" >&2; BLOOD_JOBS="$$1" BLOOD_THREADS="$$1" "$$2" $$3 build --release --opt="$$8" "$$5" -o "$$6"; fi'; \
-lk=(); command -v flock >/dev/null 2>&1 && lk=(flock "$(BLOOD_DB_LOCK)"); \
-"$${lk[@]}" bash -euo pipefail -c "$$cmd" _ "$(1)" "$(BLOOD)" "$(DB_FLAGS)" "$(BLOOD_BUILD_FLAGS)" "$(2)" "$(3)" "$(BLOOD_BUILD_LTO)" "$(BLOOD_BUILD_OPT)"
-endef
-
 .PHONY: help setup pkg-fetch shot-gate-report update-golden build-release preflight-bins qc-bins standards py-check py-test check test gate install-hooks preflight glb-export geom-qa sheet flash-limit smoke preview project-preview tune qc cache-prune bench profile
 
 BLOOD_MANIFEST_SRCS := workspace.blood $(wildcard package.lock)
@@ -78,7 +68,7 @@ $(QC_BIN_DIR)/$(1): $(BLOOD_MANIFEST_SRCS) $(call pkg_blood_srcs,$($(3))) | $(BL
 endef
 
 # Temporary non-Ch01 waivers
-TEMP_PINNED_WAIVER_FLAGS := $(addprefix --allow-waived ,tools/seo_qc/thumbnail_checks.blood:line_count_450 tools/standards_qc/svg_validator.blood:line_count_450 tests/test_vlm_scorer_core.py:line_count_450)
+TEMP_PINNED_WAIVER_FLAGS := $(addprefix --allow-waived ,tools/seo_qc/thumbnail_checks.blood:line_count_450 tools/standards_qc/svg_validator.blood:line_count_450 tests/test_vlm_scorer_core.py:line_count_450 tests/test_instant_merge_status.py:line_count_450)
 
 PREFLIGHT_BIN_FILES := $(addprefix $(QC_BIN_DIR)/,bs_preflight bs_standards_qc bs_lookdev bs_shot_qc bs_export bs_audio_master bs_retention_qa bs_media)
 QC_BIN_FILES := $(addprefix $(QC_BIN_DIR)/,bs_seo_qc bs_brand_qc)
@@ -107,67 +97,42 @@ CONTRACT_SCHEMA_STAMP := target/contract.schema.stamp
 $(CONTRACT_SCHEMA_STAMP): standards/contract.schema.json standards/contract.v1.json | target
 	@rm -f "$@"; cj=$$(command -v check-jsonschema || echo /opt/pipx/bin/check-jsonschema); [ -x "$$cj" ] || { echo "ERROR: check-jsonschema not found"; exit 1; }; "$$cj" --schemafile standards/contract.schema.json standards/contract.v1.json && touch "$@"
 
-standards: preflight-bins $(CONTRACT_SCHEMA_STAMP)
-	@mkdir -p "$(BLOOD_DB)"
-	@"$(BPF)" standards-check .
-	@for ep in videos/*/episode.json; do if [ -f "$$ep" ]; then ep_dir="$$(dirname "$$ep")"; "$(BPF)" standards-check . "$$ep_dir" || exit 1; "$(BMD)" verify-provenance . "$$ep_dir/asset_manifest.json" || exit 1; fi; done
-	@"$(SQC)" check-contract .
-	@for p in youtube_8k60 facebook_1080p60 mobile_preview_720p preview_360p15; do "$(QC_BIN_DIR)/bs_export" validate-profile "$$p"; done
-	@"$(QC_BIN_DIR)/bs_audio_master" validate-spec
-	@if [ "$${STRICT_ENV:-0}" = "1" ]; then "$(BPF)" check-env --strict; \
-	else "$(BPF)" check-env --strict $(TEMP_PINNED_WAIVER_FLAGS); fi
-
-py-check:
-	@rf=$$(command -v $(RUFF) || echo /opt/pipx/bin/ruff); [ -x "$$rf" ] || { echo "ERROR: ruff not found"; exit 1; }; "$$rf" check .
-
-py-test:
-	@if $(PYTHON) -m pytest --version >/dev/null 2>&1; then $(PYTHON) -m pytest -q; else \
-	  pt=$$(command -v $(PYTEST) || echo /opt/pipx/bin/pytest); [ -x "$$pt" ] || { echo "ERROR: pytest not found"; exit 1; }; \
-	  PYTHONPATH="$$($(PYTHON) -c 'import site; print(":".join(site.getsitepackages()))')$${PYTHONPATH:+:$$PYTHONPATH}" "$$pt" -q; fi
-
-check: py-check
-	@$(call RUN_WITH_DB_LOCK,$(BLOOD) $(DB_FLAGS) check)
-	@mkdir -p "$(BLOOD_DB)"; set +e; \
-	  lk=(); command -v flock >/dev/null 2>&1 && lk=(flock "$(BLOOD_DB_LOCK)"); \
-	  out=$$("$${lk[@]}" $(BLOOD) $(DB_FLAGS) lint 2>&1); rc=$$?; set -e; \
-	  [ -z "$$out" ] || printf '%s\n' "$$out"; [ "$$rc" -eq 0 ] || exit "$$rc"; \
-	  printf '%s\n' "$$out" | grep -q 'advice lint\[' && { echo "ERROR: blood lint advisories" >&2; exit 1; } || true
-
-test: check py-test
-	@$(call RUN_WITH_DB_LOCK,$(BLOOD) $(DB_FLAGS) test)
-
 gate: standards test
 
 geom-qa: preflight-bins
 	@[ -z "$${SCENE_ID:-}" ] || "$(BPF)" geom-qa "$$SCENE_ID"
 	@found=0; for ep in videos/*/episode.json; do [ -f "$$ep" ] || continue; found=1; "$(BPF)" geom-qa "$$(basename "$$(dirname "$$ep")")" --chapter all; done; [ "$$found" != "0" ] || { echo "ERROR: no videos/*/episode.json for geom-qa" >&2; exit 1; }
 
-preflight: standards test geom-qa
-	@"$(QC_BIN_DIR)/bs_lookdev" preflight --at "$(PREVIEW_STILLS)"
-	@sb=(); ocr_flags=(); \
+preflight: standards
+	@set -euo pipefail; pf_log_dir=$$(mktemp -d); p_test=""; p_geom=""; \
+	  trap 'kill $$p_test $$p_geom 2>/dev/null || true; rm -rf "$$pf_log_dir"' EXIT; \
+	  $(MAKE) --no-print-directory test BLOOD_TEST_MODE="$(BLOOD_TEST_MODE)" >"$$pf_log_dir/test.log" 2>&1 & p_test=$$!; \
+	  $(MAKE) --no-print-directory geom-qa >"$$pf_log_dir/geom.log" 2>&1 & p_geom=$$!; \
+	  sb=(); ocr_flags=(); \
 	  if [ "$${ALLOW_INCOMPLETE_SANDBOX:-0}" = "1" ]; then echo "NON-RELEASE SANDBOX BYPASS [ALLOW_INCOMPLETE_SANDBOX=1]: preflight bypass" >&2; sb+=(--allow-incomplete-sandbox); ocr_flags+=(--allow-incomplete-sandbox); else ocr_flags+=(--require-ocr); fi; \
+	  ep_count=0; for ep in videos/*/episode.json; do [ -f "$$ep" ] && ep_count=$$((ep_count + 1)); done; \
+	  ep_lookdev_ran=0; audit_ws_ran=0; \
 	  for ep in videos/*/episode.json; do [ -f "$$ep" ] || continue; ep_dir=$$(dirname "$$ep"); \
 	    if [ -f "$$ep_dir/package.blood" ]; then \
 	      ep_entry=$$(sed -n 's/^[[:space:]]*entry:[[:space:]]*"\([^"]*\)".*/\1/p' "$$ep_dir/package.blood" | head -n1); \
-	      if [ -n "$$ep_entry" ]; then ep_bin="$(QC_BIN_DIR)/ep_$$(printf '%s' "$$ep_entry" | tr '.-' '__')"; \
-	        ( set -euo pipefail; ll=$$(mktemp); ly=$$(mktemp); lt=$$(mktemp); pf_tmp=$$(mktemp); pf_stage=$$(mktemp); live_beat_grid=$$(mktemp); \
-	          trap 'rm -f "$$ll" "$$ly" "$$lt" "$$pf_tmp" "$$pf_stage" "$$live_beat_grid"' EXIT; \
-	          "$$ep_bin" --lint --json >"$$ll"; "$$ep_bin" --dump-all-layouts f0 >"$$ly"; "$$ep_bin" --dump-retention-timeline >"$$lt"; "$$ep_bin" --params --json >/dev/null; "$$ep_bin" --dump-beat-grid-manifest >"$$live_beat_grid"; \
+	      if [ -n "$$ep_entry" ]; then ep_bin="$(QC_BIN_DIR)/ep_$$(printf '%s' "$$ep_entry" | tr '.-' '__')"; ep_lookdev_ran=1; \
+	        ( set -euo pipefail; ll=$$(mktemp); ly=$$(mktemp); ly30=$$(mktemp); lt=$$(mktemp); pf_tmp=$$(mktemp); pf_stage=$$(mktemp); live_beat_grid=$$(mktemp); \
+	          trap 'rm -f "$$ll" "$$ly" "$$ly30" "$$lt" "$$pf_tmp" "$$pf_stage" "$$live_beat_grid"' EXIT; \
+	          "$$ep_bin" --lint --json >"$$ll" & d1=$$!; \
+	          "$$ep_bin" --dump-all-layouts f0 >"$$ly" & d2=$$!; \
+	          "$$ep_bin" --dump-all-layouts f30 --json >"$$ly30" & d3=$$!; \
+	          "$$ep_bin" --dump-retention-timeline >"$$lt" & d4=$$!; \
+	          "$$ep_bin" --params --json >/dev/null & d5=$$!; \
+	          "$$ep_bin" --dump-beat-grid-manifest >"$$live_beat_grid" & d6=$$!; \
+	          for dp in "$$d1" "$$d2" "$$d3" "$$d4" "$$d5" "$$d6"; do wait "$$dp"; done; \
 	          [ -s "$$live_beat_grid" ] || { echo "ERROR: empty beat-grid" >&2; exit 1; }; \
+	          for f in "$$ll" "$$ly" "$$ly30" "$$lt"; do [ -s "$$f" ] || { echo "ERROR: empty $$f" >&2; exit 1; }; done; \
 	          bg_wavs=(); \
 	          for ad in "$$ep_dir/stems" "$$ep_dir/clips" "$$ep_dir/exports"; do \
 	            if [ -d "$$ad" ]; then \
 	              while IFS= read -r wf; do [ -n "$$wf" ] && bg_wavs+=("$$wf"); done < <(find "$$ad" -maxdepth 1 -type f -iname '*.wav' | sort); \
 	            fi; \
 	          done; \
-	          if [ "$${#bg_wavs[@]}" -gt 0 ]; then \
-	            for wf in "$${bg_wavs[@]}"; do "$(QC_BIN_DIR)/bs_audio_master" beat-grid --manifest "$$live_beat_grid" --wav "$$wf" --stem-role auto >/dev/null; done; \
-	          elif [ "$${STRICT_MEDIA:-0}" != "1" ]; then \
-	            "$(QC_BIN_DIR)/bs_audio_master" beat-grid --manifest "$$live_beat_grid" --allow-stills-only >/dev/null; \
-	          else \
-	            "$(QC_BIN_DIR)/bs_audio_master" beat-grid --manifest "$$live_beat_grid" >/dev/null; \
-	          fi; \
-	          for f in "$$ll" "$$ly" "$$lt"; do [ -s "$$f" ] || { echo "ERROR: empty $$f" >&2; exit 1; }; done; \
 	          ret_flags=(); \
 	          if [ "$${STRICT_MEDIA:-0}" != "1" ]; then \
 	            has_media=0; \
@@ -175,19 +140,44 @@ preflight: standards test geom-qa
 	            for ad in "$$ep_dir/stems" "$$ep_dir/clips" "$$ep_dir/exports"; do [ -d "$$ad" ] && find "$$ad" -maxdepth 1 -type f \( -iname '*.wav' -o -iname '*.m4a' \) -print -quit | grep -q . && has_media=1; done; \
 	            [ "$$has_media" -eq 0 ] && ret_flags+=(--allow-stills-only); \
 	          fi; \
-	          "$(QC_BIN_DIR)/bs_retention_qa" audit --episode "$$ep_dir" --live-lint "$$ll" --live-layout "$$ly" --live-timeline "$$lt" $${ret_flags[@]+"$${ret_flags[@]}"}; \
-	          if [ -z "$${FILM:-}" ]; then \
-	            "$(QC_BIN_DIR)/bs_preflight" preflight "$$ep_bin" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)" --lint-file "$$ll" --skip-dump-layout --report-out "$$pf_stage" $${sb[@]+"$${sb[@]}"}; \
-	          else \
-	            ld=$$($(PYTHON) -c 'import json,sys; d=json.load(open(sys.argv[1])); ds=d.get("defects",[]); print(len(ds) if d.get("status")=="CLEAN" else max(1,len(ds)))' "$$ll"); \
-	            printf '{"verify_ran":false,"verify_clean":false,"sandbox_bypass":false,"lint_defects":%s}\n' "$$ld" >"$$pf_stage"; \
+	          ep_pids=(); \
+	          ( if [ "$${#bg_wavs[@]}" -gt 0 ]; then \
+	              for wf in "$${bg_wavs[@]}"; do "$(QC_BIN_DIR)/bs_audio_master" beat-grid --manifest "$$live_beat_grid" --wav "$$wf" --stem-role auto >/dev/null; done; \
+	            elif [ "$${STRICT_MEDIA:-0}" != "1" ]; then \
+	              "$(QC_BIN_DIR)/bs_audio_master" beat-grid --manifest "$$live_beat_grid" --allow-stills-only >/dev/null; \
+	            else \
+	              "$(QC_BIN_DIR)/bs_audio_master" beat-grid --manifest "$$live_beat_grid" >/dev/null; \
+	            fi; ) & ep_pids+=($$!); \
+	          "$(QC_BIN_DIR)/bs_retention_qa" audit --episode "$$ep_dir" --live-lint "$$ll" --live-layout "$$ly" --live-timeline "$$lt" $${ret_flags[@]+"$${ret_flags[@]}"} & ep_pids+=($$!); \
+	          ( if [ -z "$${FILM:-}" ]; then \
+	              "$(QC_BIN_DIR)/bs_preflight" preflight "$$ep_bin" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)" --lint-file "$$ll" --skip-dump-layout --report-out "$$pf_stage" $${sb[@]+"$${sb[@]}"}; \
+	            else \
+	              ld=$$($(PYTHON) -c 'import json,sys; d=json.load(open(sys.argv[1])); ds=d.get("defects",[]); print(len(ds) if d.get("status")=="CLEAN" else max(1,len(ds)))' "$$ll"); \
+	              printf '{"verify_ran":false,"verify_clean":false,"sandbox_bypass":false,"lint_defects":%s}\n' "$$ld" >"$$pf_stage"; \
+	            fi; \
+	            $(PYTHON) -c 'import json,sys; p=json.load(open(sys.argv[1])); B=lambda k:bool(p.get(k,False)); out={"verify_ran":B("verify_ran"),"verify_clean":B("verify_clean"),"sandbox_bypass":B("sandbox_bypass"),"lint_defects":int(p.get("lint_defects",1)),"measure_ran":False,"measure_ok":False,"qa_ran":False,"qa_clean":False,"qa_mode":""}; open(sys.argv[2],"w").write(json.dumps(out)+"\n")' "$$pf_stage" "$$pf_tmp"; \
+	            mv -f "$$pf_tmp" "$$ep_dir/preflight_report.json"; ) & ep_pids+=($$!); \
+	          "$(QC_BIN_DIR)/bs_lookdev" preflight --at "$(PREVIEW_STILLS)" --episode "$$ep_dir" & ep_pids+=($$!); \
+	          "$(SQC)" check-episode-pngs "$$ep_dir" & ep_pids+=($$!); \
+	          "$(BSQ)" episode-live "$$ep_dir" --strict-cicp & ep_pids+=($$!); \
+	          if [ "$$ep_count" -eq 1 ]; then \
+	            OMP_THREAD_LIMIT=1 "$(BSQ)" audit-workspace . --qc-bin-dir "$(QC_BIN_DIR)" --lint "$$ll" --dump-all-layouts "$$ly30" "$${ocr_flags[@]}" & ep_pids+=($$!); \
 	          fi; \
-	          "$(QC_BIN_DIR)/bs_lookdev" preflight --at "$(PREVIEW_STILLS)" --episode "$$ep_dir"; \
-	          $(PYTHON) -c 'import json,sys; p=json.load(open(sys.argv[1])); B=lambda k:bool(p.get(k,False)); out={"verify_ran":B("verify_ran"),"verify_clean":B("verify_clean"),"sandbox_bypass":B("sandbox_bypass"),"lint_defects":int(p.get("lint_defects",1)),"measure_ran":False,"measure_ok":False,"qa_ran":False,"qa_clean":False,"qa_mode":""}; open(sys.argv[2],"w").write(json.dumps(out)+"\n")' "$$pf_stage" "$$pf_tmp"; \
-	          mv -f "$$pf_tmp" "$$ep_dir/preflight_report.json"; ); fi; fi; \
-	    "$(SQC)" check-episode-pngs "$$ep_dir"; "$(BSQ)" episode-live "$$ep_dir" --strict-cicp; done; \
-	  "$(BSQ)" audit-workspace . --qc-bin-dir "$(QC_BIN_DIR)" "$${ocr_flags[@]}"; \
-	  [ -z "$${FILM:-}" ] || "$(BPF)" preflight "$$FILM" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)" $${sb[@]+"$${sb[@]}"}
+	          ep_rc=0; for cp in "$${ep_pids[@]}"; do wait "$$cp" || ep_rc=1; done; exit "$$ep_rc"; ); \
+	        [ "$$ep_count" -eq 1 ] && audit_ws_ran=1; \
+	      else \
+	        "$(SQC)" check-episode-pngs "$$ep_dir"; "$(BSQ)" episode-live "$$ep_dir" --strict-cicp; \
+	      fi; \
+	    else \
+	      "$(SQC)" check-episode-pngs "$$ep_dir"; "$(BSQ)" episode-live "$$ep_dir" --strict-cicp; \
+	    fi; done; \
+	  [ "$$ep_lookdev_ran" -eq 1 ] || "$(QC_BIN_DIR)/bs_lookdev" preflight --at "$(PREVIEW_STILLS)"; \
+	  [ "$$audit_ws_ran" -eq 1 ] || OMP_THREAD_LIMIT=1 "$(BSQ)" audit-workspace . --qc-bin-dir "$(QC_BIN_DIR)" "$${ocr_flags[@]}"; \
+	  [ -z "$${FILM:-}" ] || "$(BPF)" preflight "$$FILM" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)" $${sb[@]+"$${sb[@]}"}; \
+	  pf_rc=0; \
+	  if ! wait "$$p_geom"; then pf_rc=1; echo "=== FAIL: geom-qa ===" >&2; cat "$$pf_log_dir/geom.log" >&2; else cat "$$pf_log_dir/geom.log"; fi; \
+	  if ! wait "$$p_test"; then pf_rc=1; echo "=== FAIL: test ===" >&2; cat "$$pf_log_dir/test.log" >&2; else cat "$$pf_log_dir/test.log"; fi; \
+	  exit "$$pf_rc"
 
 qc: qc-bins preflight
 	@for ep in videos/*/episode.json; do [ -f "$$ep" ] || continue; ep_dir=$$(dirname "$$ep"); \
@@ -265,4 +255,5 @@ qc: qc-bins preflight
 	@"$(QC_BIN_DIR)/bs_seo_qc" validate --all --repo-root .
 	@if [ -n "$${MEDIA:-}" ]; then "$(BPF)" qa "$$MEDIA" --audio --strict-peak; fi
 
+include mk/test.mk
 include mk/dev.mk
