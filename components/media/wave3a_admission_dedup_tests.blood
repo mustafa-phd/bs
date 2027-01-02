@@ -1,0 +1,175 @@
+/// Wave 3A regression tests: shared `build_plate_candidate` builder, unified
+/// `admit_fetched_candidate` gate across NASA and keyed providers (including URL
+/// landmark exclusion), and shared redirect/DNS-pinning transport helpers.
+namespace bs.media
+
+priv fn make_wave3a_allowlist() -> bs.security.HostAllowlist needs { std.sys.Random } fails { bs.security.SecurityError } {
+    let cfg = bs.security.DomainAllowlistConfig {
+        schema_version: "1.0.0",
+        require_https: true,
+        allow_redirects_to_unlisted_hosts: false,
+        max_redirects: 3u64,
+        max_megapixels: 64u64,
+        max_bytes: 52428800u64,
+        max_plate_bytes: 104857600u64,
+        allowed_hosts: [
+            "images-api.nasa.gov",
+            "images-assets.nasa.gov",
+            "images.pexels.com",
+            "pixabay.com",
+            "cdn.pixabay.com",
+            "images.unsplash.com",
+            "upload.wikimedia.org",
+        ],
+        denied_hosts: ["localhost"],
+        denied_cidrs: ["127.0.0.0/8"],
+    }
+    bs.security.HostAllowlist.from_config(cfg)?
+}
+
+test "build_plate_candidate populates canonical SDR BT.709 defaults and preserves JSON round-trip" {
+    let cand = build_plate_candidate(PlateCandidateSpec {
+        candidate_id: "nasa_orbital_01",
+        provider: "nasa_images",
+        source_url: "https://images-assets.nasa.gov/image/ISS065-E-100/ISS065-E-100~orig.jpg",
+        creator: "NASA / JSC",
+        license: "Public-Domain",
+        tags: ["baghdad", "tigris"],
+        cluster_id: "nasa_orbital",
+    })
+    assert(cand.role == "background_8k")
+    assert(cand.width == 3840u64 && cand.height == 2160u64)
+    assert(cand.color_space == DEFAULT_PLATE_COLOR_SPACE)
+    assert(cand.pix_fmt == DEFAULT_PLATE_PIX_FMT)
+    assert(cand.color_range == DEFAULT_PLATE_COLOR_RANGE)
+    assert(!cand.hdr_enabled)
+    assert(cand.sha256 == DEFAULT_PENDING_SHA256)
+    assert(cand.byte_size == 1000000u64)
+    assert(cand.redirect_hops.is_empty())
+
+    let encoded = std.json.encode(cand)
+    let decoded = std.json.decode<MediaCandidate>(encoded)?
+    assert(decoded.candidate_id == cand.candidate_id)
+    assert(decoded.color_space == "ITU-R BT.709")
+    assert(decoded.pix_fmt == "yuv420p")
+    assert(decoded.color_range == "tv")
+    assert(!decoded.hdr_enabled)
+    assert(decoded.sha256 == DEFAULT_PENDING_SHA256)
+}
+
+test "NASA fetcher rejects foreign landmarks in metadata and URL while admitting clean orbital plates" {
+    provide { std.sys.Random.Fixed } {
+        let list = make_wave3a_allowlist()?
+        let cluster = MotifQueryCluster {
+            cluster_id: "nasa_orbital",
+            search_query: "Baghdad Iraq Tigris ISS",
+            tags: ["baghdad", "tigris", "orbital"],
+            role: "background_8k",
+            prefer_8k: true,
+            shot_count: 4u64,
+        }
+        // 1. Foreign landmark in title/description -> rejected by is_foreign_landmark_mismatch
+        let bad_title = "{\"data\":[{\"nasa_id\":\"ISS065-E-001\",\"title\":\"Sydney Harbour Night View\",\"description\":\"Orbital photo over Australia\",\"center\":\"JSC\",\"keywords\":[\"Australia\",\"Sydney\"]}]}"
+        // 2. Clean title but foreign landmark token in NASA ID / URL -> rejected by URL landmark exclusion
+        let bad_url = "{\"data\":[{\"nasa_id\":\"tehran_night_002\",\"title\":\"City Lights from Orbit\",\"description\":\"Night orbital view\",\"center\":\"JSC\",\"keywords\":[\"orbital\",\"lights\"]}]}"
+        // 3. Forbidden Iraqi flag -> rejected by check_candidate_metadata_policy
+        let bad_flag = "{\"data\":[{\"nasa_id\":\"ISS065-E-003\",\"title\":\"Iraqi flag over Baghdad\",\"description\":\"Flag view\",\"center\":\"JSC\",\"keywords\":[\"flag\"]}]}"
+        // 4. Clean Baghdad/Tigris orbital image -> admitted
+        let good_item = "{\"data\":[{\"nasa_id\":\"ISS065-E-004\",\"title\":\"Baghdad and Tigris River from ISS\",\"description\":\"Night city lights along Tigris in Iraq\",\"center\":\"JSC\",\"keywords\":[\"Baghdad\",\"Tigris\",\"ISS\"]}]}"
+        let body = "{\"collection\":{\"items\":[$bad_title,$bad_url,$bad_flag,$good_item]}}"
+
+        let cands = pick_top_k_nasa_candidates_from_body(body, cluster, list, 5u64)
+        assert(cands.len() == 1u64)
+        assert(cands[0].candidate_id == "nasa_nasa_orbital_ISS065-E-004")
+        assert(cands[0].provider == "nasa_images")
+        assert(cands[0].creator == "NASA / JSC")
+        assert(cands[0].color_space == DEFAULT_PLATE_COLOR_SPACE)
+        assert(cands[0].sha256 == DEFAULT_PENDING_SHA256)
+    }
+}
+
+test "keyed providers enforce URL landmark exclusion, landscape gating, and dedup via shared runner" {
+    provide { std.sys.Random.Fixed } {
+        let list = make_wave3a_allowlist()?
+        let cluster = MotifQueryCluster {
+            cluster_id: "datacenter_servers",
+            search_query: "data center server racks",
+            tags: ["datacenter", "server"],
+            role: "background_8k",
+            prefer_8k: true,
+            shot_count: 4u64,
+        }
+
+        // Pexels: rejects URL with foreign landmark ("manhattan") even with neutral alt text,
+        // rejects portrait/low-res, deduplicates repeated URLs, admits clean 4K landscape.
+        let px_bad_url = "{\"id\":1,\"width\":4000,\"height\":2250,\"photographer\":\"Alice\",\"alt\":\"Modern server corridor\",\"src\":{\"original\":\"https://images.pexels.com/photos/1/manhattan-datacenter.jpg\"}}"
+        let px_small = "{\"id\":2,\"width\":1920,\"height\":1080,\"photographer\":\"Bob\",\"alt\":\"Server racks\",\"src\":{\"original\":\"https://images.pexels.com/photos/2/small.jpg\"}}"
+        let px_good = "{\"id\":3,\"width\":4096,\"height\":2304,\"photographer\":\"\",\"alt\":\"Modern server rack aisle\",\"src\":{\"original\":\"https://images.pexels.com/photos/3/servers.jpg\"}}"
+        let px_dup = "{\"id\":4,\"width\":4096,\"height\":2304,\"photographer\":\"Dup\",\"alt\":\"Modern server rack aisle\",\"src\":{\"original\":\"https://images.pexels.com/photos/3/servers.jpg\"}}"
+        let px_body = "{\"photos\":[$px_bad_url,$px_small,$px_good,$px_dup]}"
+        let px_cands = pick_top_k_keyed_candidates_from_body("pexels", px_body, cluster, list, 5u64)
+        assert(px_cands.len() == 1u64)
+        assert(px_cands[0].candidate_id == "pexels_datacenter_servers_3")
+        assert(px_cands[0].creator == "Pexels Photographer")
+        assert(px_cands[0].license == "Pexels")
+
+        // Pixabay: rejects URL with foreign landmark ("berlin") even with clean tags
+        let pb_bad_url = "{\"id\":10,\"imageURL\":\"https://cdn.pixabay.com/photo/berlin-server-room.jpg\",\"largeImageURL\":\"\",\"imageWidth\":4000,\"imageHeight\":2250,\"imageSize\":2500000,\"user\":\"Carl\",\"tags\":\"server datacenter\"}"
+        let pb_good = "{\"id\":11,\"imageURL\":\"https://cdn.pixabay.com/photo/clean-server-room.jpg\",\"largeImageURL\":\"\",\"imageWidth\":4000,\"imageHeight\":2250,\"imageSize\":2500000,\"user\":\"Carl\",\"tags\":\"server datacenter\"}"
+        let pb_body = "{\"hits\":[$pb_bad_url,$pb_good]}"
+        let pb_cands = pick_top_k_keyed_candidates_from_body("pixabay", pb_body, cluster, list, 5u64)
+        assert(pb_cands.len() == 1u64)
+        assert(pb_cands[0].candidate_id == "pixabay_datacenter_servers_11")
+        assert(pb_cands[0].byte_size == 2500000u64)
+
+        // Unsplash: rejects URL with foreign landmark ("tokyo") even with clean alt/description
+        let un_bad_url = "{\"id\":\"u1\",\"width\":4000,\"height\":2250,\"alt_description\":\"Server aisle\",\"description\":\"Fiber cables\",\"urls\":{\"full\":\"https://images.unsplash.com/photo-tokyo-servers.jpg\",\"raw\":\"\"},\"user\":{\"name\":\"Dana\"}}"
+        let un_good = "{\"id\":\"u2\",\"width\":4000,\"height\":2250,\"alt_description\":\"Server aisle\",\"description\":\"Fiber cables\",\"urls\":{\"full\":\"https://images.unsplash.com/photo-clean-servers.jpg\",\"raw\":\"\"},\"user\":{\"name\":\"Dana\"}}"
+        let un_body = "{\"results\":[$un_bad_url,$un_good]}"
+        let un_cands = pick_top_k_keyed_candidates_from_body("unsplash", un_body, cluster, list, 5u64)
+        assert(un_cands.len() == 1u64)
+        assert(un_cands[0].candidate_id == "unsplash_datacenter_servers_u2")
+        assert(un_cands[0].license == "Unsplash")
+    }
+}
+
+test "shared HTTP redirect and hop helpers handle 301/302/303/307/308, missing Location, and errors" {
+    let redir_codes: Vec<u64> = [301u64, 302u64, 303u64, 307u64, 308u64]
+    for code in redir_codes {
+        assert(is_http_redirect_status(code))
+        let hdrs = "HTTP/2 $code \r\nLocation: https://upload.wikimedia.org/next.jpg\r\n"
+        let dec = evaluate_http_hop_headers(hdrs, "https://upload.wikimedia.org/start.jpg", "for")?
+        assert(dec is .Redirect { next_url } && next_url == "https://upload.wikimedia.org/next.jpg")
+
+        let no_loc = try evaluate_http_hop_headers("HTTP/2 $code \r\n", "https://upload.wikimedia.org/start.jpg", "for")
+        assert(no_loc is .Err(e) && e.code == "REDIRECT_NO_LOCATION")
+    }
+    assert(!is_http_redirect_status(200u64))
+    assert(!is_http_redirect_status(404u64))
+
+    let ok_dec = evaluate_http_hop_headers("HTTP/2 200 \r\nContent-Type: application/json\r\n", "https://upload.wikimedia.org/ok", "for")?
+    assert(ok_dec is .Success { status } && status == 200u64)
+
+    let err_dec = try evaluate_http_hop_headers(
+        "HTTP/2 403 \r\n",
+        "https://pixabay.com/api/?key=SECRET_KEY_123&q=servers",
+        "downloading",
+    )
+    assert(err_dec is .Err(e) && e.code == "HTTP_STATUS_FAIL" && !e.message.contains("SECRET_KEY_123"))
+
+    // prepare_guarded_http_hop rejects unlisted host before DNS/curl
+    provide { std.sys.Host } {
+        let list = make_wave3a_allowlist()?
+        let bad_hop = try prepare_guarded_http_hop(
+            "https://evil.example.com/file.jpg",
+            ["https://evil.example.com/file.jpg"],
+            list,
+            "evil.example.com",
+            [],
+            1024u64,
+            "30",
+            "-",
+        )
+        assert(bad_hop.is_err())
+    }
+}
