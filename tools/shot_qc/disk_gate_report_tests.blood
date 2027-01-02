@@ -192,3 +192,124 @@ test "disk_gate_manifest flags PLATE_IS_8K_MISMATCH when is_8k is true on 3840x2
         }
     }
 }
+
+priv fn make_verified_shot_entry(shot_id: str, total_score: u64, passed: bool, clip_bytes: [u8]) -> DiskShotScoreResult {
+    DiskShotScoreResult {
+        shot_id: shot_id.clone(),
+        total_score,
+        max_score: 100u64,
+        passed,
+        byte_size: clip_bytes.len(),
+        sha256: bs.security.sha256_bytes(clip_bytes),
+        categories: [],
+    }
+}
+
+test "active_chapters scopes verification to ch01 while verifying all digests and failing closed when empty" {
+    provide { std.sys.MemFs } {
+        let ep = "videos/ep_active_scope"
+        std.sys.Fs.make_dir_all("$ep/clips")?
+        std.sys.write_text("$ep/asset_manifest.json", "{\"schema_version\":\"1.0.0\"}")?
+        std.sys.write_text("$ep/episode.json", "{\"slug\":\"ep_active_scope\",\"active_chapters\":[\"ch01\"]}")?
+
+        let c1 = bs.png.encode_rgb_png(4u64, 4u64, Vec.filled(4u64 * 4u64 * 3u64, 40u8))
+        let c2 = bs.png.encode_rgb_png(4u64, 4u64, Vec.filled(4u64 * 4u64 * 3u64, 180u8))
+        std.sys.Fs.write("$ep/clips/ch01_s01_hook.png", c1)?
+        std.sys.Fs.write("$ep/clips/ch02_s01_goals.png", c2)?
+
+        let msha = bs.security.sha256_file("$ep/asset_manifest.json")?
+        let isha1 = compute_episode_inputs_sha256(ep) ?? ""
+        assert isha1.len() == 64u64
+
+        // 1. active_chapters=["ch01"]: ch01=100, frozen ch02=70 (deferred) -> PASS
+        let rep_ok = DiskShotGateReport {
+            schema_version: "1.0.0",
+            video_slug: "ep_active_scope",
+            model_version: ACTIVE_VLM_MODEL_VERSION,
+            seed: LOCAL_SEMANTIC_SEED,
+            manifest_sha256: msha.clone(),
+            inputs_sha256: isha1.clone(),
+            active_chapters: ["ch01"],
+            min_shot_score: 100u64,
+            pass_rate_pct: 100.0,
+            passed: true,
+            shots: [
+                make_verified_shot_entry("ch01_s01_hook", 100u64, true, c1.view_of()),
+                make_verified_shot_entry("ch02_s01_goals", 70u64, false, c2.view_of()),
+            ],
+        }
+        std.sys.write_text("$ep/shot_gate_report.json", std.json.encode(rep_ok))?
+        assert verify_shot_gate_report_matches_clips(ep).is_empty()
+
+        // 2. Active chapter ch01 scores < 100 -> fail closed
+        let rep_ch01_fail = DiskShotGateReport {
+            schema_version: "1.0.0",
+            video_slug: "ep_active_scope",
+            model_version: ACTIVE_VLM_MODEL_VERSION,
+            seed: LOCAL_SEMANTIC_SEED,
+            manifest_sha256: msha.clone(),
+            inputs_sha256: isha1.clone(),
+            active_chapters: ["ch01"],
+            min_shot_score: 100u64,
+            pass_rate_pct: 100.0,
+            passed: true,
+            shots: [
+                make_verified_shot_entry("ch01_s01_hook", 70u64, false, c1.view_of()),
+                make_verified_shot_entry("ch02_s01_goals", 70u64, false, c2.view_of()),
+            ],
+        }
+        std.sys.write_text("$ep/shot_gate_report.json", std.json.encode(rep_ch01_fail))?
+        let ch01_errs = verify_shot_gate_report_matches_clips(ep)
+        assert !ch01_errs.is_empty()
+
+        // 3. Frozen ch02 clip modified on disk -> digest mismatch fails closed even when ch02 is deferred
+        std.sys.write_text("$ep/shot_gate_report.json", std.json.encode(rep_ok))?
+        let c2_mod = bs.png.encode_rgb_png(4u64, 4u64, Vec.filled(4u64 * 4u64 * 3u64, 220u8))
+        std.sys.Fs.write("$ep/clips/ch02_s01_goals.png", c2_mod)?
+        let digest_errs = verify_shot_gate_report_matches_clips(ep)
+        assert !digest_errs.is_empty()
+        std.sys.Fs.write("$ep/clips/ch02_s01_goals.png", c2)?
+
+        // 4. Changing episode.json active_chapters invalidates inputs_sha256; empty active_chapters fails closed on ch02<100
+        std.sys.write_text("$ep/episode.json", "{\"slug\":\"ep_active_scope\"}")?
+        let isha2 = compute_episode_inputs_sha256(ep) ?? ""
+        assert isha2.len() == 64u64 && isha2 != isha1
+        let rep_full = DiskShotGateReport {
+            schema_version: "1.0.0",
+            video_slug: "ep_active_scope",
+            model_version: ACTIVE_VLM_MODEL_VERSION,
+            seed: LOCAL_SEMANTIC_SEED,
+            manifest_sha256: msha.clone(),
+            inputs_sha256: isha2.clone(),
+            active_chapters: [],
+            min_shot_score: 100u64,
+            pass_rate_pct: 100.0,
+            passed: true,
+            shots: [
+                make_verified_shot_entry("ch01_s01_hook", 100u64, true, c1.view_of()),
+                make_verified_shot_entry("ch02_s01_goals", 70u64, false, c2.view_of()),
+            ],
+        }
+        std.sys.write_text("$ep/shot_gate_report.json", std.json.encode(rep_full))?
+        let full_errs = verify_shot_gate_report_matches_clips(ep)
+        assert !full_errs.is_empty()
+    }
+}
+
+test "generate_episode_shot_gate_report_with_root records active_chapters and keeps all shots" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let ep = "videos/ep_gen_scope"
+            std.sys.Fs.make_dir_all("$ep/clips")?
+            std.sys.write_text("$ep/asset_manifest.json", "{\"schema_version\":\"1.0.0\"}")?
+            std.sys.write_text("$ep/episode.json", "{\"slug\":\"ep_gen_scope\",\"active_chapters\":[\"ch-01\"]}")?
+            let p = bs.png.encode_rgb_png(16u64, 16u64, Vec.filled(16u64 * 16u64 * 3u64, 24u8))
+            std.sys.Fs.write("$ep/clips/ch01_s01_hook.png", p)?
+            std.sys.Fs.write("$ep/clips/ch02_s01_goals.png", p)?
+            let rep = generate_episode_shot_gate_report_with_root(ep, [], .None, false, ".")
+            assert rep.active_chapters.len() == 1u64 && rep.active_chapters[0] == "ch01"
+            assert rep.shots.len() == 2u64
+            assert !rep.passed
+        }
+    }
+}

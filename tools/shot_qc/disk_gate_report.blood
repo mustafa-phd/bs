@@ -34,6 +34,7 @@ pub struct DiskShotGateReport {
     pub seed: u64
     pub manifest_sha256: str
     pub inputs_sha256: str = ""
+    pub active_chapters: Vec<str> = []
     pub min_shot_score: u64
     pub pass_rate_pct: f64
     pub clip_pass_rate_pct: f64 = 0.0
@@ -59,7 +60,7 @@ priv fn compute_manifest_sha256(episode_dir: str) -> Option<str> needs { std.sys
 }
 
 /// Computes a deterministic composite freshness digest over `asset_manifest.json`,
-/// `media_manifest.json`, `media_themes.json`, `shot_plan.json`, and optional `shot_theme_map.json`.
+/// `episode.json`, `media_manifest.json`, `media_themes.json`, `shot_plan.json`, `shot_theme_map.json`, and `layout.json`.
 pub fn compute_episode_inputs_sha256(episode_dir: str) -> Option<str> needs { std.sys.Fs } {
     let asset_sha = match try bs.security.sha256_file(std.path.join(episode_dir, "asset_manifest.json")) {
         .Ok(h) => h
@@ -70,6 +71,7 @@ pub fn compute_episode_inputs_sha256(episode_dir: str) -> Option<str> needs { st
     acc.push_str(asset_sha)
     acc.push_str("\n")
     let extra_files: Vec<str> = [
+        "episode.json",
         "media_manifest.json",
         "media_themes.json",
         "shot_plan.json",
@@ -142,6 +144,7 @@ pub fn generate_episode_shot_gate_report_with_root(
     let manifest_valid = sha_opt is .Some(h) && h.len() == 64u64
     let sha = sha_opt ?? "missing_asset_manifest"
     let inputs_sha = compute_episode_inputs_sha256(episode_dir) ?? "missing_episode_inputs"
+    let active_chapters = load_episode_active_chapters(episode_dir)
     let themes = load_episode_media_themes(episode_dir)
     let theme_map = load_shot_theme_map(episode_dir)
     let mp_ctx = load_episode_manifest_plan_context(episode_dir)
@@ -162,12 +165,14 @@ pub fn generate_episode_shot_gate_report_with_root(
 
     let shots: Vec<DiskShotScoreResult> = []
     let existing_ids = Set.new<str>()
+    let active_total = 0u64
     let passed_count = 0u64
+    let active_clip_total = 0u64
     let clip_passed_count = 0u64
     let plate_passed_count = 0u64
     let total_nontext_boxes = 0u64
     let min_nontext_wcag = 21.0
-    let min_score = if png_names.is_empty() && mp_ctx.mappings.is_empty() { 0u64 } else { 100u64 }
+    let min_score = 100u64
     let report_model_ver = LOCAL_SEMANTIC_MODEL_VERSION
     let any_heuristic_vlm = false
 
@@ -213,10 +218,11 @@ pub fn generate_episode_shot_gate_report_with_root(
         let sem = evaluate_dual_clip_plate_semantic(
             shot_id, full, img_opt, stats, themes, theme_map, mp_ctx, external_vlm_bin, require_vlm, repo_root,
         )
+        let in_scope = is_shot_in_active_chapters(shot_id, active_chapters)
         if !sem.model_version.is_empty() {
             report_model_ver = sem.model_version.clone()
         }
-        if sem.model_version.is_empty() || sem.model_version == LOCAL_SEMANTIC_MODEL_VERSION {
+        if in_scope && (sem.model_version.is_empty() || sem.model_version == LOCAL_SEMANTIC_MODEL_VERSION) {
             any_heuristic_vlm = true
         }
         let sem_ok = sem.passed && sem.model_version != LOCAL_SEMANTIC_MODEL_VERSION
@@ -311,8 +317,12 @@ pub fn generate_episode_shot_gate_report_with_root(
         let total = 0u64
         for c in cats { total += c.points }
         let spass = total == 100u64
-        if spass { passed_count += 1u64; clip_passed_count += 1u64 }
-        if total < min_score { min_score = total }
+        if in_scope {
+            active_total += 1u64
+            active_clip_total += 1u64
+            if spass { passed_count += 1u64; clip_passed_count += 1u64 }
+            if total < min_score { min_score = total }
+        }
         existing_ids.insert(shot_id.clone())
         shots.push(DiskShotScoreResult {
             shot_id,
@@ -330,18 +340,22 @@ pub fn generate_episode_shot_gate_report_with_root(
     )
     if !man_model_ver.is_empty() { report_model_ver = man_model_ver }
     for ms in man_shots {
-        if ms.passed { passed_count += 1u64; plate_passed_count += 1u64 }
-        if ms.total_score < min_score { min_score = ms.total_score }
+        if is_shot_in_active_chapters(ms.shot_id, active_chapters) {
+            active_total += 1u64
+            if ms.passed { passed_count += 1u64; plate_passed_count += 1u64 }
+            if ms.total_score < min_score { min_score = ms.total_score }
+        }
         shots.push(ms.clone())
     }
 
-    let rate = if shots.is_empty() { 0.0 } else { (passed_count.to_f64() * 100.0) / shots.len().to_f64() }
-    let clip_rate = if png_names.is_empty() { 0.0 } else { (clip_passed_count.to_f64() * 100.0) / png_names.len().to_f64() }
+    if active_total == 0u64 { min_score = 0u64 }
+    let rate = if active_total == 0u64 { 0.0 } else { (passed_count.to_f64() * 100.0) / active_total.to_f64() }
+    let clip_rate = if active_clip_total == 0u64 { 0.0 } else { (clip_passed_count.to_f64() * 100.0) / active_clip_total.to_f64() }
     let plate_rate = if man_shots.is_empty() { 0.0 } else { (plate_passed_count.to_f64() * 100.0) / man_shots.len().to_f64() }
     let vlm_incomplete = any_heuristic_vlm || report_model_ver == LOCAL_SEMANTIC_MODEL_VERSION
     if vlm_incomplete && min_score >= 100u64 { min_score = 99u64 }
     if !stray_mp4s.is_empty() && min_score >= 100u64 { min_score = 0u64 }
-    let ep_ok = !shots.is_empty() && passed_count == shots.len() && min_score == 100u64 && !vlm_incomplete && stray_mp4s.is_empty()
+    let ep_ok = active_total > 0u64 && passed_count == active_total && min_score == 100u64 && !vlm_incomplete && stray_mp4s.is_empty()
     let rep_status = if ep_ok { "PASS" } else if vlm_incomplete { "INCOMPLETE" } else { "FAIL" }
     DiskShotGateReport {
         schema_version: "1.0.0",
@@ -350,6 +364,7 @@ pub fn generate_episode_shot_gate_report_with_root(
         seed: LOCAL_SEMANTIC_SEED,
         manifest_sha256: sha,
         inputs_sha256: inputs_sha,
+        active_chapters,
         min_shot_score: min_score,
         pass_rate_pct: rate,
         clip_pass_rate_pct: clip_rate,
