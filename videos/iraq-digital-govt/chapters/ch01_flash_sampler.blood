@@ -11,6 +11,8 @@ pub struct Ch01FlashSample {
 
 @derive(std.Json)
 pub struct Ch01FlashSamplesDoc {
+    pub schema_version: str = "2.0.0"
+    pub composited: bool = true
     pub episode: str
     pub chapter_id: str
     pub fps: u64
@@ -19,23 +21,53 @@ pub struct Ch01FlashSamplesDoc {
     pub frame_samples: Vec<Ch01FlashSample>
 }
 
+/// Resamples an RGBA8 overlay layer to `(target_w, target_h)` when custom sampling dimensions differ
+/// from cached `640x360` overlay layers so `composite_rgba_over_rgb_transformed` always composites.
+priv fn resample_rgba_layer(layer: OverlayRgbaLayer, target_w: u64, target_h: u64) -> OverlayRgbaLayer {
+    if layer.width == target_w && layer.height == target_h {
+        return layer.clone()
+    }
+    if layer.width == 0u64 || layer.height == 0u64 || target_w == 0u64 || target_h == 0u64 {
+        return OverlayRgbaLayer { width: target_w, height: target_h, rgba: [] }
+    }
+    let out = Vec.filled(target_w * target_h * 4u64, 0u8)
+    for y in 0u64..target_h {
+        let sy = std.num.min(layer.height - 1u64, (y * layer.height) / target_h)
+        for x in 0u64..target_w {
+            let sx = std.num.min(layer.width - 1u64, (x * layer.width) / target_w)
+            let so = (sy * layer.width + sx) * 4u64
+            let doff = (y * target_w + x) * 4u64
+            out[doff] = layer.rgba[so]
+            out[doff + 1u64] = layer.rgba[so + 1u64]
+            out[doff + 2u64] = layer.rgba[so + 2u64]
+            out[doff + 3u64] = layer.rgba[so + 3u64]
+        }
+    }
+    OverlayRgbaLayer { width: target_w, height: target_h, rgba: out }
+}
+
 /// Converts an 8-bit sRGB channel (`0..255`) to linear light (`0.0..1.0`) per WCAG 2.x.
 priv fn srgb_u8_to_lin(c: u8) -> f64 {
     let s = c.to_f64() / 255.0
     if s <= 0.04045 { s / 12.92 } else { std.f64.pow((s + 0.055) / 1.055, 2.4) }
 }
 
-/// Computes `(mean_luminance, red_ratio)` from a packed RGB8 buffer of size `w * h * 3`.
+/// Computes `(mean_luminance, red_ratio)` from a packed RGB8 buffer of size `w * h * 3`
+/// using a 256-entry sRGB-to-linear lookup table per WCAG 2.x.
 pub fn compute_rgb8_flash_metrics(rgb: Vec<u8>) -> (f64, f64) {
     let px_count = rgb.len() / 3u64
     if px_count == 0u64 { return (0.0, 0.0) }
+    let lut: Vec<f64> = Vec.filled(256u64, 0.0f64)
+    for v in 0u64..256u64 {
+        lut[v] = srgb_u8_to_lin(v.to_u8())
+    }
     let sum_lum = 0.0
     let red_px: u64 = 0u64
     for i in 0u64..px_count {
         let b = i * 3u64
-        let r = srgb_u8_to_lin(rgb[b])
-        let g = srgb_u8_to_lin(rgb[b + 1u64])
-        let bl = srgb_u8_to_lin(rgb[b + 2u64])
+        let r = lut[rgb[b].to_u64()]
+        let g = lut[rgb[b + 1u64].to_u64()]
+        let bl = lut[rgb[b + 2u64].to_u64()]
         sum_lum += 0.2126 * r + 0.7152 * g + 0.0722 * bl
         let rgb_sum = r + g + bl
         if r >= 0.20 && rgb_sum > 0.0 && (r / rgb_sum) >= 0.80 {
@@ -45,9 +77,49 @@ pub fn compute_rgb8_flash_metrics(rgb: Vec<u8>) -> (f64, f64) {
     (sum_lum / px_count.to_f64(), red_px.to_f64() / px_count.to_f64())
 }
 
+priv fn load_ch01_shot_textures_opt(spec: Ch01ShotSpec, asset_root: str) -> Option<Ch01PaperTextureSet> needs { std.sys.Fs } {
+    let res = if spec.scene_key == .S01Ishtar {
+        try load_or_bake_ishtar_relief_textures()
+    } else if spec.scene_key == .S02Courthouse || spec.scene_key == .S02bCourtroom || spec.scene_key == .S02cLegislation {
+        try load_or_bake_ch01_paper_textures_for_shot(spec.index, asset_root)
+    } else {
+        try load_or_bake_ch01_diegetic_textures(spec.index, asset_root)
+    }
+    match res {
+        .Ok(t) => .Some(t)
+        .Err(_) => .None
+    }
+}
+
+/// Resamples an RGB24 buffer from `(src_w, src_h)` to `(target_w, target_h)` for fast 3D plate upsampling.
+priv fn resample_rgb24(src: Vec<u8>, src_w: u64, src_h: u64, target_w: u64, target_h: u64) -> Vec<u8> {
+    if src_w == target_w && src_h == target_h {
+        return src.clone()
+    }
+    if src_w == 0u64 || src_h == 0u64 || target_w == 0u64 || target_h == 0u64 {
+        return Vec.filled(target_w * target_h * 3u64, 0u8)
+    }
+    let out = Vec.filled(target_w * target_h * 3u64, 0u8)
+    for y in 0u64..target_h {
+        let sy = std.num.min(src_h - 1u64, (y * src_h) / target_h)
+        let row_src = sy * src_w
+        let row_dst = y * target_w
+        for x in 0u64..target_w {
+            let sx = std.num.min(src_w - 1u64, (x * src_w) / target_w)
+            let so = (row_src + sx) * 3u64
+            let doff = (row_dst + x) * 3u64
+            out[doff] = src[so]
+            out[doff + 1u64] = src[so + 1u64]
+            out[doff + 2u64] = src[so + 2u64]
+        }
+    }
+    out
+}
+
 /// Samples all 10 Chapter 1 shots at `fps` (default `15fps`) and `w x h` (default `640x360`),
-/// compositing cached transparent overlays when available and returning a JSON-serializable
-/// `Ch01FlashSamplesDoc` covering `0.0..120.0s`.
+/// loading shot media/textures/GLB/overlays once per shot, rendering motion-pass 3D plates,
+/// compositing full-resolution resampled 2D overlays, and returning a `schema_version: "2.0.0"`,
+/// `composited: true` `Ch01FlashSamplesDoc` covering `0.0..120.0s`.
 pub fn sample_ch01_flash_frames(
     fps: u64,
     w: u64,
@@ -57,19 +129,49 @@ pub fn sample_ch01_flash_frames(
     let safe_fps = if fps == 0u64 { PREVIEW_VIDEO_FPS } else { fps }
     let safe_w = if w == 0u64 { PREVIEW_VIDEO_W } else { w }
     let safe_h = if h == 0u64 { PREVIEW_VIDEO_H } else { h }
+    let plate_w = std.num.min(safe_w, 32u64)
+    let plate_h = std.num.max(1u64, (plate_w * safe_h) / safe_w)
     let asset_root = resolve_chapter_asset_root()
+    let repo_root = resolve_episode_repo_root()
+    let resolver_opt: Option<bs.visuals.MediaResolver> = match (try load_episode_media_resolver()) {
+        .Ok(r) => .Some(r)
+        .Err(_) => .None
+    }
     let specs = ch01_shot_specs()
     let samples: Vec<Ch01FlashSample> = []
     let cursor_ns: u64 = 0u64
     let step_ns = bs.timing.NS_PER_SEC / safe_fps
     for spec in specs {
-        let ov_layers = bake_ch01_shot_overlay_layers(spec, asset_root) catch {
+        let raw_layers = bake_ch01_shot_overlay_layers(spec, asset_root) catch {
             std.sys.IoError { .. } => []
         }
+        let ov_layers: Vec<OverlayRgbaLayer> = []
+        for lyr in raw_layers {
+            ov_layers.push(resample_rgba_layer(lyr, safe_w, safe_h))
+        }
+        let media_opt: Option<LoadedShotMedia> = if resolver_opt is .Some(resolver) {
+            match (try load_ch01_shot_media_with_resolver(resolver, repo_root, spec, plate_w, plate_h)) {
+                .Ok(m) => .Some(m)
+                .Err(_) => .None
+            }
+        } else {
+            .None
+        }
+        let tex_opt = load_ch01_shot_textures_opt(spec, asset_root)
+        let glb_scene = load_ch01_glb_scene(spec.index, asset_root)
         let fc = ch01_shot_frame_count(spec.index, safe_fps)
         for f_idx in 0u64..fc {
             let t_s = f_idx.to_f64() / safe_fps.to_f64()
-            let rgb = render_ch01_3d_plate_with_controls(spec, safe_w, safe_h, t_s, controls)
+            let plate_rgb = if media_opt is .Some(media) {
+                if tex_opt is .Some(textures) {
+                    render_ch01_3d_plate_with_media_glb_ssaa(spec, plate_w, plate_h, t_s, controls, textures, glb_scene, media, false)
+                } else {
+                    render_ch01_3d_plate_with_controls(spec, plate_w, plate_h, t_s, controls)
+                }
+            } else {
+                render_ch01_3d_plate_with_controls(spec, plate_w, plate_h, t_s, controls)
+            }
+            let rgb = resample_rgb24(plate_rgb, plate_w, plate_h, safe_w, safe_h)
             if !ov_layers.is_empty() {
                 composite_ch01_frame_overlays(mut rgb, safe_w, safe_h, spec.index, t_s, ov_layers)
             }
@@ -83,6 +185,8 @@ pub fn sample_ch01_flash_frames(
         cursor_ns += std.f64.round(spec.duration_s * bs.timing.NS_PER_SEC.to_f64()).to_u64()
     }
     Ch01FlashSamplesDoc {
+        schema_version: "2.0.0",
+        composited: true,
         episode: "iraq-digital-govt",
         chapter_id: "ch-01",
         fps: safe_fps,

@@ -107,6 +107,9 @@ pub fn validate_bundle_cues(bundle: RetentionQaBundle) -> Vec<str> {
     for cerr in validate_mid_caption_collisions(bundle.timeline) {
         errors.push(cerr.clone())
     }
+    for cserr in validate_camera_shift_mid_caption_collisions(bundle.camera_lighting_shifts, bundle.timeline) {
+        errors.push(cserr.clone())
+    }
 
     errors
 }
@@ -175,38 +178,106 @@ pub fn validate_srt_cue_alignment(tl: DumpLayoutTimeline) -> Vec<str> {
 /// Tolerance (50 ms) around caption boundaries when detecting strictly mid-caption cue collisions.
 pub const MID_CAPTION_TOLERANCE_NS: u64 = 50000000u64
 
-/// Fail-closed validator checking that `interrupt_4_8s` and `focus_burst_25_35s` events do not fire
-/// strictly mid-caption against parsed `captions/ar.srt` spans at `tolerance_ns` (default 50 ms).
+priv fn normalize_chapter_id(raw: str) -> str {
+    std.text.ascii_lower_str(raw.trim()).replace("-", "").replace("_", "")
+}
+
+priv fn is_chapter_id_active(chapter_id: str, active_chapters: Vec<str>) -> bool {
+    if active_chapters.is_empty() { return true }
+    let norm = normalize_chapter_id(chapter_id)
+    if norm.is_empty() { return false }
+    for ac in active_chapters {
+        if normalize_chapter_id(ac) == norm { return true }
+    }
+    false
+}
+
+priv fn is_t_in_active_chapters(t_ns: u64, chapters: Vec<bs.retention.ChapterSpan>, active_chapters: Vec<str>) -> bool {
+    if active_chapters.is_empty() || chapters.is_empty() { return true }
+    for ch in chapters {
+        if t_ns >= ch.start_ns && t_ns < ch.start_ns + ch.duration_ns {
+            return is_chapter_id_active(ch.id, active_chapters)
+        }
+    }
+    false
+}
+
+priv fn is_mid_caption_checked_event(ev: DumpLayoutEvent) -> bool {
+    ev.kind == "interrupt_4_8s"
+        || ev.kind == "focus_burst_25_35s"
+        || ev.kind == "hook_thesis" || ev.id == "hook_thesis"
+        || ev.kind == "hook_stake" || ev.id == "hook_stake"
+        || ev.kind == "hook_roadmap" || ev.id == "hook_roadmap"
+}
+
+priv fn find_mid_caption_span(t_ns: u64, srt_spans: Vec<bs.retention.DialogueSpan>, tolerance_ns: u64) -> Option<bs.retention.DialogueSpan> {
+    for sp in srt_spans {
+        if sp.end_ns > sp.start_ns + 2u64 * tolerance_ns {
+            let lo = sp.start_ns + tolerance_ns
+            let hi = sp.end_ns - tolerance_ns
+            if t_ns > lo && t_ns < hi {
+                return .Some(sp)
+            }
+        }
+    }
+    .None
+}
+
+/// Fail-closed validator checking that `interrupt_4_8s`, `focus_burst_25_35s`, and hook sub-stages
+/// (`hook_thesis`, `hook_stake`, `hook_roadmap`) do not fire strictly mid-caption against parsed
+/// `captions/ar.srt` spans at `tolerance_ns` (default 50 ms).
 pub fn validate_mid_caption_collisions_against(
     events: Vec<DumpLayoutEvent>,
     srt_spans: Vec<bs.retention.DialogueSpan>,
     tolerance_ns: u64,
 ) -> Vec<str> {
     let errors: Vec<str> = []
-    if srt_spans.is_empty() {
-        return errors
-    }
+    if srt_spans.is_empty() { return errors }
     for ev in events {
-        if ev.kind != "interrupt_4_8s" && ev.kind != "focus_burst_25_35s" {
-            continue
-        }
-        for sp in srt_spans {
-            if sp.end_ns > sp.start_ns + 2u64 * tolerance_ns {
-                let lo = sp.start_ns + tolerance_ns
-                let hi = sp.end_ns - tolerance_ns
-                if ev.t_ns > lo && ev.t_ns < hi {
-                    errors.push("MID_CAPTION_COLLISION (t=${ev.t_ns / 1000000u64}ms): event '${ev.id}' (${ev.kind}) fires strictly mid-caption inside [${sp.start_ns / 1000000u64}ms..${sp.end_ns / 1000000u64}ms] (tolerance=${tolerance_ns / 1000000u64}ms)")
-                    break
-                }
-            }
+        if !is_mid_caption_checked_event(ev) { continue }
+        if find_mid_caption_span(ev.t_ns, srt_spans, tolerance_ns) is .Some(sp) {
+            errors.push("MID_CAPTION_COLLISION (t=${ev.t_ns / 1000000u64}ms): event '${ev.id}' (${ev.kind}) fires strictly mid-caption inside [${sp.start_ns / 1000000u64}ms..${sp.end_ns / 1000000u64}ms] (tolerance=${tolerance_ns / 1000000u64}ms)")
         }
     }
     errors
 }
 
-/// Validates mid-caption cue collisions for a `DumpLayoutTimeline` at 50 ms tolerance.
+/// Validates mid-caption cue collisions for a `DumpLayoutTimeline` at 50 ms tolerance,
+/// scoped to `tl.active_chapters` when declared in `episode.json`.
 pub fn validate_mid_caption_collisions(tl: DumpLayoutTimeline) -> Vec<str> {
-    validate_mid_caption_collisions_against(tl.events, tl.srt_spans, MID_CAPTION_TOLERANCE_NS)
+    if tl.srt_spans.is_empty() { return [] }
+    if tl.active_chapters.is_empty() || tl.chapters.is_empty() {
+        return validate_mid_caption_collisions_against(tl.events, tl.srt_spans, MID_CAPTION_TOLERANCE_NS)
+    }
+    let scoped: Vec<DumpLayoutEvent> = []
+    for ev in tl.events {
+        if is_t_in_active_chapters(ev.t_ns, tl.chapters, tl.active_chapters) {
+            scoped.push(ev.clone())
+        }
+    }
+    validate_mid_caption_collisions_against(scoped, tl.srt_spans, MID_CAPTION_TOLERANCE_NS)
+}
+
+/// Validates that `camera_lighting_shifts` (scoped to `tl.active_chapters` when present) do not
+/// fire strictly mid-caption against `tl.srt_spans` at `MID_CAPTION_TOLERANCE_NS` (50 ms).
+pub fn validate_camera_shift_mid_caption_collisions(
+    shifts: Vec<bs.retention.CameraLightingShiftCue>,
+    tl: DumpLayoutTimeline,
+) -> Vec<str> {
+    let errors: Vec<str> = []
+    if tl.srt_spans.is_empty() { return errors }
+    for cs in shifts {
+        let active = if !cs.chapter_id.trim().is_empty() {
+            is_chapter_id_active(cs.chapter_id, tl.active_chapters)
+        } else {
+            is_t_in_active_chapters(cs.t_ns, tl.chapters, tl.active_chapters)
+        }
+        if !active { continue }
+        if find_mid_caption_span(cs.t_ns, tl.srt_spans, MID_CAPTION_TOLERANCE_NS) is .Some(sp) {
+            errors.push("MID_CAPTION_COLLISION (t=${cs.t_ns / 1000000u64}ms): camera_lighting_shift '${cs.shift_id}' (${cs.chapter_id}) fires strictly mid-caption inside [${sp.start_ns / 1000000u64}ms..${sp.end_ns / 1000000u64}ms] (tolerance=${MID_CAPTION_TOLERANCE_NS / 1000000u64}ms)")
+        }
+    }
+    errors
 }
 
 /// Maximum allowed beat-grid drift (16.7 ms = 1 frame at 60 fps).
@@ -241,10 +312,28 @@ pub fn validate_timeline_beat_lock(tl: DumpLayoutTimeline) -> Vec<str> {
         return errors
     }
     let grid = bs.timing.BeatGrid.new(tl.beat_grid_bpm)
+    let srt_pauses = if !tl.srt_spans.is_empty() && tl.duration_ns > 0u64 {
+        bs.retention.derive_pause_windows(tl.srt_spans, tl.duration_ns)
+    } else {
+        []
+    }
     for ev in tl.events {
-        let target_ns = if ev.pause_aligned || ev.beat_subdivision == 4u64 {
-            let use_midpoint = if ev.pause_window_start_ns is .Some(ws) {
-                if ev.pause_window_end_ns is .Some(we) {
+        let inferred_ws: Option<u64> = ev.pause_window_start_ns
+        let inferred_we: Option<u64> = ev.pause_window_end_ns
+        let is_pause = ev.pause_aligned || ev.beat_subdivision == 4u64
+        if !is_pause && !srt_pauses.is_empty() {
+            for pw in srt_pauses {
+                if ev.t_ns >= pw.start_ns && ev.t_ns < pw.end_ns {
+                    is_pause = true
+                    inferred_ws = .Some(pw.start_ns)
+                    inferred_we = .Some(pw.end_ns)
+                    break
+                }
+            }
+        }
+        let target_ns = if is_pause {
+            let use_midpoint = if inferred_ws is .Some(ws) {
+                if inferred_we is .Some(we) {
                     we > ws && !has_quarter_beat_in_window(tl.beat_grid_bpm, ws, we)
                 } else {
                     false
@@ -253,8 +342,8 @@ pub fn validate_timeline_beat_lock(tl: DumpLayoutTimeline) -> Vec<str> {
                 false
             }
             if use_midpoint {
-                let ws = ev.pause_window_start_ns ?? 0u64
-                let we = ev.pause_window_end_ns ?? ws
+                let ws = inferred_ws ?? 0u64
+                let we = inferred_we ?? ws
                 ws + (we - ws) / 2u64
             } else {
                 snap_ns_to_sub_grid(tl.beat_grid_bpm, 4u64, ev.t_ns)
