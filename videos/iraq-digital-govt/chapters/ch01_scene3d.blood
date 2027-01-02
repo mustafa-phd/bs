@@ -131,7 +131,7 @@ priv fn shade_hit(
     } else if is_diegetic {
         (eval_diegetic_pbr(mat_id, shot_idx, p, t_s, textures), n_in)
     } else {
-        (bs.visuals.eval_arch_pbr(mat_id, p, accent_lin), eval_branch_edu_normal(mat_id, p, n_in))
+        (bs.visuals.eval_arch_pbr(mat_id, p, accent_lin), bs.visuals.eval_branch_edu_normal(mat_id, p, n_in))
     }
     let ao = calc_ao(p, n_in, shot_idx, t_s)
 
@@ -343,14 +343,26 @@ priv fn eval_ch01_camera_ray(
         let fog = 1.0 - std.f64.exp(-hit_d * hit_d * cam.fog_density)
         bs.visuals.v3_mix(shaded, cam.fog_col, std.num.clamp(fog, 0.0, 0.82))
     } else if backdrop_mode == .HybridPlateAndHdri && media.plate_width > 0u64 && media.plate_height > 0u64 && media.plate_rgb.len() >= media.plate_width * media.plate_height * 3u64 {
-        let plate_lin = bs.visuals.sample_plate_rgb_bilinear(media.plate_rgb.view_of(), media.plate_width, media.plate_height, screen_u, screen_v)
+        let pu = if shot_idx == 6u64 { std.num.clamp(screen_u + 0.14, 0.0, 1.0) } else { screen_u }
+        let pv = if shot_idx == 6u64 { std.num.clamp(0.34 + screen_v * 1.25, 0.0, 0.96) } else { screen_v }
+        let plate_lin = bs.visuals.sample_plate_rgb_bilinear(media.plate_rgb.view_of(), media.plate_width, media.plate_height, pu, pv)
         let proc_sky = bs.visuals.eval_arch_env(rd, cam.env_mode, accent_lin)
         let sky_base = if media.hdri.is_valid() {
             bs.visuals.v3_mix(proc_sky, soft_clamp_hdri(bs.visuals.sample_hdri_equirect(media.hdri, rd)), 0.25)
         } else {
             proc_sky
         }
-        bs.visuals.v3_mix(sky_base, bs.visuals.v3_scale(plate_lin, 0.85), 0.72)
+        if shot_idx == 6u64 {
+            let sunset_w = std.num.clamp(screen_v * 2.2, 0.0, 1.0)
+            let warm_plate = bs.visuals.v3(
+                plate_lin.x * (1.28 + 0.22 * sunset_w),
+                plate_lin.y * (0.88 + 0.06 * sunset_w),
+                plate_lin.z * (0.50 - 0.12 * sunset_w),
+            )
+            bs.visuals.v3_mix(sky_base, warm_plate, 0.92)
+        } else {
+            bs.visuals.v3_mix(sky_base, bs.visuals.v3_scale(plate_lin, 0.85), 0.72)
+        }
     } else if shot_idx == 1u64 {
         eval_ishtar_sky(rd)
     } else {
@@ -401,9 +413,9 @@ pub fn render_ch01_3d_plate_with_media_glb_ssaa(
 
     let accent_srgb = shot_accent_color(spec.accent_kind)
     let accent_lin = bs.visuals.v3(
-        std.f64.pow(accent_srgb.r.to_f64() / 255.0, 2.2),
-        std.f64.pow(accent_srgb.g.to_f64() / 255.0, 2.2),
-        std.f64.pow(accent_srgb.b.to_f64() / 255.0, 2.2),
+        color.from_srgb_u8(accent_srgb.r).to_f64(),
+        color.from_srgb_u8(accent_srgb.g).to_f64(),
+        color.from_srgb_u8(accent_srgb.b).to_f64(),
     )
 
     let wf = width.to_f64()
@@ -412,39 +424,25 @@ pub fn render_ch01_3d_plate_with_media_glb_ssaa(
 
     let full_ssaa = enable_ssaa && width >= 640u64
     let cfg = ch01_raymarch_config(spec.index, full_ssaa)
+    let (oxs, oys) = bs.visuals.ssaa_2x2_offsets(full_ssaa)
+    let n_samples = oxs.len()
+    let inv_samples = 1.0 / n_samples.to_f64()
 
     for y in 0..height {
         let uy = y.to_f64() / hf
         let vig = composition_scrim(spec.composition_kind, uy) * exp_gain
         for x in 0..width {
-            let lin_avg = if full_ssaa {
-                let acc = bs.visuals.v3(0.0, 0.0, 0.0)
-                for si in 0..4u64 {
-                    let (ox, oy): (f64, f64) = match si {
-                        0u64 => (0.25, 0.375),
-                        1u64 => (0.75, 0.125),
-                        2u64 => (0.125, 0.75),
-                        _ => (0.625, 0.875),
-                    }
-                    let su = (x.to_f64() + ox) / wf
-                    let sv = (y.to_f64() + oy) / hf
-                    let ny = 1.0 - 2.0 * sv
-                    let nx = (2.0 * su - 1.0) * aspect
-                    let rd = bs.visuals.camera_ray_dir(basis, nx, ny)
-                    let (lin_s, _) = eval_ch01_camera_ray(eye, rd, spec.index, cam, cfg, t_s, accent_lin, shade_anim, textures, glb_scene, spec.backdrop_mode, media, su, sv)
-                    acc = bs.visuals.v3_add(acc, lin_s)
-                }
-                bs.visuals.v3_scale(acc, 0.25)
-            } else {
-                let su0 = (x.to_f64() + 0.5) / wf
-                let sv0 = (y.to_f64() + 0.5) / hf
-                let ny0 = 1.0 - 2.0 * sv0
-                let nx0 = (2.0 * su0 - 1.0) * aspect
-                let rd0 = bs.visuals.camera_ray_dir(basis, nx0, ny0)
-                let (lin0, _) = eval_ch01_camera_ray(eye, rd0, spec.index, cam, cfg, t_s, accent_lin, shade_anim, textures, glb_scene, spec.backdrop_mode, media, su0, sv0)
-                lin0
+            let acc = math.DVec3.new(0.0, 0.0, 0.0)
+            for si in 0..n_samples {
+                let su = (x.to_f64() + oxs[si]) / wf
+                let sv = (y.to_f64() + oys[si]) / hf
+                let ny = 1.0 - 2.0 * sv
+                let nx = (2.0 * su - 1.0) * aspect
+                let rd = bs.visuals.camera_ray_dir(basis, nx, ny)
+                let (lin_s, _) = eval_ch01_camera_ray(eye, rd, spec.index, cam, cfg, t_s, accent_lin, shade_anim, textures, glb_scene, spec.backdrop_mode, media, su, sv)
+                acc = math.DVec3.add(acc, math.DVec3.new(lin_s.x, lin_s.y, lin_s.z))
             }
-            let sc_lin = bs.visuals.v3_scale(lin_avg, vig)
+            let sc_lin = math.DVec3.scale(acc, inv_samples * vig)
             let idx = (y * width + x) * 3u64
             lin_buf[idx] = sc_lin.x
             lin_buf[idx + 1u64] = sc_lin.y
