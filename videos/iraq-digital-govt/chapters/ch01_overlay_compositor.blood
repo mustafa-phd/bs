@@ -4,58 +4,40 @@
 /// translation, scale, and opacity transforms.
 namespace bs.iraq_digital_govt
 
-/// Returns the number of discrete highlight/beat overlay states to bake for Chapter 1 `shot_idx` (`1..=10`),
-/// dispatched by semantic `Ch01SceneKey`.
+/// Returns the number of cached static card layers to bake for Chapter 1 `shot_idx` (`1..=10`).
+/// Static cards are cached once per shot (`2` beats for `S02Courthouse`), while gauges and
+/// telemetry animate continuously per frame in pure Blood (`composite_ch01_live_telemetry_rgb`).
 pub fn ch01_overlay_state_count(shot_idx: u64) -> u64 {
     match ch01_scene_key_for_shot(shot_idx) {
-        .S01Ishtar => 3u64
         .S02Courthouse => 2u64
-        .S03Datacenter => 3u64
-        .S04OilToServer => 2u64
-        .S05GtmiObservatory => 4u64
-        .S07CompressionHall => 4u64
-        .S08Rotunda => 4u64
         _ => 1u64
     }
 }
 
-/// Returns deterministic beat-state timestamps (in seconds) for baking cached RGBA overlay layers
-/// once per beat state for any Chapter 1 shot (`1..=10`).
-/// `S05Gtmi` bakes 4 progressive timestamps across its one-shot spring settle window (`0.15s..1.85s`).
+/// Returns deterministic static-card bake timestamps (in seconds) for any Chapter 1 shot (`1..=10`).
 pub fn ch01_beat_timestamps_for_shot(spec: Ch01ShotSpec) -> Vec<f64> {
-    if spec.scene_key == .S02Courthouse {
+    if ch01_overlay_state_count(spec.index) >= 2u64 {
         let dur_s = spec.duration_s
         return [dur_s * 0.15, dur_s * 0.72]
     }
-    if spec.scene_key == .S05GtmiObservatory {
-        return [0.15, 0.55, 1.05, 1.85]
-    }
-    let count = ch01_overlay_state_count(spec.index)
-    let out: Vec<f64> = []
-    // At 120 BPM (0.5s/beat) and beats_per_state=3, each slot spans 1.5s.
-    for slot in 0u64..count {
-        let t_slot = slot.to_f64() * 1.5 + 0.75
-        out.push(t_slot)
-    }
-    out
+    [spec.hero_t_s]
 }
 
-/// Evaluates the active cached overlay layer index for `(shot_idx, t_s, layer_count)`.
-/// For `S05Gtmi`, sweeps monotonically once across its spring settle window (`0.0..1.5s`)
-/// and clamps to `layer_count - 1` (zero modulo loop).
+/// Evaluates the monotonic active overlay layer index for `(shot_idx, t_s, layer_count)`.
+/// Sweeps monotonically once and clamps to `layer_count - 1` (zero modulo snap-back).
 pub fn eval_ch01_overlay_layer_index(shot_idx: u64, t_s: f64, layer_count: u64) -> u64 {
     if layer_count <= 1u64 {
         return 0u64
     }
-    if ch01_scene_key_for_shot(shot_idx) == .S05GtmiObservatory {
-        let settle_s = 1.5
-        let clamped_t = std.num.clamp(t_s, 0.0, settle_s)
-        let frac = clamped_t / settle_s
-        let idx = std.f64.floor(frac * (layer_count - 1u64).to_f64() + 0.0001).to_u64()
-        return std.num.min(idx, layer_count - 1u64)
+    let settle_s = if ch01_scene_key_for_shot(shot_idx) == .S05GtmiObservatory {
+        1.5
+    } else {
+        std.num.max(ch01_shot_duration_s(shot_idx), 1.0)
     }
-    let anim = eval_ch01_overlay_anim(shot_idx, t_s)
-    anim.active_slot % layer_count
+    let clamped_t = std.num.clamp(t_s, 0.0, settle_s)
+    let frac = clamped_t / settle_s
+    let idx = std.f64.floor(frac * (layer_count - 1u64).to_f64() + 0.0001).to_u64()
+    std.num.min(idx, layer_count - 1u64)
 }
 
 /// Evaluates smooth quintic overlay opacity in `[0.0, 1.0]` for Chapter 1 shots.
@@ -102,8 +84,100 @@ pub fn composite_rgba_over_rgb_transformed(
     bs.visuals.composite_rgba_over_rgb_transformed(mut rgb, width, height, shared_layer, dx_px, dy_px, scale, opacity)
 }
 
-/// Composites the active cached Chapter 1 beat-state RGBA layer(s) onto `rgb` at timestamp `t_s`
-/// using `eval_ch01_overlay_anim` translation, scale, and shot-specific opacity curves.
+priv fn blend_rgb_px(mut rgb: Vec<u8>, width: u64, height: u64, x: i64, y: i64, c: bs.tokens.Srgb, alpha: f64) {
+    if x < 0i64 || y < 0i64 { return }
+    let xu = x.to_u64()
+    let yu = y.to_u64()
+    if xu >= width || yu >= height { return }
+    let idx = (yu * width + xu) * 3u64
+    if idx + 2u64 >= rgb.len() { return }
+    let a = std.num.clamp(alpha, 0.0, 1.0)
+    let ia = 1.0 - a
+    rgb[idx] = std.f64.round(rgb[idx].to_f64() * ia + c.r.to_f64() * a).to_u8()
+    rgb[idx + 1u64] = std.f64.round(rgb[idx + 1u64].to_f64() * ia + c.g.to_f64() * a).to_u8()
+    rgb[idx + 2u64] = std.f64.round(rgb[idx + 2u64].to_f64() * ia + c.b.to_f64() * a).to_u8()
+}
+
+priv fn draw_telemetry_needle(
+    mut rgb: Vec<u8>,
+    width: u64,
+    height: u64,
+    cx: f64,
+    cy: f64,
+    radius: f64,
+    angle_rad: f64,
+    col: bs.tokens.Srgb,
+    alpha: f64,
+) {
+    let steps = 20u64
+    let dx = std.f64.cos(angle_rad)
+    let dy = std.f64.sin(angle_rad)
+    for si in 0u64..=steps {
+        let r = radius * (si.to_f64() / steps.to_f64())
+        let px = std.f64.round(cx + dx * r).to_i64()
+        let py = std.f64.round(cy + dy * r).to_i64()
+        blend_rgb_px(mut rgb, width, height, px, py, col, alpha)
+        blend_rgb_px(mut rgb, width, height, px + 1i64, py, col, alpha * 0.7)
+    }
+}
+
+/// Evaluates smooth one-shot cubic-out GTMI telemetry progress `(iraq, regional, global)`
+/// over `0.0..1.5s` (monotonically settling at `(0.425, 0.68, 0.85)` with zero backward jump).
+pub fn eval_ch01_gtmi_telemetry(t_s: f64) -> (f64, f64, f64) {
+    let u = std.num.clamp(t_s / 1.5, 0.0, 1.0)
+    let inv = 1.0 - u
+    let ease = 1.0 - inv * inv * inv
+    (0.425 * ease, 0.68 * ease, 0.85 * ease)
+}
+
+/// Pure-Blood continuous per-frame animated telemetry (GTMI gauge needles & smooth shot progress bar)
+/// rendered directly over the cached static card without discrete PNG swapping or modulo jumps.
+pub fn composite_ch01_live_telemetry_rgb(
+    mut rgb: Vec<u8>,
+    width: u64,
+    height: u64,
+    shot_idx: u64,
+    t_s: f64,
+    opacity: f64,
+) {
+    if opacity <= 0.01 || width < 64u64 || height < 36u64 {
+        return
+    }
+    let sx = width.to_f64() / 1280.0
+    let sy = height.to_f64() / 720.0
+    let key = ch01_scene_key_for_shot(shot_idx)
+    let dur_s = std.num.max(ch01_shot_duration_s(shot_idx), 0.1)
+    let prog = std.num.clamp(t_s / dur_s, 0.0, 1.0)
+    let gold = bs.tokens.Srgb.rgb(245u8, 196u8, 81u8)
+    let teal = bs.tokens.Srgb.rgb(45u8, 212u8, 191u8)
+
+    // Smooth continuous per-frame accent telemetry bar along top-right safe header rail
+    let bar_x0 = std.f64.round((1152.0 - 240.0 * prog) * sx).to_i64()
+    let bar_x1 = std.f64.round(1152.0 * sx).to_i64()
+    let bar_y = std.f64.round(74.0 * sy).to_i64()
+    let x = bar_x0
+    while x <= bar_x1 {
+        blend_rgb_px(mut rgb, width, height, x, bar_y, gold, opacity * 0.92)
+        blend_rgb_px(mut rgb, width, height, x, bar_y + 1i64, gold, opacity * 0.65)
+        x += 1i64
+    }
+
+    // Continuous per-frame animated GTMI radial gauge needles on S05GtmiObservatory
+    if key == .S05GtmiObservatory {
+        let (iraq_s, reg_s, glob_s) = eval_ch01_gtmi_telemetry(t_s)
+        let rad = 32.0 * sy
+        let cy = 342.0 * sy
+        let a_iraq = -2.35619 + iraq_s * 3.14159
+        let a_reg = -2.35619 + reg_s * 3.14159
+        let a_glob = -2.35619 + glob_s * 3.14159
+        draw_telemetry_needle(mut rgb, width, height, 1020.0 * sx, cy, rad, a_iraq, gold, opacity)
+        draw_telemetry_needle(mut rgb, width, height, 812.0 * sx, cy, rad, a_reg, teal, opacity)
+        draw_telemetry_needle(mut rgb, width, height, 604.0 * sx, cy, rad, a_glob, bs.tokens.Srgb.rgb(88u8, 194u8, 255u8), opacity)
+    }
+}
+
+/// Composites the cached static Chapter 1 card layer(s) plus continuous pure-Blood live telemetry
+/// onto `rgb` at timestamp `t_s`.
 pub fn composite_ch01_frame_overlays(
     mut rgb: Vec<u8>,
     width: u64,
@@ -116,7 +190,6 @@ pub fn composite_ch01_frame_overlays(
         return
     }
     let anim = eval_ch01_overlay_anim(shot_idx, t_s)
-    // Scale 720p float_y_px into the target frame height (e.g. 0.5x at 360p).
     let y_scale = height.to_f64() / 720.0
     let dy_px = anim.float_y_px * y_scale
     let card_scale = anim.card_scale
@@ -125,10 +198,12 @@ pub fn composite_ch01_frame_overlays(
         let (op1, op2, _) = eval_s02_header_opacities(t_s)
         composite_rgba_over_rgb_transformed(mut rgb, width, height, layers[0], 0.0, dy_px, card_scale, op1)
         composite_rgba_over_rgb_transformed(mut rgb, width, height, layers[1], 0.0, dy_px, card_scale, op2)
+        composite_ch01_live_telemetry_rgb(mut rgb, width, height, shot_idx, t_s, std.num.max(op1, op2))
         return
     }
 
     let op = eval_ch01_shot_overlay_opacity(shot_idx, t_s)
     let active_idx = eval_ch01_overlay_layer_index(shot_idx, t_s, layers.len())
     composite_rgba_over_rgb_transformed(mut rgb, width, height, layers[active_idx], 0.0, dy_px, card_scale, op)
+    composite_ch01_live_telemetry_rgb(mut rgb, width, height, shot_idx, t_s, op)
 }
