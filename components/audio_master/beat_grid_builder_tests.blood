@@ -339,3 +339,62 @@ test "derive_missing_manifest_windows preserves empty loop_windows when check_wh
         }
     }
 }
+
+test "wave7c derive_missing_manifest_windows preserves phase_s and anchors fallback loop window to beat zero" {
+    let sr = 48000u64
+    let total_samples = 3u64 * sr
+    let phased_manifest = BeatGridManifest {
+        bpm: 120.0,
+        phase_s: 0.25,
+        sample_rate_hz: sr,
+        cues: [BeatGridCueSpec { name: "bed", bus: "music", beat: 0u64, gain_db: -12.0 }],
+        silence_windows: [],
+        loop_windows: [],
+        max_loop_step_delta: 0.01,
+        check_whole_file_loop: false,
+        ducking: .Some(BeatGridDuckingSpec { speech_bus_db: 0.0, music_ducked_db: -22.0, speech_separation_db: 22.0 }),
+        speech_windows: [],
+    }
+    let derived = derive_missing_manifest_windows(phased_manifest, 3u64 * bs.retention.NS_PER_SEC)
+    assert(derived.phase_s == 0.25)
+    assert(derived.loop_windows.len() == 1u64)
+    assert(derived.loop_windows[0].start_sample == 12000u64)
+    assert(derived.loop_windows[0].length_samples == 96000u64)
+
+    // Build 48 kHz WAV: click at sample 0 (outside phased loop), seamless 48 Hz sine on [12000..108000)
+    let pcm: Vec<f64> = Vec.filled(total_samples, 0.0)
+    pcm[0] = 0.85
+    for k in 0u64..96000u64 {
+        let phase = 6.283185307179586 * 48.0 * (k.to_f64() / sr.to_f64())
+        pcm[12000u64 + k] = 0.25 * std.f64.sin(phase)
+    }
+    let clean_dec = decode_wav_pcm_channels(encode_pcm16_mono_wav(48000u32, pcm).view_of())?
+    let rep = verify_beat_grid_manifest_with_role(derived, .Some(clean_dec), .Some(.Music))?
+    assert(rep.loop_windows_checked == 1u64)
+
+    // Click at the end of the phase-aligned loop window [12000..108000) must fail BEAT_GRID_LOOP
+    let bad_pcm = pcm.clone()
+    bad_pcm[107999u64] = 0.85
+    let bad_dec = decode_wav_pcm_channels(encode_pcm16_mono_wav(48000u32, bad_pcm).view_of())?
+    assert((try verify_beat_grid_manifest_with_role(derived, .Some(bad_dec), .Some(.Music))) is .Err(AudioError { code: "BEAT_GRID_LOOP", .. }))
+}
+
+test "wave7c EpisodeBeatFallback preserves phase_s and loop flags, adjusts chapter drift, and fails closed on invalid fields" {
+    let ep_json = "{\"bpm\":120.0,\"phase_s\":0.35,\"max_loop_step_delta\":0.05,\"check_whole_file_loop\":false,\"chapters\":[{\"id\":\"ch01\",\"start_s\":0.35,\"start_beat\":0},{\"id\":\"ch02\",\"start_s\":1.35,\"start_beat\":2}]}"
+    let m = parse_beat_grid_manifest_json(ep_json)?
+    assert(m.phase_s == 0.35)
+    assert(m.max_loop_step_delta == 0.05)
+    assert(!m.check_whole_file_loop)
+    assert(m.cues.len() == 2u64)
+    assert(m.cues[0].beat == 0u64 && m.cues[1].beat == 2u64)
+
+    // Misaligned start_beat against phase_s=0.35 (start_s=0.0 -> -0.7 beats from beat 0) fails BEAT_GRID_DRIFT
+    let drift_json = "{\"bpm\":120.0,\"phase_s\":0.35,\"chapters\":[{\"id\":\"ch01\",\"start_s\":0.0,\"start_beat\":0}]}"
+    assert((try parse_beat_grid_manifest_json(drift_json)) is .Err(AudioError { code: "BEAT_GRID_DRIFT", .. }))
+
+    // Negative phase_s and max_loop_step_delta fail closed
+    let neg_phase_json = "{\"bpm\":120.0,\"phase_s\":-0.1,\"chapters\":[{\"id\":\"ch01\",\"start_s\":0.0}]}"
+    assert((try parse_beat_grid_manifest_json(neg_phase_json)) is .Err(AudioError { code: "BEAT_GRID_PHASE", .. }))
+    let neg_tol_json = "{\"bpm\":120.0,\"max_loop_step_delta\":-0.01,\"chapters\":[{\"id\":\"ch01\",\"start_s\":0.0}]}"
+    assert((try parse_beat_grid_manifest_json(neg_tol_json)) is .Err(AudioError { code: "BEAT_GRID_LOOP_TOL", .. }))
+}
