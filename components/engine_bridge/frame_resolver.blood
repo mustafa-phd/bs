@@ -1,0 +1,250 @@
+/// Dedicated beat-timed frame resolver and directional shutter-blur pass (`bs.engine_bridge`).
+/// Keeps `still_renderer.blood` under the 450-line guardrail while wiring:
+/// - Beat-timed Catmull-Rom camera tracks + handheld FX + `bundle_s.zoom_2d` focal scaling
+/// - Additive/multiplicative delta lighting modulation over custom base rigs
+/// - Continuous WCAG 2.3.1-safe `bundle_s.pulse.intensity` facility accent emissive gain
+/// - Animated `dust_t_s` (`t_s` whenever `t_ns > 0`, falling back to `desc.dust_t_s` only at `t_ns == 0`)
+/// - Optional `bs.retention.PacingPlan` (`O(log N)`) frame state query
+/// - Hann-weighted directional tap shutter blur (`desc.shutter_blur`) on linear frame buffers.
+namespace bs.engine_bridge
+
+/// Resolved deterministic per-frame camera, lighting, motion, dust, and pacing state at `t_ns`.
+pub struct ResolvedFrameState {
+    pub t_ns: u64
+    pub t_s: f64
+    pub choreo: bs.motion.CameraChoreographySample
+    pub bundle_s: bs.motion.ShotMotionBundleSample
+    pub focal: f64
+    pub cam: bs.visuals.ShotCamera3D
+    pub eff_azimuth_rad: f64
+    pub eff_key_intensity: f64
+    pub eff_warmth: f64
+    pub eff_rim_boost: f64
+    pub accent_emissive_gain: f64
+    pub acc: bs.visuals.V3
+    pub fac_rig: FacilityLightingRig
+    pub anim_fac: Option<bs.visuals.FacilitySpec>
+    pub dust_t_s: f64
+    pub pacing_state: Option<bs.retention.PacingFrameState>
+}
+
+/// Resolves deterministic per-frame camera, delta-modulated lighting, continuous pulse emissive gain,
+/// animated dust timestamp, and optional `bs.retention.PacingPlan` state at `t_ns`.
+pub fn resolve_frame_state_with_pacing(
+    desc: NativeFilmDescriptor,
+    t_ns: u64,
+    plan: Option<bs.retention.PacingPlan>,
+) -> ResolvedFrameState {
+    let t_s = t_ns.to_f64() / 1000000000.0
+    let base_choreo = if desc.choreography.waypoints.len() >= 2u64 {
+        let last_beat = desc.choreography.waypoints[desc.choreography.waypoints.len() - 1u64].beat
+        let period = desc.grid.period_s()
+        let track_dur = if std.f64.is_finite(last_beat) && last_beat > 0.0 && period > 0.0 {
+            std.num.max(1e-3, last_beat * period)
+        } else {
+            1.0
+        }
+        eval_catmull_rom_track(
+            CameraTrack {
+                waypoints: desc.choreography.waypoints.clone(),
+                duration_s: track_dur,
+                sensor_height_m: desc.choreography.sensor_height_m,
+                tension: 0.5,
+            },
+            t_s,
+        )
+    } else {
+        bs.motion.eval_camera_choreography(desc.grid, desc.choreography, t_ns)
+    }
+    let choreo = apply_camera_handheld_fx(base_choreo, desc.breathe, desc.impact_shake, t_s)
+    let bundle_s = bs.motion.eval_shot_motion_bundle(desc.grid, desc.bundle, t_ns)
+    let reengage_w = std.num.clamp(desc.reengage_w, 0.0, 1.0)
+    let reengage_zoom = 1.0 + 0.06 * reengage_w
+    let zoom_2d_scale = if std.f64.is_finite(bundle_s.zoom_2d.zoom) && bundle_s.zoom_2d.zoom > 0.05 {
+        std.num.clamp(bundle_s.zoom_2d.zoom, 0.5, 2.5)
+    } else {
+        1.0
+    }
+    let focal = std.num.clamp((choreo.camera.focal_m * reengage_zoom * zoom_2d_scale) / 0.036, 0.85, 3.8)
+    let cam = bs.visuals.ShotCamera3D {
+        eye: bs.visuals.v3(
+            choreo.camera.eye.x + bundle_s.floating.offset.x * 0.12,
+            choreo.camera.eye.y + bundle_s.floating.offset.y * 0.14,
+            choreo.camera.eye.z,
+        ),
+        target: bs.visuals.v3(choreo.camera.target.x, choreo.camera.target.y, choreo.camera.target.z),
+        focal,
+        env_mode: 2u64,
+        shaft_a: bs.visuals.v3(0.0, 4.6, -6.0),
+        shaft_a_col: bs.visuals.v3(1.0, 0.85, 0.45),
+        shaft_a_spread: 0.14,
+        shaft_b: bs.visuals.v3(-2.4, 2.6, -4.0),
+        shaft_b_col: bs.visuals.v3(0.25, 0.78, 1.05),
+        shaft_b_spread: 0.18,
+        fog_density: 0.0014,
+        fog_col: bs.visuals.v3(0.025, 0.035, 0.070),
+    }
+
+    // Continuous WCAG 2.3.1-safe facility accent emissive gain from `bundle_s.pulse.intensity`
+    // (`eval_pulse` already enforces period >= 0.55s, i.e. < 2 flashes/s).
+    let raw_pulse = if std.f64.is_finite(bundle_s.pulse.intensity) { bundle_s.pulse.intensity } else { 1.0 }
+    let accent_emissive_gain = std.num.clamp(raw_pulse, 0.65, 1.35)
+
+    let anim_fac: Option<bs.visuals.FacilitySpec> = match desc.facility {
+        .Some(f) => .Some(bs.visuals.FacilitySpec {
+            kit: f.kit,
+            origin: f.origin,
+            yaw_rad: f.yaw_rad,
+            accent_led_mat: f.accent_led_mat,
+            motion_phase: if std.f64.abs(f.motion_phase) < 1e-6 && t_s > 0.0 {
+                t_s * 0.55 + bundle_s.packet.u * 1.5707963
+            } else {
+                f.motion_phase
+            },
+        })
+        .None => .None
+    }
+
+    // Additive/multiplicative delta modulation over ANY base lighting rig (default or custom).
+    let base_az = if std.f64.is_finite(desc.key_azimuth_rad) { desc.key_azimuth_rad } else { 0.0 }
+    let base_ki = if std.f64.is_finite(desc.key_intensity) && desc.key_intensity > 0.05 { desc.key_intensity } else { 1.0 }
+    let base_warm = if std.f64.is_finite(desc.warmth) { std.num.clamp(desc.warmth, 0.0, 1.0) } else { 0.35 }
+    let base_rim = if std.f64.is_finite(desc.rim_boost) && desc.rim_boost > 0.1 { desc.rim_boost } else { 1.0 }
+    let safe_cloth = if std.f64.is_finite(desc.cloth_energy_gain) && desc.cloth_energy_gain > 0.1 {
+        std.num.clamp(desc.cloth_energy_gain, 0.25, 2.5)
+    } else {
+        1.0
+    }
+    let sh_ki = if std.f64.is_finite(bundle_s.shading.key_intensity) {
+        std.num.clamp(bundle_s.shading.key_intensity, 0.25, 2.5)
+    } else {
+        1.0
+    }
+    let sh_rim = if std.f64.is_finite(bundle_s.shading.rim_boost) {
+        std.num.clamp(bundle_s.shading.rim_boost, 0.25, 2.5)
+    } else {
+        1.0
+    }
+    let sh_warm_delta = if std.f64.is_finite(bundle_s.shading.warmth) {
+        bundle_s.shading.warmth - 0.35
+    } else {
+        0.0
+    }
+    let sh_az_delta = if std.f64.is_finite(bundle_s.shading.key_azimuth_rad) {
+        bundle_s.shading.key_azimuth_rad
+    } else {
+        0.0
+    }
+
+    let eff_azimuth_rad = base_az + sh_az_delta + reengage_w * 0.18
+    let eff_key_intensity = base_ki * sh_ki * (1.0 + 0.18 * reengage_w) * safe_cloth
+    let eff_warmth = std.num.clamp(base_warm + sh_warm_delta + reengage_w * 0.22, 0.0, 1.0)
+    let eff_rim_boost = base_rim * sh_rim * (1.0 + 0.25 * reengage_w) * safe_cloth
+
+    let acc = accent_v3_for_kind(desc.accent_kind)
+    let fac_rig = build_facility_lighting_rig(
+        eff_azimuth_rad,
+        eff_key_intensity,
+        eff_warmth,
+        eff_rim_boost,
+        acc,
+        1.15 * accent_emissive_gain,
+    )
+
+    // Pass animated `t_s` to dust motes whenever `t_ns > 0`, falling back to `desc.dust_t_s` only at `t_ns == 0`.
+    let dust_t_s = if t_ns > 0u64 { t_s } else { desc.dust_t_s }
+
+    let pacing_state: Option<bs.retention.PacingFrameState> = match plan {
+        .Some(p) => .Some(bs.retention.eval_pacing_frame(p, t_ns))
+        .None => .None
+    }
+
+    ResolvedFrameState {
+        t_ns,
+        t_s,
+        choreo,
+        bundle_s,
+        focal,
+        cam,
+        eff_azimuth_rad,
+        eff_key_intensity,
+        eff_warmth,
+        eff_rim_boost,
+        accent_emissive_gain,
+        acc,
+        fac_rig,
+        anim_fac,
+        dust_t_s,
+        pacing_state,
+    }
+}
+
+/// Resolves deterministic per-frame state at `t_ns` without an external `PacingPlan`.
+pub fn resolve_frame_state(desc: NativeFilmDescriptor, t_ns: u64) -> ResolvedFrameState {
+    resolve_frame_state_with_pacing(desc, t_ns, .None)
+}
+
+/// Applies a Hann-weighted directional tap blur pass (`desc.shutter_blur`) directly onto
+/// a 16-bit linear frame buffer when `blur.enabled && blur.taps > 1`.
+pub fn apply_directional_shutter_blur_linear(
+    mut lin_buf: bs.scene.LinearFrame16,
+    blur: bs.motion.DirectionalBlur,
+) {
+    if !blur.enabled || blur.taps <= 1u64 || lin_buf.width == 0u64 || lin_buf.height == 0u64 {
+        return
+    }
+    if !std.f64.is_finite(blur.dx_px) || !std.f64.is_finite(blur.dy_px) {
+        return
+    }
+    if std.f64.abs(blur.dx_px) < 1e-4 && std.f64.abs(blur.dy_px) < 1e-4 {
+        return
+    }
+    let w = lin_buf.width
+    let h = lin_buf.height
+    let taps = std.num.clamp(blur.taps, 2u64, 16u64)
+    let src = lin_buf.samples_u16.clone()
+    if src.len() < w * h * 3u64 {
+        return
+    }
+
+    let weights: Vec<f64> = []
+    let oxs: Vec<f64> = []
+    let oys: Vec<f64> = []
+    let w_sum = 0.0
+    let denom = (taps - 1u64).to_f64()
+    for k in 0u64..taps {
+        let frac = (k.to_f64() / denom) - 0.5
+        let hann = 0.5 * (1.0 - std.f64.cos(6.283185307179586 * (k.to_f64() + 0.5) / taps.to_f64()))
+        let wk = if hann > 1e-6 { hann } else { 1.0 }
+        weights.push(wk)
+        oxs.push(frac * blur.dx_px)
+        oys.push(frac * blur.dy_px)
+        w_sum += wk
+    }
+    let inv_w = if w_sum > 1e-9 { 1.0 / w_sum } else { 1.0 / taps.to_f64() }
+    let max_x = (w - 1u64).to_f64()
+    let max_y = (h - 1u64).to_f64()
+
+    for y in 0u64..h {
+        let yf = y.to_f64()
+        for x in 0u64..w {
+            let xf = x.to_f64()
+            let acc_r = 0.0
+            let acc_g = 0.0
+            let acc_b = 0.0
+            for k in 0u64..taps {
+                let sx = std.f64.round(std.num.clamp(xf + oxs[k], 0.0, max_x)).to_u64()
+                let sy = std.f64.round(std.num.clamp(yf + oys[k], 0.0, max_y)).to_u64()
+                let off = (sy * w + sx) * 3u64
+                let wk = weights[k]
+                acc_r += src[off].to_f64() * wk
+                acc_g += src[off + 1u64].to_f64() * wk
+                acc_b += src[off + 2u64].to_f64() * wk
+            }
+            let dst = (y * w + x) * 3u64
+            lin_buf.samples_u16[dst] = std.f64.round(std.num.clamp(acc_r * inv_w, 0.0, 65535.0)).to_u16()
+            lin_buf.samples_u16[dst + 1u64] = std.f64.round(std.num.clamp(acc_g * inv_w, 0.0, 65535.0)).to_u16()
+            lin_buf.samples_u16[dst + 2u64] = std.f64.round(std.num.clamp(acc_b * inv_w, 0.0, 65535.0)).to_u16()
+        }
+    }
+}

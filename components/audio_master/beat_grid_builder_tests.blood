@@ -1,0 +1,92 @@
+/// Unit tests for the shared `BeatGridManifest` constructor (`beat_grid_builder.blood`),
+/// verifying non-empty `silence_windows` and `loop_windows` against a real 48 kHz PCM WAV fixture.
+namespace bs.audio_master
+
+priv fn encode_pcm16_mono_wav(sample_rate_hz: u32, samples: Vec<f64>) -> Vec<u8> {
+    let n = samples.len()
+    let data_len: u32 = (n * 2u64).to_u32()
+    let riff_size: u32 = 36u32 + data_len
+    let b = std.bytes.Bytes.with_capacity(44u64 + n * 2u64)
+    b.push_str("RIFF")
+    b.push_u32_le(riff_size)
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    b.push_u32_le(16u32)
+    b.push_u16_le(1u16) // PCM
+    b.push_u16_le(1u16) // mono
+    b.push_u32_le(sample_rate_hz)
+    b.push_u32_le(sample_rate_hz * 2u32)
+    b.push_u16_le(2u16)
+    b.push_u16_le(16u16)
+    b.push_str("data")
+    b.push_u32_le(data_len)
+    for s in samples {
+        let clamped = std.num.clamp(s, -1.0, 0.999969)
+        let q = std.f64.round(clamped * 32767.0).to_i64()
+        let u = if q < 0i64 { (q + 65536i64).to_u16() } else { q.to_u16() }
+        b.push_u16_le(u)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "build_beat_grid_manifest derives non-empty silence_windows and loop_windows and verifies against 48 kHz PCM WAV" {
+    let ns_s = bs.retention.NS_PER_SEC
+    // 4.0s fixture at 120 BPM (0.5s/beat, 48 kHz = 192,000 samples)
+    // Dialogue in [0.5s..1.5s) and [2.5s..3.5s) -> silence gaps at [0.0..0.475s), [1.525..2.475s), [3.525..4.0s)
+    let manifest = build_beat_grid_manifest(
+        "ep_wave3c_audio",
+        120.0,
+        4u64 * ns_s,
+        [
+            bs.retention.DialogueSpan { start_ns: 500000000u64, end_ns: 1500000000u64 },
+            bs.retention.DialogueSpan { start_ns: 2500000000u64, end_ns: 3500000000u64 },
+        ],
+        [
+            bs.retention.ChapterSpan { id: "ch01", start_ns: 0u64, duration_ns: 2u64 * ns_s },
+            bs.retention.ChapterSpan { id: "ch02", start_ns: 2u64 * ns_s, duration_ns: 2u64 * ns_s },
+        ],
+        BeatGridBuildOptions { loop_beats: 2u64 },
+    )
+
+    assert(!manifest.cues.is_empty())
+    assert(manifest.silence_windows.len() == 3u64)
+    assert(manifest.loop_windows.len() == 2u64)
+    assert(manifest.speech_windows.len() == 2u64)
+    assert(manifest.ducking.is_some())
+
+    // Build real 48 kHz PCM WAV: digital zero in silence windows, seamless 48 Hz sine in dialogue/loop windows
+    let sr = 48000u64
+    let total_samples = 4u64 * sr
+    let pcm: Vec<f64> = Vec.filled(total_samples, 0.0)
+    // Populate active speech regions with a smooth periodic 48 Hz tone (exact zero crossings at 1000-sample boundaries)
+    for sw in manifest.speech_windows {
+        let len = sw.end_sample - sw.start_sample
+        for k in 0u64..len {
+            let phase = 6.283185307179586 * 48.0 * (k.to_f64() / sr.to_f64())
+            pcm[sw.start_sample + k] = 0.25 * std.f64.sin(phase)
+        }
+    }
+    // Zero out exact silence windows (ensures digital silence <= 1e-6)
+    for win in manifest.silence_windows {
+        for k in 0u64..win.length_samples {
+            pcm[win.start_sample + k] = 0.0
+        }
+    }
+    let wav_bytes = encode_pcm16_mono_wav(48000u32, pcm)
+
+    let rep = verify_beat_grid_manifest(manifest, .Some(wav_bytes))?
+    assert(rep.wav_checked)
+    assert(rep.silence_windows_checked == 3u64)
+    assert(rep.loop_windows_checked == 2u64)
+
+    // Omitting --wav when silence_windows/loop_windows are declared must fail closed
+    let missing_wav = try verify_beat_grid_manifest(manifest, .None)
+    assert(missing_wav is .Err(e) && e.code == "BEAT_GRID_WAV_REQUIRED")
+
+    // Injecting noise into a silence window must fail closed with BEAT_GRID_SILENCE
+    let noisy_pcm: Vec<f64> = Vec.filled(total_samples, 0.0)
+    noisy_pcm[manifest.silence_windows[0].start_sample + 10u64] = 0.25
+    let noisy_wav = encode_pcm16_mono_wav(48000u32, noisy_pcm)
+    let bad_sil = try verify_beat_grid_manifest(manifest, .Some(noisy_wav))
+    assert(bad_sil is .Err(e) && e.code == "BEAT_GRID_SILENCE")
+}

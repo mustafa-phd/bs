@@ -1,0 +1,389 @@
+/// Pure beat-locked `PacingSpec -> PacingPlan` compiler, `O(log N)` deterministic
+/// `t_ns -> PacingFrameState` evaluator, and cadence/WCAG 2.3.1 verifier (`bs.retention`).
+namespace bs.retention
+
+priv fn snap_ns_to_beat(grid: bs.timing.BeatGrid, target_ns: u64, duration_ns: u64) -> u64 {
+    let clamped = std.num.min(target_ns, duration_ns)
+    let period = grid.period_s()
+    if !std.f64.is_finite(period) || period <= 0.0 {
+        return clamped
+    }
+    let t_s = clamped.to_f64() / NS_PER_SEC.to_f64()
+    let beat_f = std.f64.round(std.num.max(0.0, (t_s - grid.phase_s) / period))
+    let beat = if std.f64.is_finite(beat_f) && beat_f > 0.0 { beat_f.to_u64() } else { 0u64 }
+    let snapped = grid.beat_ns(beat)
+    std.num.min(snapped, duration_ns)
+}
+
+priv fn sort_pacing_events(mut events: Vec<PacingEvent>) {
+    let n = events.len()
+    let i = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && events[j - 1u64].t_ns > events[j].t_ns {
+            let tmp = events[j - 1u64].clone()
+            events[j - 1u64] = events[j].clone()
+            events[j] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn normalize_dialogue_spans(spans: Vec<DialogueSpan>, duration_ns: u64) -> Vec<DialogueSpan> {
+    let valid: Vec<DialogueSpan> = []
+    for sp in spans {
+        let s = std.num.min(sp.start_ns, duration_ns)
+        let e = std.num.min(sp.end_ns, duration_ns)
+        if e > s {
+            valid.push(DialogueSpan { start_ns: s, end_ns: e })
+        }
+    }
+    let n = valid.len()
+    let i = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && valid[j - 1u64].start_ns > valid[j].start_ns {
+            let tmp = valid[j - 1u64]
+            valid[j - 1u64] = valid[j]
+            valid[j] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    let merged: Vec<DialogueSpan> = []
+    for sp in valid {
+        if merged.is_empty() {
+            merged.push(sp)
+        } else {
+            let last_i = merged.len() - 1u64
+            if sp.start_ns <= merged[last_i].end_ns {
+                if sp.end_ns > merged[last_i].end_ns {
+                    merged[last_i].end_ns = sp.end_ns
+                }
+            } else {
+                merged.push(sp)
+            }
+        }
+    }
+    merged
+}
+
+/// Pure compiler translating a declarative `PacingSpec` and `PacingParams` against a single
+/// `bs.timing.BeatGrid` into an immutable, sorted, beat-locked `PacingPlan`.
+pub fn compile_pacing_plan(spec: PacingSpec, params: PacingParams) -> PacingPlan {
+    let safe_bpm = if std.f64.is_finite(params.bpm) && params.bpm > 0.0 { params.bpm } else { 120.0 }
+    let safe_fps = if spec.fps > 0u64 { spec.fps } else { 60u64 }
+    let grid = bs.timing.BeatGrid { bpm: safe_bpm, phase_s: 0.0 }
+    let dur = spec.duration_ns
+
+    let hook_ns = std.num.min(std.num.max(1u64, params.hook_window_s) * NS_PER_SEC, dur)
+    let int_step_ns = std.num.max(4u64, params.interrupt_interval_s) * NS_PER_SEC
+    let focus_step_ns = std.num.max(15u64, params.focus_burst_s) * NS_PER_SEC
+    let chapter_step_ns = std.num.max(60u64, params.chapter_reset_s) * NS_PER_SEC
+    let guard_s = std.num.max(1u64, params.ending_guard_s)
+    let guard_ns = std.num.min(guard_s * NS_PER_SEC, dur)
+    let ending_start_ns = if dur > guard_ns { dur - guard_ns } else { 0u64 }
+
+    let events: Vec<PacingEvent> = []
+
+    // 1. Opening hook window at t = 0
+    events.push(PacingEvent {
+        id: "hook_01",
+        kind: "hook_0_20s",
+        t_ns: 0u64,
+        duration_ns: hook_ns,
+        causes_flash: false,
+    })
+
+    // 2. Beat-locked pattern interrupts (4..8s cadence)
+    let int_idx = 1u64
+    let cur_int = int_step_ns
+    while cur_int < ending_start_ns {
+        let snapped = snap_ns_to_beat(grid, cur_int, ending_start_ns)
+        let rem = if ending_start_ns > snapped { ending_start_ns - snapped } else { 0u64 }
+        events.push(PacingEvent {
+            id: "int_${int_idx}",
+            kind: "interrupt_4_8s",
+            t_ns: snapped,
+            duration_ns: std.num.min(grid.beat_ns(2u64), rem),
+            causes_flash: false,
+        })
+        int_idx += 1u64
+        cur_int += int_step_ns
+    }
+
+    // 3. Beat-locked focus bursts (25..35s cadence)
+    let fb_idx = 1u64
+    let cur_fb = focus_step_ns
+    while cur_fb < ending_start_ns {
+        let snapped = snap_ns_to_beat(grid, cur_fb, ending_start_ns)
+        let rem = if ending_start_ns > snapped { ending_start_ns - snapped } else { 0u64 }
+        events.push(PacingEvent {
+            id: "fb_${fb_idx}",
+            kind: "focus_burst_25_35s",
+            t_ns: snapped,
+            duration_ns: std.num.min(grid.beat_ns(4u64), rem),
+            causes_flash: false,
+        })
+        fb_idx += 1u64
+        cur_fb += focus_step_ns
+    }
+
+    // 4. Chapter resets (from explicit chapters when provided, else every chapter_reset_s on >= 150s episodes)
+    if !spec.chapters.is_empty() {
+        let ch_idx = 1u64
+        for ch in spec.chapters {
+            if ch.start_ns > 0u64 && ch.start_ns < ending_start_ns {
+                let snapped = snap_ns_to_beat(grid, ch.start_ns, ending_start_ns)
+                events.push(PacingEvent {
+                    id: if !ch.id.is_empty() { "ch_${ch.id}" } else { "ch_${ch_idx}" },
+                    kind: "chapter_reset_150_210s",
+                    t_ns: snapped,
+                    duration_ns: std.num.min(ch.duration_ns, dur - snapped),
+                    causes_flash: false,
+                })
+                ch_idx += 1u64
+            }
+        }
+    } else if dur >= 150u64 * NS_PER_SEC {
+        let ch_idx = 1u64
+        let cur_ch = chapter_step_ns
+        while cur_ch < ending_start_ns {
+            let snapped = snap_ns_to_beat(grid, cur_ch, ending_start_ns)
+            let rem = if ending_start_ns > snapped { ending_start_ns - snapped } else { 0u64 }
+            events.push(PacingEvent {
+                id: "ch_${ch_idx}",
+                kind: "chapter_reset_150_210s",
+                t_ns: snapped,
+                duration_ns: std.num.min(grid.beat_ns(8u64), rem),
+                causes_flash: false,
+            })
+            ch_idx += 1u64
+            cur_ch += chapter_step_ns
+        }
+    }
+
+    // 5. Ending guard window
+    if dur > 0u64 {
+        let snapped_end = snap_ns_to_beat(grid, ending_start_ns, dur)
+        events.push(PacingEvent {
+            id: "end_01",
+            kind: "ending_window",
+            t_ns: snapped_end,
+            duration_ns: dur - snapped_end,
+            causes_flash: false,
+        })
+    }
+
+    sort_pacing_events(mut events)
+
+    let seq_cues: Vec<SeqCue> = []
+    let transitions: Vec<SceneTransition> = []
+    let score_cues: Vec<ScoreCue> = []
+    for ev in events {
+        seq_cues.push(SeqCue {
+            label: ev.id.clone(),
+            start_ns: ev.t_ns,
+            duration_ns: ev.duration_ns,
+        })
+        let tr_type = match ev.kind {
+            "hook_0_20s" => "cut"
+            "chapter_reset_150_210s" => "cut"
+            "interrupt_4_8s" => "whip"
+            _ => "hold"
+        }
+        transitions.push(SceneTransition {
+            transition_type: tr_type,
+            t_ns: ev.t_ns,
+            label: ev.id.clone(),
+        })
+        let (bus, sfx_name, gain_db): (str, str, f64) = match ev.kind {
+            "hook_0_20s" => ("music", "bed_open_${ev.id}", -12.0)
+            "ending_window" => ("music", "bed_resolve_${ev.id}", -12.0)
+            "chapter_reset_150_210s" => ("music", "chapter_accent_${ev.id}", -6.0)
+            _ => ("sfx", "cue_${ev.id}", -8.0)
+        }
+        score_cues.push(ScoreCue {
+            sfx_name,
+            bus,
+            t_ns: ev.t_ns,
+            gain_db,
+        })
+    }
+
+    let dialogue_spans = normalize_dialogue_spans(spec.dialogue_spans, dur)
+    let mix = MixGraphPlan {}
+
+    PacingPlan {
+        video_slug: spec.video_slug.clone(),
+        duration_ns: dur,
+        fps: safe_fps,
+        grid,
+        events,
+        seq_cues,
+        transitions,
+        score_cues,
+        dialogue_spans,
+        mix,
+        early_ending_cue_ns: spec.early_ending_cue_ns,
+        ending_guard_s: guard_s,
+        chapters: spec.chapters.clone(),
+        motion_cues: [],
+        camera_lighting_shifts: [],
+    }
+}
+
+/// Binary search returning the index of the latest `PacingEvent` with `ev.t_ns <= t_ns` (`O(log N)`).
+priv fn find_active_event_index(events: Vec<PacingEvent>, t_ns: u64) -> Option<u64> {
+    let n = events.len()
+    if n == 0u64 || t_ns < events[0].t_ns {
+        return .None
+    }
+    let lo = 0u64
+    let hi = n - 1u64
+    while lo < hi {
+        let mid = lo + (hi - lo + 1u64) / 2u64
+        if events[mid].t_ns <= t_ns {
+            lo = mid
+        } else {
+            hi = mid - 1u64
+        }
+    }
+    .Some(lo)
+}
+
+/// Binary search checking whether `t_ns` falls inside any sorted non-overlapping `DialogueSpan` (`O(log N)`).
+priv fn is_in_dialogue_spans(spans: Vec<DialogueSpan>, t_ns: u64) -> bool {
+    let n = spans.len()
+    if n == 0u64 || t_ns < spans[0].start_ns {
+        return false
+    }
+    let lo = 0u64
+    let hi = n - 1u64
+    while lo < hi {
+        let mid = lo + (hi - lo + 1u64) / 2u64
+        if spans[mid].start_ns <= t_ns {
+            lo = mid
+        } else {
+            hi = mid - 1u64
+        }
+    }
+    t_ns >= spans[lo].start_ns && t_ns < spans[lo].end_ns
+}
+
+/// Pure `O(log N)` deterministic evaluator returning `PacingFrameState` for any `t_ns`
+/// (exact under arbitrary forward or backward seeks).
+pub fn eval_pacing_frame(plan: PacingPlan, t_ns: u64) -> PacingFrameState {
+    let (active_event_id, active_phase) = match find_active_event_index(plan.events, t_ns) {
+        .Some(idx) => (plan.events[idx].id.clone(), plan.events[idx].kind.clone())
+        .None => ("", "idle")
+    }
+    let is_dialogue_active = is_in_dialogue_spans(plan.dialogue_spans, t_ns)
+    let bed_gain_db = if is_dialogue_active {
+        plan.mix.bed_ducked_db
+    } else {
+        plan.mix.bed_nominal_db
+    }
+    PacingFrameState {
+        t_ns,
+        active_event_id,
+        active_phase,
+        is_dialogue_active,
+        bed_gain_db,
+    }
+}
+
+/// Pure verifier scoring a compiled `PacingPlan` (`0..=100`) against cadence order,
+/// ITU-R BS.1770-4 / WCAG 2.2 SC 1.4.7 mix targets, premature ending guard, and
+/// WCAG 2.3.1 flash safety (`<= 2` flashes/s).
+pub fn verify_pacing_plan(plan: PacingPlan) -> PacingVerifyReport {
+    let defects: Vec<CadenceDefect> = []
+
+    if plan.events.is_empty() {
+        defects.push(CadenceDefect {
+            code: "EMPTY_PACING_PLAN",
+            t_ns: 0u64,
+            message: "compiled PacingPlan contains zero pacing events",
+        })
+    }
+
+    let prev_t = 0u64
+    let has_prev = false
+    for ev in plan.events {
+        if has_prev && ev.t_ns < prev_t {
+            defects.push(CadenceDefect {
+                code: "EVENTS_OUT_OF_ORDER",
+                t_ns: ev.t_ns,
+                message: "event '${ev.id}' at ${ev.t_ns}ns precedes previous event at ${prev_t}ns",
+            })
+        }
+        prev_t = ev.t_ns
+        has_prev = true
+    }
+
+    if plan.mix.sample_rate_hz != 48000u64 {
+        defects.push(CadenceDefect {
+            code: "MIX_SAMPLE_RATE",
+            t_ns: 0u64,
+            message: "MixGraphPlan sample_rate_hz must be 48000 Hz",
+        })
+    }
+    if plan.mix.bed_ducked_db > -20.0 {
+        defects.push(CadenceDefect {
+            code: "WCAG_147_DUCKING",
+            t_ns: 0u64,
+            message: "MixGraphPlan bed_ducked_db (${plan.mix.bed_ducked_db} dB) violates WCAG 2.2 SC 1.4.7 (<= -20 dB)",
+        })
+    }
+    if plan.mix.true_peak_ceiling_dbtp > -1.0 || plan.mix.aac_headroom_dbtp > -1.5 {
+        defects.push(CadenceDefect {
+            code: "MIX_HEADROOM",
+            t_ns: 0u64,
+            message: "MixGraphPlan true peak / AAC headroom exceeds -1.0 / -1.5 dBTP limits",
+        })
+    }
+    if !plan.mix.silence_stays_silent {
+        defects.push(CadenceDefect {
+            code: "SILENCE_HYGIENE",
+            t_ns: 0u64,
+            message: "MixGraphPlan must keep silence_stays_silent == true",
+        })
+    }
+
+    let guard_ns = plan.ending_guard_s * NS_PER_SEC
+    let ending_floor = if plan.duration_ns > guard_ns { plan.duration_ns - guard_ns } else { 0u64 }
+    if plan.early_ending_cue_ns is .Some(cue_ns) {
+        if cue_ns < ending_floor {
+            defects.push(CadenceDefect {
+                code: "PREMATURE_ENDING_CUE",
+                t_ns: cue_ns,
+                message: "early_ending_cue_ns (${cue_ns}ns) triggers before closing guard (${ending_floor}ns)",
+            })
+        }
+    }
+
+    let max_flashes = max_flashes_in_sliding_second(plan.events)
+    if max_flashes > 2u64 {
+        defects.push(CadenceDefect {
+            code: "WCAG_231_FLASH_LIMIT",
+            t_ns: 0u64,
+            message: "PacingPlan produces ${max_flashes} flashes/s (exceeds WCAG 2.3.1 limit <= 2 flashes/s)",
+        })
+    }
+
+    let cue_defects = validate_motion_and_camera_cues(plan.duration_ns, [], plan.motion_cues, plan.camera_lighting_shifts)
+    for cd in cue_defects {
+        defects.push(cd.clone())
+    }
+
+    let penalty = defects.len() * 20u64
+    let score = if penalty >= 100u64 { 0u64 } else { 100u64 - penalty }
+    PacingVerifyReport {
+        video_slug: plan.video_slug.clone(),
+        score,
+        passed: defects.is_empty() && score == 100u64,
+        max_flashes_per_sec: max_flashes,
+        defects,
+    }
+}

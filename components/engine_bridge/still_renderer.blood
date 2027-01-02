@@ -138,6 +138,7 @@ priv fn shade_facility_hit(
     env_mode: u64,
     acc: bs.visuals.V3,
     ev_gain: f64,
+    accent_emissive_gain: f64,
     seed: u32,
     focal: f64,
     img_h: u64,
@@ -153,8 +154,15 @@ priv fn shade_facility_hit(
         bs.scene.Material3D.anodized_slate()
     }
     let mask = bs.visuals.eval_procedural_material_masks(weather_mat, h.p.x * 0.5, h.p.z * 0.5 + h.p.y * 0.5, seed.to_f64() * 0.01)
+    let scaled_emissive = bs.visuals.v3_scale(base_surf.emissive, accent_emissive_gain)
     let surf = if h.is_diegetic {
-        base_surf
+        bs.visuals.PbrSurface {
+            albedo: base_surf.albedo,
+            metallic: base_surf.metallic,
+            roughness: base_surf.roughness,
+            emissive: scaled_emissive,
+            coat: base_surf.coat,
+        }
     } else {
         bs.visuals.PbrSurface {
             albedo: bs.visuals.v3(
@@ -164,7 +172,7 @@ priv fn shade_facility_hit(
             ),
             metallic: std.num.clamp(base_surf.metallic + mask.metallic_delta * 0.25, 0.0, 1.0),
             roughness: std.num.clamp(base_surf.roughness + mask.roughness_delta * 0.5, 0.04, 0.96),
-            emissive: base_surf.emissive,
+            emissive: scaled_emissive,
             coat: base_surf.coat,
         }
     }
@@ -203,92 +211,24 @@ priv fn add_linear_dust_motes(
 }
 
 /// Renders a deterministic PNG still (`width x height`) directly from `NativeFilmDescriptor`
-/// (`FacilitySpec` + `DiegeticMount` + `GlbScene` + `Mesh3D` + `SdfGrid`), shading with
-/// `eval_native_material` weathering masks, grading via true 16-bit OCIO AgX Base Rec.1886
-/// (`grade_linear_buffer_u16` when `desc.canvas.deep` is `true`), and compositing 8K plates
-/// and pure-Blood `Kufam` RTL glyphs without headless Chrome.
-pub fn render_native_still_png(
+/// with an optional compiled `bs.retention.PacingPlan` (`resolve_frame_state_with_pacing`).
+pub fn render_native_still_png_with_pacing(
     desc: NativeFilmDescriptor,
     t_ns: u64,
     width: u64,
     height: u64,
+    plan: Option<bs.retention.PacingPlan>,
 ) -> Vec<u8> {
     let w = if width > 0u64 { width } else { 1u64 }
     let h = if height > 0u64 { height } else { 1u64 }
-    let t_s = t_ns.to_f64() / 1000000000.0
-    let base_choreo = if desc.choreography.waypoints.len() >= 2u64 {
-        let last_beat = desc.choreography.waypoints[desc.choreography.waypoints.len() - 1u64].beat
-        let track_dur = std.num.max(1.0, last_beat * desc.grid.period_s())
-        eval_catmull_rom_track(
-            CameraTrack {
-                waypoints: desc.choreography.waypoints.clone(),
-                duration_s: track_dur,
-                sensor_height_m: desc.choreography.sensor_height_m,
-                tension: 0.5,
-            },
-            t_s,
-        )
-    } else {
-        bs.motion.eval_camera_choreography(desc.grid, desc.choreography, t_ns)
-    }
-    let choreo = apply_camera_handheld_fx(base_choreo, desc.breathe, desc.impact_shake, t_s)
-    let bundle_s = bs.motion.eval_shot_motion_bundle(desc.grid, desc.bundle, t_ns)
-    let reengage_w = std.num.clamp(desc.reengage_w, 0.0, 1.0)
-    let reengage_zoom = 1.0 + 0.06 * reengage_w
-    let focal = std.num.clamp((choreo.camera.focal_m * reengage_zoom) / 0.036, 0.85, 3.8)
-    let cam = bs.visuals.ShotCamera3D {
-        eye: bs.visuals.v3(
-            choreo.camera.eye.x + bundle_s.floating.offset.x * 0.12,
-            choreo.camera.eye.y + bundle_s.floating.offset.y * 0.14,
-            choreo.camera.eye.z,
-        ),
-        target: bs.visuals.v3(choreo.camera.target.x, choreo.camera.target.y, choreo.camera.target.z),
-        focal,
-        env_mode: 2u64,
-        shaft_a: bs.visuals.v3(0.0, 4.6, -6.0),
-        shaft_a_col: bs.visuals.v3(1.0, 0.85, 0.45),
-        shaft_a_spread: 0.14,
-        shaft_b: bs.visuals.v3(-2.4, 2.6, -4.0),
-        shaft_b_col: bs.visuals.v3(0.25, 0.78, 1.05),
-        shaft_b_spread: 0.18,
-        fog_density: 0.0014,
-        fog_col: bs.visuals.v3(0.025, 0.035, 0.070),
-    }
-    let basis = bs.visuals.build_camera_basis(cam)
+    let frame = resolve_frame_state_with_pacing(desc, t_ns, plan)
+    let focal = frame.focal
+    let basis = bs.visuals.build_camera_basis(frame.cam)
     let ngen = noise.Noise { seed: desc.controls.seed.to_u32() }
     let dieg_tex = ensure_cold_cache_diegetic_textures(desc)
-    let anim_fac: Option<bs.visuals.FacilitySpec> = match desc.facility {
-        .Some(f) => .Some(bs.visuals.FacilitySpec {
-            kit: f.kit,
-            origin: f.origin,
-            yaw_rad: f.yaw_rad,
-            accent_led_mat: if bundle_s.pulse.intensity > 0.55 { 110u64 } else { f.accent_led_mat },
-            motion_phase: if std.f64.abs(f.motion_phase) < 1e-6 && t_s > 0.0 {
-                t_s * 0.55 + bundle_s.packet.u * 1.5707963
-            } else {
-                f.motion_phase
-            },
-        })
-        .None => .None
-    }
-    let use_default_rig = std.f64.abs(desc.key_azimuth_rad) < 1e-6
-        && std.f64.abs(desc.key_intensity - 1.0) < 1e-6
-        && std.f64.abs(desc.warmth - 0.35) < 1e-6
-        && std.f64.abs(desc.rim_boost - 1.0) < 1e-6
-    let eff_az = if use_default_rig { bundle_s.shading.key_azimuth_rad + reengage_w * 0.18 } else { desc.key_azimuth_rad }
-    let eff_ki = if use_default_rig {
-        bundle_s.shading.key_intensity * (1.0 + 0.18 * reengage_w) * desc.cloth_energy_gain
-    } else {
-        desc.key_intensity
-    }
-    let eff_warm = if use_default_rig { std.num.clamp(bundle_s.shading.warmth + reengage_w * 0.22, 0.0, 1.0) } else { desc.warmth }
-    let eff_rim = if use_default_rig {
-        bundle_s.shading.rim_boost * (1.0 + 0.25 * reengage_w) * desc.cloth_energy_gain
-    } else {
-        desc.rim_boost
-    }
-    let acc = accent_v3_for_kind(desc.accent_kind)
-    let fac_rig = build_facility_lighting_rig(eff_az, eff_ki, eff_warm, eff_rim, acc, 1.15)
+    let anim_fac = frame.anim_fac
+    let acc = frame.acc
+    let fac_rig = frame.fac_rig
 
     let bounds: Vec<MeshBounds> = []
     for m in desc.scene.meshes { bounds.push(compute_mesh_bounds(m)) }
@@ -340,7 +280,10 @@ pub fn render_native_still_png(
                             sub_pw = 0.35
                         }
                         match anim_fac {
-                            .Some(fac) => shade_facility_hit(hit, rd, desc, dieg_tex, fac, active_glb, fac_rig, env_mode, acc, ev_sky, seed_u32, focal, h)
+                            .Some(fac) => shade_facility_hit(
+                                hit, rd, desc, dieg_tex, fac, active_glb, fac_rig, env_mode,
+                                acc, ev_sky, frame.accent_emissive_gain, seed_u32, focal, h,
+                            )
                             .None => shade_scene_hit_cached(hit, rd, desc.materials, cached_lights, desc.studio_hdri, has_hdri, seed_u32)
                         }
                     } else {
@@ -373,8 +316,9 @@ pub fn render_native_still_png(
     }
 
     if desc.enable_dust {
-        add_linear_dust_motes(mut lin_buf, w, h, desc.controls.seed, desc.dust_t_s, acc)
+        add_linear_dust_motes(mut lin_buf, w, h, desc.controls.seed, frame.dust_t_s, acc)
     }
+    apply_directional_shutter_blur_linear(mut lin_buf, desc.shutter_blur)
 
     let frame_seed = desc.controls.seed + (t_ns / 16666667u64) + 1u64
     let print_spec = bs.visuals.CinemaPrintSpec {
@@ -426,4 +370,18 @@ pub fn render_native_still_png(
     }
     let _ = composite_native_overlays_rgb8(mut rgb, w, h, desc, t_ns)
     bs.png.encode_rgb_png(w, h, rgb)
+}
+
+/// Renders a deterministic PNG still (`width x height`) directly from `NativeFilmDescriptor`
+/// (`FacilitySpec` + `DiegeticMount` + `GlbScene` + `Mesh3D` + `SdfGrid`), shading with
+/// `eval_native_material` weathering masks, grading via true 16-bit OCIO AgX Base Rec.1886
+/// (`grade_linear_buffer_u16` when `desc.canvas.deep` is `true`), and compositing 8K plates
+/// and pure-Blood `Kufam` RTL glyphs without headless Chrome.
+pub fn render_native_still_png(
+    desc: NativeFilmDescriptor,
+    t_ns: u64,
+    width: u64,
+    height: u64,
+) -> Vec<u8> {
+    render_native_still_png_with_pacing(desc, t_ns, width, height, .None)
 }

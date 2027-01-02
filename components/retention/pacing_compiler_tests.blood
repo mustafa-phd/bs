@@ -1,0 +1,114 @@
+/// Unit tests for `compile_pacing_plan`, `eval_pacing_frame` (`O(log N)`),
+/// and `verify_pacing_plan` (cadence + WCAG 2.3.1 flash safety) in `bs.retention`.
+namespace bs.retention
+
+test "compile_pacing_plan compiles PacingSpec into sorted beat-locked PacingPlan and passes verify_pacing_plan" {
+    let spec = PacingSpec {
+        video_slug: "ep_wave3c_test",
+        duration_ns: 240u64 * NS_PER_SEC,
+        fps: 60u64,
+        dialogue_spans: [
+            DialogueSpan { start_ns: 12u64 * NS_PER_SEC, end_ns: 24u64 * NS_PER_SEC },
+            DialogueSpan { start_ns: 2u64 * NS_PER_SEC, end_ns: 8u64 * NS_PER_SEC },
+            DialogueSpan { start_ns: 6u64 * NS_PER_SEC, end_ns: 10u64 * NS_PER_SEC },
+        ],
+        early_ending_cue_ns: .None,
+        chapters: [
+            ChapterSpan { id: "ch01", start_ns: 0u64, duration_ns: 120u64 * NS_PER_SEC },
+            ChapterSpan { id: "ch02", start_ns: 120u64 * NS_PER_SEC, duration_ns: 120u64 * NS_PER_SEC },
+        ],
+    }
+    let params = apply_pacing_param_overrides(PacingParams {}, ["bpm=120", "interrupt_interval_s=6"])
+    let plan = compile_pacing_plan(spec, params)
+
+    assert(plan.video_slug == "ep_wave3c_test")
+    assert(plan.fps == 60u64)
+    assert(plan.events.len() >= 10u64)
+    assert(plan.seq_cues.len() == plan.events.len())
+    assert(plan.transitions.len() == plan.events.len())
+    assert(plan.score_cues.len() == plan.events.len())
+    // Overlapping [2..8] and [6..10] merged into [2..10], followed by [12..24]
+    assert(plan.dialogue_spans.len() == 2u64)
+    assert(plan.dialogue_spans[0].start_ns == 2u64 * NS_PER_SEC)
+    assert(plan.dialogue_spans[0].end_ns == 10u64 * NS_PER_SEC)
+    assert(plan.dialogue_spans[1].start_ns == 12u64 * NS_PER_SEC)
+
+    // Events must be monotonically sorted by t_ns
+    for i in 1u64..plan.events.len() {
+        assert(plan.events[i].t_ns >= plan.events[i - 1u64].t_ns)
+    }
+
+    let rep = verify_pacing_plan(plan)
+    assert(rep.passed)
+    assert(rep.score == 100u64)
+    assert(rep.max_flashes_per_sec == 0u64)
+    assert(rep.defects.is_empty())
+}
+
+test "eval_pacing_frame performs deterministic O(log N) lookup across forward and backward seeks" {
+    let spans: Vec<DialogueSpan> = []
+    for i in 0u64..64u64 {
+        let s = (i * 10u64 + 1u64) * NS_PER_SEC
+        spans.push(DialogueSpan { start_ns: s, end_ns: s + 4u64 * NS_PER_SEC })
+    }
+    let spec = PacingSpec {
+        video_slug: "ep_log_n",
+        duration_ns: 650u64 * NS_PER_SEC,
+        fps: 60u64,
+        dialogue_spans: spans,
+        early_ending_cue_ns: .None,
+        chapters: [],
+    }
+    let plan = compile_pacing_plan(spec, PacingParams {})
+
+    // Inside dialogue span 0 ([1s..5s)): ducked to -22.0 dB
+    let s_in = eval_pacing_frame(plan, 2u64 * NS_PER_SEC)
+    assert(s_in.is_dialogue_active)
+    assert(s_in.bed_gain_db == -22.0)
+    assert(s_in.active_phase == "hook_0_20s")
+
+    // Between spans ([5s..11s)): nominal -12.0 dB
+    let s_gap = eval_pacing_frame(plan, 7u64 * NS_PER_SEC)
+    assert(!s_gap.is_dialogue_active)
+    assert(s_gap.bed_gain_db == -12.0)
+
+    // Ending window at 645s
+    let s_end = eval_pacing_frame(plan, 645u64 * NS_PER_SEC)
+    assert(s_end.active_phase == "ending_window")
+
+    // Backward seek to 2s produces identical snapshot
+    let s_back = eval_pacing_frame(plan, 2u64 * NS_PER_SEC)
+    assert(s_back.active_event_id == s_in.active_event_id)
+    assert(s_back.active_phase == s_in.active_phase)
+    assert(s_back.is_dialogue_active == s_in.is_dialogue_active)
+    assert(s_back.bed_gain_db == s_in.bed_gain_db)
+}
+
+test "verify_pacing_plan rejects WCAG 2.3.1 flash violations (> 2 flashes/s) and premature ending cues" {
+    let spec = PacingSpec {
+        video_slug: "ep_flash_fail",
+        duration_ns: 120u64 * NS_PER_SEC,
+        fps: 60u64,
+        dialogue_spans: [],
+        early_ending_cue_ns: .Some(60u64 * NS_PER_SEC),
+        chapters: [],
+    }
+    let plan = compile_pacing_plan(spec, PacingParams {})
+    // Inject 3 flashing events within a 500ms window (> 2 flashes/s WCAG 2.3.1 limit)
+    plan.events.push(PacingEvent { id: "fl_1", kind: "interrupt_4_8s", t_ns: 10u64 * NS_PER_SEC, duration_ns: 100000000u64, causes_flash: true })
+    plan.events.push(PacingEvent { id: "fl_2", kind: "interrupt_4_8s", t_ns: 10u64 * NS_PER_SEC + 200000000u64, duration_ns: 100000000u64, causes_flash: true })
+    plan.events.push(PacingEvent { id: "fl_3", kind: "interrupt_4_8s", t_ns: 10u64 * NS_PER_SEC + 400000000u64, duration_ns: 100000000u64, causes_flash: true })
+    sort_pacing_events(mut plan.events)
+
+    let rep = verify_pacing_plan(plan)
+    assert(!rep.passed)
+    assert(rep.max_flashes_per_sec == 3u64)
+    let has_wcag = false
+    let has_premature = false
+    for d in rep.defects {
+        if d.code == "WCAG_231_FLASH_LIMIT" { has_wcag = true }
+        if d.code == "PREMATURE_ENDING_CUE" { has_premature = true }
+    }
+    assert(has_wcag)
+    assert(has_premature)
+}
