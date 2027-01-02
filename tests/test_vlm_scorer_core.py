@@ -170,7 +170,7 @@ def test_missing_or_corrupted_onnx_weights_fail_closed(
 ) -> None:
     import vlm_onnx_backend
 
-    vlm_onnx_backend.reset_runtime_cache()
+    monkeypatch.setattr(vlm_onnx_backend, "_RUNTIME_CACHE", {})
     missing_dir = tmp_path / "no_models_here"
     monkeypatch.setenv("BS_VLM_MODEL_DIR", str(missing_dir))
 
@@ -188,7 +188,6 @@ def test_missing_or_corrupted_onnx_weights_fail_closed(
     corrupt_dir.mkdir()
     for fname, _url, _sha in vlm_onnx_backend.PINNED_ARTIFACTS:
         (corrupt_dir / fname).write_bytes(b"corrupted-not-valid-onnx")
-    vlm_onnx_backend.reset_runtime_cache()
     monkeypatch.setenv("BS_VLM_MODEL_DIR", str(corrupt_dir))
 
     batch_path = write_batch_json(
@@ -209,7 +208,6 @@ def test_missing_or_corrupted_onnx_weights_fail_closed(
     err = capsys.readouterr().err
     assert "vlm_unavailable" in err
     assert "SHA-256 mismatch" in err
-    vlm_onnx_backend.reset_runtime_cache()
 
 
 def test_adversarial_rubber_duck_prompt_fails_all_unique_plates(
@@ -309,7 +307,6 @@ def test_subprocess_cross_cwd_single_and_batch_require_repo_root(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    scorer = REPO_ROOT / "scripts" / "vlm_scorer.py"
     repo_dir = tmp_path / "fake_repo"
     repo_dir.mkdir()
     other_cwd = tmp_path / "other_cwd"
@@ -339,7 +336,7 @@ def test_subprocess_cross_cwd_single_and_batch_require_repo_root(
     single_payload = json.loads(capsys.readouterr().out)
     assert single_payload["model_version"] == vlm_scorer.OFFLINE_MODEL_VERSION
 
-    # 2. Batch mode from different CWD: in-process fail + 1 smoke subprocess pass
+    # 2. Batch mode from different CWD (in-process vlm_scorer.main checks)
     batch_path = repo_dir / "cross_cwd_batch.json"
     batch_path.write_text(
         json.dumps({
@@ -362,23 +359,20 @@ def test_subprocess_cross_cwd_single_and_batch_require_repo_root(
     assert vlm_scorer.main() == 1
     assert "escapes repo-root" in capsys.readouterr().err
 
-    batch_with_root = subprocess.run(  # noqa: S603
+    monkeypatch.setattr(
+        sys,
+        "argv",
         [
-            sys.executable,
-            str(scorer),
+            "vlm_scorer.py",
             "--manifest-batch",
             str(batch_path),
             "--repo-root",
             str(repo_dir),
             "--json",
         ],
-        cwd=other_cwd,
-        capture_output=True,
-        text=True,
-        check=False,
     )
-    assert batch_with_root.returncode == 0, batch_with_root.stderr
-    batch_payload = json.loads(batch_with_root.stdout)
+    assert vlm_scorer.main() == 0
+    batch_payload = json.loads(capsys.readouterr().out)
     assert len(batch_payload["results"]) == 1
 
 
@@ -445,8 +439,11 @@ def test_run_batch_hashes_each_unique_plate_once_and_rejects_forged_hint(
     assert "forged or mismatched sha256_hint" in capsys.readouterr().err
 
 
-def test_subprocess_manifest_batch_outside_repo_root_rejected(tmp_path: Path) -> None:
-    scorer = REPO_ROOT / "scripts" / "vlm_scorer.py"
+def test_subprocess_manifest_batch_outside_repo_root_rejected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     repo_dir = tmp_path / "fake_repo"
     repo_dir.mkdir()
     img = _make_textured_image(repo_dir / "shot.png")
@@ -459,12 +456,25 @@ def test_subprocess_manifest_batch_outside_repo_root_rejected(tmp_path: Path) ->
         }),
         encoding="utf-8",
     )
-    res = subprocess.run(  # noqa: S603
+    monkeypatch.chdir(repo_dir)
+    monkeypatch.setattr(
+        sys,
+        "argv",
         [
-            sys.executable, str(scorer), "--manifest-batch", str(outside_batch),
+            "vlm_scorer.py", "--manifest-batch", str(outside_batch),
             "--repo-root", str(repo_dir), "--json",
         ],
-        cwd=repo_dir, capture_output=True, text=True, check=False,
     )
-    assert res.returncode == 1
-    assert "escapes repo-root" in res.stderr
+    assert vlm_scorer.main() == 1
+    assert "escapes repo-root" in capsys.readouterr().err
+
+
+def test_cli_subprocess_smoke(tmp_path: Path) -> None:
+    scorer = REPO_ROOT / "scripts" / "vlm_scorer.py"
+    res = subprocess.run(  # noqa: S603
+        [sys.executable, str(scorer), "--help"],
+        cwd=tmp_path, capture_output=True, text=True, check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    assert "--manifest-batch" in res.stdout
+    assert "--repo-root" in res.stdout
