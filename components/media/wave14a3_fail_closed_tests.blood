@@ -1,0 +1,388 @@
+/// Wave 14A-3 regression tests for fail-closed media allowlist, shot-plan, VLM symlink/stat,
+/// cache path segment, plate reuse/seeding, and fetch URL cache guards.
+namespace bs.media
+
+priv fn w14a3_allowlist_json() -> str {
+    std.json.encode(bs.security.DomainAllowlistConfig {
+        schema_version: "1.0.0",
+        require_https: true,
+        allow_redirects_to_unlisted_hosts: false,
+        max_redirects: 3u64,
+        max_megapixels: 64u64,
+        max_bytes: bs.security.DEFAULT_MAX_IMAGE_BYTES,
+        max_plate_bytes: bs.security.DEFAULT_MAX_PLATE_BYTES,
+        allowed_hosts: ["upload.wikimedia.org", "commons.wikimedia.org", "dl.polyhaven.org"],
+        denied_hosts: ["localhost"],
+        denied_cidrs: ["127.0.0.0/8"],
+    })
+}
+
+priv fn w14a3_sample_plan(shot_id: str) -> ShotPlan {
+    ShotPlan {
+        schema_version: "1.0.0",
+        video_slug: "w14a3-ep",
+        shots: [
+            ShotRequest {
+                shot_id: shot_id.clone(),
+                prompt: "clean civic office hall interior",
+                required_tags: ["office", "civic"],
+                negative_tags: [],
+                role: "background_4k",
+                prefer_8k: false,
+            },
+        ],
+    }
+}
+
+priv fn w14a3_sample_cand(sha: str, url: str) -> MediaCandidate {
+    build_plate_candidate(PlateCandidateSpec {
+        candidate_id: "cand_w14a3",
+        provider: "wikimedia_commons",
+        role: "background_4k",
+        source_url: url.clone(),
+        creator: "Clean Author",
+        license: "CC0",
+        width: 3840u64,
+        height: 2160u64,
+        sha256: sha.clone(),
+        tags: ["office", "civic"],
+        sharpness_score: 0.9,
+        byte_size: 4096u64,
+        redirect_hops: ["https://upload.wikimedia.org/wikipedia/commons/a/aa/Clean_Office.jpg"],
+        cluster_id: "",
+    })
+}
+
+priv fn w14a3_ln_s(target: str, link_path: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("ln")
+    cmd.args.push("-s")
+    cmd.args.push(target.clone())
+    cmd.args.push(link_path.clone())
+    let _ = std.sys.Process.run(cmd)?
+}
+
+test "wave14a3 build-manifest and preflight-manifest fail closed when default allowlist file is absent" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemEnv, std.sys.Process.Test, std.sys.Random.Fixed } {
+        let repo = "ws_w14a3_no_allow"
+        std.sys.Fs.make_dir_all("$repo/assets/plates")?
+        std.sys.Fs.make_dir_all("$repo/.blood-cache")?
+
+        let bytes: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 9u8]
+        let sha = bs.security.sha256_bytes(bytes.view_of())
+        let rel = "assets/plates/wikimedia_commons_${sha[0..12]}.png"
+        std.sys.Fs.write("$repo/$rel", bytes)?
+
+        let bundle = BuildManifestBundle {
+            plan: w14a3_sample_plan("s01_office"),
+            candidates: [w14a3_sample_cand(sha, "https://upload.wikimedia.org/wikipedia/commons/a/aa/Clean_Office.jpg")],
+        }
+        let bundle_path = "$repo/bundle.json"
+        std.sys.write_text(bundle_path, std.json.encode(bundle))?
+
+        let rc_build = provide { Wave10cMockEnv(.Some("mock_vlm_scorer")) } {
+            run_build_manifest_cli(["build-manifest", bundle_path, "--repo-root", repo.clone()])
+        }
+        assert(rc_build == 1u8)
+        assert(std.sys.Stdio.CaptureControl.stderr_text()?.contains("FAIL:"))
+
+        let am = AssetManifest {
+            schema_version: "1.0.0",
+            video_slug: "w14a3-ep",
+            assets: [],
+        }
+        let am_path = "$repo/asset_manifest.json"
+        std.sys.write_text(am_path, std.json.encode(am))?
+
+        std.sys.Stdio.CaptureControl.clear_stdout()
+        std.sys.Stdio.CaptureControl.clear_stderr()
+        let rc_preflight_missing = run_preflight_manifest_cli(["preflight-manifest", am_path.clone(), "--repo-root", repo.clone()])
+        assert(rc_preflight_missing == 1u8)
+        assert(std.sys.Stdio.CaptureControl.stderr_text()?.contains("FAIL:"))
+        assert(std.sys.Stdio.CaptureControl.stdout_text()?.is_empty())
+
+        // Supplying the allowlist loads it without error and reaches validate_asset_manifest_secure
+        std.sys.write_text("$repo/$DEFAULT_ALLOWLIST_PATH", w14a3_allowlist_json())?
+        std.sys.Stdio.CaptureControl.clear_stdout()
+        std.sys.Stdio.CaptureControl.clear_stderr()
+        let _ = run_preflight_manifest_cli(["preflight-manifest", am_path, "--repo-root", repo])
+        assert(std.sys.Stdio.CaptureControl.stderr_text()?.is_empty())
+        assert(std.sys.Stdio.CaptureControl.stdout_text()?.contains("Media Preflight"))
+    }
+}
+
+test "wave14a3 load_optional_shot_plan_for_manifest and verify-media-manifest fail closed on missing or malformed shot plan" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemEnv, std.sys.Process.Test, std.sys.Random.Fixed } {
+        let repo = "ws_w14a3_shotplan"
+        std.sys.Fs.make_dir_all("$repo/assets/plates")?
+        std.sys.Fs.make_dir_all("$repo/videos/ep")?
+        let allow_path = "$repo/$DEFAULT_ALLOWLIST_PATH"
+        std.sys.write_text(allow_path, w14a3_allowlist_json())?
+
+        let mm = MediaManifest {
+            schema_version: "1.0.0",
+            video_slug: "ep",
+            resolution_compliance_pct: 100.0,
+            provenance_coverage_pct: 100.0,
+            mappings: [],
+        }
+        let mm_path = "$repo/videos/ep/media_manifest.json"
+        std.sys.write_text(mm_path, std.json.encode(mm))?
+
+        // Explicit missing --shot-plan fails closed
+        let miss_res = try load_optional_shot_plan_for_manifest(mm_path, "$repo/videos/ep/nonexistent.json")
+        assert(miss_res is .Err(e) && e.code == "SHOT_PLAN_MISSING")
+
+        // Explicit malformed --shot-plan fails closed
+        let bad_plan_path = "$repo/videos/ep/bad_plan.json"
+        std.sys.write_text(bad_plan_path, "{not-valid-json")?
+        let bad_res = try load_optional_shot_plan_for_manifest(mm_path, bad_plan_path)
+        assert(bad_res is .Err(e) && e.code == "SHOT_PLAN_INVALID")
+
+        // Sibling malformed shot_plan.json fails closed
+        std.sys.write_text("$repo/videos/ep/shot_plan.json", "{broken")?
+        let sib_res = try load_optional_shot_plan_for_manifest(mm_path, "")
+        assert(sib_res is .Err(e) && e.code == "SHOT_PLAN_INVALID")
+
+        // CLI reports blocking diagnostic in --json mode
+        std.sys.Stdio.CaptureControl.clear_stdout()
+        let rc = provide { Wave10cMockEnv(.Some("mock_vlm_scorer")) } {
+            run_verify_media_manifest_cli([
+                "verify-media-manifest", mm_path,
+                "--repo-root", repo,
+                "--allowlist", allow_path,
+                "--require-vlm",
+                "--shot-plan", bad_plan_path,
+                "--json",
+            ])
+        }
+        assert(rc == 1u8)
+        let out = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert(out.contains("SHOT_PLAN_INVALID"))
+    }
+}
+
+test "wave14a3 verify_media_manifest_vlm rejects escaping symlink, stat failure, and missing shot-plan entry" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_w14a3_vlm_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let root = td.path()
+        let repo = "$root/repo"
+        std.sys.Fs.make_dir_all("$repo/assets/plates")?
+        std.sys.Fs.make_dir_all("$repo/.blood-cache")?
+
+        let outside = "$root/outside_secret.png"
+        std.sys.write_text(outside, "OUTSIDE_SECRET")?
+        let sym_rel = "assets/plates/wikimedia_commons_111111111111.png"
+        w14a3_ln_s(outside, "$repo/$sym_rel")?
+
+        let real_bytes: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 42u8]
+        let real_sha = bs.security.sha256_bytes(real_bytes.view_of())
+        let real_rel = "assets/plates/wikimedia_commons_${real_sha[0..12]}.png"
+        std.sys.Fs.write("$repo/$real_rel", real_bytes)?
+
+        let mm = MediaManifest {
+            schema_version: "1.0.0",
+            video_slug: "ep",
+            resolution_compliance_pct: 100.0,
+            provenance_coverage_pct: 100.0,
+            mappings: [
+                ShotMapping {
+                    shot_id: "s_symlink",
+                    asset_path: sym_rel,
+                    bloodshot_interface: "Tex2D",
+                    provider: "wikimedia_commons",
+                    source_url: "https://upload.wikimedia.org/wikipedia/commons/a/aa/A.jpg",
+                    creator: "A",
+                    license: "CC0",
+                    sha256: real_sha.clone(),
+                    width: 3840u64,
+                    height: 2160u64,
+                    color_space: "ITU-R BT.709",
+                    is_8k: false,
+                },
+                ShotMapping {
+                    shot_id: "s_missing_file",
+                    asset_path: "assets/plates/wikimedia_commons_222222222222.png",
+                    bloodshot_interface: "Tex2D",
+                    provider: "wikimedia_commons",
+                    source_url: "https://upload.wikimedia.org/wikipedia/commons/b/bb/B.jpg",
+                    creator: "B",
+                    license: "CC0",
+                    sha256: real_sha.clone(),
+                    width: 3840u64,
+                    height: 2160u64,
+                    color_space: "ITU-R BT.709",
+                    is_8k: false,
+                },
+                ShotMapping {
+                    shot_id: "s_unplanned",
+                    asset_path: real_rel.clone(),
+                    bloodshot_interface: "Tex2D",
+                    provider: "wikimedia_commons",
+                    source_url: "https://upload.wikimedia.org/wikipedia/commons/c/cc/C.jpg",
+                    creator: "C",
+                    license: "CC0",
+                    sha256: real_sha,
+                    width: 3840u64,
+                    height: 2160u64,
+                    color_space: "ITU-R BT.709",
+                    is_8k: false,
+                },
+            ],
+        }
+        let plan = w14a3_sample_plan("s_symlink")
+        let mock_resp = "{\"model_version\":\"v6\",\"results\":[{\"shot_id\":\"s_unplanned|$real_rel\",\"image\":\"$repo/$real_rel\",\"similarity\":0.85,\"negative_hit\":\"\"}]}"
+        let diags = provide { Wave10cMockVlmProcess("$repo/.blood-cache/vlm_w14a3", mock_resp, 0u8) } {
+            verify_media_manifest_vlm(repo, mm, "mock_vlm_scorer", .Some(plan))
+        }
+        let has_sym = false
+        let has_stat = false
+        let has_unplanned = false
+        for d in diags {
+            if d.asset_id == "s_symlink" && d.code == "PATH_SECURITY_FAIL" { has_sym = true }
+            if d.asset_id == "s_missing_file" && d.code == "PLATE_STAT_FAIL" { has_stat = true }
+            if d.asset_id == "s_unplanned" && d.code == "VLM_SHOT_PLAN_MISSING" { has_unplanned = true }
+        }
+        assert(has_sym)
+        assert(has_stat)
+        assert(has_unplanned)
+    }
+}
+
+test "wave14a3 cache_path_for_candidate sanitizes unsafe segments and cache guards reject symlinks and bad SHA-256" {
+    provide { std.sys.Host } {
+        // 1. Safe segment checks and sanitization
+        assert(is_safe_cache_segment("wikimedia_commons"))
+        assert(!is_safe_cache_segment("../evil"))
+        assert(!is_safe_cache_segment("a/b"))
+        assert(!is_safe_cache_segment(""))
+
+        let bad_cand = w14a3_sample_cand("../../etc/passwd", "https://upload.wikimedia.org/wikipedia/commons/a/aa/Clean_Office.jpg")
+        bad_cand.provider = "../escape"
+        let safe_p = cache_path_for_candidate(bad_cand)
+        assert(safe_p.starts_with("assets/plates/"))
+        assert(!safe_p.contains(".."))
+
+        // 2. Real filesystem tests for try_reuse_cached_plate, seed_verified_existing_plates, and fetch_url_cache
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_w14a3_cache_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let root = td.path()
+        let repo = "$root/repo"
+        std.sys.Fs.make_dir_all("$repo/assets/plates")?
+        std.sys.Fs.make_dir_all("$repo/.blood-cache")?
+        std.sys.Fs.make_dir_all("$repo/videos/ep")?
+        let allow_path = "$repo/$DEFAULT_ALLOWLIST_PATH"
+        std.sys.write_text(allow_path, w14a3_allowlist_json())?
+        let list = load_media_allowlist(allow_path)?
+
+        // Valid cached plate passes try_reuse_cached_plate
+        let ok_bytes: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 77u8]
+        let ok_sha = bs.security.sha256_bytes(ok_bytes.view_of())
+        let ok_url = "https://upload.wikimedia.org/wikipedia/commons/a/aa/Clean_Office.jpg"
+        let ok_cand = w14a3_sample_cand(ok_sha, ok_url)
+        std.sys.Fs.write("$repo/${cache_path_for_candidate(ok_cand)}", ok_bytes)?
+        let seen_ok = Set.new<str>()
+        assert(try_reuse_cached_plate(repo, ok_cand, "modern_office", list, mut seen_ok).is_some())
+
+        // Tampered bytes (SHA-256 mismatch) rejected by try_reuse_cached_plate
+        let bad_sha_cand = w14a3_sample_cand("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "https://upload.wikimedia.org/wikipedia/commons/b/bb/Tampered.jpg")
+        std.sys.Fs.write("$repo/${cache_path_for_candidate(bad_sha_cand)}", [1u8, 2u8, 3u8])?
+        let seen_bad = Set.new<str>()
+        assert(try_reuse_cached_plate(repo, bad_sha_cand, "modern_office", list, mut seen_bad).is_none())
+
+        // Escaping symlink plate rejected by try_reuse_cached_plate
+        let out_file = "$root/escape.png"
+        std.sys.Fs.write(out_file, ok_bytes)?
+        let sym_cand = w14a3_sample_cand(ok_sha, "https://upload.wikimedia.org/wikipedia/commons/c/cc/Sym.jpg")
+        sym_cand.provider = "nasa_images"
+        w14a3_ln_s(out_file, "$repo/${cache_path_for_candidate(sym_cand)}")?
+        let seen_sym = Set.new<str>()
+        assert(try_reuse_cached_plate(repo, sym_cand, "modern_office", list, mut seen_sym).is_none())
+
+        // seed_verified_existing_plates rejects out-of-root path, escaping symlink, and SHA-256 mismatch
+        let mm = MediaManifest {
+            schema_version: "1.0.0",
+            video_slug: "ep",
+            resolution_compliance_pct: 100.0,
+            provenance_coverage_pct: 100.0,
+            mappings: [
+                ShotMapping {
+                    shot_id: "s1",
+                    asset_path: "../escape.png",
+                    bloodshot_interface: "Tex2D",
+                    provider: "wikimedia_commons",
+                    source_url: "https://upload.wikimedia.org/wikipedia/commons/1/11/One.jpg",
+                    creator: "A",
+                    license: "CC0",
+                    sha256: ok_sha.clone(),
+                    width: 3840u64,
+                    height: 2160u64,
+                    color_space: "ITU-R BT.709",
+                    is_8k: false,
+                },
+                ShotMapping {
+                    shot_id: "s2",
+                    asset_path: "assets/plates/nasa_images_${ok_sha[0..12]}.png",
+                    bloodshot_interface: "Tex2D",
+                    provider: "nasa_images",
+                    source_url: "https://upload.wikimedia.org/wikipedia/commons/2/22/Two.jpg",
+                    creator: "B",
+                    license: "CC0",
+                    sha256: ok_sha.clone(),
+                    width: 3840u64,
+                    height: 2160u64,
+                    color_space: "ITU-R BT.709",
+                    is_8k: false,
+                },
+                ShotMapping {
+                    shot_id: "s3",
+                    asset_path: "assets/plates/wikimedia_commons_aaaaaaaaaaaa.png",
+                    bloodshot_interface: "Tex2D",
+                    provider: "wikimedia_commons",
+                    source_url: "https://upload.wikimedia.org/wikipedia/commons/3/33/Three.jpg",
+                    creator: "C",
+                    license: "CC0",
+                    sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    width: 3840u64,
+                    height: 2160u64,
+                    color_space: "ITU-R BT.709",
+                    is_8k: false,
+                },
+            ],
+        }
+        let mm_path = "$repo/videos/ep/media_manifest.json"
+        std.sys.write_text(mm_path, std.json.encode(mm))?
+        let seed_plan = ShotPlan {
+            schema_version: "1.0.0",
+            video_slug: "ep",
+            shots: [
+                ShotRequest { shot_id: "s1", prompt: "office", required_tags: ["office"], negative_tags: [], role: "background_4k", prefer_8k: false },
+                ShotRequest { shot_id: "s2", prompt: "office", required_tags: ["office"], negative_tags: [], role: "background_4k", prefer_8k: false },
+                ShotRequest { shot_id: "s3", prompt: "office", required_tags: ["office"], negative_tags: [], role: "background_4k", prefer_8k: false },
+            ],
+        }
+        let pool: Vec<MediaCandidate> = []
+        let seed_seen = Set.new<str>()
+        seed_verified_existing_plates(repo, mm_path, seed_plan, list, "mock_vlm_scorer", mut pool, mut seed_seen)?
+        assert(pool.is_empty())
+
+        // 3. load_fetch_url_cache and save_fetch_url_cache atomic roundtrip + symlink rejection
+        let cache_map = Map.new<str, MediaCandidate>()
+        cache_map.insert(ok_url.clone(), ok_cand)
+        save_fetch_url_cache(repo, cache_map)
+        let loaded = load_fetch_url_cache(repo)
+        assert(loaded.contains(ok_url))
+
+        // Replace fetch_url_cache.json with an escaping symlink -> load returns empty, save refuses overwrite
+        let cache_file = "$repo/.blood-cache/fetch_url_cache.json"
+        let outside_cache = "$root/outside_cache.json"
+        std.sys.write_text(outside_cache, "{\"entries\":[]}")?
+        std.sys.Fs.remove(cache_file)?
+        w14a3_ln_s(outside_cache, cache_file)?
+        let loaded_sym = load_fetch_url_cache(repo)
+        assert(loaded_sym.len() == 0u64)
+        save_fetch_url_cache(repo, cache_map)
+        let outside_after = bs.security.read_text_guarded(outside_cache)?
+        assert(outside_after == "{\"entries\":[]}")
+    }
+}
