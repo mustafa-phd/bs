@@ -5,6 +5,47 @@ namespace bs.shot_qc
 /// Canonical active ONNX SigLIP VLM scorer model version (`scripts/vlm_onnx_backend.py`).
 pub const ACTIVE_VLM_MODEL_VERSION: str = "bs-vlm-siglip-base-patch16-224-int8-v6"
 
+@derive(std.Json)
+priv struct EpisodeActiveChaptersConfig {
+    pub active_chapters: Vec<str> = []
+}
+
+/// Normalizes a chapter tag (`"ch01"`, `"ch-01"`, `"ch01_"`, `"CH01"`) to canonical `"ch01"`.
+pub fn normalize_chapter_tag(raw: str) -> str {
+    let low = std.text.ascii_lower_str(raw.trim())
+    let no_dash = if low.starts_with("ch-") { "ch${low[3..]}" } else { low }
+    if no_dash.ends_with("_") && no_dash.len() > 1u64 {
+        no_dash[0..(no_dash.len() - 1u64)].clone()
+    } else {
+        no_dash
+    }
+}
+
+priv fn normalize_chapter_list(raw: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in raw {
+        let norm = normalize_chapter_tag(item)
+        if !norm.is_empty() && !out.contains(norm) {
+            out.push(norm)
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Loads optional `active_chapters` from `<episode_dir>/episode.json` (empty = full episode).
+pub fn load_episode_active_chapters(episode_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let ep_path = std.path.join(episode_dir, "episode.json")
+    if !(std.sys.Fs.exists(ep_path) ?? false) { return [] }
+    let raw = bs.security.read_text_guarded(ep_path) catch {
+        bs.security.GuardedReadError { .. } => return []
+    }
+    let cfg = std.json.decode<EpisodeActiveChaptersConfig>(raw) catch {
+        std.json.Bad { .. } => return []
+    }
+    normalize_chapter_list(cfg.active_chapters)
+}
+
 priv fn chapter_prefix_of(shot_id: str) -> Option<str> {
     if shot_id.len() > 5u64 && shot_id.starts_with("ch") && shot_id.byte(4u64) == 95u8 {
         let b2 = shot_id.byte(2u64)
@@ -16,8 +57,42 @@ priv fn chapter_prefix_of(shot_id: str) -> Option<str> {
     .None
 }
 
+/// Extracts canonical `"chNN"` tag from a chapter-prefixed `shot_id` (e.g. `"ch01_s01_hook"` -> `"ch01"`).
+pub fn chapter_tag_of_shot(shot_id: str) -> Option<str> {
+    if chapter_prefix_of(shot_id) is .Some(pref) {
+        .Some(pref[0..4].clone())
+    } else {
+        .None
+    }
+}
+
+/// Returns true when `shot_id` is in gating scope for `active_chapters` (empty = all shots;
+/// non-chapter-prefixed manifest plates are always in scope).
+pub fn is_shot_in_active_chapters(shot_id: str, active_chapters: Vec<str>) -> bool {
+    if active_chapters.is_empty() { return true }
+    if chapter_tag_of_shot(shot_id) is .Some(ch) {
+        active_chapters.contains(ch)
+    } else {
+        true
+    }
+}
+
+/// Returns true when a layout frame belongs to an active chapter (or has no chapter-prefixed element IDs).
+pub fn is_layout_frame_in_active_chapters(
+    fr: bs.rtl_qc.DumpLayoutFrame,
+    active_chapters: Vec<str>,
+) -> bool {
+    if active_chapters.is_empty() { return true }
+    for el in fr.elements {
+        if chapter_tag_of_shot(el.id) is .Some(ch) {
+            return active_chapters.contains(ch)
+        }
+    }
+    true
+}
+
 /// Audits that `<episode_dir>/shot_gate_report.json` exists, matches the live SHA-256 of
-/// `asset_manifest.json` and composite `inputs_sha256` (non-empty, including `layout.json`),
+/// `asset_manifest.json` and composite `inputs_sha256` (non-empty, including `episode.json` & `layout.json`),
 /// carries the active VLM `model_version`, respects active-chapter scoping, and matches
 /// every `clips/*.png` file on disk in byte size & SHA-256.
 pub fn verify_shot_gate_report_matches_clips(episode_dir: str) -> Vec<str> needs { std.sys.Fs } {
@@ -58,6 +133,11 @@ pub fn verify_shot_gate_report_matches_clips(episode_dir: str) -> Vec<str> needs
             }
         }
     }
+    let configured_active = load_episode_active_chapters(episode_dir)
+    let rep_active = normalize_chapter_list(rep.active_chapters)
+    if rep_active != configured_active {
+        errs.push("active_chapters mismatch in $rep_path: report=[${std.text.join(rep_active, ",")}], episode.json=[${std.text.join(configured_active, ",")}]")
+    }
     let disk_ids: Vec<str> = []
     for e in entries {
         let low = std.text.ascii_lower_str(e.name)
@@ -68,20 +148,25 @@ pub fn verify_shot_gate_report_matches_clips(episode_dir: str) -> Vec<str> needs
         }
     }
     disk_ids.sort()
-    let active_chapters: Vec<str> = []
+    let disk_chapters: Vec<str> = []
     for d in disk_ids {
-        if chapter_prefix_of(d) is .Some(pref) && !active_chapters.contains(pref) {
-            active_chapters.push(pref)
+        if chapter_prefix_of(d) is .Some(pref) && !disk_chapters.contains(pref) {
+            disk_chapters.push(pref)
         }
     }
     let mp_ctx = load_episode_manifest_plan_context(episode_dir)
     let rep_ids: Vec<str> = []
     for s in rep.shots {
         rep_ids.push(s.shot_id.clone())
-        if !active_chapters.is_empty() {
-            if chapter_prefix_of(s.shot_id) is .Some(ch_pref) && !active_chapters.contains(ch_pref) {
-                errs.push("out-of-scope chapter shot '${s.shot_id}' in $rep_path is outside active chapters (${std.text.join(active_chapters, ",")})")
+        if !disk_chapters.is_empty() {
+            if chapter_prefix_of(s.shot_id) is .Some(ch_pref) && !disk_chapters.contains(ch_pref) {
+                errs.push("out-of-scope chapter shot '${s.shot_id}' in $rep_path is outside disk chapters (${std.text.join(disk_chapters, ",")})")
                 continue
+            }
+        }
+        if is_shot_in_active_chapters(s.shot_id, configured_active) {
+            if !s.passed || s.total_score < 100u64 {
+                errs.push("active shot '${s.shot_id}' in $rep_path did not pass 100/100 (score=${s.total_score})")
             }
         }
         if !disk_ids.contains(s.shot_id) {
