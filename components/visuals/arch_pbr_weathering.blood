@@ -1,0 +1,232 @@
+/// Deterministic 5-Layer FBM OpenPBR Weathering built on `noise_2d.blood` (`bs.visuals`).
+/// Replaces axis-aligned `sin()`/`cos()` surface formulas across architectural material IDs `101..127`
+/// with five coupled physical layers:
+/// 1. Broad ~0.5 m tonal patches (`cloud_fbm_4`)
+/// 2. Crevice darkening + worn protruding edge highlights
+/// 3. Directional `+Y` upward dust accumulation & `y = 0` ground-contact grime
+/// 4. Millimetre-scale micro-relief normal perturbation from finite-difference noise gradients
+/// 5. Wear-coupled roughness modulation (`roughness` drops on rubbed edges, rises with dust/grime).
+namespace bs.visuals
+
+/// Deterministic 5-layer OpenPBR weathering evaluation at a world surface point `(p, n)`.
+pub struct Weathering5LayerSample {
+    pub tonal_patch: f64
+    pub crevice_darkening: f64
+    pub edge_wear: f64
+    pub up_dust: f64
+    pub ground_grime: f64
+    pub micro_normal_delta: V3
+    pub roughness_delta: f64
+}
+
+@derive(Copy)
+priv struct WeatheringProfile {
+    patch_amp: f64
+    crevice_amp: f64
+    edge_amp: f64
+    dust_amp: f64
+    grime_amp: f64
+    relief_amp: f64
+    relief_freq: f64
+    rough_var: f64
+}
+
+priv fn weathering_profile_for_key(key: ArchMaterialKey) -> WeatheringProfile {
+    match key {
+        // Emissive LEDs & accent cores: ultra-clean optical surfaces with subtle micro-variation
+        .EmissiveCyanLed | .EmissiveAmberCove | .EmissiveCoralAlert | .AccentEmissiveCore => WeatheringProfile {
+            patch_amp: 0.03, crevice_amp: 0.04, edge_amp: 0.05, dust_amp: 0.04,
+            grime_amp: 0.03, relief_amp: 0.01, relief_freq: 28.0, rough_var: 0.04,
+        }
+        // Architectural glass & holographic obsidian glass: light dust & subtle edge polish
+        .CurtainWallGlass | .FrostedKioskGlass | .HolographicObsidianGlass
+        | .EmeraldMetallicGlass | .SapphireMetallicGlass => WeatheringProfile {
+            patch_amp: 0.05, crevice_amp: 0.08, edge_amp: 0.12, dust_amp: 0.14,
+            grime_amp: 0.12, relief_amp: 0.015, relief_freq: 24.0, rough_var: 0.09,
+        }
+        // Brushed metals & chassis: strong worn edge highlights, fine micro-grain, moderate grime
+        .BrushedBrass | .AnodizedAluminum | .ServerChassis | .IndustrialSteel
+        | .CrudeOilPipeline | .BrushedTitanium | .ArchitecturalBronze | .RoseCopperAccent => WeatheringProfile {
+            patch_amp: 0.11, crevice_amp: 0.22, edge_amp: 0.34, dust_amp: 0.18,
+            grime_amp: 0.24, relief_amp: 0.045, relief_freq: 42.0, rough_var: 0.18,
+        }
+        // Glazed Ishtar bricks & trims: rich kiln tonal patches, mortar crevices, desert dust
+        .IshtarCobaltBrick | .IshtarGoldReliefBrick | .IshtarRosetteFrieze
+        | .IshtarCheckeredTrim | .IshtarVaultBrick => WeatheringProfile {
+            patch_amp: 0.16, crevice_amp: 0.30, edge_amp: 0.24, dust_amp: 0.28,
+            grime_amp: 0.34, relief_amp: 0.075, relief_freq: 26.0, rough_var: 0.20,
+        }
+        // Stone, mud-brick, cuneiform clay, desert concrete, plaster: strong 5-layer weathering
+        .TravertineStone | .MesopotamianMudBrick | .CuneiformClayTablet
+        | .DesertConcretePad | .ProcessionalLimestone | .CofferedPlasterCeiling => WeatheringProfile {
+            patch_amp: 0.19, crevice_amp: 0.34, edge_amp: 0.26, dust_amp: 0.34,
+            grime_amp: 0.42, relief_amp: 0.095, relief_freq: 22.0, rough_var: 0.22,
+        }
+        // Polished marble, walnut, access floor, archival paper, studio floor/wall
+        .NeroSlateMarble | .CalacattaMarble | .WalnutMillwork | .RaisedAccessFloor
+        | .ArchivalPaperStack | .ObsidianStudioFloor | .BasaltBackdropWall | .IndigoLacquer => WeatheringProfile {
+            patch_amp: 0.13, crevice_amp: 0.20, edge_amp: 0.22, dust_amp: 0.20,
+            grime_amp: 0.22, relief_amp: 0.050, relief_freq: 32.0, rough_var: 0.16,
+        }
+    }
+}
+
+/// Non-axis-aligned triplanar FBM sample built strictly on `noise_2d.blood`.
+priv fn triplanar_fbm(p: V3, freq: f64, off_x: f64, off_y: f64) -> f64 {
+    let sx = p.x * freq + off_x
+    let sy = p.y * freq + off_y
+    let sz = p.z * freq - off_x * 0.618
+    // Skewed diagonal projections eliminate axis-aligned banding without sin/cos
+    let f_xz = cloud_fbm_4(sx * 0.866 + sz * 0.5, sz * 0.866 - sx * 0.5 + sy * 0.37)
+    let f_xy = cloud_fbm_4(sx * 0.707 - sy * 0.707 + sz * 0.29, sy * 0.707 + sx * 0.707)
+    std.num.clamp(0.55 * f_xz + 0.45 * f_xy, 0.0, 1.0)
+}
+
+/// Evaluates deterministic 5-layer OpenPBR weathering at world point `p` with surface normal `n`.
+pub fn eval_weathering_5layer(
+    key: ArchMaterialKey,
+    p: V3,
+    n: V3,
+    seed: u32,
+) -> Weathering5LayerSample {
+    let prof = weathering_profile_for_key(key)
+    let n_unit = if v3_len(n) > 1e-6 { v3_norm(n) } else { v3(0.0, 1.0, 0.0) }
+    let mat_id = arch_material_id(key)
+    let seed_off_x = (seed % 997u32).to_f64() * 0.173 + (mat_id % 97u64).to_f64() * 1.31
+    let seed_off_y = ((seed / 17u32) % 991u32).to_f64() * 0.211 + (mat_id % 53u64).to_f64() * 0.89
+
+    // Layer 1: Broad ~0.5 m tonal patches (spatial frequency ~2.0 cycles/m)
+    let patch_n = triplanar_fbm(p, 2.0, seed_off_x, seed_off_y)
+    let tonal_patch = std.num.clamp(1.0 + (patch_n * 2.0 - 1.0) * prof.patch_amp, 0.72, 1.28)
+
+    // Layer 2: Multi-scale crevice darkening + rubbed protruding edge highlights
+    let cav_n = triplanar_fbm(p, 5.5, seed_off_x + 19.3, seed_off_y - 11.7)
+    let detail_n = value_noise2(
+        p.x * 8.4 + p.z * 5.2 + seed_off_x,
+        p.y * 8.4 - p.x * 3.9 + seed_off_y,
+    )
+    let crevice_mask = std.num.clamp(1.0 - (0.6 * cav_n + 0.4 * detail_n) * 1.35, 0.0, 1.0)
+    let crevice_darkening = std.num.clamp(1.0 - prof.crevice_amp * crevice_mask, 0.55, 1.0)
+    let ridge_n = std.num.clamp((cav_n - 0.52) * 2.2, 0.0, 1.0)
+    let edge_wear = std.num.clamp(ridge_n * (0.45 + 0.55 * detail_n) * prof.edge_amp * 2.5, 0.0, 1.0)
+
+    // Layer 3: Directional +Y dust accumulation & y=0 ground-contact grime (+ vertical streaks)
+    let up_w = std.num.clamp(n_unit.y, 0.0, 1.0)
+    let dust_n = triplanar_fbm(p, 3.2, seed_off_x - 31.1, seed_off_y + 23.7)
+    let up_dust = std.num.clamp(up_w * up_w * (0.35 + 0.65 * dust_n) * prof.dust_amp * 2.0, 0.0, 1.0)
+
+    let h_above = std.num.max(0.0, p.y)
+    let ground_falloff = std.f64.exp(-h_above * 3.5)
+    let streak_n = value_noise2(
+        (p.x * 4.7 + p.z * 4.7) + seed_off_x,
+        p.y * 0.9 + seed_off_y,
+    )
+    let ground_grime = std.num.clamp(
+        (ground_falloff * (0.55 + 0.45 * dust_n) + 0.12 * streak_n * (1.0 - up_w)) * prof.grime_amp * 1.8,
+        0.0,
+        1.0,
+    )
+
+    // Layer 4: Millimetre-scale micro-relief normal perturbation via finite-difference noise gradient
+    let eps = 0.004
+    let rf = prof.relief_freq
+    let h0 = value_noise2(p.x * rf + p.z * rf * 0.53 + seed_off_x, p.y * rf - p.z * rf * 0.41 + seed_off_y)
+    let hx = value_noise2((p.x + eps) * rf + p.z * rf * 0.53 + seed_off_x, p.y * rf - p.z * rf * 0.41 + seed_off_y)
+    let hy = value_noise2(p.x * rf + p.z * rf * 0.53 + seed_off_x, (p.y + eps) * rf - p.z * rf * 0.41 + seed_off_y)
+    let hz = value_noise2(p.x * rf + (p.z + eps) * rf * 0.53 + seed_off_x, p.y * rf - (p.z + eps) * rf * 0.41 + seed_off_y)
+    let g_scale = prof.relief_amp * 2.0
+    let micro_normal_delta = v3(
+        std.num.clamp((h0 - hx) * g_scale / (eps * rf + 0.15), -0.22, 0.22),
+        std.num.clamp((h0 - hy) * g_scale / (eps * rf + 0.15), -0.22, 0.22),
+        std.num.clamp((h0 - hz) * g_scale / (eps * rf + 0.15), -0.22, 0.22),
+    )
+
+    // Layer 5: Wear-coupled roughness (rubbed edges polish smoother; dust/grime roughen)
+    let grain_r = (detail_n * 2.0 - 1.0) * prof.rough_var * 0.35
+    let roughness_delta = std.num.clamp(
+        grain_r - 0.22 * edge_wear + 0.18 * up_dust + 0.16 * ground_grime,
+        -0.32,
+        0.34,
+    )
+
+    Weathering5LayerSample {
+        tonal_patch,
+        crevice_darkening,
+        edge_wear,
+        up_dust,
+        ground_grime,
+        micro_normal_delta,
+        roughness_delta,
+    }
+}
+
+/// Perturbs surface normal `n` using Layer 4 micro-relief gradients from `eval_weathering_5layer`.
+pub fn perturb_arch_micro_normal(key: ArchMaterialKey, p: V3, n: V3, seed: u32) -> V3 {
+    let base_n = if v3_len(n) > 1e-6 { v3_norm(n) } else { v3(0.0, 1.0, 0.0) }
+    let w = eval_weathering_5layer(key, p, base_n, seed)
+    v3_norm(v3_add(base_n, w.micro_normal_delta))
+}
+
+/// Evaluates an `ArchMaterialKey` at `(p, n)` through `materials.eval_recipe` and full 5-layer
+/// FBM OpenPBR weathering, returning `(weathered_surface, perturbed_normal)`.
+pub fn eval_arch_material_surface_with_normal(
+    key: ArchMaterialKey,
+    p: V3,
+    n: V3,
+    accent_lin: V3,
+    seed: u32,
+) -> (PbrSurface, V3) {
+    let mat = arch_material_descriptor(key)
+    let x_m = p.x * 0.5
+    let y_m = p.z * 0.5 + p.y * 0.5
+    let sample = bs.scene.eval_material3d_recipe(mat, x_m, y_m, seed)
+    let w = eval_weathering_5layer(key, p, n, seed)
+
+    let em_lin = if key == .AccentEmissiveCore {
+        v3_scale(accent_lin, 2.35)
+    } else if mat.emissive_strength > 0.001 {
+        let ec = color.Rgb.from_srgb_u8(mat.emissive.r, mat.emissive.g, mat.emissive.b)
+        v3(
+            ec.r.to_f64() * mat.emissive_strength,
+            ec.g.to_f64() * mat.emissive_strength,
+            ec.b.to_f64() * mat.emissive_strength,
+        )
+    } else {
+        v3(0.0, 0.0, 0.0)
+    }
+
+    // Apply Layer 1 (0.5 m tonal patch) + Layer 2 (crevice darken + worn edge highlight)
+    let tone = w.tonal_patch * w.crevice_darkening
+    let r0 = std.num.clamp(sample.linear_r * tone + 0.14 * w.edge_wear, 0.0, 1.0)
+    let g0 = std.num.clamp(sample.linear_g * tone + 0.13 * w.edge_wear, 0.0, 1.0)
+    let b0 = std.num.clamp(sample.linear_b * tone + 0.12 * w.edge_wear, 0.0, 1.0)
+
+    // Apply Layer 3 (+Y desert dust tint + y=0 ground grime darkening)
+    let dust_col = v3(0.58, 0.51, 0.41)
+    let grime_col = v3(0.07, 0.06, 0.05)
+    let c_dust = v3_mix(v3(r0, g0, b0), dust_col, std.num.clamp(w.up_dust * 0.32, 0.0, 0.32))
+    let c_final = v3_mix(c_dust, grime_col, std.num.clamp(w.ground_grime * 0.42, 0.0, 0.42))
+
+    // Apply Layer 5 (wear-coupled roughness) & coat attenuation from dust/grime
+    let rough = std.num.clamp(sample.roughness + w.roughness_delta, 0.02, 0.98)
+    let metal = std.num.clamp(sample.metallic * (1.0 - 0.25 * w.up_dust - 0.30 * w.ground_grime), 0.0, 1.0)
+    let coat = std.num.clamp(mat.coat_weight * (1.0 - 0.35 * w.up_dust - 0.35 * w.ground_grime), 0.0, 1.0)
+
+    let base_n = if v3_len(n) > 1e-6 { v3_norm(n) } else { v3(0.0, 1.0, 0.0) }
+    let n_out = v3_norm(v3_add(base_n, w.micro_normal_delta))
+
+    (
+        PbrSurface {
+            albedo: v3(
+                std.num.clamp(c_final.x, 0.0, 1.0),
+                std.num.clamp(c_final.y, 0.0, 1.0),
+                std.num.clamp(c_final.z, 0.0, 1.0),
+            ),
+            metallic: metal,
+            roughness: rough,
+            emissive: em_lin,
+            coat,
+        },
+        n_out,
+    )
+}
