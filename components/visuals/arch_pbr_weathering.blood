@@ -71,15 +71,15 @@ priv fn weathering_profile_for_key(key: ArchMaterialKey) -> WeatheringProfile {
     }
 }
 
-/// Non-axis-aligned triplanar FBM sample built strictly on `noise_2d.blood`.
-priv fn triplanar_fbm(p: V3, freq: f64, off_x: f64, off_y: f64) -> f64 {
-    let sx = p.x * freq + off_x
-    let sy = p.y * freq + off_y
-    let sz = p.z * freq - off_x * 0.618
-    // Skewed diagonal projections eliminate axis-aligned banding without sin/cos
-    let f_xz = cloud_fbm_4(sx * 0.866 + sz * 0.5, sz * 0.866 - sx * 0.5 + sy * 0.37)
-    let f_xy = cloud_fbm_4(sx * 0.707 - sy * 0.707 + sz * 0.29, sy * 0.707 + sx * 0.707)
-    std.num.clamp(0.55 * f_xz + 0.45 * f_xy, 0.0, 1.0)
+/// Mixes a base seed with material ID and channel salt into a deterministic `u32` seed.
+priv fn mix_weather_seed(seed: u32, mat_id: u64, salt: u64) -> u32 {
+    let mixed = (seed.to_u64() * 2654435761u64 + mat_id * 2246822519u64 + salt * 3266489917u64) % 2147483647u64
+    mixed.to_u32()
+}
+
+/// True 3D seeded FBM sample backed by pinned Blood `0.0.28` `noise.Noise.fractal3`.
+priv fn triplanar_fbm(p: V3, freq: f64, seed: u32) -> f64 {
+    fbm3(p.x * freq, p.y * freq, p.z * freq, 4u32, seed)
 }
 
 /// Evaluates deterministic 5-layer OpenPBR weathering at world point `p` with surface normal `n`.
@@ -92,19 +92,20 @@ pub fn eval_weathering_5layer(
     let prof = weathering_profile_for_key(key)
     let n_unit = if v3_len(n) > 1e-6 { v3_norm(n) } else { v3(0.0, 1.0, 0.0) }
     let mat_id = arch_material_id(key)
-    let seed_off_x = (seed % 997u32).to_f64() * 0.173 + (mat_id % 97u64).to_f64() * 1.31
-    let seed_off_y = ((seed / 17u32) % 991u32).to_f64() * 0.211 + (mat_id % 53u64).to_f64() * 0.89
+    let s_patch = mix_weather_seed(seed, mat_id, 1u64)
+    let s_cav = mix_weather_seed(seed, mat_id, 2u64)
+    let s_detail = mix_weather_seed(seed, mat_id, 3u64)
+    let s_dust = mix_weather_seed(seed, mat_id, 4u64)
+    let s_streak = mix_weather_seed(seed, mat_id, 5u64)
+    let s_relief = mix_weather_seed(seed, mat_id, 6u64)
 
     // Layer 1: Broad ~0.5 m tonal patches (spatial frequency ~2.0 cycles/m)
-    let patch_n = triplanar_fbm(p, 2.0, seed_off_x, seed_off_y)
+    let patch_n = triplanar_fbm(p, 2.0, s_patch)
     let tonal_patch = std.num.clamp(1.0 + (patch_n * 2.0 - 1.0) * prof.patch_amp, 0.72, 1.28)
 
     // Layer 2: Multi-scale crevice darkening + rubbed protruding edge highlights
-    let cav_n = triplanar_fbm(p, 5.5, seed_off_x + 19.3, seed_off_y - 11.7)
-    let detail_n = value_noise2(
-        p.x * 8.4 + p.z * 5.2 + seed_off_x,
-        p.y * 8.4 - p.x * 3.9 + seed_off_y,
-    )
+    let cav_n = triplanar_fbm(p, 5.5, s_cav)
+    let detail_n = value_noise3(p.x * 8.4, p.y * 8.4, p.z * 8.4, s_detail)
     let crevice_mask = std.num.clamp(1.0 - (0.6 * cav_n + 0.4 * detail_n) * 1.35, 0.0, 1.0)
     let crevice_darkening = std.num.clamp(1.0 - prof.crevice_amp * crevice_mask, 0.55, 1.0)
     let ridge_n = std.num.clamp((cav_n - 0.52) * 2.2, 0.0, 1.0)
@@ -112,28 +113,25 @@ pub fn eval_weathering_5layer(
 
     // Layer 3: Directional +Y dust accumulation & y=0 ground-contact grime (+ vertical streaks)
     let up_w = std.num.clamp(n_unit.y, 0.0, 1.0)
-    let dust_n = triplanar_fbm(p, 3.2, seed_off_x - 31.1, seed_off_y + 23.7)
+    let dust_n = triplanar_fbm(p, 3.2, s_dust)
     let up_dust = std.num.clamp(up_w * up_w * (0.35 + 0.65 * dust_n) * prof.dust_amp * 2.0, 0.0, 1.0)
 
     let h_above = std.num.max(0.0, p.y)
     let ground_falloff = std.f64.exp(-h_above * 3.5)
-    let streak_n = value_noise2(
-        (p.x * 4.7 + p.z * 4.7) + seed_off_x,
-        p.y * 0.9 + seed_off_y,
-    )
+    let streak_n = value_noise3(p.x * 4.7, p.y * 0.9, p.z * 4.7, s_streak)
     let ground_grime = std.num.clamp(
         (ground_falloff * (0.55 + 0.45 * dust_n) + 0.12 * streak_n * (1.0 - up_w)) * prof.grime_amp * 1.8,
         0.0,
         1.0,
     )
 
-    // Layer 4: Millimetre-scale micro-relief normal perturbation via finite-difference noise gradient
+    // Layer 4: Millimetre-scale micro-relief normal perturbation via 3D finite-difference noise gradient
     let eps = 0.004
     let rf = prof.relief_freq
-    let h0 = value_noise2(p.x * rf + p.z * rf * 0.53 + seed_off_x, p.y * rf - p.z * rf * 0.41 + seed_off_y)
-    let hx = value_noise2((p.x + eps) * rf + p.z * rf * 0.53 + seed_off_x, p.y * rf - p.z * rf * 0.41 + seed_off_y)
-    let hy = value_noise2(p.x * rf + p.z * rf * 0.53 + seed_off_x, (p.y + eps) * rf - p.z * rf * 0.41 + seed_off_y)
-    let hz = value_noise2(p.x * rf + (p.z + eps) * rf * 0.53 + seed_off_x, p.y * rf - (p.z + eps) * rf * 0.41 + seed_off_y)
+    let h0 = value_noise3(p.x * rf, p.y * rf, p.z * rf, s_relief)
+    let hx = value_noise3((p.x + eps) * rf, p.y * rf, p.z * rf, s_relief)
+    let hy = value_noise3(p.x * rf, (p.y + eps) * rf, p.z * rf, s_relief)
+    let hz = value_noise3(p.x * rf, p.y * rf, (p.z + eps) * rf, s_relief)
     let g_scale = prof.relief_amp * 2.0
     let micro_normal_delta = v3(
         std.num.clamp((h0 - hx) * g_scale / (eps * rf + 0.15), -0.22, 0.22),
