@@ -1,0 +1,204 @@
+/// Wave 3C unit tests for `bs.engine_bridge`:
+/// - Beat-timed `eval_catmull_rom_track` on uneven waypoint beats + uniform fallback
+/// - Custom lighting rig delta modulation (`shading`, `reengage_w`, `cloth_energy_gain`, continuous `pulse`)
+/// - Animated dust motes (`t_ns > 0`), `zoom_2d` focal scaling, directional `shutter_blur`
+/// - `gauge`, `state`, `metric_secondary`, `composition_kind`, `active_beat_label` overlays
+///   within 10% safe margins, outside YouTube timestamp exclusion zone, `>= 24pt`, `<= 2` cards
+/// - `bs.retention.PacingPlan` bridge via `resolve_frame_state_with_pacing`.
+namespace bs.engine_bridge
+
+test "eval_catmull_rom_track hits exact waypoint.beat * period_s on uneven tracks and falls back on non-monotonic beats" {
+    let grid = bs.timing.BeatGrid { bpm: 120.0, phase_s: 0.0 }
+    let period = grid.period_s() // 0.5s
+    let uneven = CameraTrack {
+        waypoints: [
+            bs.motion.CameraWaypoint { beat: 0.0, eye: bs.scene.Vec3.new(0.0, 2.0, 6.0), target: bs.scene.Vec3.new(0.0, 1.4, -2.0), focal_m: 0.050, f_stop: 2.8 },
+            bs.motion.CameraWaypoint { beat: 1.0, eye: bs.scene.Vec3.new(1.5, 2.1, 4.8), target: bs.scene.Vec3.new(0.2, 1.5, -2.2), focal_m: 0.056, f_stop: 2.5 },
+            bs.motion.CameraWaypoint { beat: 6.0, eye: bs.scene.Vec3.new(-1.2, 2.4, 3.6), target: bs.scene.Vec3.new(-0.2, 1.6, -2.4), focal_m: 0.064, f_stop: 2.2 },
+            bs.motion.CameraWaypoint { beat: 8.0, eye: bs.scene.Vec3.new(0.4, 2.2, 2.8), target: bs.scene.Vec3.new(0.0, 1.5, -2.5), focal_m: 0.072, f_stop: 2.0 },
+        ],
+        duration_s: 8.0 * period,
+        sensor_height_m: 0.024,
+        tension: 0.5,
+    }
+    let at_b1 = eval_catmull_rom_track(uneven, 1.0 * period)
+    let at_b6 = eval_catmull_rom_track(uneven, 6.0 * period)
+    let at_b8 = eval_catmull_rom_track(uneven, 8.0 * period)
+    assert std.f64.abs(at_b1.camera.eye.x - 1.5) < 1e-6 && std.f64.abs(at_b1.camera.eye.z - 4.8) < 1e-6
+    assert std.f64.abs(at_b6.camera.eye.x + 1.2) < 1e-6 && std.f64.abs(at_b6.camera.eye.z - 3.6) < 1e-6
+    assert std.f64.abs(at_b8.camera.eye.x - 0.4) < 1e-6 && std.f64.abs(at_b8.camera.eye.z - 2.8) < 1e-6
+
+    // All-zero beats fall back cleanly to uniform segment spacing (mid waypoint at duration_s / 2)
+    let zero_beats = CameraTrack {
+        waypoints: [
+            bs.motion.CameraWaypoint { beat: 0.0, eye: bs.scene.Vec3.new(0.0, 2.0, 6.0), target: bs.scene.Vec3.zero(), focal_m: 0.050, f_stop: 2.8 },
+            bs.motion.CameraWaypoint { beat: 0.0, eye: bs.scene.Vec3.new(2.0, 2.0, 4.0), target: bs.scene.Vec3.zero(), focal_m: 0.060, f_stop: 2.8 },
+            bs.motion.CameraWaypoint { beat: 0.0, eye: bs.scene.Vec3.new(4.0, 2.0, 2.0), target: bs.scene.Vec3.zero(), focal_m: 0.070, f_stop: 2.8 },
+        ],
+        duration_s: 6.0,
+        sensor_height_m: 0.024,
+        tension: 0.5,
+    }
+    let z_mid = eval_catmull_rom_track(zero_beats, 3.0)
+    assert std.f64.abs(z_mid.camera.eye.x - 2.0) < 1e-6
+
+    // Non-monotonic beats also fall back cleanly to uniform segment spacing
+    let non_mono = CameraTrack {
+        waypoints: [
+            bs.motion.CameraWaypoint { beat: 0.0, eye: bs.scene.Vec3.new(0.0, 2.0, 6.0), target: bs.scene.Vec3.zero(), focal_m: 0.050, f_stop: 2.8 },
+            bs.motion.CameraWaypoint { beat: 5.0, eye: bs.scene.Vec3.new(2.0, 2.0, 4.0), target: bs.scene.Vec3.zero(), focal_m: 0.060, f_stop: 2.8 },
+            bs.motion.CameraWaypoint { beat: 3.0, eye: bs.scene.Vec3.new(4.0, 2.0, 2.0), target: bs.scene.Vec3.zero(), focal_m: 0.070, f_stop: 2.8 },
+        ],
+        duration_s: 6.0,
+        sensor_height_m: 0.024,
+        tension: 0.5,
+    }
+    let nm_mid = eval_catmull_rom_track(non_mono, 3.0)
+    assert std.f64.abs(nm_mid.camera.eye.x - 2.0) < 1e-6
+}
+
+test "custom lighting rigs modulate luminance, warmth, and continuous pulse emissive gain across t_ns" {
+    let controls = bs.params.FilmParams.defaults().controls
+    let desc = build_studio_film_descriptor("custom_rig_mod", controls)
+    // Non-default custom base lighting rig (would previously have been bypassed by use_default_rig)
+    desc.key_azimuth_rad = 0.42
+    desc.key_intensity = 1.35
+    desc.warmth = 0.52
+    desc.rim_boost = 1.25
+    desc.reengage_w = 0.65
+    desc.cloth_energy_gain = 1.15
+
+    let f0 = resolve_frame_state(desc, 0u64)
+    let f_half = resolve_frame_state(desc, desc.grid.beat_ns(1u64) / 2u64)
+    let f1 = resolve_frame_state(desc, desc.grid.beat_ns(1u64))
+
+    assert f1.eff_key_intensity > f0.eff_key_intensity
+    assert f1.eff_warmth > f0.eff_warmth
+    assert f1.eff_azimuth_rad > f0.eff_azimuth_rad
+    assert f1.eff_rim_boost > f0.eff_rim_boost
+    assert std.f64.abs(f1.accent_emissive_gain - f0.accent_emissive_gain) > 0.01
+        || std.f64.abs(f_half.accent_emissive_gain - f0.accent_emissive_gain) > 0.01
+
+    // Rendered pixels on custom rig must change across t_ns
+    desc.headline.spec.text = ""
+    let png0 = render_native_still_png(desc, 0u64, 48u64, 27u64)
+    let png2 = render_native_still_png(desc, desc.grid.beat_ns(4u64), 48u64, 27u64)
+    let dec0 = bs.png.decode_png_rgb(png0.view_of())?
+    let dec2 = bs.png.decode_png_rgb(png2.view_of())?
+    let diffs = 0u64
+    for i in 0u64..dec0.rgb.len() {
+        if dec0.rgb[i] != dec2.rgb[i] { diffs += 1u64 }
+    }
+    assert diffs > 100u64
+}
+
+test "multi-timestamp renders animate dust motes, zoom_2d focal scaling, and directional shutter blur" {
+    let controls = bs.params.FilmParams.defaults().controls
+    let desc = build_studio_film_descriptor("motion_prims", controls)
+    desc.headline.spec.text = ""
+    desc.enable_dust = true
+    desc.dust_t_s = 0.0
+    desc.bundle.zoom_spec.from_zoom = 1.0
+    desc.bundle.zoom_spec.to_zoom = 1.35
+
+    let f0 = resolve_frame_state(desc, 0u64)
+    let f1 = resolve_frame_state(desc, desc.grid.beat_ns(2u64))
+    // Dust timestamp falls back to desc.dust_t_s at t_ns == 0 and animates with t_s when t_ns > 0
+    assert std.f64.abs(f0.dust_t_s - 0.0) < 1e-9
+    assert f1.dust_t_s > 0.5
+    // zoom_2d scales focal length smoothly
+    assert f1.focal > f0.focal
+
+    // Directional shutter blur modifies linear frame buffer when enabled
+    let desc_sharp = desc.clone()
+    desc_sharp.shutter_blur = bs.motion.DirectionalBlur { enabled: false, dx_px: 0.0, dy_px: 0.0, taps: 1u64, px_per_tap: 0.0 }
+    let desc_blur = desc.clone()
+    desc_blur.shutter_blur = bs.motion.DirectionalBlur { enabled: true, dx_px: 8.0, dy_px: 2.0, taps: 7u64, px_per_tap: 1.2 }
+
+    let png_sharp = render_native_still_png(desc_sharp, desc.grid.beat_ns(2u64), 64u64, 36u64)
+    let png_blur = render_native_still_png(desc_blur, desc.grid.beat_ns(2u64), 64u64, 36u64)
+    let dec_s = bs.png.decode_png_rgb(png_sharp.view_of())?
+    let dec_b = bs.png.decode_png_rgb(png_blur.view_of())?
+    let blur_diffs = 0u64
+    for i in 0u64..dec_s.rgb.len() {
+        if dec_s.rgb[i] != dec_b.rgb[i] { blur_diffs += 1u64 }
+    }
+    assert blur_diffs > 80u64
+}
+
+test "native_overlays wires gauge, state, metric_secondary, composition_kind, and active_beat_label within safe margins" {
+    provide { std.sys.Host } {
+        let font_path = if (std.sys.Fs.exists(KUFAM_FONT_REL_PATH) ?? false) {
+            KUFAM_FONT_REL_PATH
+        } else {
+            std.path.join("../..", KUFAM_FONT_REL_PATH)
+        }
+        let font_bytes = std.sys.Fs.read(font_path)?
+        let controls = bs.params.FilmParams.defaults().controls
+        let desc = build_studio_film_descriptor("overlay_wave3c", controls)
+        desc.font_ttf_bytes = font_bytes
+        desc.headline.spec.text = "تقييم الأداء الرقمي"
+        desc.subtitle_text = "مؤشرات التنفيذ الفعلي"
+        desc.metric_secondary = "88% إنجاز"
+        desc.active_beat_label = "المرحلة الثانية"
+        desc.composition_kind = "split"
+        desc.beat_progress = 0.6
+
+        let w = 640u64
+        let h = 360u64
+        let rgb_t0 = Vec.filled(w * h * 3u64, 14u8)
+        let rgb_t1 = Vec.filled(w * h * 3u64, 14u8)
+        let m0 = composite_native_overlays_rgb8(mut rgb_t0, w, h, desc, 0u64)
+        let m1 = composite_native_overlays_rgb8(mut rgb_t1, w, h, desc, desc.grid.beat_ns(5u64))
+
+        assert m0.cards_drawn <= MAX_CARDS_PER_SHOT
+        assert m1.cards_drawn <= MAX_CARDS_PER_SHOT
+        assert m1.glyph_pixels_drawn > 100u64
+        assert m1.effective_pt >= MIN_SAFE_TEXT_PT
+
+        // Strictly inside 10% safe margins
+        let safe_l = std.f64.ceil(w.to_f64() * SAFE_MARGIN_FRAC).to_u64()
+        let safe_r = std.f64.floor(w.to_f64() * (1.0 - SAFE_MARGIN_FRAC)).to_u64()
+        let safe_t = std.f64.ceil(h.to_f64() * SAFE_MARGIN_FRAC).to_u64()
+        let safe_b = std.f64.floor(h.to_f64() * (1.0 - SAFE_MARGIN_FRAC)).to_u64()
+        assert m1.min_x >= safe_l && m1.max_x <= safe_r
+        assert m1.min_y >= safe_t && m1.max_y <= safe_b
+
+        // Strictly zero pixels inside YouTube bottom-right timestamp exclusion zone
+        let yt_x = std.f64.floor(w.to_f64() * 0.78).to_u64()
+        let yt_y = std.f64.floor(h.to_f64() * (1760.0 / 2160.0)).to_u64()
+        for py in yt_y..h {
+            for px in yt_x..w {
+                let off = (py * w + px) * 3u64
+                assert rgb_t1[off] == 14u8 && rgb_t1[off + 1u64] == 14u8 && rgb_t1[off + 2u64] == 14u8
+            }
+        }
+
+        // Distinct gauge + state overlay pixels across timestamps
+        let time_diffs = 0u64
+        for i in 0u64..rgb_t0.len() {
+            if rgb_t0[i] != rgb_t1[i] { time_diffs += 1u64 }
+        }
+        assert time_diffs > 40u64
+    }
+}
+
+test "resolve_frame_state_with_pacing connects bs.engine_bridge to compiled bs.retention.PacingPlan" {
+    let controls = bs.params.FilmParams.defaults().controls
+    let desc = build_studio_film_descriptor("pacing_bridge", controls)
+    let spec = bs.retention.PacingSpec {
+        video_slug: "pacing_bridge",
+        duration_ns: 60u64 * bs.retention.NS_PER_SEC,
+        fps: 60u64,
+        dialogue_spans: [
+            bs.retention.DialogueSpan { start_ns: 1u64 * bs.retention.NS_PER_SEC, end_ns: 5u64 * bs.retention.NS_PER_SEC },
+        ],
+        early_ending_cue_ns: .None,
+        chapters: [],
+    }
+    let plan = bs.retention.compile_pacing_plan(spec, bs.retention.PacingParams {})
+    let f_talk = resolve_frame_state_with_pacing(desc, 2u64 * bs.retention.NS_PER_SEC, .Some(plan.clone()))
+    let f_gap = resolve_frame_state_with_pacing(desc, 8u64 * bs.retention.NS_PER_SEC, .Some(plan))
+    assert f_talk.pacing_state is .Some(ps_t) && ps_t.is_dialogue_active && ps_t.bed_gain_db == -22.0
+    assert f_gap.pacing_state is .Some(ps_g) && !ps_g.is_dialogue_active && ps_g.bed_gain_db == -12.0
+}
