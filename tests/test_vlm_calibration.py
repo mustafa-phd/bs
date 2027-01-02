@@ -1,4 +1,4 @@
-"""Offline ONNX SigLIP v5 calibration and audited off-topic plate regression tests."""
+"""Offline ONNX SigLIP v6 calibration and audited off-topic plate regression tests."""
 
 from __future__ import annotations
 
@@ -23,26 +23,34 @@ def _load_default_vlm_negatives() -> list[str]:
     return re.findall(r'"([^"]+)"', match.group(0))
 
 
-def test_siglip_v5_model_version_and_general_editorial_distractors() -> None:
-    assert vlm_onnx.ONNX_MODEL_VERSION == "bs-vlm-siglip-base-patch16-224-int8-v5"
+def test_siglip_v6_model_version_and_generalized_exclusion_taxonomy() -> None:
+    assert vlm_onnx.ONNX_MODEL_VERSION == "bs-vlm-siglip-base-patch16-224-int8-v6"
     assert len(vlm_onnx.ADVERSARIAL_DISTRACTORS) >= 18
     assert len(vlm_onnx.HARD_EXCLUSION_PROMPTS) >= 15
-    joined = " ".join(vlm_onnx.ADVERSARIAL_DISTRACTORS).lower()
-    for expected in (
-        "retail store",
-        "subway",
-        "circuit board",
-        "military",
-        "engraving",
-        "monastery",
-        "branded signage",
-        "pipeline",
-        "foreign national flags",
-        "wooden barn",
-        "monochrome",
-        "tower cranes",
+    joined_dist = " ".join(vlm_onnx.ADVERSARIAL_DISTRACTORS).lower()
+    joined_excl = " ".join(vlm_onnx.HARD_EXCLUSION_PROMPTS).lower()
+    combined = f"{joined_dist} {joined_excl}"
+    for expected_category in (
+        "3d cgi render",
+        "counterfeit",
+        "museum interior",
+        "branded mobile app icons",
+        "foreign military uniforms",
     ):
-        assert expected in joined, f"missing domain-plausible distractor: {expected}"
+        assert expected_category in combined, (
+            f"missing generalized v6 exclusion category: {expected_category}"
+        )
+    # Ensure verbatim overfit v5 plate strings were removed
+    for overfit in (
+        "wikipedia mobile app",
+        "engraved brass plaque",
+        "rupiah rupee or peso",
+        "blue ceramic wall tiles",
+        "courtroom or classroom with wooden desks",
+    ):
+        assert overfit not in combined, (
+            f"verbatim overfit v5 prompt still present: {overfit}"
+        )
 
 
 def test_calibrate_siglip_score_rejects_weak_cosines_and_negative_margin() -> None:
@@ -56,7 +64,7 @@ def test_calibrate_siglip_score_rejects_weak_cosines_and_negative_margin() -> No
     assert vlm_onnx.calibrate_siglip_score(0.110, 0.020) >= 0.78
 
 
-def test_all_53_audited_off_topic_plates_rejected_under_v5() -> None:
+def test_all_53_audited_off_topic_plates_rejected_under_v6() -> None:
     rows = json.loads(AUDIT_FIXTURE_PATH.read_text(encoding="utf-8"))
     assert len(rows) == 53
     negatives = _load_default_vlm_negatives()
@@ -78,7 +86,7 @@ def test_all_53_audited_off_topic_plates_rejected_under_v5() -> None:
     assert subway_checked, "NY subway plate missing from audit fixture"
 
 
-def test_verified_on_topic_and_ch01_replaced_plates_pass_under_v5() -> None:
+def test_verified_on_topic_and_ch01_replaced_plates_pass_under_v6() -> None:
     manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
     themes = json.loads(THEMES_PATH.read_text(encoding="utf-8"))
     by_id = {m["shot_id"]: m for m in manifest["mappings"]}

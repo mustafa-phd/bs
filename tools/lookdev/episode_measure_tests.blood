@@ -11,6 +11,17 @@ priv fn make_solid_png_bytes(w: u64, h: u64, r: u8, g: u8, b: u8) -> Vec<u8> {
     bs.png.encode_rgb_png(w, h, rgb)
 }
 
+priv fn write_golden_manifest(golden_dir: str, filenames: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, bs.security.SecurityError } {
+    let entries: Vec<GoldenManifestEntry> = []
+    for fname in filenames {
+        let p = std.path.join(golden_dir, fname)
+        let sha = bs.security.sha256_file(p)?
+        entries.push(GoldenManifestEntry { file: fname.clone(), sha256: sha })
+    }
+    let manifest = GoldenManifest { episode: "test_ep", files: entries }
+    std.sys.write_text(std.path.join(golden_dir, "golden_manifest.json"), "${std.json.encode(manifest)}\n")?
+}
+
 test "evaluate_episode_pillar2_measure passes matching golden and fails divergent golden" {
     provide { std.sys.Host } {
         let td = std.r#test.TempDir.new_in("/tmp", "bs_lookdev_p2_test_")?
@@ -24,12 +35,14 @@ test "evaluate_episode_pillar2_measure passes matching golden and fails divergen
         let bright_png = make_solid_png_bytes(64u64, 36u64, 240u8, 220u8, 180u8)
         std.sys.Fs.write(std.path.join(clips_dir, "ch01_s01.png"), navy_png)?
         std.sys.Fs.write(std.path.join(golden_dir, "ch01_s01.png"), navy_png)?
+        write_golden_manifest(golden_dir, ["ch01_s01.png"])?
 
         let (ok_p2, _, _) = evaluate_episode_pillar2_measure(td.path(), golden_dir)
         assert(ok_p2.passed && ok_p2.score == 25u64)
 
-        // Replacing golden with a completely divergent frame must fail Pillar 2 (no self-comparison)
+        // Replacing golden with a completely divergent frame (even with updated manifest) must fail Pillar 2
         std.sys.Fs.write(std.path.join(golden_dir, "ch01_s01.png"), bright_png)?
+        write_golden_manifest(golden_dir, ["ch01_s01.png"])?
         let (bad_p2, _, _) = evaluate_episode_pillar2_measure(td.path(), golden_dir)
         assert(!bad_p2.passed && bad_p2.score == 0u64)
     }
@@ -47,6 +60,7 @@ test "evaluate_visual_gate_for_episode passes 100/100 on matching golden clips" 
         let navy_png = make_solid_png_bytes(64u64, 36u64, 15u8, 23u8, 42u8)
         std.sys.Fs.write(std.path.join(clips_dir, "ch01_s01.png"), navy_png)?
         std.sys.Fs.write(std.path.join(golden_dir, "ch01_s01.png"), navy_png)?
+        write_golden_manifest(golden_dir, ["ch01_s01.png"])?
 
         let ts: Vec<u64> = [0u64, 500000000u64]
         let ok_card = evaluate_visual_gate_for_episode(LookdevParams.defaults(), ts, 160u64, 90u64, td.path(), golden_dir)
@@ -69,6 +83,7 @@ test "evaluate_visual_gate_for_episode fails 75/100 on divergent golden clips" {
         let bright_png = make_solid_png_bytes(64u64, 36u64, 240u8, 220u8, 180u8)
         std.sys.Fs.write(std.path.join(clips_dir, "ch01_s01.png"), navy_png)?
         std.sys.Fs.write(std.path.join(golden_dir, "ch01_s01.png"), bright_png)?
+        write_golden_manifest(golden_dir, ["ch01_s01.png"])?
 
         let ts: Vec<u64> = [0u64, 500000000u64]
         let bad_card = evaluate_visual_gate_for_episode(LookdevParams.defaults(), ts, 160u64, 90u64, td.path(), golden_dir)
@@ -94,17 +109,54 @@ test "evaluate_episode_pillar2_measure fails closed when golden dir or clip gold
         std.sys.Fs.write(std.path.join(clips_dir, "ch01_s01.png"), navy_png)?
         std.sys.Fs.write(std.path.join(clips_dir, "ch01_s02.png"), white_png)?
 
-        // Absent golden/ directory must fail closed (never fabricate ssim=1.0 or clipped_pixels=0)
+        // Absent golden/ directory must fail closed and emit exact make update-golden remediation command
         let (no_g_p2, no_g_meas, no_g_defects) = evaluate_episode_pillar2_measure(td.path(), "")
         assert(!no_g_p2.passed && no_g_p2.score == 0u64)
         assert(!no_g_meas.pass && no_g_meas.ssim == 0.0 && no_g_meas.clipped_pixels > 0u64)
-        assert(!no_g_defects.is_empty())
+        let joined_no_g = std.text.join(no_g_defects, "\n")
+        assert(joined_no_g.contains("make update-golden EPISODE=${td.path()}"))
 
         // Partial golden/ missing ch01_s02.png must also fail closed
         let golden_dir = std.path.join(td.path(), "golden")
         std.sys.Fs.make_dir_all(golden_dir)?
         std.sys.Fs.write(std.path.join(golden_dir, "ch01_s01.png"), navy_png)?
-        let (part_p2, part_meas, _) = evaluate_episode_pillar2_measure(td.path(), golden_dir)
+        write_golden_manifest(golden_dir, ["ch01_s01.png"])?
+        let (part_p2, part_meas, part_defects) = evaluate_episode_pillar2_measure(td.path(), golden_dir)
         assert(!part_p2.passed && part_p2.score == 0u64 && !part_meas.pass)
+        assert(std.text.join(part_defects, "\n").contains("ch01_s02.png"))
+    }
+}
+
+test "evaluate_episode_pillar2_measure enforces golden_manifest.json presence and SHA-256 integrity" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_lookdev_p2_manifest_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let clips_dir = std.path.join(td.path(), "clips")
+        let golden_dir = std.path.join(td.path(), "golden")
+        std.sys.Fs.make_dir_all(clips_dir)?
+        std.sys.Fs.make_dir_all(golden_dir)?
+        let navy_png = make_solid_png_bytes(64u64, 36u64, 15u8, 23u8, 42u8)
+        let bright_png = make_solid_png_bytes(64u64, 36u64, 240u8, 220u8, 180u8)
+        std.sys.Fs.write(std.path.join(clips_dir, "ch01_s01.png"), navy_png)?
+        std.sys.Fs.write(std.path.join(golden_dir, "ch01_s01.png"), navy_png)?
+
+        // 1. Missing golden_manifest.json must fail closed with remediation hint
+        let (no_m_p2, no_m_meas, no_m_defects) = evaluate_episode_pillar2_measure(td.path(), golden_dir)
+        assert(!no_m_p2.passed && no_m_p2.score == 0u64 && !no_m_meas.pass)
+        let no_m_txt = std.text.join(no_m_defects, "\n")
+        assert(no_m_txt.contains("golden_manifest.json"))
+        assert(no_m_txt.contains("make update-golden EPISODE=${td.path()}"))
+
+        // 2. Valid manifest passes
+        write_golden_manifest(golden_dir, ["ch01_s01.png"])?
+        let (ok_p2, ok_meas, ok_defects) = evaluate_episode_pillar2_measure(td.path(), golden_dir)
+        assert(ok_p2.passed && ok_p2.score == 25u64 && ok_meas.pass && ok_defects.is_empty())
+
+        // 3. Tampered golden PNG (SHA-256 mismatch against manifest) fails closed
+        std.sys.Fs.write(std.path.join(golden_dir, "ch01_s01.png"), bright_png)?
+        let (tamper_p2, tamper_meas, tamper_defects) = evaluate_episode_pillar2_measure(td.path(), golden_dir)
+        assert(!tamper_p2.passed && tamper_p2.score == 0u64 && !tamper_meas.pass)
+        let tamper_txt = std.text.join(tamper_defects, "\n")
+        assert(tamper_txt.contains("SHA-256 mismatch") && tamper_txt.contains("ch01_s01.png"))
     }
 }

@@ -168,15 +168,7 @@ priv fn load_episode_qa_report(
             }, false)
         }
     }
-    let clips_dir = std.path.join(episode_dir, "clips")
-    let entries = std.sys.Fs.list(clips_dir) catch { std.sys.IoError { .. } => [] }
-    let mp4_paths: Vec<str> = []
-    for e in entries {
-        if std.text.ascii_lower_str(e.name).ends_with(".mp4") {
-            mp4_paths.push(std.path.join(clips_dir, e.name))
-        }
-    }
-    mp4_paths.sort()
+    let mp4_paths = collect_episode_mp4s(episode_dir)
     let video_ok = true
     let flashes = 0.0
     let red_flashes = 0u64
@@ -250,16 +242,23 @@ priv fn build_contrast_picks_for_clip(
     picks
 }
 
-/// Assembles live `Vec<ShotQcInput>` for every PNG clip in `<episode_dir>/clips/` from live
+/// Assembled live episode `ShotQcInput` bundle along with sandbox-bypass flag and golden diagnostics.
+pub struct EpisodeShotQcBundle {
+    pub inputs: Vec<ShotQcInput>
+    pub incomplete_bypass: bool
+    pub golden_diagnostics: Vec<str>
+}
+
+/// Assembles live `EpisodeShotQcBundle` for every PNG clip in `<episode_dir>/clips/` from live
 /// `--lint --json`, `--dump-all-layouts f30 --json`, editorial files, decoded PNG pixel contrast,
-/// `audio_qa.json`/bloodshot QA, and verified `1280x720` preview PNGs.
+/// `audio_qa.json`/bloodshot QA, golden manifest SHA-256 verification, and `1280x720` previews.
 pub fn assemble_episode_shot_qc_inputs(
     episode_dir: str,
     repo_root: str,
     qc_bin_dir: str,
     allow_incomplete_sandbox: bool,
     golden_dir: str = "",
-) -> (Vec<ShotQcInput>, bool) needs { std.sys.Fs, std.sys.Process } {
+) -> EpisodeShotQcBundle needs { std.sys.Fs, std.sys.Process } {
     let inputs: Vec<ShotQcInput> = []
     let lint_rep = bs.cli_guard.LintReport { status: "MISSING", defects: [] }
     let frames: Vec<bs.rtl_qc.DumpLayoutFrame> = []
@@ -296,6 +295,15 @@ pub fn assemble_episode_shot_qc_inputs(
         }
     }
     png_names.sort()
+    let resolved_golden_dir = if golden_dir.trim().is_empty() {
+        std.path.join(episode_dir, "golden")
+    } else {
+        golden_dir.trim().clone()
+    }
+    let golden_chk = verify_shot_qc_golden_manifest(
+        GoldenCheckTarget { episode_dir: episode_dir.clone(), golden_dir: resolved_golden_dir.clone() },
+        png_names,
+    )
     for idx in 0u64..png_names.len() {
         let cname = png_names[idx]
         let shot_id = strip_png_ext(cname)
@@ -305,66 +313,43 @@ pub fn assemble_episode_shot_qc_inputs(
         let shot_frames: Vec<bs.rtl_qc.DumpLayoutFrame> = if lfr_opt is .Some(lf) { [lf.clone()] } else { [] }
         let picks: Vec<PickContrastSample> = []
         let meas = bs.cli_runtime.MeasureReport {
-            ssim: 0.0,
-            delta_e: 99.0,
-            mean_delta_e: 99.0,
-            max_delta_e: 99.0,
-            clipped_pixels: 0u64,
-            total_pixels: 0u64,
-            pass: false,
+            ssim: 0.0, delta_e: 99.0, mean_delta_e: 99.0, max_delta_e: 99.0,
+            clipped_pixels: 0u64, total_pixels: 0u64, pass: false,
         }
         if (try bs.security.read_bytes_guarded_capped(cp, bs.security.DEFAULT_MAX_IMAGE_BYTES)) is .Ok(raw) {
             if (try bs.visuals.decode_png_rgb(raw.view_of())) is .Ok(img) {
                 picks = build_contrast_picks_for_clip(shot_id, img, lfr_opt)
-                let resolved_golden_dir = if golden_dir.trim().is_empty() {
-                    std.path.join(episode_dir, "golden")
-                } else {
-                    golden_dir.trim()
-                }
-                let golden_path = std.path.join(resolved_golden_dir, cname)
-                if (try bs.security.read_bytes_guarded_capped(golden_path, bs.security.DEFAULT_MAX_IMAGE_BYTES)) is .Ok(g_raw) {
-                    if (try bs.visuals.decode_png_rgb(g_raw.view_of())) is .Ok(g_img) {
-                        let m = measure_decoded_pngs(g_img, img)
-                        let dim_ok = preview.verified && img.width == 1280u64 && img.height == 720u64
-                        meas = bs.cli_runtime.MeasureReport {
-                            ssim: m.ssim,
-                            delta_e: m.delta_e,
-                            mean_delta_e: m.mean_delta_e,
-                            max_delta_e: m.max_delta_e,
-                            clipped_pixels: m.clipped_pixels,
-                            total_pixels: m.total_pixels,
-                            pass: m.pass && dim_ok,
+                if golden_chk.verified_clips.contains(cname) {
+                    let golden_path = std.path.join(resolved_golden_dir, cname)
+                    if (try bs.security.read_bytes_guarded_capped(golden_path, bs.security.DEFAULT_MAX_IMAGE_BYTES)) is .Ok(g_raw) {
+                        if (try bs.visuals.decode_png_rgb(g_raw.view_of())) is .Ok(g_img) {
+                            let m = measure_decoded_pngs(g_img, img)
+                            let dim_ok = preview.verified && img.width == 1280u64 && img.height == 720u64
+                            meas = bs.cli_runtime.MeasureReport {
+                                ssim: m.ssim, delta_e: m.delta_e, mean_delta_e: m.mean_delta_e, max_delta_e: m.max_delta_e,
+                                clipped_pixels: m.clipped_pixels, total_pixels: m.total_pixels, pass: m.pass && dim_ok,
+                            }
                         }
                     }
                 }
             }
         }
         inputs.push(ShotQcInput {
-            shot_id,
-            lint: lint_rep.clone(),
-            layout_frames: shot_frames,
-            editorial_texts: editorial_texts.clone(),
-            contrast_picks: picks,
-            measure: meas,
-            qa: qa_rep,
-            mobile_preview: preview,
+            shot_id, lint: lint_rep.clone(), layout_frames: shot_frames,
+            editorial_texts: editorial_texts.clone(), contrast_picks: picks,
+            measure: meas, qa: qa_rep, mobile_preview: preview,
         })
     }
-    (inputs, incomplete_bypass)
+    EpisodeShotQcBundle { inputs, incomplete_bypass, golden_diagnostics: golden_chk.diagnostics }
 }
 
-/// CLI handler for `bs.shot_qc episode-gate`:
-/// - Legacy JSON mode: `episode-gate <episode_id> <shots_array.json>`
-/// - Live episode mode: `episode-gate --episode <ep_dir> [--repo-root <dir>] [--qc-bin-dir <dir>] [--allow-incomplete-sandbox]`
-pub fn run_episode_gate_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
-    if args.len() < 3u64 {
-        std.sys.Stdio.eprintln("Usage: bs.shot_qc episode-gate <episode_id> <shots_array.json> | --episode <ep_dir> [--repo-root <dir>] [--qc-bin-dir <dir>] [--golden-dir <dir>] [--allow-incomplete-sandbox]")
-        return 2u8
-    }
-    if !args.contains("--episode") {
-        let raw = bs.security.read_text_guarded(args[2]) catch {
+priv fn run_episode_gate_parsed(
+    parsed: EpisodeGateArgs,
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    if parsed.is_legacy_json {
+        let raw = bs.security.read_text_guarded(parsed.shots_json_path) catch {
             bs.security.GuardedReadError { message, .. } => {
-                std.sys.Stdio.eprintln("episode-gate FAIL: unable to read ${args[2]}: $message")
+                std.sys.Stdio.eprintln("episode-gate FAIL: unable to read ${parsed.shots_json_path}: $message")
                 return 1u8
             }
         }
@@ -374,45 +359,40 @@ pub fn run_episode_gate_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.En
                 return 2u8
             }
         }
-        let rep = evaluate_episode_shots(args[1], shots)
+        let rep = evaluate_episode_shots(parsed.episode_id, shots)
         bs.cli_runtime.write_line(std.json.encode(rep))
         return if rep.passed { 0u8 } else { 1u8 }
     }
-    let common = match bs.cli_runtime.parse_episode_gate_common_flags(args, 1u64, "--repo-root") {
-        .Ok(c) => c,
-        .Err(msg) => {
-            std.sys.Stdio.eprintln("episode-gate: $msg")
-            return 2u8
-        }
+    if parsed.allow_stills_only && episode_has_any_media(parsed.episode_dir) {
+        std.sys.Stdio.eprintln("episode-gate FAIL: --allow-stills-only rejected because media files (.mp4/.wav/.m4a) exist under ${parsed.episode_dir}")
+        return 1u8
     }
-    let qc_bin_dir = ""
-    let golden_dir = ""
-    let i = 0u64
-    while i < common.extra_args.len() {
-        let a = common.extra_args[i]
-        if a == "--qc-bin-dir" && i + 1u64 < common.extra_args.len() {
-            qc_bin_dir = common.extra_args[i + 1u64].clone()
-            i += 2u64
-        } else if a == "--golden-dir" && i + 1u64 < common.extra_args.len() {
-            golden_dir = common.extra_args[i + 1u64].clone()
-            i += 2u64
-        } else {
-            std.sys.Stdio.eprintln("episode-gate: unknown or incomplete flag '$a'")
-            return 2u8
-        }
-    }
-    let (shots, bypassed) = assemble_episode_shot_qc_inputs(
-        common.episode_dir,
-        common.repo_root,
-        qc_bin_dir,
-        common.allow_incomplete_sandbox,
-        golden_dir,
+    let allow_sandbox = parsed.allow_incomplete_sandbox || bs.cli_runtime.is_incomplete_sandbox_allowed()
+    let bundle = assemble_episode_shot_qc_inputs(
+        parsed.episode_dir, parsed.repo_root, parsed.qc_bin_dir, allow_sandbox, parsed.golden_dir,
     )
-    if bypassed {
-        bs.cli_runtime.emit_sandbox_bypass_notice("bloodshot missing; episode-gate flash QA bypassed for ${common.episode_dir}")
+    if bundle.incomplete_bypass {
+        bs.cli_runtime.emit_sandbox_bypass_notice("bloodshot missing; episode-gate flash QA bypassed for ${parsed.episode_dir}")
     }
-    let ep_slug = basename_of(common.episode_dir)
-    let rep = evaluate_episode_shots(ep_slug, shots)
+    for diag in bundle.golden_diagnostics {
+        std.sys.Stdio.eprintln(diag)
+    }
+    let audio_mode = if parsed.allow_stills_only { AudioProvenanceMode.StillsOnlyDeferred } else { AudioProvenanceMode.Strict }
+    let ep_slug = basename_of(parsed.episode_dir)
+    let rep = evaluate_episode_shots_with_mode(ep_slug, bundle.inputs, audio_mode)
     bs.cli_runtime.write_line(std.json.encode(rep))
     if rep.passed { 0u8 } else { 1u8 }
+}
+
+/// CLI handler for `bs.shot_qc episode-gate`:
+/// - Legacy JSON mode: `episode-gate <episode_id> <shots_array.json>`
+/// - Live episode mode: `episode-gate --episode <ep_dir> [--repo-root <dir>] [--qc-bin-dir <dir>] [--golden-dir <dir>] [--allow-incomplete-sandbox] [--allow-stills-only]`
+pub fn run_episode_gate_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let parsed = parse_episode_gate_args(args) catch {
+        CliArgError { message } => {
+            std.sys.Stdio.eprintln(message)
+            return 2u8
+        }
+    }
+    run_episode_gate_parsed(parsed)
 }

@@ -113,3 +113,163 @@ test "wave2b: extract_frame_rendered_ocr_text collects non-empty rendered text e
     assert(out.contains("Iraq Digital Government"))
     assert(out.contains("Baghdad 2026"))
 }
+
+priv fn make_w4b_png(w: u64, h: u64, r: u8, g: u8, b: u8) -> Vec<u8> {
+    let rgb = Vec.filled(w * h * 3u64, 0u8)
+    for i in 0u64..(w * h) {
+        rgb[i * 3u64] = r
+        rgb[i * 3u64 + 1u64] = g
+        rgb[i * 3u64 + 2u64] = b
+    }
+    bs.png.encode_rgb_png(w, h, rgb)
+}
+
+priv fn write_w4b_golden_manifest(
+    golden_dir: str,
+    filenames: Vec<str>,
+) needs { std.sys.Fs } fails { std.sys.IoError, bs.security.SecurityError } {
+    let entries: Vec<GoldenManifestEntry> = []
+    for fname in filenames {
+        let sha = bs.security.sha256_file(std.path.join(golden_dir, fname))?
+        entries.push(GoldenManifestEntry { file: fname.clone(), sha256: sha })
+    }
+    let m = GoldenManifest { episode: "test_ep", files: entries }
+    std.sys.write_text(std.path.join(golden_dir, "golden_manifest.json"), "${std.json.encode(m)}\n")?
+}
+
+test "wave4b: parse_episode_gate_args handles legacy JSON, --allow-stills-only, and unknown flags" {
+    let leg = parse_episode_gate_args(["episode-gate", "ep_01", "shots.json"])?
+    assert(leg.is_legacy_json && leg.episode_id == "ep_01" && leg.shots_json_path == "shots.json")
+    assert(!leg.allow_stills_only)
+
+    let live = parse_episode_gate_args([
+        "episode-gate", "--episode", "videos/ep1", "--repo-root", ".", "--golden-dir", "videos/ep1/golden", "--allow-stills-only",
+    ])?
+    assert(!live.is_legacy_json && live.episode_dir == "videos/ep1" && live.golden_dir == "videos/ep1/golden" && live.allow_stills_only)
+    assert((try parse_episode_gate_args(["episode-gate", "--episode", "videos/ep1", "--bogus"])).is_err())
+    assert((try parse_episode_gate_args(["episode-gate", "--allow-stills-only", "shots.json"])).is_err())
+}
+
+test "wave4b: AudioProvenanceMode.StillsOnlyDeferred defers only the 3 audio provenance checks" {
+    let qa = make_passing_shot_input("ch01_s01").qa
+    qa.audio_provenance_verified = false
+    qa.pre_aac_headroom_measured = false
+    qa.aac_headroom_dbtp = 0.0
+    qa.audio_disk_hash_verified = false
+
+    // Strict mode fails closed when --allow-stills-only is omitted
+    assert(!evaluate_shot_gate(make_w2b_passing_shot_input(qa)).passed)
+
+    // StillsOnlyDeferred passes when ONLY the 3 provenance checks are unverified
+    let deferred_ok = evaluate_shot_gate_with_mode(make_w2b_passing_shot_input(qa), AudioProvenanceMode.StillsOnlyDeferred)
+    assert(deferred_ok.passed && deferred_ok.score == 100u64)
+
+    // Non-provenance gates remain strictly enforced at 100/100 under StillsOnlyDeferred
+    let bad_flash = qa
+    bad_flash.flashes_per_sec = 3.0
+    assert(!evaluate_shot_gate_with_mode(make_w2b_passing_shot_input(bad_flash), AudioProvenanceMode.StillsOnlyDeferred).passed)
+
+    let bad_video = qa
+    bad_video.video_ok = false
+    assert(!evaluate_shot_gate_with_mode(make_w2b_passing_shot_input(bad_video), AudioProvenanceMode.StillsOnlyDeferred).passed)
+
+    let bad_meas = make_w2b_passing_shot_input(qa)
+    bad_meas.measure.ssim = 0.5
+    assert(!evaluate_shot_gate_with_mode(bad_meas, AudioProvenanceMode.StillsOnlyDeferred).passed)
+}
+
+test "wave4b: exports MP4 discovery and fail-closed --allow-stills-only rejection on media presence" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_sqc_w4b_media_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let ep = td.path()
+        std.sys.Fs.make_dir_all("$ep/clips")?
+        std.sys.Fs.make_dir_all("$ep/exports")?
+        std.sys.Fs.make_dir_all("$ep/stems")?
+        std.sys.write_text("$ep/audio_qa.json", "{\"integrated_lufs\":-14.0,\"true_peak_dbtp\":-1.2,\"speech_separation_db\":24.0,\"aac_headroom_dbtp\":0.0,\"pre_aac_headroom_measured\":false}")?
+        let png = make_w4b_png(64u64, 36u64, 15u8, 23u8, 42u8)
+        std.sys.Fs.write("$ep/clips/ch01_s01.png", png)?
+
+        // Zero media initially
+        assert(collect_episode_mp4s(ep).is_empty())
+        assert(!has_episode_audio_stems(ep))
+        assert(!episode_has_any_media(ep))
+
+        // Add MP4 in exports/ -> discovered in sorted order, rejects --allow-stills-only with exit 1u8
+        std.sys.write_text("$ep/exports/b_final.mp4", "mp4")?
+        std.sys.write_text("$ep/exports/a_preview.mp4", "mp4")?
+        let mp4s = collect_episode_mp4s(ep)
+        assert(mp4s.len() == 2u64 && mp4s[0].ends_with("exports/a_preview.mp4") && mp4s[1].ends_with("exports/b_final.mp4"))
+        assert(episode_has_any_media(ep))
+        let rc_mp4 = run_episode_gate_cli(["episode-gate", "--episode", ep.clone(), "--allow-stills-only"])
+        assert(rc_mp4 == 1u8)
+
+        // With exports/*.mp4 present and bloodshot absent, assemble fails closed unless sandbox bypass set
+        if !is_binary_available("bloodshot") {
+            let strict_b = assemble_episode_shot_qc_inputs(ep, ep, "", false, "")
+            assert(!strict_b.incomplete_bypass && strict_b.inputs.len() == 1u64 && !strict_b.inputs[0].qa.video_ok)
+            let byp_b = assemble_episode_shot_qc_inputs(ep, ep, "", true, "")
+            assert(byp_b.incomplete_bypass)
+        }
+
+        // Remove MP4s, add .wav in stems/ -> rejects --allow-stills-only with exit 1u8
+        std.sys.Fs.remove("$ep/exports/a_preview.mp4")?
+        std.sys.Fs.remove("$ep/exports/b_final.mp4")?
+        std.sys.write_text("$ep/stems/vo.wav", "wav")?
+        assert(has_episode_audio_stems(ep))
+        assert(run_episode_gate_cli(["episode-gate", "--episode", ep.clone(), "--allow-stills-only"]) == 1u8)
+
+        // Replace .wav with .m4a in clips/ -> still rejects --allow-stills-only with exit 1u8
+        std.sys.Fs.remove("$ep/stems/vo.wav")?
+        std.sys.write_text("$ep/clips/mix.m4a", "m4a")?
+        assert(has_episode_audio_stems(ep))
+        assert(run_episode_gate_cli(["episode-gate", "--episode", ep.clone(), "--allow-stills-only"]) == 1u8)
+    }
+}
+
+test "wave4b: assemble_episode_shot_qc_inputs verifies golden_manifest.json SHA-256 and remediation" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_sqc_w4b_gold_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let ep = td.path()
+        let clips = "$ep/clips"
+        let golden = "$ep/golden"
+        std.sys.Fs.make_dir_all(clips)?
+        std.sys.write_text("$ep/audio_qa.json", "{\"integrated_lufs\":-14.0,\"true_peak_dbtp\":-1.2,\"speech_separation_db\":24.0}")?
+        let navy = make_w4b_png(64u64, 36u64, 15u8, 23u8, 42u8)
+        let bright = make_w4b_png(64u64, 36u64, 240u8, 220u8, 180u8)
+        std.sys.Fs.write("$clips/ch01_s01.png", navy)?
+        std.sys.Fs.write("$clips/ch01_s02.png", bright)?
+
+        // 1. Missing golden/ directory -> diagnostic includes exact make update-golden remediation command
+        let b_nogold = assemble_episode_shot_qc_inputs(ep, ep, "", false, "")
+        assert(b_nogold.inputs.len() == 2u64 && !b_nogold.inputs[0].measure.pass && b_nogold.inputs[0].measure.ssim == 0.0)
+        assert(std.text.join(b_nogold.golden_diagnostics, "\n").contains("make update-golden EPISODE=$ep"))
+
+        // 2. Missing golden_manifest.json -> fail closed
+        std.sys.Fs.make_dir_all(golden)?
+        std.sys.Fs.write("$golden/ch01_s01.png", navy)?
+        std.sys.Fs.write("$golden/ch01_s02.png", bright)?
+        let b_noman = assemble_episode_shot_qc_inputs(ep, ep, "", false, golden)
+        assert(!b_noman.inputs[0].measure.pass && std.text.join(b_noman.golden_diagnostics, "\n").contains("golden_manifest.json"))
+
+        // 3. Valid manifest -> zero golden diagnostics and SSIM >= 0.99
+        write_w4b_golden_manifest(golden, ["ch01_s01.png", "ch01_s02.png"])?
+        let b_ok = assemble_episode_shot_qc_inputs(ep, ep, "", false, golden)
+        assert(b_ok.golden_diagnostics.is_empty())
+        assert(b_ok.inputs[0].measure.ssim >= 0.99 && b_ok.inputs[1].measure.ssim >= 0.99)
+
+        // 4. Tampered golden PNG (SHA-256 mismatch) -> fails closed with SHA-256 mismatch diagnostic
+        std.sys.Fs.write("$golden/ch01_s01.png", bright)?
+        let b_tamper = assemble_episode_shot_qc_inputs(ep, ep, "", false, golden)
+        assert(!b_tamper.inputs[0].measure.pass && b_tamper.inputs[0].measure.ssim == 0.0)
+        assert(std.text.join(b_tamper.golden_diagnostics, "\n").contains("SHA-256 mismatch"))
+
+        // 5. Missing per-clip golden PNG -> fails closed with missing clip diagnostic
+        std.sys.Fs.write("$golden/ch01_s01.png", navy)?
+        std.sys.Fs.remove("$golden/ch01_s02.png")?
+        let b_miss = assemble_episode_shot_qc_inputs(ep, ep, "", false, golden)
+        assert(b_miss.inputs[0].measure.ssim >= 0.99 && !b_miss.inputs[1].measure.pass)
+        assert(std.text.join(b_miss.golden_diagnostics, "\n").contains("ch01_s02.png"))
+    }
+}

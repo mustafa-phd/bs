@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pinned offline ONNX Runtime SigLIP v5 backend for scripts/vlm_scorer.py."""
+"""Pinned offline ONNX Runtime SigLIP v6 backend for scripts/vlm_scorer.py."""
 
 from __future__ import annotations
 
@@ -73,60 +73,60 @@ __all__ = [
     "verify_pinned_artifacts",
 ]
 
-ONNX_MODEL_VERSION = "bs-vlm-siglip-base-patch16-224-int8-v5"
+ONNX_MODEL_VERSION = "bs-vlm-siglip-base-patch16-224-int8-v6"
 SIGLIP_IMAGE_SIZE, SIGLIP_MAX_TOKENS = 224, 64
 SIGLIP_EOS_PAD_ID, SIGLIP_EMBED_DIM = 1, 768
 
 ADVERSARIAL_DISTRACTORS: tuple[str, ...] = (
-    "a retail store shelf displaying mobile phones and price tags",
+    "a synthetic 3D CGI render or computer-generated digital illustration",
+    "a hand-drawn cartoon illustration, comic strip, or ink sketch on paper",
+    "a retail store shelf displaying mobile phones and consumer price tags",
+    "a commercial office building or storefront exterior with large branded signage",
     "a subway platform, train station, or metro fare card litter",
     "an electronic circuit board pinout schematic diagram with text labels",
-    "military soldiers in camouflage uniforms and combat helmets",
+    "foreign military uniforms, soldiers in camouflage gear, and combat helmets",
     "a vintage black-and-white monochrome archival photograph or engraving print",
-    "a European palace hall, castle interior, or carved wooden monastery figurines",
-    "a hand-drawn cartoon illustration, comic strip, or ink sketch on paper",
-    "a flat close-up scan of an antique or foreign paper currency banknote",
+    "a museum interior exhibit hall, European palace room, or castle interior",
+    "a European castle museum room with antique billiard table or chandeliers",
+    "a flat close-up scan of counterfeit, antique, or foreign paper currency banknotes",
     "a geographic map diagram of crude oil pipelines and refineries",
-    "a trade show exhibition booth or tourists standing in a museum hallway",
-    "a commercial storefront or office building exterior with large branded signage",
-    "a courtroom or assembly interior displaying foreign national flags",
-    "an open double wooden barn door seen from inside a rustic stone shed",
+    "a trade show exhibition booth or tourists in a museum interior",
+    "a foreign courtroom or legislative assembly displaying foreign national flags",
+    "a smartphone screen displaying branded mobile app icons or third-party app menus",
+    "a military technician outdoors testing a smartphone next to a tripod sensor",
+    "a rustic wooden barn door seen from inside a stone shed",
     "a daytime construction site with yellow tower cranes and concrete scaffolding",
-    "a person outdoors holding a smartphone next to a tripod sensor",
-    "a closed wooden street door on a building facade with blue ceramic tiles",
-    "a small corner shop storefront with a painted signboard",
-    "ornate Islamic mosque domes and minaret exterior under a blue sky",
-    "rows of folded one dollar paper bills arranged in a homemade money display",
-    "a stack of hardcover legal and insurance textbooks on a library shelf",
+    "a weathered wooden street door on an old tiled building facade",
+    "ornate religious mosque domes and minaret exterior under a blue sky",
+    "folded one dollar paper banknotes arranged in rows on a display board",
+    "a stack of hardcover textbooks on a library shelf",
+    "a conference room or empty classroom with rows of wooden tables and white walls",
 )
 
 HARD_EXCLUSION_PROMPTS: tuple[str, ...] = (
-    "a railway freight container gantry crane with branded shipping containers",
-    "officials in dark suits signing a paper treaty at a banquet table"
-    " with national flags",
+    "a synthetic 3D CGI render or glossy computer-generated 3D graphic",
+    "a railway or port freight container gantry crane with branded shipping containers",
+    "foreign officials signing a document at a table with foreign national flags",
     "a foreign parliament legislative chamber with tiered red or blue seating",
-    "a neoclassical American marble or brick federal courthouse facade with columns",
-    "a retro wood-paneled museum office exhibit with vintage furniture",
+    "a neoclassical American marble or brick federal courthouse exterior with columns",
+    "a retro wood-paneled Cold War museum conference room with vintage chairs",
     "a close-up of a rapid medical antigen diagnostic test kit with printed text",
-    "a courtroom or classroom with wooden desks and white walls",
-    "soldiers in uniform standing in military formation on a dirt field"
-    " in front of a palace",
-    "a flat scanned antique or foreign paper currency bill reverse side",
-    "a foreign non-Iraqi rupiah rupee or peso currency banknote",
-    "a faded vintage 1950s archival film photograph of a desert town",
+    "troops in foreign military uniform assembled in formation on a sandy courtyard",
+    "foreign military officers in dress uniforms signing a document at a ceremony desk",
+    "a flat close-up scan of the reverse side of an antique or counterfeit banknote",
+    "a foreign non-Iraqi currency banknote with portraits and foreign script",
+    "a faded sepia vintage archival photograph of a desert town",
     "a vintage 1950s black-and-white monochrome archival laboratory photograph",
-    "two hanging pendant lamps suspended from a horizontal bar on a ceiling",
-    "an indoor grand staircase displaying a foreign national flag in a display case",
-    "a small corner shop storefront with a painted signboard",
-    "a government official in a suit speaking at a conference desk"
-    " with microphone and American flag",
-    "a hand holding an Android smartphone showing the Wikipedia mobile app",
-    "an antique ornate inkwell and calligraphy pen museum artifact",
-    "a ceremonial wooden gavel with an engraved brass plaque in a museum display case",
-    "a closed wooden street door framed by blue ceramic wall tiles",
+    "a commemorative souvenir gavel with plaque inside a museum glass case",
+    "an antique museum interior artifact such as an ornate calligraphy inkwell",
+    "a smartphone screen showing branded mobile app icons held in a hand",
+    "a small commercial storefront with a painted signboard",
     "a modern European glass skyscraper office tower with a corporate logo",
-    "an open double wooden barn door inside a dark rustic stone shed",
-    "military officers in dress uniforms signing a document at a ceremony desk",
+    "a rustic wooden barn door inside a dark stone shed",
+    "a weathered wooden street door framed by ceramic facade tiles",
+    "a foreign government official at a conference desk with an American flag",
+    "an indoor grand staircase displaying a foreign national flag or coat of arms",
+    "a small historic municipal courtroom museum exhibit with white walls",
 )
 
 _SKIP_TEXT_NEGS = frozenset({
