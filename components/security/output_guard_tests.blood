@@ -1,0 +1,93 @@
+/// Wave 9C unit tests for `bs.security` guarded output-path validation and atomic writer:
+/// symlink rejection (file, parent dir, broken), non-regular target rejection,
+/// forbidden path rejection (`dist/`, `IMAGE-SOURCES.md`, `assets/brand/`, `assets/icons/`),
+/// and atomic create/overwrite with zero leftover temp files.
+namespace bs.security
+
+test "wave9c: validate_output_path_lexical rejects forbidden paths and traversal" {
+    assert validate_output_path_lexical("videos/ep01/perceptual_report.json")? == "videos/ep01/perceptual_report.json"
+    assert validate_output_path_lexical("/tmp/bs_ok/report.json")? == "/tmp/bs_ok/report.json"
+
+    // Forbidden dist/ paths
+    assert (try validate_output_path_lexical("dist/report.json")) is .Err(SecurityError { code: "FORBIDDEN_DIST", .. })
+    assert (try validate_output_path_lexical("DIST/report.json")) is .Err(SecurityError { code: "FORBIDDEN_DIST", .. })
+    assert (try validate_output_path_lexical("foo/dist/report.json")) is .Err(SecurityError { code: "FORBIDDEN_DIST", .. })
+    assert (try validate_output_path_lexical("/tmp/ws/dist/report.json")) is .Err(SecurityError { code: "FORBIDDEN_DIST", .. })
+    assert (try validate_output_path_lexical("dist")) is .Err(SecurityError { code: "FORBIDDEN_DIST", .. })
+
+    // Forbidden IMAGE-SOURCES.md and read-only assets/brand, assets/icons
+    assert (try validate_output_path_lexical("IMAGE-SOURCES.md")) is .Err(SecurityError { code: "PROTECTED_PATH", .. })
+    assert (try validate_output_path_lexical("./IMAGE-SOURCES.md")) is .Err(SecurityError { code: "PROTECTED_PATH", .. })
+    assert (try validate_output_path_lexical("/tmp/ws/IMAGE-SOURCES.md")) is .Err(SecurityError { code: "PROTECTED_PATH", .. })
+    assert (try validate_output_path_lexical("assets/brand/report.json")) is .Err(SecurityError { code: "PROTECTED_PATH", .. })
+    assert (try validate_output_path_lexical("/tmp/ws/assets/brand/report.json")) is .Err(SecurityError { code: "PROTECTED_PATH", .. })
+    assert (try validate_output_path_lexical("assets/icons/report.json")) is .Err(SecurityError { code: "PROTECTED_PATH", .. })
+    assert (try validate_output_path_lexical("/tmp/ws/assets/icons/report.json")) is .Err(SecurityError { code: "PROTECTED_PATH", .. })
+
+    // Traversal, NUL, leading dash, protocol URL, backslash, empty
+    assert (try validate_output_path_lexical("../escape.json")) is .Err(SecurityError { code: "PATH_TRAVERSAL", .. })
+    assert (try validate_output_path_lexical("a/../b.json")) is .Err(SecurityError { code: "PATH_TRAVERSAL", .. })
+    assert (try validate_output_path_lexical("bad\0.json")) is .Err(SecurityError { code: "PATH_NUL", .. })
+    assert (try validate_output_path_lexical("-out.json")) is .Err(SecurityError { code: "PATH_LEADING_DASH", .. })
+    assert (try validate_output_path_lexical("file:///tmp/a.json")) is .Err(SecurityError { code: "PATH_PROTOCOL", .. })
+    assert (try validate_output_path_lexical("a\\b.json")) is .Err(SecurityError { code: "PATH_BACKSLASH", .. })
+    assert (try validate_output_path_lexical("   ")) is .Err(SecurityError { code: "PATH_EMPTY", .. })
+}
+
+test "wave9c: write_text_guarded_atomic rejects symlinks and non-regular targets leaving targets untouched" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "bs_out_guard_sym_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let root = tmp.path()
+
+        let real_dir = std.path.join(root, "real_dir")
+        std.sys.Fs.make_dir_all(real_dir)?
+        let real_file = std.path.join(real_dir, "victim.json")
+        std.sys.write_text(real_file, "{\"keep\":true}\n")?
+
+        // 1. Direct file symlink rejected and victim untouched
+        let sym_file = std.path.join(root, "link_file.json")
+        std.sys.Fs.symlink(real_file, sym_file)?
+        let file_res = try write_text_guarded_atomic(sym_file, "{\"overwrite\":true}\n")
+        assert file_res is .Err(SecurityError { code: "SYMLINK_FORBIDDEN", .. })
+        assert read_text_guarded(real_file)? == "{\"keep\":true}\n"
+
+        // 2. Parent directory symlink rejected and nothing created inside real_dir
+        let sym_dir = std.path.join(root, "link_dir")
+        std.sys.Fs.symlink(real_dir, sym_dir)?
+        let via_sym_dir = std.path.join(sym_dir, "nested/new.json")
+        let dir_res = try write_text_guarded_atomic(via_sym_dir, "{\"x\":1}\n")
+        assert dir_res is .Err(SecurityError { code: "SYMLINK_FORBIDDEN", .. })
+        assert !(std.sys.Fs.exists(std.path.join(real_dir, "nested/new.json")) ?? false)
+
+        // 3. Broken symlink rejected
+        let broken_sym = std.path.join(root, "broken.json")
+        std.sys.Fs.symlink(std.path.join(root, "does_not_exist.json"), broken_sym)?
+        assert (try write_text_guarded_atomic(broken_sym, "{}")) is .Err(SecurityError { code: "SYMLINK_FORBIDDEN", .. })
+
+        // 4. Existing directory target rejected as non-regular
+        assert (try write_text_guarded_atomic(real_dir, "{}")) is .Err(SecurityError { code: "OUTPUT_NON_REGULAR", .. })
+    }
+}
+
+test "wave9c: write_text_guarded_atomic creates nested dirs, atomically overwrites, and leaves no temp files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "bs_out_guard_ok_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let root = tmp.path()
+
+        let nested = std.path.join(root, "sub/dir/report.json")
+        write_text_guarded_atomic(nested, "{\"v\":1}\n")?
+        assert read_text_guarded(nested)? == "{\"v\":1}\n"
+
+        // Atomic overwrite
+        write_text_guarded_atomic(nested, "{\"v\":2}\n")?
+        assert read_text_guarded(nested)? == "{\"v\":2}\n"
+
+        // Verify no leftover .tmp files in parent directory
+        let parent = std.path.join(root, "sub/dir")
+        let entries = std.sys.Fs.list(parent)?
+        assert entries.len() == 1u64
+        assert entries[0].name == "report.json"
+    }
+}
