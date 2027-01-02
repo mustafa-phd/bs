@@ -310,10 +310,10 @@ def test_makefile_preflight_wires_audio_master_beat_grid() -> None:
     )
     assert "standards" in preflight_prereqs.split()
     assert "--dump-beat-grid-manifest" in preflight_recipe
-    assert (
-        '"$(QC_BIN_DIR)/bs_audio_master" beat-grid --manifest "$$live_beat_grid"'
-        in preflight_recipe
-    )
+    bg_cmd = '"$(QC_BIN_DIR)/bs_audio_master" beat-grid --manifest "$$live_beat_grid"'
+    assert f'{bg_cmd} --wav "$$wf"' in preflight_recipe
+    assert f"{bg_cmd} --allow-stills-only" in preflight_recipe
+    assert f"{bg_cmd} >/dev/null" in preflight_recipe
     assert 'trap \'rm -f ' in preflight_recipe
     assert '"$$live_beat_grid"\' EXIT' in preflight_recipe
 

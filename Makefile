@@ -103,12 +103,12 @@ BS_STANDARDS_QC_PKGS := components/audio_qc_core components/cli_guard components
 BS_LOOKDEV_PKGS := components/cli_guard components/cli_runtime components/editorial_core components/engine_bridge components/layout components/motion components/params components/png components/retention components/scene components/security components/timing components/tokens components/typography components/visuals tools/lookdev
 BS_SHOT_QC_PKGS := components/audio_qc_core components/cli_guard components/cli_runtime components/editorial_core components/layout components/motion components/params components/png components/rtl_qc components/scene components/security components/timing components/tokens components/typography components/visuals standards tools/shot_qc
 BS_EXPORT_PKGS := components/audio_qc_core components/cli_guard components/cli_runtime components/export components/params components/png components/scene components/security components/timing components/tokens standards
-BS_AUDIO_MASTER_PKGS := components/audio_master components/audio_qc_core components/cli_runtime components/editorial_core components/params components/png components/retention components/scene components/security components/timing components/tokens standards
+BS_AUDIO_MASTER_PKGS := components/audio_beat_grid components/audio_master components/audio_qc_core components/cli_runtime components/editorial_core components/params components/png components/retention components/scene components/security components/timing components/tokens standards
 BS_MEDIA_PKGS := components/cli_runtime components/editorial_core components/media components/png components/security components/tokens
 BS_SEO_QC_PKGS := components/cli_runtime components/editorial components/editorial_core components/params components/png components/rtl_qc components/security components/seo components/timing components/tokens tools/seo_qc
 BS_BRAND_QC_PKGS := components/cli_runtime components/editorial_core components/png components/security components/tokens tools/brand_qc
 BS_RETENTION_QA_PKGS := components/audio_qc_core components/cli_runtime components/editorial_core components/params components/retention components/rtl_qc components/security components/timing components/tokens tools/retention_qa
-EP_BS_IRAQ_DIGITAL_GOVT_MAIN_PKGS := components/cli_guard components/cli_runtime components/editorial components/editorial_core components/engine_bridge components/layout components/motion components/params components/png components/retention components/rtl_qc components/scene components/security components/seo components/timing components/tokens components/typography components/visuals videos/iraq-digital-govt
+EP_BS_IRAQ_DIGITAL_GOVT_MAIN_PKGS := components/audio_beat_grid components/cli_guard components/cli_runtime components/editorial components/editorial_core components/engine_bridge components/layout components/motion components/params components/png components/retention components/rtl_qc components/scene components/security components/seo components/timing components/tokens components/typography components/visuals videos/iraq-digital-govt
 
 MAKE_IS_PARALLEL := $(filter -j% --jobserver%,$(MAKEFLAGS))
 ifeq ($(origin BLOOD_JOBS),command line)
@@ -223,7 +223,19 @@ preflight: standards test geom-qa
 	          trap 'rm -f "$$ll" "$$ly" "$$lt" "$$pf_tmp" "$$pf_stage" "$$live_beat_grid"' EXIT; \
 	          "$$ep_bin" --lint --json >"$$ll"; "$$ep_bin" --dump-all-layouts f0 >"$$ly"; "$$ep_bin" --dump-retention-timeline >"$$lt"; "$$ep_bin" --params --json >/dev/null; "$$ep_bin" --dump-beat-grid-manifest >"$$live_beat_grid"; \
 	          [ -s "$$live_beat_grid" ] || { echo "ERROR: empty beat-grid" >&2; exit 1; }; \
-	          "$(QC_BIN_DIR)/bs_audio_master" beat-grid --manifest "$$live_beat_grid" >/dev/null; \
+	          bg_wavs=(); \
+	          for ad in "$$ep_dir/stems" "$$ep_dir/clips" "$$ep_dir/exports"; do \
+	            if [ -d "$$ad" ]; then \
+	              while IFS= read -r wf; do [ -n "$$wf" ] && bg_wavs+=("$$wf"); done < <(find "$$ad" -maxdepth 1 -type f -iname '*.wav' | sort); \
+	            fi; \
+	          done; \
+	          if [ "$${#bg_wavs[@]}" -gt 0 ]; then \
+	            for wf in "$${bg_wavs[@]}"; do "$(QC_BIN_DIR)/bs_audio_master" beat-grid --manifest "$$live_beat_grid" --wav "$$wf" >/dev/null; done; \
+	          elif [ "$${STRICT_MEDIA:-0}" != "1" ]; then \
+	            "$(QC_BIN_DIR)/bs_audio_master" beat-grid --manifest "$$live_beat_grid" --allow-stills-only >/dev/null; \
+	          else \
+	            "$(QC_BIN_DIR)/bs_audio_master" beat-grid --manifest "$$live_beat_grid" >/dev/null; \
+	          fi; \
 	          for f in "$$ll" "$$ly" "$$lt"; do [ -s "$$f" ] || { echo "ERROR: empty $$f" >&2; exit 1; }; done; \
 	          ret_flags=(); \
 	          if [ "$${STRICT_MEDIA:-0}" != "1" ]; then \
