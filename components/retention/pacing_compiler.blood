@@ -242,56 +242,71 @@ pub fn compile_pacing_plan(spec: PacingSpec, params: PacingParams) -> PacingPlan
     let seq_cues: Vec<SeqCue> = []
     let transitions: Vec<SceneTransition> = []
     let score_cues: Vec<ScoreCue> = []
+    let camera_lighting_shifts: Vec<CameraLightingShiftCue> = []
+    let fb_shift_idx = 0u64
     for ev in events {
-        seq_cues.push(SeqCue {
-            label: ev.id.clone(),
-            start_ns: ev.t_ns,
-            duration_ns: ev.duration_ns,
-        })
+        seq_cues.push(SeqCue { label: ev.id.clone(), start_ns: ev.t_ns, duration_ns: ev.duration_ns })
         let tr_type = match ev.kind {
-            "hook_0_20s" => "cut"
-            "chapter_reset_150_210s" => "cut"
+            "hook_0_20s" | "chapter_reset_150_210s" => "cut"
             "interrupt_4_8s" => "whip"
             _ => "hold"
         }
-        transitions.push(SceneTransition {
-            transition_type: tr_type,
-            t_ns: ev.t_ns,
-            label: ev.id.clone(),
-        })
+        transitions.push(SceneTransition { transition_type: tr_type, t_ns: ev.t_ns, label: ev.id.clone() })
         let (bus, sfx_name, gain_db): (str, str, f64) = match ev.kind {
             "hook_0_20s" => ("music", "bed_open_${ev.id}", -12.0)
             "ending_window" => ("music", "bed_resolve_${ev.id}", -12.0)
             "chapter_reset_150_210s" => ("music", "chapter_accent_${ev.id}", -6.0)
             _ => ("sfx", "cue_${ev.id}", -8.0)
         }
-        score_cues.push(ScoreCue {
-            sfx_name,
-            bus,
-            t_ns: ev.t_ns,
-            gain_db,
-            pause_aligned: ev.pause_aligned,
-        })
+        score_cues.push(ScoreCue { sfx_name, bus, t_ns: ev.t_ns, gain_db, pause_aligned: ev.pause_aligned })
+        if ev.kind == "focus_burst_25_35s" && ev.duration_ns > 0u64 {
+            let ch_id = "ch-01"
+            for ch in spec.chapters {
+                if ev.t_ns >= ch.start_ns && ev.t_ns < ch.start_ns + ch.duration_ns && !ch.id.is_empty() {
+                    ch_id = ch.id.clone()
+                    break
+                }
+            }
+            let cam_move = match fb_shift_idx % 3u64 {
+                0u64 => "push_in"
+                1u64 => "pan_rtl"
+                _ => "focal_shift"
+            }
+            camera_lighting_shifts.push(CameraLightingShiftCue {
+                shift_id: "cam_${ev.id}",
+                chapter_id: ch_id,
+                t_ns: ev.t_ns,
+                duration_ns: ev.duration_ns,
+                camera_move: cam_move,
+                lighting_shift: "contrast_focus",
+                flash_rate_hz: 0.0,
+                causes_flash: false,
+            })
+            fb_shift_idx += 1u64
+        }
     }
 
-    let mix = MixGraphPlan {}
+    let motion_cues: Vec<MotionCueContract> = []
+    if !spec.chapters.is_empty() {
+        for ci in 0u64..spec.chapters.len() {
+            let ch = spec.chapters[ci]
+            let mc_start = std.num.min(ch.start_ns, dur)
+            let mc_rem = if dur > mc_start { dur - mc_start } else { 0u64 }
+            let mc_dur = std.num.min(std.num.min(4u64 * NS_PER_SEC, ch.duration_ns), mc_rem)
+            if mc_dur > 0u64 {
+                let pat = match ci % 4u64 { 0u64 => "floating_pulse", 1u64 => "packet_flow", 2u64 => "gauge_sweep", _ => "state_switch" }
+                let cid = if !ch.id.is_empty() { ch.id.clone() } else { "ch-${ci + 1u64}" }
+                motion_cues.push(MotionCueContract { cue_id: "mc_${cid}", chapter_id: cid, pattern: pat, start_ns: mc_start, duration_ns: mc_dur, beat_period_s: 2.0, amplitude: 0.45, causes_flash: false })
+            }
+        }
+    } else if dur > 0u64 {
+        motion_cues.push(MotionCueContract { cue_id: "mc_ch-01", chapter_id: "ch-01", pattern: "floating_pulse", start_ns: 0u64, duration_ns: std.num.min(4u64 * NS_PER_SEC, dur), beat_period_s: 2.0, amplitude: 0.45, causes_flash: false })
+    }
 
     PacingPlan {
-        video_slug: spec.video_slug.clone(),
-        duration_ns: dur,
-        fps: safe_fps,
-        grid,
-        events,
-        seq_cues,
-        transitions,
-        score_cues,
-        dialogue_spans,
-        mix,
-        early_ending_cue_ns: spec.early_ending_cue_ns,
-        ending_guard_s: guard_s,
-        chapters: spec.chapters.clone(),
-        motion_cues: [],
-        camera_lighting_shifts: [],
+        video_slug: spec.video_slug.clone(), duration_ns: dur, fps: safe_fps, grid, events, seq_cues, transitions, score_cues,
+        dialogue_spans, mix: MixGraphPlan {}, early_ending_cue_ns: spec.early_ending_cue_ns, ending_guard_s: guard_s,
+        chapters: spec.chapters.clone(), motion_cues, camera_lighting_shifts,
     }
 }
 
@@ -362,54 +377,30 @@ pub fn verify_pacing_plan(plan: PacingPlan) -> PacingVerifyReport {
     let defects: Vec<CadenceDefect> = []
 
     if plan.events.is_empty() {
-        defects.push(CadenceDefect {
-            code: "EMPTY_PACING_PLAN",
-            t_ns: 0u64,
-            message: "compiled PacingPlan contains zero pacing events",
-        })
+        defects.push(CadenceDefect { code: "EMPTY_PACING_PLAN", t_ns: 0u64, message: "compiled PacingPlan contains zero pacing events" })
     }
 
     let prev_t = 0u64
     let has_prev = false
     for ev in plan.events {
         if has_prev && ev.t_ns < prev_t {
-            defects.push(CadenceDefect {
-                code: "EVENTS_OUT_OF_ORDER",
-                t_ns: ev.t_ns,
-                message: "event '${ev.id}' at ${ev.t_ns}ns precedes previous event at ${prev_t}ns",
-            })
+            defects.push(CadenceDefect { code: "EVENTS_OUT_OF_ORDER", t_ns: ev.t_ns, message: "event '${ev.id}' at ${ev.t_ns}ns precedes previous event at ${prev_t}ns" })
         }
         prev_t = ev.t_ns
         has_prev = true
     }
 
     if plan.mix.sample_rate_hz != 48000u64 {
-        defects.push(CadenceDefect {
-            code: "MIX_SAMPLE_RATE",
-            t_ns: 0u64,
-            message: "MixGraphPlan sample_rate_hz must be 48000 Hz",
-        })
+        defects.push(CadenceDefect { code: "MIX_SAMPLE_RATE", t_ns: 0u64, message: "MixGraphPlan sample_rate_hz must be 48000 Hz" })
     }
     if plan.mix.bed_ducked_db > -20.0 {
-        defects.push(CadenceDefect {
-            code: "WCAG_147_DUCKING",
-            t_ns: 0u64,
-            message: "MixGraphPlan bed_ducked_db (${plan.mix.bed_ducked_db} dB) violates WCAG 2.2 SC 1.4.7 (<= -20 dB)",
-        })
+        defects.push(CadenceDefect { code: "WCAG_147_DUCKING", t_ns: 0u64, message: "MixGraphPlan bed_ducked_db (${plan.mix.bed_ducked_db} dB) violates WCAG 2.2 SC 1.4.7 (<= -20 dB)" })
     }
     if plan.mix.true_peak_ceiling_dbtp > -1.0 || plan.mix.aac_headroom_dbtp > -1.5 {
-        defects.push(CadenceDefect {
-            code: "MIX_HEADROOM",
-            t_ns: 0u64,
-            message: "MixGraphPlan true peak / AAC headroom exceeds -1.0 / -1.5 dBTP limits",
-        })
+        defects.push(CadenceDefect { code: "MIX_HEADROOM", t_ns: 0u64, message: "MixGraphPlan true peak / AAC headroom exceeds -1.0 / -1.5 dBTP limits" })
     }
     if !plan.mix.silence_stays_silent {
-        defects.push(CadenceDefect {
-            code: "SILENCE_HYGIENE",
-            t_ns: 0u64,
-            message: "MixGraphPlan must keep silence_stays_silent == true",
-        })
+        defects.push(CadenceDefect { code: "SILENCE_HYGIENE", t_ns: 0u64, message: "MixGraphPlan must keep silence_stays_silent == true" })
     }
 
     let guard_ns = plan.ending_guard_s * NS_PER_SEC
