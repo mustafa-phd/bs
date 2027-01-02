@@ -138,3 +138,92 @@ test "STRICT_MEDIA=1 disables sandbox and stills-only bypasses in bs.shot_qc epi
         }
     }
 }
+
+test "verify-manifest default CLI enforces security, admission, and STRICT_MEDIA=1 require_vlm" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Random.Fixed } {
+            let root = "repo"
+            let ep_dir = "repo/videos/ep_cli"
+            std.sys.Fs.make_dir_all(ep_dir)?
+            std.sys.Fs.make_dir_all("$root/assets/plates")?
+            std.sys.Fs.make_dir_all("$root/assets/hdri")?
+
+            let valid_hdr = "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1024 +X 2048\n"
+            let valid_hdr_sha = bs.security.sha256_str(valid_hdr)
+            std.sys.write_text("$root/assets/hdri/ok.hdr", valid_hdr)?
+            std.sys.write_text(
+                "$ep_dir/media_themes.json",
+                "{\"s01\":{\"query\":\"Baghdad skyline\",\"context_ar\":\"بغداد\",\"motif\":\"skyline\",\"accent\":\"GOLD\"}}",
+            )?
+            let ok_manifest = "{\"schema_version\":\"1.0.0\",\"video_slug\":\"ep_cli\",\"mappings\":[{\"shot_id\":\"s01\",\"asset_path\":\"assets/hdri/ok.hdr\",\"binding_api\":\"Color2D.upload_env_hdr\",\"sha256\":\"$valid_hdr_sha\",\"width\":2048,\"height\":1024}]}"
+            std.sys.write_text("$ep_dir/media_manifest.json", ok_manifest)?
+
+            // 1. Default CLI with empty env passes on valid HDRI manifest
+            provide { std.sys.Env.Empty } {
+                let rc_ok = run_verify_manifest_cli(["verify-manifest", ep_dir.clone(), "--repo-root", root.clone()])
+                assert(rc_ok == 0u8)
+            }
+
+            // 2. STRICT_MEDIA=1 (and padded " 1 ") forces require_vlm: true even without --require-vlm
+            let strict_env = std.sys.EnvMap.from([("STRICT_MEDIA", "1")])?
+            provide { std.sys.Env.Fixed(move strict_env) } {
+                let rc_strict = run_verify_manifest_cli(["verify-manifest", ep_dir.clone(), "--repo-root", root.clone()])
+                assert(rc_strict == 1u8)
+            }
+            let padded_env = std.sys.EnvMap.from([("STRICT_MEDIA", " 1 ")])?
+            provide { std.sys.Env.Fixed(move padded_env) } {
+                let rc_padded = run_verify_manifest_cli(["verify-manifest", ep_dir.clone(), "--repo-root", root.clone()])
+                assert(rc_padded == 1u8)
+            }
+
+            // 3. Default CLI (no --require-vlm, no BS_VLM_SCORER_BIN) rejects path traversal, escaping symlinks, and invalid PNG/HDRI admission
+            provide { std.sys.Env.Empty } {
+                // Path traversal
+                std.sys.write_text(
+                    "$ep_dir/media_manifest.json",
+                    "{\"schema_version\":\"1.0.0\",\"video_slug\":\"ep_cli\",\"mappings\":[{\"shot_id\":\"s01\",\"asset_path\":\"../outside/secret.png\",\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"width\":1280,\"height\":720}]}",
+                )?
+                assert(run_verify_manifest_cli(["verify-manifest", ep_dir.clone(), "--repo-root", root.clone()]) == 1u8)
+
+                // Invalid HDRI admission (non-RADIANCE garbage bytes)
+                let bad_hdr = "not a radiance hdr file"
+                let bad_hdr_sha = bs.security.sha256_str(bad_hdr)
+                std.sys.write_text("$root/assets/hdri/bad.hdr", bad_hdr)?
+                std.sys.write_text(
+                    "$ep_dir/media_manifest.json",
+                    "{\"schema_version\":\"1.0.0\",\"video_slug\":\"ep_cli\",\"mappings\":[{\"shot_id\":\"s01\",\"asset_path\":\"assets/hdri/bad.hdr\",\"binding_api\":\"Color2D.upload_env_hdr\",\"sha256\":\"$bad_hdr_sha\",\"width\":2048,\"height\":1024}]}",
+                )?
+                assert(run_verify_manifest_cli(["verify-manifest", ep_dir.clone(), "--repo-root", root.clone()]) == 1u8)
+
+                // Invalid PNG admission (150 MP pixel bomb)
+                let bomb_out = std.bytes.Bytes.with_capacity(128u64)
+                bomb_out.push_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8])
+                let ihdr = std.bytes.Bytes.with_capacity(13u64)
+                ihdr.push_u32_be(15000u32)
+                ihdr.push_u32_be(10000u32)
+                ihdr.push_bytes([8u8, 2u8, 0u8, 0u8, 0u8])
+                bs.png.push_png_chunk(mut bomb_out, "IHDR", ihdr.view_of())
+                bs.png.push_png_chunk(mut bomb_out, "IDAT", [120u8, 156u8, 3u8, 0u8, 0u8, 0u8, 0u8, 1u8])
+                bs.png.push_png_chunk(mut bomb_out, "IEND", [])
+                let bomb_bytes = bomb_out.into_vec()
+                let bomb_sha = bs.security.sha256_bytes(bomb_bytes.view_of())
+                std.sys.Fs.write("$root/assets/plates/bomb.png", bomb_bytes)?
+                std.sys.write_text(
+                    "$ep_dir/media_manifest.json",
+                    "{\"schema_version\":\"1.0.0\",\"video_slug\":\"ep_cli\",\"mappings\":[{\"shot_id\":\"s01\",\"asset_path\":\"assets/plates/bomb.png\",\"sha256\":\"$bomb_sha\",\"width\":15000,\"height\":10000}]}",
+                )?
+                assert(run_verify_manifest_cli(["verify-manifest", ep_dir.clone(), "--repo-root", root.clone()]) == 1u8)
+
+                // Escaping symlink
+                std.sys.write_text("$ep_dir/media_manifest.json", ok_manifest)?
+                let sym_rule = bs.security.FdMockRule {
+                    target_path: "$root/assets/hdri/ok.hdr",
+                    fake_resolve_target: .Some("/etc/passwd"),
+                }
+                provide { bs.security.FdTrackingMockFs(sym_rule, bs.security.new_fd_mock_state()) } {
+                    assert(run_verify_manifest_cli(["verify-manifest", ep_dir.clone(), "--repo-root", root.clone()]) == 1u8)
+                }
+            }
+        }
+    }
+}
