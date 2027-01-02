@@ -1,0 +1,182 @@
+/// Wave 5B unit tests for `bs.shot_qc generate-perceptual-report`:
+/// CLI argument parsing, raw-log assembly (full, --video-only, --stills-only),
+/// live mock subprocess execution, and fail-closed rejection (no output file on failure).
+namespace bs.shot_qc
+
+priv fn make_exec_script(path: str, body: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.write_text(path, body)?
+    let ch = std.sys.command("chmod")
+    ch.args.push("+x")
+    ch.args.push(path.clone())
+    let _ = std.sys.Process.run(ch)?
+}
+
+test "wave5b: parse_generate_perceptual_report_args handles raw-log, live, partial modes, and rejects invalid args" {
+    let raw_full = parse_generate_perceptual_report_args([
+        "generate-perceptual-report",
+        "--episode", "videos/ep01",
+        "--vmaf-json", "vmaf.json",
+        "--xpsnr-log", "xpsnr.log",
+        "--ssimulacra2-out", "ssim2.txt",
+        "--ocr-legibility", "98.5",
+    ])?
+    assert(raw_full.out_path == "videos/ep01/perceptual_report.json")
+    assert(!raw_full.video_only && !raw_full.stills_only)
+
+    let live_4k = parse_generate_perceptual_report_args([
+        "generate-perceptual-report",
+        "--out", "out.json",
+        "--video-only",
+        "--ref-video", "ref.mp4",
+        "--cand-video", "cand.mp4",
+        "--model", "4k",
+    ])?
+    assert(live_4k.video_only && live_4k.vmaf_model == bs.standards.VmafModel.Uhd4k)
+    assert(live_4k.pix_fmt == bs.standards.PerceptualPixFmt.Yuv420p10le)
+
+    let live_ov = parse_generate_perceptual_report_args([
+        "generate-perceptual-report",
+        "--out", "out.json",
+        "--video-only",
+        "--ref-video", "ref.mp4",
+        "--cand-video", "cand.mp4",
+        "--model", "4k",
+        "--pix-fmt", "yuv420p",
+    ])?
+    assert(live_ov.pix_fmt == bs.standards.PerceptualPixFmt.Yuv420p)
+
+    // Conflicting --video-only and --stills-only rejected
+    assert((try parse_generate_perceptual_report_args([
+        "generate-perceptual-report", "--out", "out.json", "--video-only", "--stills-only",
+    ])).is_err())
+    // Missing output destination (--episode or --out) rejected
+    assert((try parse_generate_perceptual_report_args([
+        "generate-perceptual-report", "--vmaf-json", "v.json", "--xpsnr-log", "x.log",
+        "--ssimulacra2-out", "s.txt", "--ocr-legibility", "99",
+    ])).is_err())
+    // Unknown flag rejected
+    assert((try parse_generate_perceptual_report_args([
+        "generate-perceptual-report", "--out", "out.json", "--bogus",
+    ])).is_err())
+}
+
+test "wave5b: generate-perceptual-report assembles raw logs into valid full, video-only, and stills-only JSON" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_pr_raw_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let p = td.path()
+
+        std.sys.write_text("$p/vmaf.json", "{\"pooled_metrics\":{\"vmaf\":{\"mean\":96.25}}}")?
+        std.sys.write_text("$p/xpsnr.log", "[Parsed_xpsnr_0 @ 0x1] XPSNR  y: 44.50  u: 46.10  v: 47.00\n")?
+        std.sys.write_text("$p/ssim2.txt", "86.4\n")?
+
+        // 1. Full report written to <episode>/perceptual_report.json
+        let rc_full = run_generate_perceptual_report_cli([
+            "generate-perceptual-report",
+            "--episode", p.clone(),
+            "--vmaf-json", "$p/vmaf.json",
+            "--xpsnr-log", "$p/xpsnr.log",
+            "--ssimulacra2-out", "$p/ssim2.txt",
+            "--ocr-legibility", "98.5",
+        ])
+        assert(rc_full == 0u8)
+        let full_raw = bs.security.read_text_guarded("$p/perceptual_report.json")?
+        let full_dec = std.json.decode<PerceptualQcReport>(full_raw)?
+        assert(full_dec.vmaf_score > 96.2 && full_dec.xpsnr_db > 44.4)
+        assert(full_dec.ssimulacra2_score > 86.3 && full_dec.ocr_legibility_pct > 98.4)
+
+        // 2. --video-only report
+        let rc_vid = run_generate_perceptual_report_cli([
+            "generate-perceptual-report",
+            "--out", "$p/video.json",
+            "--video-only",
+            "--vmaf-json", "$p/vmaf.json",
+            "--xpsnr-log", "$p/xpsnr.log",
+        ])
+        assert(rc_vid == 0u8)
+        let vid_dec = std.json.decode<PerceptualVideoReport>(bs.security.read_text_guarded("$p/video.json")?)?
+        assert(vid_dec.vmaf_score > 96.2 && vid_dec.xpsnr_db > 44.4)
+
+        // 3. --stills-only report
+        let rc_st = run_generate_perceptual_report_cli([
+            "generate-perceptual-report",
+            "--out", "$p/stills.json",
+            "--stills-only",
+            "--ssimulacra2-out", "$p/ssim2.txt",
+            "--ocr-legibility", "97.0",
+        ])
+        assert(rc_st == 0u8)
+        let st_dec = std.json.decode<PerceptualStillsReport>(bs.security.read_text_guarded("$p/stills.json")?)?
+        assert(st_dec.ssimulacra2_score > 86.3 && st_dec.ocr_legibility_pct > 96.9)
+    }
+}
+
+test "wave5b: generate-perceptual-report executes live subprocesses and fails closed without writing output on error" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_pr_live_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let p = td.path()
+
+        std.sys.write_text("$p/ref.mp4", "mp4")?
+        std.sys.write_text("$p/cand.mp4", "mp4")?
+        std.sys.write_text("$p/ref.png", "png")?
+        std.sys.write_text("$p/cand.png", "png")?
+
+        let mock_ffmpeg = "$p/mock_ffmpeg.sh"
+        let mock_ssim2 = "$p/mock_ssim2.sh"
+        let mock_tess = "$p/mock_tess.sh"
+        make_exec_script(mock_ffmpeg, "#!/bin/sh\necho '[Parsed_libvmaf_0 @ 0x1] VMAF score: 95.500000' >&2\necho '[Parsed_xpsnr_0 @ 0x1] XPSNR  y: 45.20  u: 46.00  v: 46.50' >&2\nexit 0\n")?
+        make_exec_script(mock_ssim2, "#!/bin/sh\necho '85.25'\nexit 0\n")?
+        make_exec_script(mock_tess, "#!/bin/sh\necho 'Baghdad 2026'\nexit 0\n")?
+
+        let out_ok = "$p/live_report.json"
+        let cfg = parse_generate_perceptual_report_args([
+            "generate-perceptual-report",
+            "--out", out_ok.clone(),
+            "--ref-video", "ref.mp4",
+            "--cand-video", "cand.mp4",
+            "--ref-still", "ref.png",
+            "--cand-still", "cand.png",
+            "--ocr-expected", "Baghdad 2026",
+        ])?
+        let bins = PerceptualToolBins {
+            ffmpeg_bin: mock_ffmpeg.clone(),
+            ssimulacra2_bin: mock_ssim2.clone(),
+            tesseract_bin: mock_tess.clone(),
+        }
+        assert(execute_generate_perceptual_report(cfg, bins).is_ok())
+        let dec = std.json.decode<PerceptualQcReport>(bs.security.read_text_guarded(out_ok)?)?
+        assert(dec.vmaf_score > 95.4 && dec.xpsnr_db > 45.1 && dec.ssimulacra2_score > 85.2 && dec.ocr_legibility_pct >= 99.0)
+
+        // Missing binary fails closed and MUST NOT write output file
+        let out_miss = "$p/missing_bin_report.json"
+        let cfg_miss = parse_generate_perceptual_report_args([
+            "generate-perceptual-report",
+            "--out", out_miss.clone(),
+            "--video-only",
+            "--ref-video", "ref.mp4",
+            "--cand-video", "cand.mp4",
+        ])?
+        let bad_bins = PerceptualToolBins {
+            ffmpeg_bin: "$p/nonexistent_ffmpeg_bin",
+            ssimulacra2_bin: mock_ssim2,
+            tesseract_bin: mock_tess,
+        }
+        assert(execute_generate_perceptual_report(cfg_miss, bad_bins).is_err())
+        assert(!(std.sys.Fs.exists(out_miss) ?? false))
+
+        // Out-of-bounds VMAF score (< 93.0) fails closed and MUST NOT write output file
+        std.sys.write_text("$p/low_vmaf.json", "{\"pooled_metrics\":{\"vmaf\":{\"mean\":82.0}}}")?
+        std.sys.write_text("$p/xpsnr.log", "XPSNR  y: 44.5  u: 45.0  v: 46.0\n")?
+        let out_low = "$p/low_score_report.json"
+        let rc_low = run_generate_perceptual_report_cli([
+            "generate-perceptual-report",
+            "--out", out_low.clone(),
+            "--video-only",
+            "--vmaf-json", "$p/low_vmaf.json",
+            "--xpsnr-log", "$p/xpsnr.log",
+        ])
+        assert(rc_low == 1u8)
+        assert(!(std.sys.Fs.exists(out_low) ?? false))
+    }
+}

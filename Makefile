@@ -264,7 +264,7 @@ tune: standards test
 
 qc: qc-bins preflight
 	@for ep in videos/*/episode.json; do [ -f "$$ep" ] || continue; ep_dir=$$(dirname "$$ep"); \
-	  ( set -euo pipefail; dig=$$(mktemp); ld_rep=$$(mktemp); qa_rep=$$(mktemp); pf_tmp=$$(mktemp); trap 'rm -f "$$dig" "$$ld_rep" "$$qa_rep" "$$pf_tmp"' EXIT; \
+	  ( set -euo pipefail; dig=$$(mktemp); ld_rep=$$(mktemp); qa_rep=$$(mktemp); pf_tmp=$$(mktemp); perc_tmp=$$(mktemp); trap 'rm -f "$$dig" "$$ld_rep" "$$qa_rep" "$$pf_tmp" "$$perc_tmp"' EXIT; \
 	    has_mp4=0; mp4_dirs=(); [ -d "$$ep_dir/clips" ] && mp4_dirs+=("$$ep_dir/clips"); [ -d "$$ep_dir/exports" ] && mp4_dirs+=("$$ep_dir/exports"); \
 	    if [ "$${#mp4_dirs[@]}" -gt 0 ] && [ -n "$$(find "$${mp4_dirs[@]}" -maxdepth 1 -type f -iname '*.mp4' -print -quit)" ]; then has_mp4=1; fi; \
 	    has_stems=0; stem_dirs=(); [ -d "$$ep_dir/stems" ] && stem_dirs+=("$$ep_dir/stems"); [ -d "$$ep_dir/clips" ] && stem_dirs+=("$$ep_dir/clips"); [ -d "$$ep_dir/exports" ] && stem_dirs+=("$$ep_dir/exports"); \
@@ -286,7 +286,20 @@ qc: qc-bins preflight
 	    $(PYTHON) -c 'import json,pathlib,sys; pf_p,ld_p,qa_p,out_p=sys.argv[1:5]; pf=json.loads(pathlib.Path(pf_p).read_text()) if pathlib.Path(pf_p).is_file() else {}; ld=json.loads(pathlib.Path(ld_p).read_text()) if pathlib.Path(ld_p).is_file() and pathlib.Path(ld_p).stat().st_size else {}; qa=json.loads(pathlib.Path(qa_p).read_text()) if pathlib.Path(qa_p).is_file() and pathlib.Path(qa_p).stat().st_size else {}; merged={"verify_ran":bool(pf.get("verify_ran",False)),"verify_clean":bool(pf.get("verify_clean",False)),"sandbox_bypass":bool(pf.get("sandbox_bypass",False)) or bool(qa.get("sandbox_bypass",False)),"lint_defects":int(pf.get("lint_defects",1)),"measure_ran":bool(ld.get("measure_ran",False)),"measure_ok":bool(ld.get("measure_ok",False)),"qa_ran":bool(qa.get("qa_ran",False)),"qa_clean":bool(qa.get("qa_clean",False)),"qa_mode":str(qa.get("qa_mode",""))}; pathlib.Path(out_p).write_text(json.dumps(merged)+"\n")' "$$ep_dir/preflight_report.json" "$$ld_rep" "$$qa_rep" "$$pf_tmp"; \
 	    mv -f "$$pf_tmp" "$$ep_dir/preflight_report.json"; \
 	    "$(QC_BIN_DIR)/bs_shot_qc" episode-gate --episode "$$ep_dir" --repo-root . --qc-bin-dir "$(QC_BIN_DIR)" $${GOLDEN_DIR:+--golden-dir "$$GOLDEN_DIR"} $${sb[@]+"$${sb[@]}"} $${audio_f[@]+"$${audio_f[@]}"}; \
-	    "$(QC_BIN_DIR)/bs_standards_qc" gate --episode "$$ep_dir" --repo . $${PERCEPTUAL_JSON:+--perceptual-json "$$PERCEPTUAL_JSON"} $${sb[@]+"$${sb[@]}"} $${std_f[@]+"$${std_f[@]}"}; \
+	    eff_perc_json="$${PERCEPTUAL_JSON:-}"; \
+	    if [ -n "$${PERCEPTUAL_JSON:-}" ] && [ -n "$${VMAF_JSON:-}$${XPSNR_LOG:-}$${SSIMULACRA2_OUT:-}$${OCR_LEGIBILITY:-}" ]; then \
+	      echo "ERROR [PERCEPTUAL_CONFLICT]" >&2; exit 2; \
+	    elif [ -z "$$eff_perc_json" ] && [ -n "$${VMAF_JSON:-}$${XPSNR_LOG:-}$${SSIMULACRA2_OUT:-}$${OCR_LEGIBILITY:-}" ]; then \
+	      if [ -n "$${VMAF_JSON:-}" ] && [ -n "$${XPSNR_LOG:-}" ] && [ -n "$${SSIMULACRA2_OUT:-}" ] && [ -n "$${OCR_LEGIBILITY:-}" ]; then \
+	        "$(QC_BIN_DIR)/bs_shot_qc" generate-perceptual-report --vmaf-json "$$VMAF_JSON" --xpsnr-log "$$XPSNR_LOG" --ssimulacra2-out "$$SSIMULACRA2_OUT" --ocr-legibility "$$OCR_LEGIBILITY" --out "$$perc_tmp" >/dev/null; \
+	        eff_perc_json="$$perc_tmp"; \
+	      elif [ -n "$${VMAF_JSON:-}$${XPSNR_LOG:-}" ] && [ -z "$${SSIMULACRA2_OUT:-}$${OCR_LEGIBILITY:-}" ]; then \
+	        [ -n "$${VMAF_JSON:-}" ] && [ -n "$${XPSNR_LOG:-}" ] || { echo "ERROR [PERCEPTUAL_VIDEO_ARGS]" >&2; exit 2; }; \
+	      elif [ -n "$${SSIMULACRA2_OUT:-}$${OCR_LEGIBILITY:-}" ] && [ -z "$${VMAF_JSON:-}$${XPSNR_LOG:-}" ]; then \
+	        [ -n "$${SSIMULACRA2_OUT:-}" ] && [ -n "$${OCR_LEGIBILITY:-}" ] || { echo "ERROR [PERCEPTUAL_STILLS_ARGS]" >&2; exit 2; }; \
+	      else echo "ERROR [PERCEPTUAL_ARGS]" >&2; exit 2; fi; \
+	    fi; \
+	    "$(QC_BIN_DIR)/bs_standards_qc" gate --episode "$$ep_dir" --repo . $${eff_perc_json:+--perceptual-json "$$eff_perc_json"} $${sb[@]+"$${sb[@]}"} $${std_f[@]+"$${std_f[@]}"}; \
 	    "$(QC_BIN_DIR)/bs_shot_qc" editorial "$$ep_dir/metadata_seo.md"; \
 	    for r in asset_manifest.json media_manifest.json media_themes.json; do [ -f "$$ep_dir/$$r" ] || { echo "ERROR: missing $$ep_dir/$$r" >&2; exit 1; }; done; \
 	    "$(BMD)" verify-episode-bundle "$$ep_dir" --repo-root . --plates-dir assets/plates --strict-allowlist --write-plate-digests "$$dig" --json; \
