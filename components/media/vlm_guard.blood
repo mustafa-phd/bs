@@ -1,0 +1,341 @@
+/// Fail-closed VLM sourcing, legacy plate admission, and offline manifest VLM verification
+/// helpers for `bs.media` (`BS_VLM_SCORER_BIN`).
+namespace bs.media
+
+/// Resolves `BS_VLM_SCORER_BIN` from the environment, failing closed with `VLM_UNAVAILABLE`
+/// whenever it is unset or blank.
+pub fn resolve_required_vlm_scorer_bin() -> str needs { std.sys.Env } fails { bs.security.SecurityError } {
+    let raw = std.sys.Env.var("BS_VLM_SCORER_BIN") ?? ""
+    let bin = raw.trim()
+    if bin.is_empty() {
+        fail bs.security.SecurityError {
+            code: "VLM_UNAVAILABLE",
+            message: "BS_VLM_SCORER_BIN is unset; VLM reranking is mandatory (fail-closed)",
+        }
+    }
+    bin
+}
+
+/// Filters candidate legacy plates through SigLIP VLM scoring, admitting only plates
+/// that pass `similarity >= VLM_RERANK_MIN_SIMILARITY` (0.78) with an empty `negative_hit`.
+pub fn admit_legacy_plates_with_vlm(
+    repo_root: str,
+    legacy_plan: ShotPlan,
+    legacy_cands: Vec<MediaCandidate>,
+    legacy_shot_ids: Vec<str>,
+    vlm_bin: str,
+    mut plate_pool: Vec<MediaCandidate>,
+    mut seen_urls: Set<str>,
+) needs { std.sys.Fs, std.sys.Process } fails { bs.security.SecurityError } {
+    if legacy_cands.is_empty() {
+        return
+    }
+    let scores = score_candidate_pool_vlm(legacy_plan, legacy_cands, repo_root, vlm_bin)?
+    for i in 0..legacy_cands.len() {
+        let cand = legacy_cands[i]
+        let shot_id = legacy_shot_ids[i]
+        let pkey = vlm_pair_key(shot_id, cache_path_for_candidate(cand))
+        if scores.lookup(pkey) is .Some(vs) {
+            if vs.negative_hit.is_empty() && vs.similarity >= VLM_RERANK_MIN_SIMILARITY {
+                seen_urls.insert(cand.source_url.clone())
+                plate_pool.push(cand.clone())
+            }
+        }
+    }
+}
+
+/// CLI handler for `bs.media build-manifest <plan_and_candidates.json> [--repo-root <dir>] [--allowlist <path>]`.
+/// Always enforces fail-closed VLM reranking via `BS_VLM_SCORER_BIN` (`VLM_UNAVAILABLE` if unset or unreachable).
+pub fn run_build_manifest_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Process } {
+    if args.len() < 2u64 {
+        std.sys.Stdio.eprintln("Usage: bs.media build-manifest <plan_and_candidates.json> [--repo-root <dir>] [--allowlist <path>]")
+        return 2u8
+    }
+    let raw = bs.security.read_text_guarded(args[1]) catch {
+        _ => {
+            std.sys.Stdio.eprintln("FAIL: cannot read ${args[1]}")
+            return 1u8
+        }
+    }
+    let b = std.json.decode<BuildManifestBundle>(raw) catch {
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("FAIL: invalid BuildManifestBundle JSON")
+            return 2u8
+        }
+    }
+    let vlm_bin = resolve_required_vlm_scorer_bin() catch {
+        bs.security.SecurityError { code, message } => {
+            std.sys.Stdio.eprintln("FAIL: [$code] $message")
+            return 1u8
+        }
+    }
+    let repo_root_flag = bs.cli_runtime.flag_value(args, "--repo-root")
+    let repo_root = if repo_root_flag.is_empty() { "." } else { repo_root_flag }
+    let allowlist_flag = bs.cli_runtime.flag_value(args, "--allowlist")
+    let allowlist_path = if allowlist_flag.is_empty() {
+        std.path.join(repo_root, DEFAULT_ALLOWLIST_PATH)
+    } else {
+        allowlist_flag
+    }
+    let filtered_candidates: Vec<MediaCandidate> = if (std.sys.Fs.exists(allowlist_path) ?? false) || !allowlist_flag.is_empty() {
+        let list = load_media_allowlist(allowlist_path) catch {
+            e => {
+                std.sys.Stdio.eprintln("FAIL: [${e.code}] ${e.message}")
+                return 1u8
+            }
+        }
+        let kept: Vec<MediaCandidate> = []
+        for c in b.candidates {
+            if filter_candidate_with_allowlist(c, list, c.redirect_hops, c.byte_size) is .None {
+                kept.push(c.clone())
+            }
+        }
+        kept
+    } else {
+        b.candidates
+    }
+    let vlm_scores = score_candidate_pool_vlm(b.plan, filtered_candidates, repo_root, vlm_bin) catch {
+        bs.security.SecurityError { code, message } => {
+            std.sys.Stdio.eprintln("FAIL: [$code] $message")
+            return 1u8
+        }
+    }
+    let m = build_media_manifest_with_vlm(b.plan, filtered_candidates, vlm_scores, VLM_RERANK_MIN_SIMILARITY)
+    if m.mappings.len() < b.plan.shots.len() {
+        let mapped = Set.new<str>()
+        for sm in m.mappings { mapped.insert(sm.shot_id.clone()) }
+        let missing: Vec<str> = []
+        for req in b.plan.shots {
+            if !mapped.contains(req.shot_id) { missing.push(req.shot_id.clone()) }
+        }
+        std.sys.Stdio.eprintln("FAIL: [VLM_BELOW_THRESHOLD] only ${m.mappings.len()}/${b.plan.shots.len()} shots met VLM similarity >= $VLM_RERANK_MIN_SIMILARITY; missing: ${std.text.join(missing, ", ")}")
+        return 1u8
+    }
+    bs.cli_runtime.write_line(std.json.encode(m))
+    if m.resolution_compliance_pct == 100.0 && m.provenance_coverage_pct == 100.0 { 0u8 } else { 1u8 }
+}
+
+/// Loads an optional `ShotPlan` from `--shot-plan` or sibling `shot_plan.json` next to `manifest_path`.
+pub fn load_optional_shot_plan_for_manifest(manifest_path: str, explicit_flag: str) -> Option<ShotPlan> needs { std.sys.Fs } {
+    let plan_path = if !explicit_flag.is_empty() {
+        explicit_flag.clone()
+    } else {
+        let parent = std.path.parent(manifest_path) catch { NotFound => "." }
+        std.path.join(parent, "shot_plan.json")
+    }
+    if !(std.sys.Fs.exists(plan_path) ?? false) {
+        return .None
+    }
+    let raw = bs.security.read_text_guarded(plan_path) catch {
+        bs.security.GuardedReadError { .. } => return .None
+    }
+    let plan = std.json.decode<ShotPlan>(raw) catch { std.json.Bad { .. } => return .None }
+    .Some(plan)
+}
+
+@derive(std.Json)
+priv struct VerifyVlmBatchItem {
+    pub shot_id: str
+    pub image: str
+    pub sha256: str
+    pub prompt: str
+    pub negatives: Vec<str>
+}
+
+@derive(std.Json)
+priv struct VerifyVlmBatchRequest {
+    pub seed: u64
+    pub cache_dir: str
+    pub items: Vec<VerifyVlmBatchItem>
+}
+
+@derive(std.Json)
+priv struct VerifyVlmBatchResultItem {
+    pub shot_id: str
+    pub image: str = ""
+    pub similarity: f64 = 0.0
+    pub negative_hit: str = ""
+}
+
+@derive(std.Json)
+priv struct VerifyVlmBatchResponse {
+    pub model_version: str = ""
+    pub results: Vec<VerifyVlmBatchResultItem> = []
+}
+
+priv fn run_verify_vlm_batch(
+    items: Vec<VerifyVlmBatchItem>,
+    repo_root: str,
+    bin: str,
+) -> Map<str, VlmCandidateScore> needs { std.sys.Fs, std.sys.Process } fails { bs.security.SecurityError } {
+    let scores = Map.new<str, VlmCandidateScore>()
+    if items.is_empty() {
+        return scores
+    }
+    let tmp_parent = std.path.join(repo_root, ".blood-cache")
+    let tmp_dir = bs.security.create_private_temp_dir_in(tmp_parent, "bs_media_verify_vlm")?
+    defer { let _ = bs.security.remove_private_temp_dir_in(tmp_parent, tmp_dir) }
+    let cache_dir = std.path.join(repo_root, ".blood-cache/vlm-embeddings")
+
+    let chunk_size: u64 = 2000u64
+    let offset: u64 = 0u64
+    let chunk_idx: u64 = 0u64
+    while offset < items.len() {
+        let end = if offset + chunk_size < items.len() { offset + chunk_size } else { items.len() }
+        let chunk_items: Vec<VerifyVlmBatchItem> = []
+        for idx in offset..end {
+            chunk_items.push(items[idx].clone())
+        }
+        let req_path = std.path.join(tmp_dir, "verify_vlm_batch_${chunk_idx}.json")
+        let payload = std.json.encode(VerifyVlmBatchRequest {
+            seed: 20260418u64,
+            cache_dir: cache_dir.clone(),
+            items: chunk_items,
+        })
+        std.sys.write_text(req_path, payload) catch {
+            std.sys.IoError { .. } => fail bs.security.SecurityError {
+                code: "VLM_BATCH_IO",
+                message: "unable to write VLM verification batch file at $req_path",
+            }
+        }
+        let cmd = std.sys.command(bin)
+        cmd.args.push("--manifest-batch")
+        cmd.args.push(req_path)
+        cmd.args.push("--repo-root")
+        cmd.args.push(repo_root.clone())
+        cmd.args.push("--json")
+        let res = std.sys.Process.run(cmd) catch {
+            std.sys.IoError { .. } => fail bs.security.SecurityError {
+                code: "VLM_UNAVAILABLE",
+                message: "failed to spawn VLM scorer '$bin'",
+            }
+            std.sys.Nonzero { .. } => fail bs.security.SecurityError {
+                code: "VLM_UNAVAILABLE",
+                message: "VLM scorer '$bin' exited with non-zero status",
+            }
+        }
+        let decoded = std.json.decode<VerifyVlmBatchResponse>(res.stdout) catch {
+            std.json.Bad { .. } => fail bs.security.SecurityError {
+                code: "VLM_BAD_JSON",
+                message: "VLM scorer '$bin' returned invalid JSON",
+            }
+        }
+        for r in decoded.results {
+            scores.insert(r.shot_id.clone(), VlmCandidateScore {
+                similarity: r.similarity,
+                negative_hit: r.negative_hit.clone(),
+            })
+        }
+        offset = end
+        chunk_idx += 1u64
+    }
+    scores
+}
+
+/// Fail-closed VLM verification pass over all non-HDRI plate mappings in `MediaManifest`.
+/// Catches visual policy violations (`negative_hit`) even on neutral or Arabic filenames,
+/// and enforces `similarity >= VLM_RERANK_MIN_SIMILARITY` when a matching `ShotRequest` prompt is available.
+pub fn verify_media_manifest_vlm(
+    repo_root: str,
+    m: MediaManifest,
+    scorer_bin: str,
+    shot_plan_opt: Option<ShotPlan>,
+) -> Vec<PreflightDiagnostic> needs { std.sys.Fs, std.sys.Process } {
+    let diags: Vec<PreflightDiagnostic> = []
+    let bin = scorer_bin.trim()
+    if bin.is_empty() {
+        diags.push(PreflightDiagnostic {
+            code: "VLM_UNAVAILABLE",
+            asset_id: m.video_slug.clone(),
+            message: "BS_VLM_SCORER_BIN is unset while --require-vlm was requested (fail-closed)",
+            remediation: "Set BS_VLM_SCORER_BIN to a working local VLM scorer binary",
+        })
+        return diags
+    }
+    let shot_by_id = Map.new<str, ShotRequest>()
+    if shot_plan_opt is .Some(plan) {
+        for req in plan.shots {
+            shot_by_id.insert(req.shot_id.clone(), req.clone())
+        }
+    }
+    let items: Vec<VerifyVlmBatchItem> = []
+    let seen_pairs = Set.new<str>()
+    let checked_mappings: Vec<ShotMapping> = []
+    for sm in m.mappings {
+        if sm.bloodshot_interface == "Color2D.upload_env_hdr" { continue }
+        let abs_p = bs.security.check_contained_path(repo_root, sm.asset_path) catch {
+            e => {
+                diags.push(PreflightDiagnostic {
+                    code: "PATH_SECURITY_FAIL",
+                    asset_id: sm.shot_id.clone(),
+                    message: "[${e.code}] ${e.message}",
+                    remediation: "Keep all plate paths contained inside '$repo_root'",
+                })
+                continue
+            }
+        }
+        let st_opt: Option<std.sys.Stat> = try std.sys.Fs.stat(abs_p)
+        if st_opt is .Some(st) {
+            if st.len > bs.security.DEFAULT_MAX_PLATE_BYTES { continue }
+        } else {
+            continue
+        }
+        checked_mappings.push(sm.clone())
+        let pair_key = vlm_pair_key(sm.shot_id, sm.asset_path)
+        if seen_pairs.contains(pair_key) { continue }
+        seen_pairs.insert(pair_key.clone())
+        let (prompt, extra_negs): (str, Vec<str>) = match shot_by_id.lookup(sm.shot_id) {
+            .Some(req) => (req.prompt.clone(), req.negative_tags.clone())
+            .None => ("clean neutral architectural institutional documentary background", [])
+        }
+        items.push(VerifyVlmBatchItem {
+            shot_id: pair_key,
+            image: abs_p,
+            sha256: sm.sha256.clone(),
+            prompt,
+            negatives: default_rerank_negatives(extra_negs),
+        })
+    }
+    let scores = run_verify_vlm_batch(items, repo_root, bin) catch {
+        bs.security.SecurityError { code, message } => {
+            diags.push(PreflightDiagnostic {
+                code,
+                asset_id: m.video_slug.clone(),
+                message,
+                remediation: "Verify BS_VLM_SCORER_BIN is executable and returns valid JSON",
+            })
+            return diags
+        }
+    }
+    for sm in checked_mappings {
+        let pair_key = vlm_pair_key(sm.shot_id, sm.asset_path)
+        match scores.lookup(pair_key) {
+            .Some(vs) => {
+                if !vs.negative_hit.is_empty() {
+                    diags.push(PreflightDiagnostic {
+                        code: "VLM_POLICY_VIOLATION",
+                        asset_id: sm.shot_id.clone(),
+                        message: "VLM visual policy violation on '${sm.asset_path}': negative_hit='${vs.negative_hit}' (similarity=${vs.similarity})",
+                        remediation: "Replace '${sm.asset_path}' with a policy-compliant plate via bs.media fetch-media",
+                    })
+                } else if shot_by_id.contains(sm.shot_id) && vs.similarity < VLM_RERANK_MIN_SIMILARITY {
+                    diags.push(PreflightDiagnostic {
+                        code: "VLM_BELOW_THRESHOLD",
+                        asset_id: sm.shot_id.clone(),
+                        message: "VLM similarity ${vs.similarity} on '${sm.asset_path}' is below minimum $VLM_RERANK_MIN_SIMILARITY",
+                        remediation: "Replace '${sm.asset_path}' with a higher-relevance plate via bs.media fetch-media",
+                    })
+                }
+            }
+            .None => {
+                diags.push(PreflightDiagnostic {
+                    code: "VLM_SCORE_MISSING",
+                    asset_id: sm.shot_id.clone(),
+                    message: "VLM scorer returned no result for '${sm.shot_id}' ('${sm.asset_path}')",
+                    remediation: "Ensure BS_VLM_SCORER_BIN scores every manifest plate item",
+                })
+            }
+        }
+    }
+    diags
+}

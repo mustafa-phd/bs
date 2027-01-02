@@ -1,0 +1,316 @@
+/// Wave 10C unit tests for fail-closed VLM reranking in `fetch-media` and `build-manifest`,
+/// removal of synthetic tag/sharpness seeding in `seed_verified_existing_plates`,
+/// and fail-closed `--require-vlm` verification in `verify-media-manifest`.
+namespace bs.media
+
+priv layer Wave10cMockEnv(vlm_bin: Option<str>): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        if name == "BS_VLM_SCORER_BIN" {
+            return vlm_bin.clone()
+        }
+        std.sys.Env.var(name)
+    }
+    ..
+}
+
+pub layer Wave10cMockVlmProcess(
+    mock_tmp_dir: str,
+    response_json: str,
+    exit_code: u8,
+): std.sys.Process needs { std.sys.Fs, std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "mktemp" {
+            std.sys.Fs.make_dir_all(mock_tmp_dir)?
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 0u8 },
+                stdout: "$mock_tmp_dir\n",
+                stderr: "",
+            }
+        }
+        std.sys.Output {
+            status: std.sys.Exit.Code { code: exit_code },
+            stdout: response_json.clone(),
+            stderr: if exit_code == 0u8 { "" } else { "mock scorer failed" },
+        }
+    }
+    ..
+}
+
+priv fn wave10c_allowlist_json() -> str {
+    std.json.encode(bs.security.DomainAllowlistConfig {
+        schema_version: "1.0.0",
+        require_https: true,
+        allow_redirects_to_unlisted_hosts: false,
+        max_redirects: 3u64,
+        max_megapixels: 64u64,
+        max_bytes: bs.security.DEFAULT_MAX_IMAGE_BYTES,
+        max_plate_bytes: bs.security.DEFAULT_MAX_PLATE_BYTES,
+        allowed_hosts: ["upload.wikimedia.org", "commons.wikimedia.org", "dl.polyhaven.org"],
+        denied_hosts: ["localhost"],
+        denied_cidrs: ["127.0.0.0/8"],
+    })
+}
+
+priv fn wave10c_sample_plan() -> ShotPlan {
+    ShotPlan {
+        schema_version: "1.0.0",
+        video_slug: "wave10c-ep",
+        shots: [
+            ShotRequest {
+                shot_id: "s01_office",
+                prompt: "modern civic office hall interior",
+                required_tags: ["office", "civic"],
+                negative_tags: [],
+                role: "background_4k",
+                prefer_8k: false,
+            },
+        ],
+    }
+}
+
+priv fn wave10c_sample_candidate(sha: str) -> MediaCandidate {
+    build_plate_candidate(PlateCandidateSpec {
+        candidate_id: "cand_office",
+        provider: "wikimedia_commons",
+        role: "background_4k",
+        source_url: "https://upload.wikimedia.org/wikipedia/commons/a/aa/Modern_Civic_Office.jpg",
+        creator: "Clean Photographer",
+        license: "CC0",
+        width: 3840u64,
+        height: 2160u64,
+        sha256: sha.clone(),
+        tags: ["office", "civic"],
+        sharpness_score: 0.9,
+        byte_size: 4096u64,
+        redirect_hops: ["https://upload.wikimedia.org/wikipedia/commons/a/aa/Modern_Civic_Office.jpg"],
+        cluster_id: "",
+    })
+}
+
+priv fn wave10c_valid_4k_png_bytes() -> Vec<u8> {
+    let raw = bs.png.encode_rgb_png(4u64, 4u64, Vec.filled(4u64 * 4u64 * 3u64, 128u8))
+    // Patch IHDR width/height to 3840x2160 is not needed when we test VLM diagnostics via verify_media_manifest_vlm
+    raw
+}
+
+test "wave10c fetch-media fails closed with VLM_UNAVAILABLE when BS_VLM_SCORER_BIN is unset" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemEnv, std.sys.Process.Test, std.sys.Random.Fixed } {
+        let repo = "ws_w10c_fetch"
+        std.sys.Fs.make_dir_all("$repo/videos/ep")?
+        let plan_path = "$repo/videos/ep/shot_plan.json"
+        std.sys.write_text(plan_path, std.json.encode(wave10c_sample_plan()))?
+
+        let rc = provide { Wave10cMockEnv(.None) } {
+            run_fetch_media_cli(["fetch-media", plan_path, "--repo-root", repo])
+        }
+        assert(rc == 1u8)
+        let err = std.sys.Stdio.CaptureControl.stderr_text()?
+        assert(err.contains("VLM_UNAVAILABLE"))
+    }
+}
+
+test "wave10c build-manifest fails closed with VLM_UNAVAILABLE when BS_VLM_SCORER_BIN is unset or unreachable" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemEnv, std.sys.Process.Test, std.sys.Random.Fixed } {
+        let repo = "ws_w10c_build"
+        std.sys.Fs.make_dir_all("$repo/assets/plates")?
+        std.sys.Fs.make_dir_all("$repo/.blood-cache")?
+        let allow_path = "$repo/assets/image-source-domains.json"
+        std.sys.write_text(allow_path, wave10c_allowlist_json())?
+
+        let sha = "1111111111111111111111111111111111111111111111111111111111111111"
+        let rel = "assets/plates/wikimedia_commons_111111111111.png"
+        std.sys.Fs.write("$repo/$rel", [137u8, 80u8, 78u8, 71u8])?
+
+        let bundle = BuildManifestBundle {
+            plan: wave10c_sample_plan(),
+            candidates: [wave10c_sample_candidate(sha)],
+        }
+        let bundle_path = "$repo/bundle.json"
+        std.sys.write_text(bundle_path, std.json.encode(bundle))?
+
+        // 1. Unset BS_VLM_SCORER_BIN -> fail-closed VLM_UNAVAILABLE
+        let rc_unset = provide { Wave10cMockEnv(.None) } {
+            run_build_manifest_cli(["build-manifest", bundle_path.clone(), "--repo-root", repo.clone(), "--allowlist", allow_path.clone()])
+        }
+        assert(rc_unset == 1u8)
+        let err_unset = std.sys.Stdio.CaptureControl.stderr_text()?
+        assert(err_unset.contains("VLM_UNAVAILABLE"))
+
+        // 2. Unreachable / failing BS_VLM_SCORER_BIN -> fail-closed VLM_UNAVAILABLE
+        std.sys.Stdio.CaptureControl.clear_stderr()
+        let rc_fail = provide {
+            Wave10cMockEnv(.Some("missing_vlm_bin")),
+            Wave10cMockVlmProcess("$repo/.blood-cache/vlm_fail", "", 127u8),
+        } {
+            run_build_manifest_cli(["build-manifest", bundle_path.clone(), "--repo-root", repo.clone(), "--allowlist", allow_path.clone()])
+        }
+        assert(rc_fail == 1u8)
+        let err_fail = std.sys.Stdio.CaptureControl.stderr_text()?
+        assert(err_fail.contains("VLM_UNAVAILABLE"))
+    }
+}
+
+test "wave10c seed_verified_existing_plates removes synthetic tags/sharpness and gates on VLM >= 0.78 + empty negative_hit" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Random.Fixed } {
+        let repo = "ws_w10c_seed"
+        std.sys.Fs.make_dir_all("$repo/assets/plates")?
+        std.sys.Fs.make_dir_all("$repo/.blood-cache")?
+        std.sys.Fs.make_dir_all("$repo/videos/ep")?
+        let allow_path = "$repo/assets/image-source-domains.json"
+        std.sys.write_text(allow_path, wave10c_allowlist_json())?
+        let list = load_media_allowlist(allow_path)?
+
+        let sha_pass = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let sha_low = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let sha_neg = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        let rel_pass = "assets/plates/wikimedia_commons_aaaaaaaaaaaa.png"
+        let rel_low = "assets/plates/wikimedia_commons_bbbbbbbbbbbb.png"
+        let rel_neg = "assets/plates/wikimedia_commons_cccccccccccc.png"
+        std.sys.Fs.write("$repo/$rel_pass", [137u8, 80u8, 78u8, 71u8])?
+        std.sys.Fs.write("$repo/$rel_low", [137u8, 80u8, 78u8, 71u8])?
+        std.sys.Fs.write("$repo/$rel_neg", [137u8, 80u8, 78u8, 71u8])?
+
+        let mm = MediaManifest {
+            schema_version: "1.0.0",
+            video_slug: "ep",
+            resolution_compliance_pct: 100.0,
+            provenance_coverage_pct: 100.0,
+            mappings: [
+                ShotMapping {
+                    shot_id: "s_pass",
+                    asset_path: rel_pass.clone(),
+                    bloodshot_interface: "Tex2D",
+                    provider: "wikimedia_commons",
+                    source_url: "https://upload.wikimedia.org/wikipedia/commons/a/aa/Clean_Hall.jpg",
+                    creator: "Author A",
+                    license: "CC0",
+                    sha256: sha_pass,
+                    width: 3840u64,
+                    height: 2160u64,
+                    color_space: "ITU-R BT.709",
+                    is_8k: false,
+                },
+                ShotMapping {
+                    shot_id: "s_low",
+                    asset_path: rel_low.clone(),
+                    bloodshot_interface: "Tex2D",
+                    provider: "wikimedia_commons",
+                    source_url: "https://upload.wikimedia.org/wikipedia/commons/b/bb/Low_Sim_Hall.jpg",
+                    creator: "Author B",
+                    license: "CC0",
+                    sha256: sha_low,
+                    width: 3840u64,
+                    height: 2160u64,
+                    color_space: "ITU-R BT.709",
+                    is_8k: false,
+                },
+                ShotMapping {
+                    shot_id: "s_neg",
+                    asset_path: rel_neg.clone(),
+                    bloodshot_interface: "Tex2D",
+                    provider: "wikimedia_commons",
+                    source_url: "https://upload.wikimedia.org/wikipedia/commons/c/cc/Neutral_Photo_01.jpg",
+                    creator: "Author C",
+                    license: "CC0",
+                    sha256: sha_neg,
+                    width: 3840u64,
+                    height: 2160u64,
+                    color_space: "ITU-R BT.709",
+                    is_8k: false,
+                },
+            ],
+        }
+        let mm_path = "$repo/videos/ep/media_manifest.json"
+        std.sys.write_text(mm_path, std.json.encode(mm))?
+        let plan = ShotPlan {
+            schema_version: "1.0.0",
+            video_slug: "ep",
+            shots: [
+                ShotRequest { shot_id: "s_pass", prompt: "modern office hall", required_tags: ["synthetic_tag_a"], negative_tags: [], role: "background_4k", prefer_8k: false },
+                ShotRequest { shot_id: "s_low", prompt: "archive corridor", required_tags: ["synthetic_tag_b"], negative_tags: [], role: "background_4k", prefer_8k: false },
+                ShotRequest { shot_id: "s_neg", prompt: "baghdad civic building", required_tags: ["synthetic_tag_c"], negative_tags: [], role: "background_4k", prefer_8k: false },
+            ],
+        }
+        let mock_resp = "{\"model_version\":\"bs-vlm-siglip-base-patch16-224-int8-v6\",\"results\":[{\"shot_id\":\"s_pass|$rel_pass\",\"image\":\"$rel_pass\",\"similarity\":0.84,\"negative_hit\":\"\"},{\"shot_id\":\"s_low|$rel_low\",\"image\":\"$rel_low\",\"similarity\":0.72,\"negative_hit\":\"\"},{\"shot_id\":\"s_neg|$rel_neg\",\"image\":\"$rel_neg\",\"similarity\":0.91,\"negative_hit\":\"iraqi flag\"}]}"
+        let pool: Vec<MediaCandidate> = []
+        let seen = Set.new<str>()
+        provide { Wave10cMockVlmProcess("$repo/.blood-cache/vlm_seed", mock_resp, 0u8) } {
+            seed_verified_existing_plates(repo, mm_path, plan, list, "mock_vlm_scorer", mut pool, mut seen)?
+        }
+        assert(pool.len() == 1u64)
+        assert(pool[0].candidate_id == "seed_s_pass")
+        assert(pool[0].tags.is_empty())
+        assert(pool[0].sharpness_score == 0.0)
+    }
+}
+
+test "wave10c verify-media-manifest --require-vlm fails closed on unset VLM and catches visual policy hits on neutral/Arabic filenames" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemEnv, std.sys.Process.Test, std.sys.Random.Fixed } {
+        let repo = "ws_w10c_verify"
+        std.sys.Fs.make_dir_all("$repo/assets/plates")?
+        std.sys.Fs.make_dir_all("$repo/.blood-cache")?
+        std.sys.Fs.make_dir_all("$repo/videos/ep")?
+        let allow_path = "$repo/assets/image-source-domains.json"
+        std.sys.write_text(allow_path, wave10c_allowlist_json())?
+
+        let png = wave10c_valid_4k_png_bytes()
+        let rel_ar = "assets/plates/wikimedia_commons_dddddddddddd.png"
+        std.sys.Fs.write("$repo/$rel_ar", png)?
+        let sha = bs.security.sha256_bytes(png.view_of())
+
+        let mm = MediaManifest {
+            schema_version: "1.0.0",
+            video_slug: "ep",
+            resolution_compliance_pct: 100.0,
+            provenance_coverage_pct: 100.0,
+            mappings: [
+                ShotMapping {
+                    shot_id: "s01_neutral_ar",
+                    asset_path: rel_ar.clone(),
+                    bloodshot_interface: "Tex2D",
+                    provider: "wikimedia_commons",
+                    source_url: "https://upload.wikimedia.org/wikipedia/commons/d/dd/%D8%B5%D9%88%D8%B1%D8%A9_%D8%B9%D8%A7%D9%85%D8%A9.jpg",
+                    creator: "Author D",
+                    license: "CC0",
+                    sha256: sha,
+                    width: 3840u64,
+                    height: 2160u64,
+                    color_space: "ITU-R BT.709",
+                    is_8k: false,
+                },
+            ],
+        }
+        assert(mm.schema_version == "1.0.0")
+        let mm_path = "$repo/videos/ep/media_manifest.json"
+        std.sys.write_text(mm_path, std.json.encode(mm))?
+
+        // 1. --require-vlm with unset BS_VLM_SCORER_BIN -> fail closed with VLM_UNAVAILABLE
+        let rc_unset = provide { Wave10cMockEnv(.None) } {
+            run_verify_media_manifest_cli(["verify-media-manifest", mm_path.clone(), "--repo-root", repo.clone(), "--allowlist", allow_path.clone(), "--require-vlm", "--json"])
+        }
+        assert(rc_unset == 1u8)
+        let out_unset = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert(out_unset.contains("VLM_UNAVAILABLE"))
+
+        // 2. --require-vlm with mock VLM returning visual policy negative_hit on neutral/Arabic filename -> VLM_POLICY_VIOLATION
+        std.sys.Stdio.CaptureControl.clear_stdout()
+        let neg_resp = "{\"model_version\":\"bs-vlm-siglip-base-patch16-224-int8-v6\",\"results\":[{\"shot_id\":\"s01_neutral_ar|$rel_ar\",\"image\":\"$repo/$rel_ar\",\"similarity\":0.89,\"negative_hit\":\"iraqi flag\"}]}"
+        let rc_neg = provide {
+            Wave10cMockEnv(.Some("mock_vlm_scorer")),
+            Wave10cMockVlmProcess("$repo/.blood-cache/vlm_verify_neg", neg_resp, 0u8),
+        } {
+            run_verify_media_manifest_cli(["verify-media-manifest", mm_path.clone(), "--repo-root", repo.clone(), "--allowlist", allow_path.clone(), "--require-vlm", "--json"])
+        }
+        assert(rc_neg == 1u8)
+        let out_neg = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert(out_neg.contains("VLM_POLICY_VIOLATION"))
+        assert(out_neg.contains("iraqi flag"))
+
+        // 3. Direct verify_media_manifest_vlm returns zero diagnostics on clean high-similarity VLM score
+        let ok_resp = "{\"model_version\":\"bs-vlm-siglip-base-patch16-224-int8-v6\",\"results\":[{\"shot_id\":\"s01_neutral_ar|$rel_ar\",\"image\":\"$repo/$rel_ar\",\"similarity\":0.88,\"negative_hit\":\"\"}]}"
+        let ok_diags = provide { Wave10cMockVlmProcess("$repo/.blood-cache/vlm_verify_ok", ok_resp, 0u8) } {
+            verify_media_manifest_vlm(repo, mm, "mock_vlm_scorer", .None)
+        }
+        assert(ok_diags.is_empty())
+    }
+}
