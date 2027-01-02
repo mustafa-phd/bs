@@ -41,17 +41,7 @@ BPF := $(QC_BIN_DIR)/bs_preflight
 BLOOD_MANIFEST_SRCS := workspace.blood $(wildcard package.lock)
 pkg_blood_srcs = $(filter-out %_tests.blood,$(wildcard $(addsuffix /*.blood,$(1)) $(addsuffix /*/*.blood,$(1)) $(addsuffix /*/*/*.blood,$(1))))
 
-BS_PREFLIGHT_PKGS := components/audio_qc_core components/cli_guard components/cli_runtime components/editorial_core components/engine_bridge components/layout components/motion components/params components/png components/retention components/rtl_qc components/scene components/security components/timing components/tokens components/typography components/visuals pipeline standards tools/preflight
-BS_STANDARDS_QC_PKGS := components/audio_qc_core components/cli_guard components/cli_runtime components/editorial components/editorial_core components/layout components/motion components/params components/png components/rtl_qc components/scene components/security components/seo components/timing components/tokens components/typography components/visuals standards tools/standards_qc
-BS_LOOKDEV_PKGS := components/cli_guard components/cli_runtime components/editorial_core components/engine_bridge components/layout components/motion components/params components/png components/retention components/scene components/security components/timing components/tokens components/typography components/visuals tools/lookdev
-BS_SHOT_QC_PKGS := components/audio_qc_core components/cli_guard components/cli_runtime components/editorial_core components/layout components/motion components/params components/png components/rtl_qc components/scene components/security components/timing components/tokens components/typography components/visuals standards tools/shot_qc
-BS_EXPORT_PKGS := components/audio_qc_core components/cli_guard components/cli_runtime components/export components/params components/png components/scene components/security components/timing components/tokens standards
-BS_AUDIO_MASTER_PKGS := components/audio_beat_grid components/audio_master components/audio_qc_core components/cli_runtime components/editorial_core components/params components/png components/retention components/scene components/security components/timing components/tokens standards
-BS_MEDIA_PKGS := components/cli_runtime components/editorial_core components/media components/png components/security components/tokens
-BS_SEO_QC_PKGS := components/cli_runtime components/editorial components/editorial_core components/params components/png components/rtl_qc components/security components/seo components/timing components/tokens tools/seo_qc
-BS_BRAND_QC_PKGS := components/cli_runtime components/editorial_core components/png components/security components/tokens tools/brand_qc
-BS_RETENTION_QA_PKGS := components/audio_qc_core components/cli_runtime components/editorial_core components/params components/retention components/rtl_qc components/security components/timing components/tokens tools/retention_qa
-EP_BS_IRAQ_DIGITAL_GOVT_MAIN_PKGS := components/audio_beat_grid components/cli_guard components/cli_runtime components/editorial components/editorial_core components/engine_bridge components/layout components/motion components/params components/png components/retention components/rtl_qc components/scene components/security components/seo components/timing components/tokens components/typography components/visuals videos/iraq-digital-govt
+include mk/deps.mk
 
 MAKE_IS_PARALLEL := $(filter -j% --jobserver%,$(MAKEFLAGS))
 ifeq ($(origin BLOOD_JOBS),command line)
@@ -118,8 +108,8 @@ preflight: standards
 	      ep_entry=$$(sed -n 's/^[[:space:]]*entry:[[:space:]]*"\([^"]*\)".*/\1/p' "$$ep_dir/package.blood" | head -n1); \
 	      if [ -n "$$ep_entry" ]; then ep_bin="$(QC_BIN_DIR)/ep_$$(printf '%s' "$$ep_entry" | tr '.-' '__')"; ep_lookdev_ran=1; \
 	        set +e; \
-	        ( set -euo pipefail; ll=$$(mktemp); ly=$$(mktemp); ly30=$$(mktemp); lt=$$(mktemp); pf_tmp=$$(mktemp); pf_stage=$$(mktemp); live_beat_grid=$$(mktemp); \
-	          trap 'rm -f "$$ll" "$$ly" "$$ly30" "$$lt" "$$pf_tmp" "$$pf_stage" "$$live_beat_grid"' EXIT; \
+	        ( set -euo pipefail; ll=$$(mktemp); ly=$$(mktemp); ly30=$$(mktemp); lt=$$(mktemp); pf_stage=$$(mktemp); live_beat_grid=$$(mktemp); \
+	          trap 'rm -f "$$ll" "$$ly" "$$ly30" "$$lt" "$$pf_stage" "$$live_beat_grid"' EXIT; \
 	          "$$ep_bin" --lint --json >"$$ll" & d1=$$!; \
 	          "$$ep_bin" --dump-all-layouts f0 >"$$ly" & d2=$$!; \
 	          "$$ep_bin" --dump-all-layouts f30 --json >"$$ly30" & d3=$$!; \
@@ -130,16 +120,10 @@ preflight: standards
 	          [ -s "$$live_beat_grid" ] || { echo "ERROR: empty beat-grid" >&2; exit 1; }; \
 	          for f in "$$ll" "$$ly" "$$ly30" "$$lt"; do [ -s "$$f" ] || { echo "ERROR: empty $$f" >&2; exit 1; }; done; \
 	          bg_wavs=(); \
-	          for ad in "$$ep_dir/stems" "$$ep_dir/clips" "$$ep_dir/exports"; do \
-	            if [ -d "$$ad" ]; then \
-	              while IFS= read -r wf; do [ -n "$$wf" ] && bg_wavs+=("$$wf"); done < <(find "$$ad" -maxdepth 1 -type f -iname '*.wav' | sort); \
-	            fi; \
-	          done; \
+	          while IFS= read -r wf; do [ -n "$$wf" ] && bg_wavs+=("$$wf"); done < <($(PYTHON) scripts/qc_make_helper.py detect-media "$$ep_dir" --list wav); \
 	          ret_flags=(); \
 	          if [ "$${STRICT_MEDIA:-0}" != "1" ]; then \
-	            has_media=0; \
-	            for md in "$$ep_dir/clips" "$$ep_dir/exports"; do [ -d "$$md" ] && find "$$md" -maxdepth 1 -type f -iname '*.mp4' -print -quit | grep -q . && has_media=1; done; \
-	            for ad in "$$ep_dir/stems" "$$ep_dir/clips" "$$ep_dir/exports"; do [ -d "$$ad" ] && find "$$ad" -maxdepth 1 -type f \( -iname '*.wav' -o -iname '*.m4a' \) -print -quit | grep -q . && has_media=1; done; \
+	            IFS=$$'\t' read -r _ _ has_media <<< "$$($(PYTHON) scripts/qc_make_helper.py detect-media "$$ep_dir")"; \
 	            [ "$$has_media" -eq 0 ] && ret_flags+=(--allow-stills-only); \
 	          fi; \
 	          ep_pids=(); \
@@ -154,11 +138,10 @@ preflight: standards
 	          ( if [ -z "$${FILM:-}" ]; then \
 	              "$(QC_BIN_DIR)/bs_preflight" preflight "$$ep_bin" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)" --lint-file "$$ll" --skip-dump-layout --report-out "$$pf_stage" $${sb[@]+"$${sb[@]}"}; \
 	            else \
-	              ld=$$($(PYTHON) -c 'import json,sys; d=json.load(open(sys.argv[1])); ds=d.get("defects",[]); print(len(ds) if d.get("status")=="CLEAN" else max(1,len(ds)))' "$$ll"); \
+	              ld=$$($(PYTHON) scripts/qc_make_helper.py lint-defects "$$ll"); \
 	              printf '{"verify_ran":false,"verify_clean":false,"sandbox_bypass":false,"lint_defects":%s}\n' "$$ld" >"$$pf_stage"; \
 	            fi; \
-	            $(PYTHON) -c 'import json,sys; p=json.load(open(sys.argv[1])); B=lambda k:bool(p.get(k,False)); out={"verify_ran":B("verify_ran"),"verify_clean":B("verify_clean"),"sandbox_bypass":B("sandbox_bypass"),"lint_defects":int(p.get("lint_defects",1)),"measure_ran":False,"measure_ok":False,"qa_ran":False,"qa_clean":False,"stills_verified":False,"qa_mode":""}; open(sys.argv[2],"w").write(json.dumps(out)+"\n")' "$$pf_stage" "$$pf_tmp"; \
-	            mv -f "$$pf_tmp" "$$ep_dir/preflight_report.json"; ) & ep_pids+=($$!); \
+	            $(PYTHON) scripts/qc_make_helper.py init-preflight-report "$$pf_stage" "$$ep_dir/preflight_report.json"; ) & ep_pids+=($$!); \
 	          "$(QC_BIN_DIR)/bs_lookdev" preflight --at "$(PREVIEW_STILLS)" --episode "$$ep_dir" & ep_pids+=($$!); \
 	          "$(SQC)" check-episode-pngs "$$ep_dir" & ep_pids+=($$!); \
 	          "$(BSQ)" episode-live "$$ep_dir" --strict-cicp & ep_pids+=($$!); \
