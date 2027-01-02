@@ -17,42 +17,99 @@ pub struct LiveAudioExecRequest {
     pub mux_out_arg: str
 }
 
-/// Verifies that an episode output directory (and optional existing child) is not a symlink
-/// and resolves inside `videos/<ep>`.
-pub fn verify_episode_output_dir_safe(ep_dir: str, target_dir: str) needs { std.sys.Fs } fails { AudioError } {
-    if (try std.sys.Fs.lstat(ep_dir)) is .Ok(st) {
-        if st.kind is .Symlink || st.kind != std.sys.FileKind.Dir {
+priv fn verify_dir_ancestors_safe(dir_path: str, label: str) -> str needs { std.sys.Fs } fails { AudioError } {
+    let trimmed = dir_path.trim()
+    if trimmed.is_empty() {
+        fail AudioError {
+            code: "OUTPUT_DIR_SYMLINK",
+            message: "$label path cannot be empty",
+        }
+    }
+    for seg in trimmed.split("/") {
+        if seg == ".." {
             fail AudioError {
                 code: "OUTPUT_DIR_SYMLINK",
-                message: "episode output directory '$ep_dir' must be a real directory (symlinks forbidden)",
+                message: "$label '$dir_path' must not contain '..' traversal",
+            }
+        }
+    }
+    let norm = std.path.normalize(trimmed)
+    let is_abs = norm.starts_with("/")
+    let segs: Vec<str> = []
+    for s in norm.split("/") {
+        if !s.is_empty() && s != "." {
+            segs.push(s.clone())
+        }
+    }
+    let cur = if is_abs { "/" } else { "" }
+    let deepest_existing = ""
+    for seg in segs {
+        cur = if cur.is_empty() {
+            seg.clone()
+        } else if cur == "/" {
+            "/$seg"
+        } else {
+            "$cur/$seg"
+        }
+        match (try std.sys.Fs.lstat(cur)) {
+            .Ok(st) => {
+                if st.kind is .Symlink || st.kind != std.sys.FileKind.Dir {
+                    fail AudioError {
+                        code: "OUTPUT_DIR_SYMLINK",
+                        message: "$label '$cur' must be a real directory (symlinks forbidden)",
+                    }
+                }
+                deepest_existing = cur.clone()
+            }
+            .Err(std.sys.IoError { kind: std.sys.IoKind.NotFound, .. }) => break
+            .Err(std.sys.IoError { .. }) => fail AudioError {
+                code: "OUTPUT_DIR_SYMLINK",
+                message: "unable to inspect $label component '$cur'",
+            }
+        }
+    }
+    deepest_existing
+}
+
+/// Verifies that an episode output directory, its ancestor directories (including `videos`),
+/// and optional child directory are real directories (never symlinks) and stay contained.
+pub fn verify_episode_output_dir_safe(ep_dir: str, target_dir: str) needs { std.sys.Fs } fails { AudioError } {
+    let ep_existing = verify_dir_ancestors_safe(ep_dir, "episode output directory")?
+    let norm_ep = std.path.normalize(ep_dir.trim())
+    if !norm_ep.starts_with("/") && !ep_existing.is_empty() {
+        bs.security.check_symlink_target(".", ep_existing) catch {
+            bs.security.SecurityError { message, .. } => fail AudioError {
+                code: "OUTPUT_DIR_SYMLINK",
+                message: "episode output directory escape rejected for '$ep_dir': $message",
             }
         }
     }
     if target_dir != ep_dir {
-        if (try std.sys.Fs.lstat(target_dir)) is .Ok(st) {
-            if st.kind is .Symlink || st.kind != std.sys.FileKind.Dir {
-                fail AudioError {
-                    code: "OUTPUT_DIR_SYMLINK",
-                    message: "episode stems output directory '$target_dir' must be a real directory (symlinks forbidden)",
-                }
+        let target_existing = verify_dir_ancestors_safe(target_dir, "episode stems output directory")?
+        let norm_target = std.path.normalize(target_dir.trim())
+        let ep_prefix = if norm_ep.ends_with("/") { norm_ep.clone() } else { "$norm_ep/" }
+        if norm_target != norm_ep && !norm_target.starts_with(ep_prefix) {
+            fail AudioError {
+                code: "OUTPUT_DIR_SYMLINK",
+                message: "episode output directory escape rejected for '$target_dir': outside '$ep_dir'",
             }
         }
-        bs.security.check_symlink_target(ep_dir, target_dir) catch {
-            bs.security.SecurityError { message, .. } => fail AudioError {
-                code: "OUTPUT_DIR_SYMLINK",
-                message: "episode output directory escape rejected for '$target_dir': $message",
+        if ep_existing == norm_ep && target_existing == norm_target {
+            bs.security.check_symlink_target(ep_dir, target_dir) catch {
+                bs.security.SecurityError { message, .. } => fail AudioError {
+                    code: "OUTPUT_DIR_SYMLINK",
+                    message: "episode output directory escape rejected for '$target_dir': $message",
+                }
             }
         }
     }
 }
 
-priv fn check_output_file_not_symlink(path: str) needs { std.sys.Fs } fails { AudioError } {
-    if (try std.sys.Fs.lstat(path)) is .Ok(st) {
-        if st.kind is .Symlink {
-            fail AudioError {
-                code: "OUTPUT_FILE_SYMLINK",
-                message: "refusing to overwrite symlink output path '$path'",
-            }
+priv fn write_sidecar_json_atomic(path: str, payload: str, code: str) needs { std.sys.Fs } fails { AudioError } {
+    bs.security.write_text_guarded_atomic(path, payload) catch {
+        bs.security.SecurityError { message, .. } => fail AudioError {
+            code: code.clone(),
+            message: "unable to write $path: $message",
         }
     }
 }
@@ -339,9 +396,6 @@ pub fn run_audio_master_live_exec(
     }
     results.push(r_qa)
     let telem_path = "videos/$ep/stems/audio_telemetry.json"
-    check_output_file_not_symlink(telem_path) catch {
-        e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
-    }
     let telem = AudioMasterRunTelemetry {
         episode: ep.clone(), standard: spec.standard.clone(), ebu_r128_compliant: spec.ebu_r128_compliant,
         resampler: spec.resampler.clone(), resampler_precision: spec.resampler_precision, master_wav: master_wav.clone(),
@@ -351,17 +405,14 @@ pub fn run_audio_master_live_exec(
         mean_dialogue_lufs: sep_rep.mean_dialogue_lufs, mean_background_lufs: sep_rep.mean_background_lufs,
         target_bitrate_kbps: bs.audio_qc_core.audio_nominal_bitrate_kbps(norm_plat),
     }
-    std.sys.write_text(telem_path, std.json.encode(telem)) catch {
-        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("FAIL [TELEMETRY_WRITE]: unable to write $telem_path"); return 1u8 }
+    write_sidecar_json_atomic(telem_path, std.json.encode(telem), "TELEMETRY_WRITE") catch {
+        e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
     }
     let qa_plat = if norm_plat == "all" { "youtube" } else { norm_plat.clone() }
     let measured_at = capture_utc_timestamp_rfc3339("date") catch {
         e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
     }
     let audio_qa_path = "videos/$ep/audio_qa.json"
-    check_output_file_not_symlink(audio_qa_path) catch {
-        e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
-    }
     let audio_qa = build_emitted_audio_qa_sidecar(
         spec,
         qa_plat,
@@ -372,8 +423,8 @@ pub fn run_audio_master_live_exec(
     ) catch {
         e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
     }
-    std.sys.write_text(audio_qa_path, std.json.encode(audio_qa)) catch {
-        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("FAIL [AUDIO_QA_WRITE]: unable to write $audio_qa_path"); return 1u8 }
+    write_sidecar_json_atomic(audio_qa_path, std.json.encode(audio_qa), "AUDIO_QA_WRITE") catch {
+        e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
     }
     bs.cli_runtime.write_line(std.json.encode(results))
     0u8
