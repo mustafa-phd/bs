@@ -17,6 +17,7 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
+from vlm_io import l2_normalize  # noqa: E402
 from vlm_onnx_artifacts import (  # noqa: E402
     ALLOWED_DOWNLOAD_HOST_SUFFIXES,
     DEFAULT_MAX_ARTIFACT_BYTES,
@@ -135,10 +136,8 @@ _SKIP_TEXT_NEGS = frozenset({
 
 
 def _norm_vec(np: Any, out: Any) -> list[float]:
-    norm = float(np.linalg.norm(out))
-    if norm <= 1e-12:
-        return [0.0] * int(out.shape[0])
-    return [round(float(v), 6) for v in (out / norm).tolist()]
+    del np
+    return l2_normalize(out.tolist())
 
 
 class _SiglipRuntime:
