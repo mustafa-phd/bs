@@ -241,26 +241,24 @@ pub fn apply_print_finishing_pixel(
     )
 }
 
-/// Applies `CinemaGrade` filmic print finishing onto a `bs.scene.LinearFrame16` buffer,
-/// returning a 16-bit RGB48 display buffer (`0..65535`).
-pub fn apply_cinema_grade_print_linear_u16(
+priv fn eval_cinema_exposure_gain(
     spec: CinemaPrintSpec,
-    buf: bs.scene.LinearFrame16,
+    grade: bs.scene.CinemaGrade,
+) -> f64 {
+    let timing_gain = std.f64.pow(2.0, spec.timing_ev)
+    std.f64.pow(2.0, grade.exposure_ev) * timing_gain
+}
+
+/// Shared float print pipeline on an already-clamped, exposure-scaled linear RGB buffer:
+/// applies bloom/halation, grades via `CinemaGrade.grade_linear_f64_u16`, and runs print finishing.
+priv fn apply_cinema_grade_print_scaled_f64_u16(
+    spec: CinemaPrintSpec,
+    move lin: Vec<f64>,
+    w: u64,
+    h: u64,
     grade: bs.scene.CinemaGrade,
 ) -> Vec<u16> {
-    let w = buf.width
-    let h = buf.height
     let n_pix = w * h
-    let timing_gain = std.f64.pow(2.0, spec.timing_ev)
-    let ev_gain = std.f64.pow(2.0, grade.exposure_ev) * timing_gain
-    let scale = buf.peak_linear / 65535.0
-    let lin: Vec<f64> = Vec.filled(n_pix * 3u64, 0.0)
-    for i in 0u64..n_pix {
-        let off = i * 3u64
-        lin[off] = buf.samples_u16[off].to_f64() * scale * ev_gain
-        lin[off + 1u64] = buf.samples_u16[off + 1u64].to_f64() * scale * ev_gain
-        lin[off + 2u64] = buf.samples_u16[off + 2u64].to_f64() * scale * ev_gain
-    }
     let (glow, gw, gh) = build_bloom_halation_grid(lin, w, h, spec)
     for y in 0u64..h {
         let gy = std.num.min((y * gh) / h, gh - 1u64)
@@ -300,6 +298,47 @@ pub fn apply_cinema_grade_print_linear_u16(
     out
 }
 
+/// Applies `CinemaGrade` filmic print finishing directly onto an unclamped linear `Vec<f64>` RGB
+/// buffer, returning a 16-bit RGB48 display buffer (`0..65535`) without 16-bit input quantization.
+pub fn apply_cinema_grade_print_f64_u16(
+    spec: CinemaPrintSpec,
+    lin_rgb: Vec<f64>,
+    width: u64,
+    height: u64,
+    grade: bs.scene.CinemaGrade,
+) -> Vec<u16> {
+    let w = std.num.max(1u64, width)
+    let h = std.num.max(1u64, height)
+    let n_pix = w * h
+    let ev_gain = eval_cinema_exposure_gain(spec, grade)
+    let lin: Vec<f64> = Vec.filled(n_pix * 3u64, 0.0)
+    let limit = std.num.min(n_pix * 3u64, lin_rgb.len())
+    for i in 0u64..limit {
+        lin[i] = if lin_rgb[i] > 0.0 { lin_rgb[i] * ev_gain } else { 0.0 }
+    }
+    apply_cinema_grade_print_scaled_f64_u16(spec, move lin, w, h, grade)
+}
+
+/// Applies `CinemaGrade` filmic print finishing onto a `bs.scene.LinearFrame16` buffer,
+/// returning a 16-bit RGB48 display buffer (`0..65535`).
+pub fn apply_cinema_grade_print_linear_u16(
+    spec: CinemaPrintSpec,
+    buf: bs.scene.LinearFrame16,
+    grade: bs.scene.CinemaGrade,
+) -> Vec<u16> {
+    let w = std.num.max(1u64, buf.width)
+    let h = std.num.max(1u64, buf.height)
+    let n_pix = w * h
+    let ev_gain = eval_cinema_exposure_gain(spec, grade)
+    let scale = if buf.peak_linear > 0.0 { buf.peak_linear / 65535.0 } else { 0.0 }
+    let lin: Vec<f64> = Vec.filled(n_pix * 3u64, 0.0)
+    let limit = std.num.min(n_pix * 3u64, buf.samples_u16.len())
+    for i in 0u64..limit {
+        lin[i] = buf.samples_u16[i].to_f64() * scale * ev_gain
+    }
+    apply_cinema_grade_print_scaled_f64_u16(spec, move lin, w, h, grade)
+}
+
 /// Applies `CinemaGrade` filmic print finishing onto a `bs.scene.LinearFrame16` buffer,
 /// returning an 8-bit RGB24 display buffer (`0..255`).
 pub fn apply_cinema_grade_print_linear_u8(
@@ -316,8 +355,8 @@ pub fn apply_cinema_grade_print_linear_u8(
 }
 
 /// Applies `CinemaGrade` filmic print finishing directly onto a linear `Vec<f64>` RGB buffer
-/// (`chapter_renderer.blood`), routing through `bs.scene.CinemaGrade` and returning an 8-bit
-/// RGB24 buffer clamped to `[0..248]` studio ceiling.
+/// (`chapter_renderer.blood`), routing directly through `apply_cinema_grade_print_f64_u16`
+/// without `LinearFrame16` quantization and returning an 8-bit RGB24 buffer clamped to `[0..248]`.
 pub fn apply_cinema_grade_print_f64_rgb8(
     spec: CinemaPrintSpec,
     lin_rgb: Vec<f64>,
@@ -327,19 +366,8 @@ pub fn apply_cinema_grade_print_f64_rgb8(
     let w = std.num.max(1u64, width)
     let h = std.num.max(1u64, height)
     let n_pix = w * h
-    let peak = 4.0
-    for i in 0u64..(n_pix * 3u64) {
-        if lin_rgb[i] > peak { peak = lin_rgb[i] }
-    }
-    let frame16 = bs.scene.LinearFrame16.new(w, h, peak)
-    for y in 0u64..h {
-        for x in 0u64..w {
-            let off = (y * w + x) * 3u64
-            frame16.set_rgb_linear(x, y, lin_rgb[off], lin_rgb[off + 1u64], lin_rgb[off + 2u64])
-        }
-    }
     let grade = bs.scene.CinemaGrade.studio_neutral_bt709(0.0)
-    let u16_buf = apply_cinema_grade_print_linear_u16(spec, frame16, grade)
+    let u16_buf = apply_cinema_grade_print_f64_u16(spec, lin_rgb, w, h, grade)
     let out = Vec.filled(n_pix * 3u64, 0u8)
     for i in 0u64..(n_pix * 3u64) {
         let v = (u16_buf[i].to_f64() / 65535.0) * 248.0
