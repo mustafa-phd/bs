@@ -1,0 +1,196 @@
+/// Stem-role schema, CLI mode parsing, and deterministic auto-classification for `bs.audio_master beat-grid`.
+namespace bs.audio_master
+
+/// Resolved concrete stem role governing role-specific WAV PCM verification checks.
+@derive(Copy, Eq)
+pub enum StemRole {
+    Dialogue
+    Music
+    Mix
+}
+
+/// CLI `--stem-role` selection mode (`All` preserves legacy combined behavior when flag is omitted).
+@derive(Copy, Eq)
+pub enum StemRoleMode {
+    All
+    Dialogue
+    Music
+    Mix
+    Auto
+}
+
+/// Optional explicit stem-to-role mapping entry inside a `BeatGridManifest`.
+@derive(std.Json)
+pub struct StemRoleEntry {
+    pub stem: str
+    pub role: str
+}
+
+/// Parses a concrete stem role string (`dialogue`, `music`, or `mix`, ASCII case-insensitive).
+pub fn parse_stem_role(raw: str) -> StemRole fails { AudioError } {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    match lower {
+        "dialogue" => .Dialogue
+        "music" => .Music
+        "mix" => .Mix
+        _ => fail AudioError {
+            code: "BEAT_GRID_STEM_ROLE",
+            message: "invalid stem role '$raw' (expected dialogue, music, or mix)",
+        }
+    }
+}
+
+/// Parses CLI `--stem-role` flag value (`dialogue`, `music`, `mix`, or `auto`, ASCII case-insensitive).
+pub fn parse_stem_role_mode(raw: str) -> StemRoleMode fails { AudioError } {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    match lower {
+        "dialogue" => .Dialogue
+        "music" => .Music
+        "mix" => .Mix
+        "auto" => .Auto
+        _ => fail AudioError {
+            code: "BEAT_GRID_STEM_ROLE",
+            message: "invalid --stem-role '$raw' (expected dialogue|music|mix|auto)",
+        }
+    }
+}
+
+priv fn path_basename(p: str) -> str {
+    let norm = p.replace("\\", "/")
+    let parts = norm.split("/")
+    if parts.is_empty() {
+        norm
+    } else {
+        parts[parts.len() - 1u64].clone()
+    }
+}
+
+priv fn strip_wav_ext(lower_name: str) -> str {
+    if lower_name.ends_with(".wav") && lower_name.len() > 4u64 {
+        lower_name[0u64..(lower_name.len() - 4u64)].clone()
+    } else {
+        lower_name.clone()
+    }
+}
+
+priv fn tokenize_stem_name(stem_name: str) -> Vec<str> {
+    let normalized = stem_name.replace("-", "_").replace(".", "_").replace(" ", "_")
+    let raw_parts = normalized.split("_")
+    let tokens: Vec<str> = []
+    for p in raw_parts {
+        if !p.is_empty() {
+            tokens.push(p.clone())
+        }
+    }
+    tokens
+}
+
+priv fn has_any_token(tokens: Vec<str>, candidates: Vec<str>) -> bool {
+    for t in tokens {
+        for c in candidates {
+            if t == c {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Resolves the concrete `StemRole` for `wav_path` using:
+/// 1. Explicit `manifest.stem_roles` mappings (matching full path, basename, or extensionless stem name),
+/// 2. Optional manifest-level `manifest.stem_role`,
+/// 3. Deterministic filename token classification (`mix`/M&E/master/sfx, `dialogue`/vo/speech, `music`/bed/score/loop).
+/// Fails closed with `BEAT_GRID_STEM_ROLE` when the stem cannot be classified.
+pub fn resolve_stem_role_for_wav(
+    manifest: BeatGridManifest,
+    wav_path: str,
+) -> StemRole fails { AudioError } {
+    let lower_path = std.text.ascii_lower_str(wav_path.replace("\\", "/"))
+    let lower_base = std.text.ascii_lower_str(path_basename(wav_path))
+    let stem_name = strip_wav_ext(lower_base)
+
+    for entry in manifest.stem_roles {
+        let entry_role = parse_stem_role(entry.role)?
+        let entry_key = std.text.ascii_lower_str(entry.stem.replace("\\", "/").trim())
+        if entry_key.is_empty() {
+            continue
+        }
+        let entry_base = path_basename(entry_key)
+        if entry_key == lower_path
+            || entry_key == lower_base
+            || entry_key == stem_name
+            || entry_base == lower_base
+        {
+            return entry_role
+        }
+    }
+
+    if manifest.stem_role is .Some(r) {
+        if !r.trim().is_empty() {
+            return parse_stem_role(r)?
+        }
+    }
+
+    if stem_name.contains("m_and_e")
+        || stem_name.contains("music_and_effects")
+        || stem_name.contains("me_stem")
+    {
+        return .Mix
+    }
+
+    let tokens = tokenize_stem_name(stem_name)
+    if has_any_token(
+        tokens,
+        ["mix", "master", "mastered", "unmastered", "me", "mne", "sfx", "fullmix", "final", "export", "ducked"],
+    ) {
+        return .Mix
+    }
+    if has_any_token(
+        tokens,
+        ["dialogue", "dialog", "dlg", "voice", "vo", "voiceover", "narration", "narrator", "speech", "vocals", "vocal"],
+    ) {
+        return .Dialogue
+    }
+    if has_any_token(
+        tokens,
+        ["music", "bgm", "score", "bed", "loop", "soundtrack", "ost", "instrumental"],
+    ) {
+        return .Music
+    }
+
+    fail AudioError {
+        code: "BEAT_GRID_STEM_ROLE",
+        message: "unable to classify stem role for '$wav_path'; pass --stem-role dialogue|music|mix or declare stem_roles in manifest",
+    }
+}
+
+/// Verifies WAV duration and cue/speech timing bounds for a `mix` stem without running
+/// dialogue-only silence checks or music-only loop checks.
+pub fn verify_mix_timing_bounds(
+    manifest: BeatGridManifest,
+    clock: BeatClock,
+    channels: Vec<Vec<f64>>,
+) fails { AudioError } {
+    for ch in channels {
+        if ch.is_empty() {
+            fail AudioError { code: "BEAT_GRID_DURATION", message: "mix WAV stem has zero PCM frames" }
+        }
+        for c in manifest.cues {
+            let cue_sample = c.start_sample ?? clock.beat_sample(c.beat)
+            if cue_sample > ch.len() {
+                fail AudioError {
+                    code: "BEAT_GRID_DURATION",
+                    message: "mix WAV duration (${ch.len()} samples) is shorter than cue '${c.name}' start_sample ($cue_sample)",
+                }
+            }
+        }
+        for sw in manifest.speech_windows {
+            if sw.end_sample > ch.len() {
+                fail AudioError {
+                    code: "BEAT_GRID_DURATION",
+                    message: "mix WAV duration (${ch.len()} samples) is shorter than speech window cue_index=${sw.cue_index} end_sample (${sw.end_sample})",
+                }
+            }
+        }
+    }
+}

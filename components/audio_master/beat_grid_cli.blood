@@ -33,6 +33,8 @@ pub struct BeatGridManifest {
     pub check_whole_file_loop: bool = true
     pub ducking: Option<BeatGridDuckingSpec> = .None
     pub speech_windows: Vec<SpeechDuckingWindowSpec> = []
+    pub stem_role: Option<str> = .None
+    pub stem_roles: Vec<StemRoleEntry> = []
 }
 
 /// Verification report emitted by `bs.audio_master beat-grid`.
@@ -63,6 +65,8 @@ priv struct EpisodeBeatFallback {
     pub chapters: Vec<EpisodeChapterStub> = []
     pub ducking: Option<BeatGridDuckingSpec> = .None
     pub speech_windows: Vec<SpeechDuckingWindowSpec> = []
+    pub stem_role: Option<str> = .None
+    pub stem_roles: Vec<StemRoleEntry> = []
 }
 
 /// Decodes a `BeatGridManifest` from either a dedicated cue manifest JSON or an episode
@@ -160,6 +164,8 @@ pub fn parse_beat_grid_manifest_json_with_bpm(
         cues,
         ducking: ep.ducking,
         speech_windows: ep.speech_windows,
+        stem_role: ep.stem_role,
+        stem_roles: ep.stem_roles,
     }
 }
 
@@ -189,13 +195,28 @@ pub fn verify_beat_grid_manifest(
     manifest: BeatGridManifest,
     wav_bytes: Option<Vec<u8>>,
 ) -> BeatGridVerificationReport fails { AudioError } {
-    verify_beat_grid_manifest_inner(manifest, wav_bytes, false)?
+    let decoded_opt: Option<DecodedWavPcm> = if wav_bytes is .Some(bytes) {
+        .Some(decode_wav_pcm_channels(bytes)?)
+    } else {
+        .None
+    }
+    verify_beat_grid_manifest_inner(manifest, decoded_opt, false, .None)?
+}
+
+/// Verifies `manifest` against pre-decoded `DecodedWavPcm` using an optional concrete `StemRole`.
+pub fn verify_beat_grid_manifest_with_role(
+    manifest: BeatGridManifest,
+    decoded_wav: Option<DecodedWavPcm>,
+    stem_role: Option<StemRole>,
+) -> BeatGridVerificationReport fails { AudioError } {
+    verify_beat_grid_manifest_inner(manifest, decoded_wav, false, stem_role)?
 }
 
 priv fn verify_beat_grid_manifest_inner(
     manifest: BeatGridManifest,
-    wav_bytes: Option<Vec<u8>>,
+    decoded_wav: Option<DecodedWavPcm>,
     allow_stills_only: bool,
+    stem_role: Option<StemRole>,
 ) -> BeatGridVerificationReport fails { AudioError } {
     if !std.f64.is_finite(manifest.bpm) || manifest.bpm <= 0.0 {
         fail AudioError { code: "BPM", message: "beat-grid BPM must be finite and > 0" }
@@ -223,60 +244,80 @@ priv fn verify_beat_grid_manifest_inner(
     for c in manifest.cues {
         g.schedule(c.name, c.bus, c.beat, c.gain_db)
     }
+    let check_silence = stem_role is .None || stem_role is .Some(.Dialogue)
+    let check_loop = stem_role is .None || stem_role is .Some(.Music)
+    let check_mix_bounds = stem_role is .Some(.Mix)
     let wav_checked = false
     let sil_checked: u64 = 0u64
     let loop_checked: u64 = 0u64
-    if wav_bytes is .Some(bytes) {
-        let decoded = decode_wav_pcm_channels(bytes)?
+    if decoded_wav is .Some(decoded) {
         if decoded.sample_rate_hz != manifest.sample_rate_hz {
             fail AudioError {
                 code: "BEAT_GRID_SAMPLE_RATE",
                 message: "WAV header sample_rate_hz (${decoded.sample_rate_hz} Hz) does not match manifest sample_rate_hz (${manifest.sample_rate_hz} Hz)",
             }
         }
+        if decoded.channels.is_empty() {
+            fail AudioError { code: "WAV_PCM", message: "WAV has zero channels" }
+        }
         let channels = decoded.channels
         wav_checked = true
-        for win in manifest.silence_windows {
-            let end_s = checked_window_end(win.start_sample, win.length_samples, "BEAT_GRID_SILENCE", "silence")?
-            for ch in channels {
-                if win.length_samples == 0u64 || end_s > ch.len() {
-                    fail AudioError { code: "BEAT_GRID_SILENCE", message: "silence window [${win.start_sample}..$end_s) out of bounds (len=${ch.len()})" }
-                }
-                let sl = ch.slice(win.start_sample, end_s)
-                if !is_digital_silence(sl) {
-                    fail AudioError { code: "BEAT_GRID_SILENCE", message: "non-silent PCM samples detected in silence window [${win.start_sample}..$end_s)" }
-                }
-            }
-            sil_checked += 1u64
-        }
-        if manifest.loop_windows.is_empty() {
-            if manifest.check_whole_file_loop {
+        if check_silence {
+            for win in manifest.silence_windows {
+                let end_s = checked_window_end(win.start_sample, win.length_samples, "BEAT_GRID_SILENCE", "silence")?
                 for ch in channels {
-                    if !is_seamless_loop(ch, manifest.max_loop_step_delta) {
-                        fail AudioError { code: "BEAT_GRID_LOOP", message: "WAV stem loop boundary discontinuity exceeds ${manifest.max_loop_step_delta}" }
-                    }
-                }
-                loop_checked = 1u64
-            }
-        } else {
-            for win in manifest.loop_windows {
-                let end_s = checked_window_end(win.start_sample, win.length_samples, "BEAT_GRID_LOOP", "loop")?
-                for ch in channels {
-                    if win.length_samples < 2u64 || end_s > ch.len() {
-                        fail AudioError { code: "BEAT_GRID_LOOP", message: "loop window [${win.start_sample}..$end_s) out of bounds (len=${ch.len()})" }
+                    if win.length_samples == 0u64 || end_s > ch.len() {
+                        fail AudioError { code: "BEAT_GRID_SILENCE", message: "silence window [${win.start_sample}..$end_s) out of bounds (len=${ch.len()})" }
                     }
                     let sl = ch.slice(win.start_sample, end_s)
-                    if !is_seamless_loop(sl, manifest.max_loop_step_delta) {
-                        fail AudioError { code: "BEAT_GRID_LOOP", message: "discontinuous loop edge in window [${win.start_sample}..$end_s) (max delta ${manifest.max_loop_step_delta})" }
+                    if !is_digital_silence(sl) {
+                        fail AudioError { code: "BEAT_GRID_SILENCE", message: "non-silent PCM samples detected in silence window [${win.start_sample}..$end_s)" }
                     }
                 }
-                loop_checked += 1u64
+                sil_checked += 1u64
             }
         }
-    } else if !allow_stills_only && (!manifest.silence_windows.is_empty() || !manifest.loop_windows.is_empty()) {
-        fail AudioError {
-            code: "BEAT_GRID_WAV_REQUIRED",
-            message: "beat-grid manifest declares ${manifest.silence_windows.len()} silence window(s) and ${manifest.loop_windows.len()} loop window(s) but no --wav file was provided",
+        if check_loop {
+            if manifest.loop_windows.is_empty() {
+                if manifest.check_whole_file_loop {
+                    for ch in channels {
+                        if !is_seamless_loop(ch, manifest.max_loop_step_delta) {
+                            fail AudioError { code: "BEAT_GRID_LOOP", message: "WAV stem loop boundary discontinuity exceeds ${manifest.max_loop_step_delta}" }
+                        }
+                    }
+                    loop_checked = 1u64
+                }
+            } else {
+                for win in manifest.loop_windows {
+                    let end_s = checked_window_end(win.start_sample, win.length_samples, "BEAT_GRID_LOOP", "loop")?
+                    for ch in channels {
+                        if win.length_samples < 2u64 || end_s > ch.len() {
+                            fail AudioError { code: "BEAT_GRID_LOOP", message: "loop window [${win.start_sample}..$end_s) out of bounds (len=${ch.len()})" }
+                        }
+                        let sl = ch.slice(win.start_sample, end_s)
+                        if !is_seamless_loop(sl, manifest.max_loop_step_delta) {
+                            fail AudioError { code: "BEAT_GRID_LOOP", message: "discontinuous loop edge in window [${win.start_sample}..$end_s) (max delta ${manifest.max_loop_step_delta})" }
+                        }
+                    }
+                    loop_checked += 1u64
+                }
+            }
+        }
+        if check_mix_bounds {
+            verify_mix_timing_bounds(manifest, clock, channels)?
+        }
+    } else if !allow_stills_only {
+        let needs_wav = match stem_role {
+            .None => !manifest.silence_windows.is_empty() || !manifest.loop_windows.is_empty()
+            .Some(.Dialogue) => !manifest.silence_windows.is_empty()
+            .Some(.Music) => !manifest.loop_windows.is_empty() || manifest.check_whole_file_loop
+            .Some(.Mix) => !manifest.cues.is_empty() || !manifest.speech_windows.is_empty()
+        }
+        if needs_wav {
+            fail AudioError {
+                code: "BEAT_GRID_WAV_REQUIRED",
+                message: "beat-grid manifest declares ${manifest.silence_windows.len()} silence window(s) and ${manifest.loop_windows.len()} loop window(s) but no --wav file was provided",
+            }
         }
     }
     BeatGridVerificationReport {
@@ -293,6 +334,7 @@ pub fn run_beat_grid_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio
     let wav_path = ""
     let bpm_override: Option<f64> = .None
     let tol_override: Option<f64> = .None
+    let role_mode = StemRoleMode.All
     let allow_stills_only = false
     let i: u64 = 1u64
     while i < args.len() {
@@ -310,6 +352,11 @@ pub fn run_beat_grid_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio
                 std.Malformed { .. } => { std.sys.Stdio.eprintln("FAIL [TOL]: invalid --loop-tolerance '${args[i + 1u64]}'"); return 2u8 }
             }
             tol_override = .Some(t); i += 1u64
+        } else if args[i] == "--stem-role" && i + 1u64 < args.len() {
+            role_mode = parse_stem_role_mode(args[i + 1u64]) catch {
+                e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 2u8 }
+            }
+            i += 1u64
         } else if args[i] == "--allow-stills-only" {
             allow_stills_only = true
         } else if !args[i].starts_with("--") && manifest_path.is_empty() {
@@ -323,7 +370,7 @@ pub fn run_beat_grid_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio
         i += 1u64
     }
     if manifest_path.is_empty() {
-        std.sys.Stdio.eprintln("Usage: bs.audio_master beat-grid --manifest <cues.json> [--wav <stem.wav>] [--bpm <bpm>] [--loop-tolerance <f64>] [--allow-stills-only]")
+        std.sys.Stdio.eprintln("Usage: bs.audio_master beat-grid --manifest <cues.json> [--wav <stem.wav>] [--stem-role dialogue|music|mix|auto] [--bpm <bpm>] [--loop-tolerance <f64>] [--allow-stills-only]")
         return 2u8
     }
     let raw_json = bs.security.read_text_guarded(manifest_path) catch {
@@ -341,28 +388,49 @@ pub fn run_beat_grid_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio
         }
     }
     if tol_override is .Some(t) { manifest.max_loop_step_delta = t }
-    let wav_opt: Option<Vec<u8>> = if wav_path.is_empty() {
+    let effective_role: Option<StemRole> = match role_mode {
+        .All => .None
+        .Dialogue => .Some(.Dialogue)
+        .Music => .Some(.Music)
+        .Mix => .Some(.Mix)
+        .Auto => if wav_path.is_empty() {
+            .None
+        } else {
+            let resolved = resolve_stem_role_for_wav(manifest, wav_path) catch {
+                e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
+            }
+            .Some(resolved)
+        }
+    }
+    let decoded_opt: Option<DecodedWavPcm> = if wav_path.is_empty() {
         .None
     } else {
         let bytes = bs.security.read_bytes_guarded_capped(wav_path, MAX_WAV_FILE_BYTES) catch {
             e => { std.sys.Stdio.eprintln("FAIL [READ]: ${e.message}"); return 1u8 }
         }
-        if manifest.silence_windows.is_empty() || manifest.loop_windows.is_empty() {
-            if (try decode_wav_pcm_channels(bytes.view_of())) is .Ok(dec) {
-                if !dec.channels.is_empty() && dec.sample_rate_hz > 0u64 {
-                    let dur_ns = std.f64.round((dec.channels[0].len().to_f64() / dec.sample_rate_hz.to_f64()) * 1000000000.0).to_u64()
-                    manifest = derive_missing_manifest_windows(manifest, dur_ns)
-                }
+        let dec = decode_wav_pcm_channels(bytes.view_of()) catch {
+            e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
+        }
+        if !dec.channels.is_empty() && dec.sample_rate_hz > 0u64 {
+            let want_sil = (effective_role is .None || effective_role is .Some(.Dialogue)) && manifest.silence_windows.is_empty()
+            let want_loop = (effective_role is .None || effective_role is .Some(.Music)) && manifest.loop_windows.is_empty() && !manifest.check_whole_file_loop
+            if want_sil || want_loop {
+                let dur_ns = std.f64.round((dec.channels[0].len().to_f64() / dec.sample_rate_hz.to_f64()) * 1000000000.0).to_u64()
+                manifest = derive_missing_manifest_windows(manifest, dur_ns)
             }
         }
-        .Some(bytes)
+        .Some(dec)
     }
     let rep = if allow_stills_only {
-        verify_beat_grid_manifest_inner(manifest, wav_opt, true) catch {
+        verify_beat_grid_manifest_inner(manifest, decoded_opt, true, effective_role) catch {
+            e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
+        }
+    } else if decoded_opt.is_none() && effective_role.is_none() {
+        verify_beat_grid_manifest(manifest, .None) catch {
             e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
         }
     } else {
-        verify_beat_grid_manifest(manifest, wav_opt) catch {
+        verify_beat_grid_manifest_with_role(manifest, decoded_opt, effective_role) catch {
             e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
         }
     }
