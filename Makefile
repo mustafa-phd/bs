@@ -183,26 +183,27 @@ preflight: standards
 
 qc: qc-bins preflight
 	@for ep in videos/*/episode.json; do [ -f "$$ep" ] || continue; ep_dir=$$(dirname "$$ep"); \
-	  ( set -euo pipefail; dig=$$(mktemp); ld_rep=$$(mktemp); qa_rep=$$(mktemp); pf_tmp=$$(mktemp); perc_tmp=$$(mktemp); trap 'rm -f "$$dig" "$$ld_rep" "$$qa_rep" "$$pf_tmp" "$$perc_tmp"' EXIT; \
-	    has_mp4=0; mp4_dirs=(); [ -d "$$ep_dir/clips" ] && mp4_dirs+=("$$ep_dir/clips"); [ -d "$$ep_dir/exports" ] && mp4_dirs+=("$$ep_dir/exports"); \
-	    if [ "$${#mp4_dirs[@]}" -gt 0 ] && [ -n "$$(find "$${mp4_dirs[@]}" -maxdepth 1 -type f -iname '*.mp4' -print -quit)" ]; then has_mp4=1; fi; \
-	    has_stems=0; stem_dirs=(); [ -d "$$ep_dir/stems" ] && stem_dirs+=("$$ep_dir/stems"); [ -d "$$ep_dir/clips" ] && stem_dirs+=("$$ep_dir/clips"); [ -d "$$ep_dir/exports" ] && stem_dirs+=("$$ep_dir/exports"); \
-	    if [ "$${#stem_dirs[@]}" -gt 0 ] && [ -n "$$(find "$${stem_dirs[@]}" -maxdepth 1 -type f \( -iname '*.wav' -o -iname '*.m4a' \) -print -quit)" ]; then has_stems=1; fi; \
+	  ( set -euo pipefail; dig=$$(mktemp); ll=$$(mktemp); ld_rep=$$(mktemp); qa_rep=$$(mktemp); pf_tmp=$$(mktemp); perc_tmp=$$(mktemp); trap 'rm -f "$$dig" "$$ll" "$$ld_rep" "$$qa_rep" "$$pf_tmp" "$$perc_tmp"' EXIT; \
+	    has_mp4=0; md=(); for d in clips exports; do [ -d "$$ep_dir/$$d" ] && md+=("$$ep_dir/$$d"); done; \
+	    [ "$${#md[@]}" -gt 0 ] && [ -n "$$(find "$${md[@]}" -maxdepth 1 -type f -iname '*.mp4' -print -quit)" ] && has_mp4=1; \
+	    has_stems=0; sd=(); for d in stems clips exports; do [ -d "$$ep_dir/$$d" ] && sd+=("$$ep_dir/$$d"); done; \
+	    [ "$${#sd[@]}" -gt 0 ] && [ -n "$$(find "$${sd[@]}" -maxdepth 1 -type f \( -iname '*.wav' -o -iname '*.m4a' \) -print -quit)" ] && has_stems=1; \
 	    lookdev_flags=(); mp4_f=(); std_f=(); audio_f=(); sb=(); \
 	    if [ "$${ALLOW_INCOMPLETE_SANDBOX:-0}" = "1" ]; then echo "NON-RELEASE SANDBOX BYPASS [ALLOW_INCOMPLETE_SANDBOX=1]: qc $$ep_dir" >&2; lookdev_flags+=(--allow-incomplete-sandbox); sb+=(--allow-incomplete-sandbox); else lookdev_flags+=(--require-bloodshot-cli); fi; \
 	    if [ "$${STRICT_MEDIA:-0}" != "1" ] && [ "$$has_mp4" = "0" ]; then lookdev_flags+=(--allow-stills-only); mp4_f+=(--allow-empty); std_f+=(--allow-stills-only); fi; \
 	    if [ "$${STRICT_MEDIA:-0}" != "1" ] && [ "$$has_mp4" = "0" ] && [ "$$has_stems" = "0" ]; then audio_f+=(--allow-stills-only); fi; \
-	    "$(QC_BIN_DIR)/bs_lookdev" gate --at "$(PREVIEW_STILLS)" --episode "$$ep_dir" $${GOLDEN_DIR:+--golden-dir "$$GOLDEN_DIR"} --report-out "$$ld_rep" $${lookdev_flags[@]+"$${lookdev_flags[@]}"}; \
+	    ep_e=$$(sed -n 's/^[[:space:]]*entry:[[:space:]]*"\([^"]*\)".*/\1/p' "$$ep_dir/package.blood" 2>/dev/null | head -n1); [ -n "$$ep_e" ] && { "$(QC_BIN_DIR)/ep_$$(printf '%s' "$$ep_e" | tr '.-' '__')" --lint --json >"$$ll" || true; }; \
+	    "$(QC_BIN_DIR)/bs_lookdev" gate --at "$(PREVIEW_STILLS)" --episode "$$ep_dir" --lint-file "$$ll" $${GOLDEN_DIR:+--golden-dir "$$GOLDEN_DIR"} --report-out "$$ld_rep" $${lookdev_flags[@]+"$${lookdev_flags[@]}"}; \
 	    if [ "$$has_mp4" = "1" ]; then \
 	      while IFS= read -r ep_media; do [ -n "$$ep_media" ] || continue; \
 	        "$(QC_BIN_DIR)/bs_preflight" qa "$$ep_media" --audio --strict-peak --report-out "$$qa_rep" $${sb[@]+"$${sb[@]}"}; \
-	      done < <(find "$${mp4_dirs[@]}" -maxdepth 1 -type f -iname '*.mp4' | sort); \
+	      done < <(find "$${md[@]}" -maxdepth 1 -type f -iname '*.mp4' | sort); \
 	    elif [ "$${STRICT_MEDIA:-0}" != "1" ]; then \
 	      "$(BPF)" qa --allow-stills-only --episode "$$ep_dir" --report-out "$$qa_rep"; \
 	    else \
 	      printf '{"qa_ran":false,"qa_clean":false,"stills_verified":false,"qa_mode":"media","sandbox_bypass":false}\n' >"$$qa_rep"; \
 	    fi; \
-	    $(PYTHON) -c 'import json,pathlib as P,sys; L=lambda s:json.loads(P.Path(s).read_text()) if P.Path(s).is_file() and P.Path(s).stat().st_size else {}; B=lambda d,k:bool(d.get(k,False)); pf,ld,qa=[L(a) for a in sys.argv[1:4]]; m={"verify_ran":B(pf,"verify_ran"),"verify_clean":B(pf,"verify_clean"),"sandbox_bypass":B(pf,"sandbox_bypass") or B(qa,"sandbox_bypass"),"lint_defects":int(pf.get("lint_defects",1)),"measure_ran":B(ld,"measure_ran"),"measure_ok":B(ld,"measure_ok"),"qa_ran":B(qa,"qa_ran"),"qa_clean":B(qa,"qa_clean"),"stills_verified":B(qa,"stills_verified"),"qa_mode":str(qa.get("qa_mode",""))}; P.Path(sys.argv[4]).write_text(json.dumps(m)+"\n")' "$$ep_dir/preflight_report.json" "$$ld_rep" "$$qa_rep" "$$pf_tmp"; \
+	    $(PYTHON) -c 'import json,pathlib as P,sys; L=lambda s:json.loads(P.Path(s).read_text()) if P.Path(s).is_file() and P.Path(s).stat().st_size else {}; B=lambda d,k:bool(d.get(k,False)); pf,ld,qa=map(L,sys.argv[1:4]); m={**{k:B(pf,k) for k in("verify_ran","verify_clean")},**{k:B(ld,k) for k in("measure_ran","measure_ok")},**{k:B(qa,k) for k in("qa_ran","qa_clean","stills_verified")},"sandbox_bypass":B(pf,"sandbox_bypass")or B(qa,"sandbox_bypass"),"lint_defects":int(pf.get("lint_defects",1)),"qa_mode":str(qa.get("qa_mode",""))}; P.Path(sys.argv[4]).write_text(json.dumps(m)+"\n")' "$$ep_dir/preflight_report.json" "$$ld_rep" "$$qa_rep" "$$pf_tmp"; \
 	    mv -f "$$pf_tmp" "$$ep_dir/preflight_report.json"; \
 	    "$(QC_BIN_DIR)/bs_shot_qc" episode-gate --episode "$$ep_dir" --repo-root . --qc-bin-dir "$(QC_BIN_DIR)" $${GOLDEN_DIR:+--golden-dir "$$GOLDEN_DIR"} $${sb[@]+"$${sb[@]}"} $${audio_f[@]+"$${audio_f[@]}"}; \
 	    eff_perc_json="$${PERCEPTUAL_JSON:-}"; perc_mode_f=(); \

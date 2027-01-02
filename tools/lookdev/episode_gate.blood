@@ -1,5 +1,5 @@
-/// Episode-level lookdev gate auditing rendered PNG stills (per-clip text-box contrast)
-/// and MP4 clips (canonical `bloodshot qa <clip.mp4> --json` with pure-Blood WCAG 2.3.1 fallback).
+/// Episode-level lookdev gate auditing rendered PNG stills (per-clip text-box + SC 1.4.11 UI-box contrast)
+/// and MP4 clips (canonical `bloodshot qa <clip.mp4> --json`).
 namespace bs.lookdev
 
 /// Options controlling episode lookdev gate strictness and media mode.
@@ -10,21 +10,25 @@ pub struct EpisodeGateOptions {
     pub use_cache: bool = true
 }
 
-/// Inspects real rendered PNG stills and MP4 clips under `<episode_dir>/clips/`:
-/// - Every `.png` still is decoded to real RGB pixels and audited for per-clip text-box contrast
-///   from `<episode_dir>/layout.json` (with safe frame-level fallback + warning if `layout.json` is absent).
-/// - Every `.mp4` clip is audited via canonical `bloodshot qa <clip.mp4> --json`.
-/// - When `clips/` contains PNG stills and zero MP4 files and `opts.allow_stills_only` is true,
-///   records `flash_backend = "stills_only_not_applicable"` and passes if all PNG/layout checks pass.
-/// - Whenever any MP4 clip exists or `opts.allow_stills_only` is false, enforces fail-closed video QA.
-pub fn audit_episode_clips_for_lookdev_with_mode(
+/// Detailed episode clip audit separating contrast/still defects (Pillar 4) from flash defects (Pillar 3).
+pub struct EpisodeClipAuditDetail {
+    pub audit: EpisodeClipAudit
+    pub contrast_defects: Vec<str>
+    pub flash_defects: Vec<str>
+}
+
+/// Inspects real rendered PNG stills and MP4 clips under `<episode_dir>/clips/`, returning
+/// both the `EpisodeClipAudit` summary and split Pillar 3 / Pillar 4 defect lists.
+pub fn audit_episode_clips_detailed(
     episode_dir: str,
     opts: EpisodeGateOptions,
-) -> EpisodeClipAudit needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+) -> EpisodeClipAuditDetail needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let require_bloodshot_cli = opts.require_bloodshot_cli
     let allow_stills_only = opts.allow_stills_only
     let clips_dir = std.path.join(episode_dir, "clips")
     let defects: Vec<str> = []
+    let contrast_defects: Vec<str> = []
+    let flash_defects: Vec<str> = []
     let warnings: Vec<str> = []
     let clips_checked: u64 = 0u64
     let clips_decoded: u64 = 0u64
@@ -32,27 +36,37 @@ pub fn audit_episode_clips_for_lookdev_with_mode(
     let srgb_tagged: u64 = 0u64
     let min_wcag = 21.0
     let min_apca = 108.0
+    let min_ui_wcag = 21.0
+    let ui_boxes_checked: u64 = 0u64
 
     let entries = std.sys.Fs.list(clips_dir) catch {
         std.sys.IoError { .. } => {
-            defects.push("missing or unreadable clips directory: $clips_dir")
-            return EpisodeClipAudit {
-                episode_dir: episode_dir.clone(),
-                clips_checked: 0u64,
-                clips_decoded: 0u64,
-                cicp_tagged: 0u64,
-                srgb_tagged: 0u64,
-                min_wcag_contrast: 0.0,
-                min_apca_abs_lc: 0.0,
-                max_flashes_per_sec: 0u64,
-                max_red_flashes_per_sec: 0u64,
-                pass_saturated_red: false,
-                pixel_flash_checked: false,
-                flash_backend: "none",
-                status: "FAIL",
-                passed: false,
-                defects,
-                warnings,
+            let msg = "missing or unreadable clips directory: $clips_dir"
+            defects.push(msg.clone())
+            contrast_defects.push(msg)
+            return EpisodeClipAuditDetail {
+                audit: EpisodeClipAudit {
+                    episode_dir: episode_dir.clone(),
+                    clips_checked: 0u64,
+                    clips_decoded: 0u64,
+                    cicp_tagged: 0u64,
+                    srgb_tagged: 0u64,
+                    min_wcag_contrast: 0.0,
+                    min_apca_abs_lc: 0.0,
+                    min_ui_wcag_contrast: 0.0,
+                    ui_boxes_checked: 0u64,
+                    max_flashes_per_sec: 0u64,
+                    max_red_flashes_per_sec: 0u64,
+                    pass_saturated_red: false,
+                    pixel_flash_checked: false,
+                    flash_backend: "none",
+                    status: "FAIL",
+                    passed: false,
+                    defects,
+                    warnings,
+                },
+                contrast_defects,
+                flash_defects,
             }
         }
     }
@@ -74,10 +88,12 @@ pub fn audit_episode_clips_for_lookdev_with_mode(
     let prev_name = ""
     let strict_env = (std.sys.Env.var_non_empty("STRICT_MEDIA") ?? "0") == "1"
     let use_cache = opts.use_cache && !strict_env && !bs.security.is_png_qc_cache_bypassed()
-    let missing_layout_warned = false
+    let missing_layout_reported = false
     let layout_load = load_episode_layout(episode_dir)
     if layout_load is .Error(err_msg) {
-        defects.push("invalid layout.json in $episode_dir: $err_msg")
+        let msg = "invalid layout.json in $episode_dir: $err_msg"
+        defects.push(msg.clone())
+        contrast_defects.push(msg)
     }
 
     for name in png_names {
@@ -85,19 +101,27 @@ pub fn audit_episode_clips_for_lookdev_with_mode(
         let full_path = std.path.join(clips_dir, name)
         let bytes = bs.security.read_bytes_guarded_capped(full_path, bs.security.DEFAULT_MAX_IMAGE_BYTES) catch {
             bs.security.GuardedReadError { message, .. } => {
-                defects.push("unable to read PNG bytes: $full_path ($message)")
+                let msg = "unable to read PNG bytes: $full_path ($message)"
+                defects.push(msg.clone())
+                contrast_defects.push(msg)
                 continue
             }
         }
         let info = bs.png.inspect_png_color_chunks(bytes.view_of())
         if !info.valid_signature {
-            defects.push("invalid PNG signature: $full_path")
+            let msg = "invalid PNG signature: $full_path"
+            defects.push(msg.clone())
+            contrast_defects.push(msg)
         }
         if info.width < 1280u64 || info.height < 720u64 {
-            defects.push("undersized still ${info.width}x${info.height} (< 1280x720): $full_path")
+            let msg = "undersized still ${info.width}x${info.height} (< 1280x720): $full_path"
+            defects.push(msg.clone())
+            contrast_defects.push(msg)
         }
         if !info.has_idat || bytes.len() < 1000u64 {
-            defects.push("empty/corrupt PNG payload (${bytes.len()} B): $full_path")
+            let msg = "empty/corrupt PNG payload (${bytes.len()} B): $full_path"
+            defects.push(msg.clone())
+            contrast_defects.push(msg)
         }
         if info.has_cicp { cicp_tagged += 1u64 }
         if info.has_srgb || info.has_iccp { srgb_tagged += 1u64 }
@@ -115,28 +139,29 @@ pub fn audit_episode_clips_for_lookdev_with_mode(
                 .Loaded(meta) => {
                     match resolve_clip_text_boxes(meta, name, ce.width, ce.height) {
                         .Boxes(tboxes) => {
-                            let boxes_key = bs.security.sha256_str(std.json.encode(tboxes))
-                            for lb in ce.lookdev_boxes {
-                                if lb.boxes_key == boxes_key {
-                                    for r in lb.results {
-                                        if r.wcag_ratio < min_wcag { min_wcag = r.wcag_ratio }
-                                        if r.apca_abs_lc < min_apca { min_apca = r.apca_abs_lc }
-                                        let box_ok = r.passed && bs.tokens.passes_episode_text_contrast(r.wcag_ratio, r.apca_abs_lc)
-                                        if !box_ok {
-                                            defects.push("low local text-box contrast in $name [${r.label}]: wcag=${r.wcag_ratio}, apca_lc=${r.apca_abs_lc}")
-                                        }
-                                    }
-                                    cur_pixel_sha = ce.pixel_sha256.clone()
-                                    cur_w = ce.width
-                                    cur_h = ce.height
-                                    clips_decoded += 1u64
-                                    handled_by_cache = true
-                                    break
-                                }
+                            let uiboxes = resolve_clip_ui_boxes(meta, name, ce.width, ce.height)
+                            let text_key = bs.security.sha256_str(std.json.encode(tboxes))
+                            let text_cached = find_cached_boxes(ce.lookdev_boxes, text_key)
+                            let ui_cached: Option<Vec<bs.security.CachedLookdevBoxResult>> = if uiboxes.is_empty() {
+                                .Some([])
+                            } else {
+                                let ui_key = bs.security.sha256_str("ui_boxes:${std.json.encode(uiboxes)}")
+                                find_cached_boxes(ce.lookdev_boxes, ui_key)
+                            }
+                            if text_cached is .Some(tres) && ui_cached is .Some(ures) {
+                                record_text_box_results(name, tres, mut min_wcag, mut min_apca, mut defects, mut contrast_defects)
+                                record_ui_box_results(name, ures, mut min_ui_wcag, mut ui_boxes_checked, mut defects, mut contrast_defects)
+                                cur_pixel_sha = ce.pixel_sha256.clone()
+                                cur_w = ce.width
+                                cur_h = ce.height
+                                clips_decoded += 1u64
+                                handled_by_cache = true
                             }
                         }
                         .Unmapped(cname) => {
-                            defects.push("clip '$cname' missing from clip_text_boxes in $episode_dir/layout.json")
+                            let msg = "clip '$cname' missing from clip_text_boxes in $episode_dir/layout.json"
+                            defects.push(msg.clone())
+                            contrast_defects.push(msg)
                             cur_pixel_sha = ce.pixel_sha256.clone()
                             cur_w = ce.width
                             cur_h = ce.height
@@ -144,7 +169,9 @@ pub fn audit_episode_clips_for_lookdev_with_mode(
                             handled_by_cache = true
                         }
                         .Empty => {
-                            defects.push("layout.json in $episode_dir declares 0 text boxes for '$name'")
+                            let msg = "layout.json in $episode_dir declares 0 text boxes for '$name'"
+                            defects.push(msg.clone())
+                            contrast_defects.push(msg)
                             cur_pixel_sha = ce.pixel_sha256.clone()
                             cur_w = ce.width
                             cur_h = ce.height
@@ -161,22 +188,19 @@ pub fn audit_episode_clips_for_lookdev_with_mode(
                     handled_by_cache = true
                 }
                 .Missing => {
-                    if ce.has_pixel_stats {
-                        if !missing_layout_warned {
-                            warnings.push("missing layout.json in $episode_dir; using frame-level contrast fallback (generate $episode_dir/layout.json for strict per-text-box QA)")
-                            missing_layout_warned = true
-                        }
-                        if ce.max_wcag_ratio < min_wcag { min_wcag = ce.max_wcag_ratio }
-                        if ce.max_apca_abs_lc < min_apca { min_apca = ce.max_apca_abs_lc }
-                        if !bs.tokens.passes_episode_text_contrast(ce.max_wcag_ratio, ce.max_apca_abs_lc) {
-                            defects.push("low decoded frame contrast in $name: wcag=${ce.max_wcag_ratio}, apca_lc=${ce.max_apca_abs_lc}")
-                        }
-                        cur_pixel_sha = ce.pixel_sha256.clone()
-                        cur_w = ce.width
-                        cur_h = ce.height
-                        clips_decoded += 1u64
-                        handled_by_cache = true
+                    if !missing_layout_reported {
+                        let msg = "missing required layout.json in $episode_dir (fail-closed; generate $episode_dir/layout.json for local text/UI contrast QA)"
+                        defects.push(msg.clone())
+                        contrast_defects.push(msg)
+                        missing_layout_reported = true
                     }
+                    min_wcag = 0.0
+                    min_apca = 0.0
+                    cur_pixel_sha = ce.pixel_sha256.clone()
+                    cur_w = ce.width
+                    cur_h = ce.height
+                    clips_decoded += 1u64
+                    handled_by_cache = true
                 }
             }
         }
@@ -184,7 +208,9 @@ pub fn audit_episode_clips_for_lookdev_with_mode(
         if !handled_by_cache {
             let dec = bs.visuals.decode_png_rgb(bytes.view_of()) catch {
                 e => {
-                    defects.push("PNG IDAT decode failed for $name: ${e.message}")
+                    let msg = "PNG IDAT decode failed for $name: ${e.message}"
+                    defects.push(msg.clone())
+                    contrast_defects.push(msg)
                     continue
                 }
             }
@@ -202,57 +228,41 @@ pub fn audit_episode_clips_for_lookdev_with_mode(
                 .Loaded(meta) => {
                     match resolve_clip_text_boxes(meta, name, cur_frame.width, cur_frame.height) {
                         .Boxes(tboxes) => {
-                            let boxes_key = bs.security.sha256_str(std.json.encode(tboxes))
-                            let results = evaluate_all_text_boxes(cur_frame, tboxes)
-                            let cached_res: Vec<bs.security.CachedLookdevBoxResult> = []
-                            for r in results {
-                                if r.wcag_ratio < min_wcag { min_wcag = r.wcag_ratio }
-                                if r.apca_abs_lc < min_apca { min_apca = r.apca_abs_lc }
-                                if !r.passed {
-                                    defects.push("low local text-box contrast in $name [${r.label}]: wcag=${r.wcag_ratio}, apca_lc=${r.apca_abs_lc}")
-                                }
-                                cached_res.push(bs.security.CachedLookdevBoxResult {
-                                    label: r.label.clone(),
-                                    wcag_ratio: r.wcag_ratio,
-                                    apca_abs_lc: r.apca_abs_lc,
-                                    passed: r.passed,
-                                })
+                            let text_key = bs.security.sha256_str(std.json.encode(tboxes))
+                            let cached_text = to_cached_box_results(evaluate_all_text_boxes(cur_frame, tboxes))
+                            record_text_box_results(name, cached_text, mut min_wcag, mut min_apca, mut defects, mut contrast_defects)
+                            upsert_cached_boxes(mut entry, text_key, cached_text)
+
+                            let uiboxes = resolve_clip_ui_boxes(meta, name, cur_frame.width, cur_frame.height)
+                            if !uiboxes.is_empty() {
+                                let ui_key = bs.security.sha256_str("ui_boxes:${std.json.encode(uiboxes)}")
+                                let cached_ui = to_cached_box_results(evaluate_all_ui_boxes(cur_frame, uiboxes))
+                                record_ui_box_results(name, cached_ui, mut min_ui_wcag, mut ui_boxes_checked, mut defects, mut contrast_defects)
+                                upsert_cached_boxes(mut entry, ui_key, cached_ui)
                             }
-                            entry.lookdev_boxes.push(bs.security.CachedLookdevBoxes { boxes_key, results: cached_res })
                         }
                         .Unmapped(cname) => {
-                            defects.push("clip '$cname' missing from clip_text_boxes in $episode_dir/layout.json")
+                            let msg = "clip '$cname' missing from clip_text_boxes in $episode_dir/layout.json"
+                            defects.push(msg.clone())
+                            contrast_defects.push(msg)
                         }
                         .Empty => {
-                            defects.push("layout.json in $episode_dir declares 0 text boxes for '$name'")
+                            let msg = "layout.json in $episode_dir declares 0 text boxes for '$name'"
+                            defects.push(msg.clone())
+                            contrast_defects.push(msg)
                         }
                     }
                 }
                 .Error(_) => {}
                 .Missing => {
-                    if !missing_layout_warned {
-                        warnings.push("missing layout.json in $episode_dir; using frame-level contrast fallback (generate $episode_dir/layout.json for strict per-text-box QA)")
-                        missing_layout_warned = true
+                    if !missing_layout_reported {
+                        let msg = "missing required layout.json in $episode_dir (fail-closed; generate $episode_dir/layout.json for local text/UI contrast QA)"
+                        defects.push(msg.clone())
+                        contrast_defects.push(msg)
+                        missing_layout_reported = true
                     }
-                    let stats = bs.visuals.compute_png_pixel_stats(bs.visuals.DecodedPng {
-                        width: cur_frame.width,
-                        height: cur_frame.height,
-                        bit_depth: dec.bit_depth,
-                        color_type: dec.color_type,
-                        rgb: cur_frame.pixels.clone(),
-                    })
-                    entry.has_pixel_stats = true
-                    entry.mean_luminance_milli = std.f64.round(stats.mean_luminance * 1000.0).to_u64()
-                    entry.clipped_pixels = stats.clipped_pixels
-                    entry.max_wcag_ratio = stats.max_wcag_ratio
-                    entry.max_apca_abs_lc = stats.max_apca_abs_lc
-                    let frame_wcag = stats.max_wcag_ratio
-                    let frame_apca = stats.max_apca_abs_lc
-                    if frame_wcag < min_wcag { min_wcag = frame_wcag }
-                    if frame_apca < min_apca { min_apca = frame_apca }
-                    if !bs.tokens.passes_episode_text_contrast(frame_wcag, frame_apca) {
-                        defects.push("low decoded frame contrast in $name: wcag=$frame_wcag, apca_lc=$frame_apca")
-                    }
+                    min_wcag = 0.0
+                    min_apca = 0.0
                 }
             }
             if use_cache {
@@ -260,7 +270,9 @@ pub fn audit_episode_clips_for_lookdev_with_mode(
             }
         }
         if !prev_pixel_sha.is_empty() && prev_w == cur_w && prev_h == cur_h && prev_pixel_sha == cur_pixel_sha {
-            defects.push("duplicate identical frame pixels between $prev_name and $name")
+            let msg = "duplicate identical frame pixels between $prev_name and $name"
+            defects.push(msg.clone())
+            contrast_defects.push(msg)
         }
         prev_pixel_sha = cur_pixel_sha
         prev_w = cur_w
@@ -268,7 +280,9 @@ pub fn audit_episode_clips_for_lookdev_with_mode(
         prev_name = name.clone()
     }
     if clips_checked == 0u64 {
-        defects.push("no rendered PNG stills found in $clips_dir")
+        let msg = "no rendered PNG stills found in $clips_dir"
+        defects.push(msg.clone())
+        contrast_defects.push(msg)
         min_wcag = 0.0
         min_apca = 0.0
     }
@@ -294,7 +308,9 @@ pub fn audit_episode_clips_for_lookdev_with_mode(
                 pixel_flash_checked = false
                 pass_sat_red = false
                 if require_bloodshot_cli {
-                    defects.push("FLASH_CHECK_INCOMPLETE: bloodshot binary '$bs_bin' unavailable for 'bloodshot qa --json' (--require-bloodshot-cli set)")
+                    let msg = "FLASH_CHECK_INCOMPLETE: bloodshot binary '$bs_bin' unavailable for 'bloodshot qa --json' (--require-bloodshot-cli set)"
+                    defects.push(msg.clone())
+                    flash_defects.push(msg)
                 } else {
                     warnings.push("FLASH_CHECK_INCOMPLETE: optional bloodshot binary '$bs_bin' unavailable; MP4 pixel flash safety NOT verified (pass --require-bloodshot-cli or set STRICT_MEDIA=1 to fail closed)")
                 }
@@ -307,7 +323,9 @@ pub fn audit_episode_clips_for_lookdev_with_mode(
             if !rep.pass_saturated_red { all_mp4_red_ok = false }
             if !err_msg.is_empty() {
                 has_hard_defect = true
-                defects.push("$mp4: $err_msg")
+                let msg = "$mp4: $err_msg"
+                defects.push(msg.clone())
+                flash_defects.push(msg)
             }
         }
         if !cli_missing {
@@ -323,7 +341,9 @@ pub fn audit_episode_clips_for_lookdev_with_mode(
         pixel_flash_checked = false
         pass_sat_red = false
         if require_bloodshot_cli {
-            defects.push("FLASH_CHECK_INCOMPLETE: no MP4 clips found in $clips_dir to verify WCAG 2.3.1 flash safety (--require-bloodshot-cli set)")
+            let msg = "FLASH_CHECK_INCOMPLETE: no MP4 clips found in $clips_dir to verify WCAG 2.3.1 flash safety (--require-bloodshot-cli set)"
+            defects.push(msg.clone())
+            flash_defects.push(msg)
         } else {
             warnings.push("FLASH_CHECK_INCOMPLETE: clips/ contains only PNG stills; pixel flash safety not verified without rendered video clips")
         }
@@ -342,24 +362,38 @@ pub fn audit_episode_clips_for_lookdev_with_mode(
     }
     let passed = status == "PASS" && defects.is_empty() && !flash_incomplete
 
-    EpisodeClipAudit {
-        episode_dir: episode_dir.clone(),
-        clips_checked,
-        clips_decoded,
-        cicp_tagged,
-        srgb_tagged,
-        min_wcag_contrast: min_wcag,
-        min_apca_abs_lc: min_apca,
-        max_flashes_per_sec: max_flashes,
-        max_red_flashes_per_sec: max_red_flashes,
-        pass_saturated_red: pass_sat_red,
-        pixel_flash_checked,
-        flash_backend,
-        status,
-        passed,
-        defects,
-        warnings,
+    EpisodeClipAuditDetail {
+        audit: EpisodeClipAudit {
+            episode_dir: episode_dir.clone(),
+            clips_checked,
+            clips_decoded,
+            cicp_tagged,
+            srgb_tagged,
+            min_wcag_contrast: min_wcag,
+            min_apca_abs_lc: min_apca,
+            min_ui_wcag_contrast: min_ui_wcag,
+            ui_boxes_checked,
+            max_flashes_per_sec: max_flashes,
+            max_red_flashes_per_sec: max_red_flashes,
+            pass_saturated_red: pass_sat_red,
+            pixel_flash_checked,
+            flash_backend,
+            status,
+            passed,
+            defects,
+            warnings,
+        },
+        contrast_defects,
+        flash_defects,
     }
+}
+
+/// Inspects real rendered PNG stills and MP4 clips under `<episode_dir>/clips/`.
+pub fn audit_episode_clips_for_lookdev_with_mode(
+    episode_dir: str,
+    opts: EpisodeGateOptions,
+) -> EpisodeClipAudit needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    audit_episode_clips_detailed(episode_dir, opts).audit
 }
 
 /// Exit-code resolution options for `bs.lookdev gate --episode`.
@@ -396,7 +430,7 @@ pub fn resolve_episode_gate_exit_code(audit: EpisodeClipAudit, require_bloodshot
 
 /// Inspects real rendered PNG stills and MP4 clips under `<episode_dir>/clips/` with explicit
 /// `require_bloodshot_cli` enforcement (video mode; stills-only allowance disabled).
-pub fn audit_episode_clips_for_lookdev_with_opts(
+priv fn audit_episode_clips_for_lookdev_with_opts(
     episode_dir: str,
     require_bloodshot_cli: bool,
 ) -> EpisodeClipAudit needs { std.sys.Fs, std.sys.Env, std.sys.Process } {

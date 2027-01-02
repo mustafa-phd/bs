@@ -169,19 +169,236 @@ pub fn evaluate_episode_pillar2_measure(
     )
 }
 
-/// Runs the 100/100 visual execution gate using real rendered episode clip measurement
-/// (`evaluate_episode_pillar2_measure`) directly for Pillar 2, skipping the 4 synthetic
-/// Pillar 2 preview renders and 2 redundant SSIM passes.
+/// Input options for the unified 4-pillar episode visual execution gate.
+pub struct EpisodeVisualGateRequest {
+    pub episode_dir: str
+    pub golden_dir: str = ""
+    pub lint_file: str = ""
+    pub gate_opts: EpisodeGateOptions = EpisodeGateOptions {}
+    pub allow_incomplete_sandbox: bool = false
+}
+
+/// Evaluates Pillar 1 (`preflight_lint`, 25 pts) from a real episode `--lint --json` file.
+/// Fails closed on missing, unreadable, empty, malformed, missing-`status`, or non-CLEAN reports.
+pub fn evaluate_episode_pillar1_lint(
+    lint_file: str,
+) -> (GatePillarScore, Vec<str>) needs { std.sys.Fs } {
+    let defects: Vec<str> = []
+    let trimmed_path = lint_file.trim()
+    if trimmed_path.is_empty() {
+        defects.push("episode Pillar 1 FAIL: missing --lint-file input (fail-closed)")
+        return (
+            GatePillarScore {
+                name: "preflight_lint",
+                score: 0u64,
+                max_score: 25u64,
+                passed: false,
+                summary: "mode=episode_lint status=MISSING_INPUT defects=1",
+            },
+            defects,
+        )
+    }
+    let raw = bs.security.read_text_guarded(trimmed_path) catch {
+        bs.security.GuardedReadError { message, .. } => {
+            defects.push("episode Pillar 1 FAIL: unable to read lint file $trimmed_path: $message")
+            return (
+                GatePillarScore {
+                    name: "preflight_lint",
+                    score: 0u64,
+                    max_score: 25u64,
+                    passed: false,
+                    summary: "mode=episode_lint status=UNREADABLE defects=1",
+                },
+                defects,
+            )
+        }
+    }
+    let raw_trimmed = raw.trim()
+    if raw_trimmed.is_empty() {
+        defects.push("episode Pillar 1 FAIL: empty lint file $trimmed_path")
+        return (
+            GatePillarScore {
+                name: "preflight_lint",
+                score: 0u64,
+                max_score: 25u64,
+                passed: false,
+                summary: "mode=episode_lint status=EMPTY defects=1",
+            },
+            defects,
+        )
+    }
+    // Fail closed if JSON omits required `"status"` field (LintReport defaults status to "CLEAN").
+    let has_status_str = match try {
+        let cur = std.json.Cursor.new(std.bytes.of_str(raw_trimmed).view_of())
+        let status_cur = cur.field("status")?
+        status_cur.as_str()?
+    } {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    if !has_status_str {
+        defects.push("episode Pillar 1 FAIL: malformed lint JSON (missing string 'status') in $trimmed_path")
+        return (
+            GatePillarScore {
+                name: "preflight_lint",
+                score: 0u64,
+                max_score: 25u64,
+                passed: false,
+                summary: "mode=episode_lint status=MALFORMED defects=1",
+            },
+            defects,
+        )
+    }
+    let report = bs.cli_guard.parse_lint_report(raw_trimmed) catch {
+        std.json.Bad { .. } => {
+            defects.push("episode Pillar 1 FAIL: malformed lint JSON in $trimmed_path")
+            return (
+                GatePillarScore {
+                    name: "preflight_lint",
+                    score: 0u64,
+                    max_score: 25u64,
+                    passed: false,
+                    summary: "mode=episode_lint status=MALFORMED defects=1",
+                },
+                defects,
+            )
+        }
+    }
+    let p1_ok = report.status == "CLEAN" && report.defects.is_empty()
+    if !p1_ok {
+        if report.defects.is_empty() {
+            defects.push("episode Pillar 1 FAIL: lint status=${report.status} in $trimmed_path")
+        } else {
+            for d in report.defects {
+                defects.push("[${d.kind}] frame=${d.frame}: ${d.message}")
+            }
+        }
+    }
+    (
+        GatePillarScore {
+            name: "preflight_lint",
+            score: if p1_ok { 25u64 } else { 0u64 },
+            max_score: 25u64,
+            passed: p1_ok,
+            summary: "mode=episode_lint status=${report.status} defects=${report.defects.len()}",
+        },
+        defects,
+    )
+}
+
+/// Evaluates Pillar 3 (`qa_flash_safety`, 25 pts) from the real episode clip audit,
+/// honoring stills-only and sandbox flags without synthetic calibration renders.
+pub fn evaluate_episode_pillar3_flash(
+    detail: EpisodeClipAuditDetail,
+    req: EpisodeVisualGateRequest,
+) -> (GatePillarScore, bs.motion.FlashAuditReport, Vec<str>) {
+    let audit = detail.audit
+    let defects: Vec<str> = []
+    for d in detail.flash_defects {
+        defects.push(d.clone())
+    }
+    let stills_only_ok = req.gate_opts.allow_stills_only && audit.flash_backend == "stills_only_not_applicable"
+    let real_flash_ok = audit.flash_backend == "bloodshot_qa_cli"
+        && audit.pixel_flash_checked
+        && audit.pass_saturated_red
+        && audit.max_flashes_per_sec <= 2u64
+        && audit.max_red_flashes_per_sec <= 2u64
+        && defects.is_empty()
+    let sandbox_ok = !stills_only_ok
+        && !real_flash_ok
+        && req.allow_incomplete_sandbox
+        && !req.gate_opts.require_bloodshot_cli
+        && defects.is_empty()
+        && (audit.flash_backend == "incomplete" || audit.flash_backend == "unverified_stills_only")
+    let p3_ok = stills_only_ok || real_flash_ok || sandbox_ok
+    if !p3_ok && defects.is_empty() {
+        defects.push("episode Pillar 3 FAIL: flash audit incomplete/unverified (backend=${audit.flash_backend})")
+    }
+    let flash_rep = bs.motion.FlashAuditReport {
+        total_frames: audit.clips_checked,
+        max_flashes_in_any_second: audit.max_flashes_per_sec,
+        max_red_flashes_in_any_second: audit.max_red_flashes_per_sec,
+        pass_recommended: p3_ok,
+        pass_wcag_231: p3_ok,
+        pass_saturated_red: p3_ok && (audit.pass_saturated_red || sandbox_ok),
+    }
+    let summary = if sandbox_ok {
+        "mode=episode_flash backend=${audit.flash_backend} sandbox_bypass=true"
+    } else {
+        "mode=episode_flash backend=${audit.flash_backend} general=${audit.max_flashes_per_sec}/s red=${audit.max_red_flashes_per_sec}/s"
+    }
+    (
+        GatePillarScore {
+            name: "qa_flash_safety",
+            score: if p3_ok { 25u64 } else { 0u64 },
+            max_score: 25u64,
+            passed: p3_ok,
+            summary,
+        },
+        flash_rep,
+        defects,
+    )
+}
+
+/// Evaluates Pillar 4 (`contrast_wcag_apca`, 25 pts) from real episode clip local text-box
+/// and non-text UI-box (SC 1.4.11 >= 3.0) contrast results.
+pub fn evaluate_episode_pillar4_contrast(
+    detail: EpisodeClipAuditDetail,
+) -> (GatePillarScore, Vec<str>) {
+    let audit = detail.audit
+    let defects: Vec<str> = []
+    for d in detail.contrast_defects {
+        defects.push(d.clone())
+    }
+    let text_ok = audit.clips_checked > 0u64
+        && audit.clips_decoded == audit.clips_checked
+        && bs.tokens.passes_episode_text_contrast(audit.min_wcag_contrast, audit.min_apca_abs_lc)
+    let ui_ok = audit.ui_boxes_checked == 0u64 || audit.min_ui_wcag_contrast >= SC_1_4_11_NON_TEXT_MIN_WCAG
+    let p4_ok = text_ok && ui_ok && defects.is_empty()
+    if !p4_ok && defects.is_empty() {
+        defects.push("episode Pillar 4 FAIL: contrast check failed (min_text_wcag=${audit.min_wcag_contrast}, min_text_apca=${audit.min_apca_abs_lc}, min_ui_wcag=${audit.min_ui_wcag_contrast})")
+    }
+    (
+        GatePillarScore {
+            name: "contrast_wcag_apca",
+            score: if p4_ok { 25u64 } else { 0u64 },
+            max_score: 25u64,
+            passed: p4_ok,
+            summary: "mode=episode_clips clips=${audit.clips_decoded}/${audit.clips_checked} min_text_wcag=${audit.min_wcag_contrast} min_text_apca=${audit.min_apca_abs_lc} ui_boxes=${audit.ui_boxes_checked} min_ui_wcag=${audit.min_ui_wcag_contrast}",
+        },
+        defects,
+    )
+}
+
+/// Runs the unified 100/100 episode visual execution gate strictly on real episode artifacts
+/// (Pillars 1, 2, 3, and 4) with zero calls to `render_calibration_preview()`.
 pub fn evaluate_visual_gate_for_episode(
-    params: LookdevParams,
-    timestamps_ns: Vec<u64>,
-    preview_w: u64,
-    preview_h: u64,
-    episode_dir: str,
-    golden_dir: str,
-) -> VisualGateScorecard needs { std.sys.Fs } {
-    let ep_p2 = evaluate_episode_pillar2_measure(episode_dir, golden_dir)
-    evaluate_visual_gate_core(params, timestamps_ns, preview_w, preview_h, .Some(ep_p2))
+    req: EpisodeVisualGateRequest,
+) -> (VisualGateScorecard, EpisodeClipAudit) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let defects: Vec<str> = []
+    let pillars: Vec<GatePillarScore> = []
+
+    let (p1_score, p1_defects) = evaluate_episode_pillar1_lint(req.lint_file)
+    for d in p1_defects { defects.push(d.clone()) }
+    pillars.push(p1_score)
+
+    let (p2_score, p2_meas, p2_defects) = evaluate_episode_pillar2_measure(req.episode_dir, req.golden_dir)
+    for d in p2_defects { defects.push(d.clone()) }
+    pillars.push(p2_score)
+
+    let clip_detail = audit_episode_clips_detailed(req.episode_dir, req.gate_opts)
+    let ep_audit = clip_detail.audit.clone()
+
+    let (p3_score, flash_rep, p3_defects) = evaluate_episode_pillar3_flash(clip_detail, req)
+    for d in p3_defects { defects.push(d.clone()) }
+    pillars.push(p3_score)
+
+    let (p4_score, p4_defects) = evaluate_episode_pillar4_contrast(clip_detail)
+    for d in p4_defects { defects.push(d.clone()) }
+    pillars.push(p4_score)
+
+    let card = assemble_visual_gate_scorecard(pillars, defects, p2_meas, flash_rep)
+    (card, ep_audit)
 }
 
 /// Structured stage telemetry emitted by `bs_lookdev gate --report-out <path>`.

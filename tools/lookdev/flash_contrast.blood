@@ -12,14 +12,15 @@ pub struct TextContrastBox {
     pub h: u64
 }
 
-/// Per-clip declared text bounding boxes inside `<episode_dir>/layout.json`.
+/// Per-clip declared text and non-text UI bounding boxes inside `<episode_dir>/layout.json`.
 @derive(Eq, std.Json)
 pub struct ClipLayoutBoxes {
     pub clip_name: str
     pub text_boxes: Vec<TextContrastBox>
+    pub ui_boxes: Vec<TextContrastBox> = []
 }
 
-/// Real episode PNG still pixel, flash, and local text-box contrast audit summary for `bs.lookdev gate --episode <dir>`.
+/// Real episode PNG still pixel, flash, and local text/UI-box contrast audit summary for `bs.lookdev gate --episode <dir>`.
 @derive(std.Json)
 pub struct EpisodeClipAudit {
     pub episode_dir: str
@@ -29,6 +30,8 @@ pub struct EpisodeClipAudit {
     pub srgb_tagged: u64
     pub min_wcag_contrast: f64
     pub min_apca_abs_lc: f64
+    pub min_ui_wcag_contrast: f64 = 21.0
+    pub ui_boxes_checked: u64 = 0u64
     pub max_flashes_per_sec: u64
     pub max_red_flashes_per_sec: u64
     pub pass_saturated_red: bool
@@ -51,14 +54,18 @@ pub struct BoxContrastResult {
     pub passed: bool
 }
 
-/// Layout metadata container (`<episode_dir>/layout.json`) declaring text boxes for contrast QA.
+/// Layout metadata container (`<episode_dir>/layout.json`) declaring text and UI boxes for contrast QA.
 @derive(std.Json)
 pub struct EpisodeLayoutBoxes {
     pub frame_w: u64
     pub frame_h: u64
     pub text_boxes: Vec<TextContrastBox> = []
+    pub ui_boxes: Vec<TextContrastBox> = []
     pub clip_text_boxes: Vec<ClipLayoutBoxes> = []
 }
+
+/// WCAG 2.2 SC 1.4.11 minimum non-text UI contrast ratio.
+pub const SC_1_4_11_NON_TEXT_MIN_WCAG: f64 = 3.0
 
 /// Converts a layout-space `bs.tokens.Rect` (scaled by `scale`) into a clamped pixel `TextContrastBox`.
 pub fn rect_to_contrast_box(label: str, r: bs.tokens.Rect, scale: f64, frame_w: u64, frame_h: u64) -> TextContrastBox {
@@ -227,6 +234,33 @@ pub fn evaluate_all_text_boxes(f: RgbFrame, boxes: Vec<TextContrastBox>) -> Vec<
     out
 }
 
+/// Evaluates local WCAG 2.2 SC 1.4.11 non-text UI contrast (>= 3.0) strictly inside a declared UI box.
+pub fn evaluate_ui_box_contrast(f: RgbFrame, box_rect: TextContrastBox) -> BoxContrastResult {
+    let (bg, fg) = sample_box_contrast_colors(f, box_rect)
+    let ev = bs.tokens.evaluate_contrast(fg, bg)
+    let abs_lc = if ev.apca_lc < 0.0 { -ev.apca_lc } else { ev.apca_lc }
+    let ok = box_rect.w > 0u64
+        && box_rect.h > 0u64
+        && ev.wcag_ratio >= SC_1_4_11_NON_TEXT_MIN_WCAG
+    BoxContrastResult {
+        label: box_rect.label.clone(),
+        fg,
+        bg,
+        wcag_ratio: ev.wcag_ratio,
+        apca_abs_lc: abs_lc,
+        passed: ok,
+    }
+}
+
+/// Evaluates local WCAG 2.2 SC 1.4.11 contrast across all declared non-text UI boxes on `f`.
+pub fn evaluate_all_ui_boxes(f: RgbFrame, boxes: Vec<TextContrastBox>) -> Vec<BoxContrastResult> {
+    let out: Vec<BoxContrastResult> = []
+    for b in boxes {
+        out.push(evaluate_ui_box_contrast(f, b))
+    }
+    out
+}
+
 /// Structured status for loading `<episode_dir>/layout.json`, separating missing file
 /// from read/JSON/dimension errors so callers fail closed on corrupt metadata.
 pub enum EpisodeLayoutLoad {
@@ -260,6 +294,28 @@ pub fn load_episode_layout(episode_dir: str) -> EpisodeLayoutLoad needs { std.sy
     .Loaded(meta)
 }
 
+priv fn scale_contrast_boxes(
+    boxes: Vec<TextContrastBox>,
+    meta_w: u64,
+    meta_h: u64,
+    frame_w: u64,
+    frame_h: u64,
+) -> Vec<TextContrastBox> {
+    let sx = frame_w.to_f64() / meta_w.to_f64()
+    let sy = frame_h.to_f64() / meta_h.to_f64()
+    let scaled: Vec<TextContrastBox> = []
+    for b in boxes {
+        scaled.push(TextContrastBox {
+            label: b.label.clone(),
+            x: std.f64.floor(b.x.to_f64() * sx).to_u64(),
+            y: std.f64.floor(b.y.to_f64() * sy).to_u64(),
+            w: std.f64.ceil(b.w.to_f64() * sx).to_u64(),
+            h: std.f64.ceil(b.h.to_f64() * sy).to_u64(),
+        })
+    }
+    scaled
+}
+
 /// Resolves text boxes for `clip_name` from `meta` and scales them to `frame_w x frame_h`.
 /// When `meta.clip_text_boxes` is non-empty and `clip_name` is non-empty, an absent clip
 /// returns `.Unmapped(clip_name)` instead of silently falling back to top-level `meta.text_boxes`.
@@ -288,19 +344,33 @@ pub fn resolve_clip_text_boxes(
     if selected.is_empty() {
         return .Empty
     }
-    let sx = frame_w.to_f64() / meta.frame_w.to_f64()
-    let sy = frame_h.to_f64() / meta.frame_h.to_f64()
-    let scaled: Vec<TextContrastBox> = []
-    for b in selected {
-        scaled.push(TextContrastBox {
-            label: b.label.clone(),
-            x: std.f64.floor(b.x.to_f64() * sx).to_u64(),
-            y: std.f64.floor(b.y.to_f64() * sy).to_u64(),
-            w: std.f64.ceil(b.w.to_f64() * sx).to_u64(),
-            h: std.f64.ceil(b.h.to_f64() * sy).to_u64(),
-        })
+    .Boxes(scale_contrast_boxes(selected, meta.frame_w, meta.frame_h, frame_w, frame_h))
+}
+
+/// Resolves declared non-text UI boxes for `clip_name` from `meta` (per-clip `ui_boxes` if present,
+/// otherwise top-level `meta.ui_boxes`) and scales them to `frame_w x frame_h`.
+pub fn resolve_clip_ui_boxes(
+    meta: EpisodeLayoutBoxes,
+    clip_name: str,
+    frame_w: u64,
+    frame_h: u64,
+) -> Vec<TextContrastBox> {
+    let selected: Vec<TextContrastBox> = []
+    if !clip_name.is_empty() && !meta.clip_text_boxes.is_empty() {
+        for cb in meta.clip_text_boxes {
+            if cb.clip_name == clip_name {
+                selected = cb.ui_boxes.clone()
+                break
+            }
+        }
     }
-    .Boxes(scaled)
+    if selected.is_empty() {
+        selected = meta.ui_boxes.clone()
+    }
+    if selected.is_empty() {
+        return []
+    }
+    scale_contrast_boxes(selected, meta.frame_w, meta.frame_h, frame_w, frame_h)
 }
 
 /// Executes centralized `bloodshot qa <media_path> --json` via `bs.cli_guard.build_qa_json_cmd`.

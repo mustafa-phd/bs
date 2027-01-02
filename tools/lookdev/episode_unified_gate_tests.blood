@@ -1,0 +1,254 @@
+/// Unit tests proving unified episode lookdev gate cannot be masked by synthetic calibration:
+/// - Failing/missing/malformed episode lint fails Pillar 1.
+/// - Failing episode flash audit fails Pillar 3 (even when calibration would pass).
+/// - Missing `layout.json` fails closed on both cache-miss and cache-hit branches.
+/// - Declared non-text `ui_boxes` enforce WCAG 2.2 SC 1.4.11 >= 3.0 with `PngQcCacheEntry` caching.
+namespace bs.lookdev
+
+priv fn setup_unified_ep_fixture(
+    root: str,
+    text_bg: (u8, u8, u8),
+    text_fg: (u8, u8, u8),
+    ui_bg: (u8, u8, u8),
+    ui_fg: (u8, u8, u8),
+    layout_json: str,
+    lint_json: str,
+) -> (str, str, Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError, bs.security.SecurityError } {
+    let clips_dir = std.path.join(root, "clips")
+    let golden_dir = std.path.join(root, "golden")
+    std.sys.Fs.make_dir_all(clips_dir)?
+    std.sys.Fs.make_dir_all(golden_dir)?
+    let png = make_hd_contrast_png_bytes(text_bg, text_fg, ui_bg, ui_fg)
+    std.sys.Fs.write(std.path.join(clips_dir, "ch01_s01.png"), png)?
+    std.sys.Fs.write(std.path.join(golden_dir, "ch01_s01.png"), png)?
+    write_golden_manifest(golden_dir, ["ch01_s01.png"])?
+    if !layout_json.is_empty() {
+        std.sys.write_text(std.path.join(root, "layout.json"), layout_json)?
+    }
+    let lint_path = std.path.join(root, "lint.json")
+    if !lint_json.is_empty() {
+        std.sys.write_text(lint_path, lint_json)?
+    }
+    (golden_dir, lint_path, png)
+}
+
+test "unified episode gate: failing, missing, or malformed lint fails Pillar 1 and cannot be masked" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_lookdev_u_p1_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let lay = "{\"frame_w\":1280,\"frame_h\":720,\"clip_text_boxes\":[{\"clip_name\":\"ch01_s01.png\",\"text_boxes\":[{\"label\":\"title\",\"x\":100,\"y\":100,\"w\":200,\"h\":60}]}]}"
+        let bad_lint = "{\"status\":\"DEFECTS\",\"defects\":[{\"frame\":12,\"kind\":\"OVERLAP\",\"message\":\"title overlaps subtitle\"}]}\n"
+        let (golden_dir, lint_path, _) = setup_unified_ep_fixture(
+            td.path(),
+            (12u8, 14u8, 22u8),
+            (245u8, 248u8, 252u8),
+            (15u8, 23u8, 42u8),
+            (56u8, 189u8, 248u8),
+            lay,
+            bad_lint,
+        )?
+
+        // 1. Failing lint report fails Pillar 1 (75/100)
+        let (fail_card, _) = evaluate_visual_gate_for_episode(EpisodeVisualGateRequest {
+            episode_dir: td.path().clone(),
+            golden_dir: golden_dir.clone(),
+            lint_file: lint_path.clone(),
+            gate_opts: EpisodeGateOptions { require_bloodshot_cli: false, allow_stills_only: true, use_cache: false },
+            allow_incomplete_sandbox: false,
+        })
+        assert(!fail_card.passed && fail_card.total_score == 75u64)
+        assert(!fail_card.pillars[0u64].passed && fail_card.pillars[0u64].score == 0u64)
+        assert(std.text.join(fail_card.defects, "\n").contains("title overlaps subtitle"))
+
+        // 2. Empty lint_file path fails closed
+        let (missing_card, _) = evaluate_visual_gate_for_episode(EpisodeVisualGateRequest {
+            episode_dir: td.path().clone(),
+            golden_dir: golden_dir.clone(),
+            lint_file: "",
+            gate_opts: EpisodeGateOptions { require_bloodshot_cli: false, allow_stills_only: true, use_cache: false },
+            allow_incomplete_sandbox: false,
+        })
+        assert(!missing_card.passed && !missing_card.pillars[0u64].passed)
+
+        // 3. Empty JSON object `{}` (missing required "status") fails closed
+        std.sys.write_text(lint_path, "{}\n")?
+        let (empty_obj_card, _) = evaluate_visual_gate_for_episode(EpisodeVisualGateRequest {
+            episode_dir: td.path().clone(),
+            golden_dir,
+            lint_file: lint_path,
+            gate_opts: EpisodeGateOptions { require_bloodshot_cli: false, allow_stills_only: true, use_cache: false },
+            allow_incomplete_sandbox: false,
+        })
+        assert(!empty_obj_card.passed && !empty_obj_card.pillars[0u64].passed)
+    }
+}
+
+test "unified episode gate: missing layout.json fails closed on both cache-miss and cache-hit branches" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_lookdev_u_nolay_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let (golden_dir, lint_path, png) = setup_unified_ep_fixture(
+            td.path(),
+            (12u8, 14u8, 22u8),
+            (245u8, 248u8, 252u8),
+            (15u8, 23u8, 42u8),
+            (56u8, 189u8, 248u8),
+            "",
+            "{\"status\":\"CLEAN\",\"defects\":[]}\n",
+        )?
+
+        // 1. Cache-miss path: missing layout.json fails closed (hard defect, status FAIL, Pillar 4 = 0)
+        let (miss_card, miss_audit) = evaluate_visual_gate_for_episode(EpisodeVisualGateRequest {
+            episode_dir: td.path().clone(),
+            golden_dir: golden_dir.clone(),
+            lint_file: lint_path.clone(),
+            gate_opts: EpisodeGateOptions { require_bloodshot_cli: false, allow_stills_only: true, use_cache: false },
+            allow_incomplete_sandbox: false,
+        })
+        assert(!miss_audit.passed && miss_audit.status == "FAIL")
+        assert(!miss_card.passed && !miss_card.pillars[3u64].passed && miss_card.total_score == 75u64)
+        assert(std.text.join(miss_audit.defects, "\n").contains("missing required layout.json"))
+
+        // 2. Prime PngQcCacheEntry with high whole-frame stats and verify cache-hit ALSO fails closed
+        let sha = bs.security.sha256_bytes(png.view_of())
+        let primed = bs.security.PngQcCacheEntry {
+            sha256: sha,
+            byte_len: png.len(),
+            width: 1280u64,
+            height: 720u64,
+            idat_decoded: true,
+            has_pixel_stats: true,
+            max_wcag_ratio: 21.0,
+            max_apca_abs_lc: 106.0,
+            pixel_sha256: bs.security.sha256_str("primed_pixels_nolay"),
+        }
+        bs.security.save_png_qc_cache(primed)
+
+        let (hit_card, hit_audit) = evaluate_visual_gate_for_episode(EpisodeVisualGateRequest {
+            episode_dir: td.path().clone(),
+            golden_dir,
+            lint_file: lint_path,
+            gate_opts: EpisodeGateOptions { require_bloodshot_cli: false, allow_stills_only: true, use_cache: true },
+            allow_incomplete_sandbox: false,
+        })
+        assert(!hit_audit.passed && hit_audit.status == "FAIL")
+        assert(!hit_card.passed && !hit_card.pillars[3u64].passed && hit_card.total_score == 75u64)
+        assert(std.text.join(hit_audit.defects, "\n").contains("missing required layout.json"))
+    }
+}
+
+test "unified episode gate: SC 1.4.11 non-text ui_boxes fail below 3.0 and cache per-box results" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_lookdev_u_ui_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let lay = "{\"frame_w\":1280,\"frame_h\":720,\"clip_text_boxes\":[{\"clip_name\":\"ch01_s01.png\",\"text_boxes\":[{\"label\":\"title\",\"x\":100,\"y\":100,\"w\":200,\"h\":60}],\"ui_boxes\":[{\"label\":\"card_border\",\"x\":400,\"y\":200,\"w\":200,\"h\":60}]}]}"
+
+        // Low-contrast UI box (gray 100 on gray 115 -> WCAG ~1.25 < 3.0) with high-contrast text box
+        let (golden_dir, lint_path, png) = setup_unified_ep_fixture(
+            td.path(),
+            (12u8, 14u8, 22u8),
+            (245u8, 248u8, 252u8),
+            (100u8, 100u8, 100u8),
+            (115u8, 115u8, 115u8),
+            lay,
+            "{\"status\":\"CLEAN\",\"defects\":[]}\n",
+        )?
+
+        // First run (cache-miss): fails Pillar 4 with SC 1.4.11 defect and populates PngQcCacheEntry
+        let (bad_card_1, bad_audit_1) = evaluate_visual_gate_for_episode(EpisodeVisualGateRequest {
+            episode_dir: td.path().clone(),
+            golden_dir: golden_dir.clone(),
+            lint_file: lint_path.clone(),
+            gate_opts: EpisodeGateOptions { require_bloodshot_cli: false, allow_stills_only: true, use_cache: true },
+            allow_incomplete_sandbox: false,
+        })
+        assert(!bad_card_1.passed && !bad_card_1.pillars[3u64].passed && bad_card_1.total_score == 75u64)
+        assert(bad_audit_1.ui_boxes_checked == 1u64 && bad_audit_1.min_ui_wcag_contrast < 3.0)
+        assert(std.text.join(bad_audit_1.defects, "\n").contains("SC 1.4.11"))
+
+        // Verify cache entry stored both text_boxes and ui_boxes
+        let sha = bs.security.sha256_bytes(png.view_of())
+        let cached_opt = bs.security.load_png_qc_cache(sha, png.len())
+        assert(cached_opt is .Some(_))
+        if cached_opt is .Some(ce) {
+            assert(ce.lookdev_boxes.len() >= 2u64)
+        }
+
+        // Second run (cache-hit): reproduces exact SC 1.4.11 failure from cache
+        let (bad_card_2, bad_audit_2) = evaluate_visual_gate_for_episode(EpisodeVisualGateRequest {
+            episode_dir: td.path().clone(),
+            golden_dir,
+            lint_file: lint_path,
+            gate_opts: EpisodeGateOptions { require_bloodshot_cli: false, allow_stills_only: true, use_cache: true },
+            allow_incomplete_sandbox: false,
+        })
+        assert(!bad_card_2.passed && !bad_card_2.pillars[3u64].passed)
+        assert(bad_audit_2.ui_boxes_checked == 1u64 && bad_audit_2.min_ui_wcag_contrast < 3.0)
+        assert(std.text.join(bad_audit_2.defects, "\n").contains("SC 1.4.11"))
+    }
+}
+
+test "unified episode gate: failing episode flash audit fails Pillar 3 and cannot be masked" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_lookdev_u_flash_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let lay = "{\"frame_w\":1280,\"frame_h\":720,\"clip_text_boxes\":[{\"clip_name\":\"ch01_s01.png\",\"text_boxes\":[{\"label\":\"title\",\"x\":100,\"y\":100,\"w\":200,\"h\":60}]}]}"
+        let (golden_dir, lint_path, _) = setup_unified_ep_fixture(
+            td.path(),
+            (12u8, 14u8, 22u8),
+            (245u8, 248u8, 252u8),
+            (15u8, 23u8, 42u8),
+            (56u8, 189u8, 248u8),
+            lay,
+            "{\"status\":\"CLEAN\",\"defects\":[]}\n",
+        )?
+        // Add an MP4 clip with require_bloodshot_cli=true and allow_stills_only=false -> Pillar 3 fails closed
+        std.sys.Fs.write(std.path.join(std.path.join(td.path(), "clips"), "ch01_s01.mp4"), [0u8, 0u8, 0u8, 8u8])?
+
+        let (fail_card, _) = evaluate_visual_gate_for_episode(EpisodeVisualGateRequest {
+            episode_dir: td.path().clone(),
+            golden_dir: golden_dir.clone(),
+            lint_file: lint_path.clone(),
+            gate_opts: EpisodeGateOptions { require_bloodshot_cli: true, allow_stills_only: false, use_cache: false },
+            allow_incomplete_sandbox: false,
+        })
+        assert(!fail_card.passed && !fail_card.pillars[2u64].passed && fail_card.total_score == 75u64)
+
+        // Direct Pillar 3 evaluator rejects failing bloodshot_qa_cli report (5 flashes/sec)
+        let bad_detail = EpisodeClipAuditDetail {
+            audit: EpisodeClipAudit {
+                episode_dir: td.path().clone(),
+                clips_checked: 1u64,
+                clips_decoded: 1u64,
+                cicp_tagged: 1u64,
+                srgb_tagged: 1u64,
+                min_wcag_contrast: 15.0,
+                min_apca_abs_lc: 95.0,
+                min_ui_wcag_contrast: 8.0,
+                ui_boxes_checked: 1u64,
+                max_flashes_per_sec: 5u64,
+                max_red_flashes_per_sec: 0u64,
+                pass_saturated_red: true,
+                pixel_flash_checked: true,
+                flash_backend: "bloodshot_qa_cli",
+                status: "FAIL",
+                passed: false,
+                defects: ["ch01_s01.mp4: flash rate 5/s exceeds limit"],
+                warnings: [],
+            },
+            contrast_defects: [],
+            flash_defects: ["ch01_s01.mp4: flash rate 5/s exceeds limit"],
+        }
+        let req = EpisodeVisualGateRequest {
+            episode_dir: td.path().clone(),
+            golden_dir,
+            lint_file: lint_path,
+            gate_opts: EpisodeGateOptions { require_bloodshot_cli: true, allow_stills_only: false, use_cache: false },
+            allow_incomplete_sandbox: false,
+        }
+        let (p3_score, p3_rep, p3_defects) = evaluate_episode_pillar3_flash(bad_detail, req)
+        assert(!p3_score.passed && p3_score.score == 0u64)
+        assert(!p3_rep.pass_wcag_231 && p3_rep.max_flashes_in_any_second == 5u64)
+        assert(!p3_defects.is_empty())
+    }
+}
