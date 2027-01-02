@@ -2,7 +2,7 @@
 
 > **Canonical, repository-verified inventory** of every technology, architecture layer, broadcast/media/typography/accessibility standard, certification, compliance rule, security/QA gate, and tool used across `mustafa-phd/bs` (including workspace standards and patterns inherited from `mustafa-phd/manim` references).
 >
-> Every entry marked **Active** below is verified against live code, schemas, and configuration in this repository. Evaluated or discovered items intentionally **NOT** adopted are recorded in [Section 6](#6-evaluated--discovered-items-not-used--why).
+> Every entry marked **Active** below is verified against live code, schemas, and configuration in this repository. User-approved reference production kits and directing standards (such as the `3d-what-if-shorts` kit techniques and `cartoon-directing-and-qc` principles) are explicitly marked **Adopted Reference Standard** alongside live repository paths. Evaluated or discovered items intentionally **NOT** adopted are recorded in [Section 6](#6-evaluated--discovered-items-not-used--why).
 
 ---
 
@@ -35,6 +35,8 @@
 | **Python 3, `pytest`, `ruff`, `check-jsonschema`** | Python 3 + `ruff` (`E, F, B, S, UP`) + `pytest` + `check-jsonschema` | Supports offline ONNX VLM scoring, audio telemetry parsing, JSON Schema validation of `standards/contract.v1.json` via `check-jsonschema`, and Python test suites (instant-merge workflow, Makefile DAG parity, VLM hardening/calibration). | `ruff.toml`, `Makefile`, `scripts/*.py`, `tests/*.py`, `standards/contract.v1.json`, `standards/contract.schema.json` |
 | **Curated Open-License Media Providers** | `Poly Haven CC0`, `Wikimedia Commons`, `NASA API`, `Library of Congress` | Programmatic media/HDRI/3D-model sourcing restricted to HTTPS allowlisted providers (`assets/image-source-domains.json`) with provenance manifests, SHA-256 pinning, and metadata/VLM admission gates. | `assets/image-source-domains.json`, `components/media/fetcher_hdri.blood`, `components/media/fetcher_wiki_categories.blood`, `components/media/fetcher_nasa.blood`, `components/media/fetcher_loc.blood` |
 | **External Media & Shader CLI Tools** | `ffmpeg`, `ffprobe`, `glslc`, `tesseract` (optional OCR) | Media encoding/probing, shader compilation check, and optional live OCR legibility measurement (honest `INCOMPLETE` verdict when `tesseract` is absent). | `Makefile`, `tools/lookdev/toolchain.blood`, `tools/shot_qc/iso9241_verdict.blood`, `tools/shot_qc/external_adapters.blood` |
+| **`3d-what-if-shorts` Bloodshot 3D Kit** | **Adopted Reference Standard** (`3d-what-if-shorts` kit) | Adopted Bloodshot 3D rendering, material, geometry, and camera patterns: calibrated `Material3D` PBR presets (solid glass `ior: 1.52`, water `ior: 1.333`, clearcoat, subsurface scattering), **`GlowMap` emissive trap fix** (keeping emissive textures/colors on explicit emissive channels via a `1x1` white `GlowMap` / `lit_surface` rather than washing out albedo or bypassing PBR shading), true sub-frame shutter motion blur (`begin_shutter` / `dynamic_shutter_instance`), procedural sculpting (`SdfOp3D` + `painted_mesh`), fracture & deformation (`Panel` / `Bending` `PatchSource`), dense `swarm` particle/instancing, and `follow` focal-plane camera tracking. | Adopted Reference Standard (alongside live `components/scene/materials.blood`, `components/visuals/sdf_core.blood`, `components/motion/camera.blood`) |
+| **`cartoon-directing-and-qc` Motion & Camera Grammar** | **Adopted Reference Standard** (`cartoon-directing-and-qc`) | Adopted deterministic scene-directing and camera patterns: stateless `f(t)` pure-time evaluation, decoupled shot timing (`name seconds speed`), and off-axis camera grammar (`0.4–0.8 m` offset, `> 30°` cut contrast, `0.8–1.2 s` eased moves, `0.1–0.2 m/s` creep, damped sinusoidal impact shake). | Adopted Reference Standard (alongside live `components/motion/camera.blood`, `components/motion/choreography.blood`, `components/engine_bridge/frame_resolver.blood`) |
 
 ---
 
@@ -129,6 +131,7 @@ videos/<video-name>/
   - `make preflight` — Runs `standards`, `test`, `geom-qa`, `bs_lookdev preflight`, episode `--lint --json`, `--dump-all-layouts f0`, `--dump-retention-timeline`, `--params --json`, `--dump-beat-grid-manifest`, `bs_audio_master beat-grid`, `bs_retention_qa audit`, `bs_preflight preflight`, `bs_standards_qc check-episode-pngs`, `bs_shot_qc episode-live --strict-cicp`, and `bs_shot_qc audit-workspace`.
   - `make qc` — Runs full local delivery gate: `bs_lookdev gate`, `bs_preflight qa --audio --strict-peak`, `bs_shot_qc episode-gate`, `bs_standards_qc gate` (`Q1`–`Q10`), `bs_shot_qc editorial`, `bs_media verify-episode-bundle` / `verify-provenance` / `verify-render-guard`, `bs_shot_qc verify-manifest --require-vlm`, `check-episode-mp4s`, `check-captions`, `check-audio-qa`, `check-svg`, `check-jpeg`, `bs_brand_qc audit assets/brand`, `bs_retention_qa`, and `bs_seo_qc validate --all`.
   - `make smoke` / `make preview` / `make tune` — Fast visual-inspection renders: **HD `1280x720` PNG stills** (`--size 1280x720 --scale 1 --at f0,f30,f60`) in `clips/` by default, and **`640x360` (`360p`) @ `15fps`** (`PREVIEW_VIDEO_SIZE=640x360`, `PREVIEW_VIDEO_FPS=15`) when preview video is explicitly requested, with targeted `--crop`, `--pick`, `--set`, and `--params-json`. Final 8K60/1080p60 delivery renders are never run during `test`/`preflight`/`qc`.
+  - **Pre-Render Telemetry & Shot Inspection Workflow (`Adopted Reference Standard` — `3d-what-if-shorts` & `cartoon-directing-and-qc`)**: Complements `make preflight` / `make smoke` / `make qc` (live `tools/preflight/`, `tools/retention_qa/`, `tools/shot_qc/`) by running zero-GPU CPU 30fps `--motion` / `survey` telemetry before full renders, executing the fast `near` -> `build` -> `look` -> `REVIEW.md` shot inspection workflow, and auditing first/last-frame contact sheets against the 8-point continuity QC rubric.
 
 ---
 
@@ -170,6 +173,8 @@ videos/<video-name>/
   - **Archival M&E Stems**: Uncompressed 24-bit `48 kHz` stereo `pcm_s24le` WAV (`dialogue_ar_iq.wav`, `music_bed_48khz.wav`, `sfx_bus_48khz.wav`, `me_stem_48khz.wav`) inspected by pure-Blood RIFF/WAVE & `WAVE_FORMAT_EXTENSIBLE` (`0xFFFE`) validator (`components/audio_qc_core/wav.blood`, enforcing `wValidBitsPerSample == 24`, strict 24-bit container, and 6-byte stereo frame alignment) and locked to the episode's `120 BPM` unified `BeatGrid` (`BeatGrid.snap_ns()` in `components/timing/timing.blood`, `components/audio_beat_grid/`).
 - **Dialogue Intelligibility (`a4_speech_separation`, Gate `Q8`)**:
   - **`WCAG 2.2 SC 1.4.7`**: Minimum `>= 20.0 dB` speech-to-background separation enforced via sidechain auto-ducking (`components/audio_master/ducking_verify.blood`, `components/audio_qc_core/ducking_measure.blood`).
+- **Pure-Blood Procedural Foley & Envelope Auto-Ducking (`Adopted Reference Standard` — `3d-what-if-shorts`)**:
+  - **48 kHz Pure-Blood Procedural Foley**: Synthesize 48 kHz stereo pure-Blood procedural Foley (`impact`, `crack`, `burst`, `sizzle`, `whoosh`, `rumble`) on the exact same `t` timebase as 3D motion, paired with sample-accurate voiceover envelope auto-ducking (`1.0 / (1.0 + 1.64 * gain)`), complementing live mastering and `WCAG 2.2 SC 1.4.7` ducking verification (`components/audio_master/ducking_verify.blood`, `components/audio_qc_core/ducking_measure.blood`).
 
 ### 3.4 Accessibility, Ergonomics & Broadcast Safety
 
@@ -198,6 +203,7 @@ videos/<video-name>/
   - **Formats**: `SRT`, `WebVTT`, and `TTML 1.0` generated from single source of truth `episode.json#lip_sync_cues`.
   - **Language Tags**: `BCP 47` (`ar`, `en`) and `ISO 639-2` (`ara`, `eng`).
   - **`UAX #9` RTL BiDi Isolates**: Required inside Arabic timed captions (`LRI`/`PDI` `U+2066..U+2069`, `require_rtl_bidi_isolates: true` in `components/seo/caption_helpers.blood`, `components/engine_bridge/arabic_rtl_shaper.blood`, `components/layout/overlay_audit.blood`) and balanced `<bdi dir="ltr">` wrapping for mixed-direction HTML/diegetic text (`videos/iraq-digital-govt/chapters/ch01_overlays.blood`), while explicitly **forbidden** in copy-pasteable Markdown SEO/engagement files (`ENG_BIDI_ISOLATE` in `tools/seo_qc/engagement_checks.blood`).
+  - **Word-Level JSON Caption Timing (`Adopted Reference Standard` — `3d-what-if-shorts`)**: Sample-accurate word-level JSON caption timing synchronized to the same `t` timebase as procedural Foley and 3D motion, complementing live `episode.json#lip_sync_cues` and `SRT`/`WebVTT`/`TTML 1.0` generation (`components/seo/caption_*.blood`).
 
 ### 3.6 Perceptual Quality & Verification (`standards/contract.v1.json#perceptual_qc`)
 
@@ -218,6 +224,23 @@ videos/<video-name>/
   - **Banner Pillars**: `الخدمات الرقمية • الدفع الإلكتروني • المنصات`
   - **Emblem Geometry**: Flat-2D `#0000FF` 5-point star with `#FFD166` gold border (`stroke-width >= 40px`) + `#C6B4FC` counter-clockwise (`-35°`) interlocking orbital ring (`orbitBack` / `orbitFront`) and companion satellite circle (`r >= 58px`) on `#12002B` dark-indigo backdrop.
   - **7-Dimension 100/100 Brand QC (`bs_brand_qc`)**: File presence & sRGB `iCCP`+`cICP` (15), SVG hygiene & interlocking ring parity (15), Arabic editorial compliance (15), platform safe zones (`423px` YT / `624px` FB) & `<= 85%` circular avatar occupancy (15), 10/10 dual WCAG/APCA contrast (15), mobile downscale legibility at `24/32/40/48/88/98 px` (15), and visual pixel parity (10).
+
+### 3.8 Scene Directing, Motion Telemetry & Visual Continuity (`Adopted Reference Standards`)
+
+User-approved reference directing, pacing, and continuity standards adopted alongside live repository pipelines (`components/motion/`, `components/retention/`, `components/engine_bridge/frame_resolver.blood`, `tools/preflight/`, `tools/retention_qa/`, `tools/shot_qc/`):
+
+- **Motion, Pacing & Retention Telemetry (`Adopted Reference Standard` — `3d-what-if-shorts`)**:
+  - **CPU 30fps `--motion` / `survey` Telemetry**: Run zero-GPU 30fps CPU motion and framing analysis before full renders to measure sideways travel (`widths/s`) and framing dynamics.
+  - **Rest-Detection Gate**: Flag static holds where motion remains `< 0.17` widths/s and `< 8%` scale/s for `> 2.5s`.
+  - **Depth-Band Framing**: Track subject depth-band framing bounds (`< 85%` / `> 115%`) to maintain intentional visual scale and legibility.
+  - **One-View Rule & Frame-0 Visual Payoff**: Target `duration_s / 1.6` distinct visual evidence views per segment, and deliver the primary event or visual payoff from Frame 0.
+  - **Shot Inspection Workflow**: Follow the fast `near` -> `build` -> `look` -> `REVIEW.md` inspection sequence (spot-check contact frames -> run CPU telemetry/mix checks -> review contact sheets and per-second evidence) prior to full renders.
+- **Scene Directing & Continuity (`Adopted Reference Standard` — `cartoon-directing-and-qc`)**:
+  - **Stateless `f(t)` Pure-Time Evaluation**: Model every shot as a deterministic pure function of time `t` with zero mutable frame-to-frame state so frames render safely in any order and per-shot caches remain valid.
+  - **Decoupled Shot Timing (`name seconds speed`)**: Keep shot name, duration (`seconds`), and playback `speed` multipliers decoupled from 3D scene geometry so pacing edits never require rewriting scene code.
+  - **Layered Micro-Acting Beats**: Stagger reaction choreography rather than firing all motion simultaneously—lead with eyes/focus shift -> head `back` overshoot -> 2-frame blink swap to mask state transitions -> secondary body settle (maintaining continuous subtle micro-life with zero dead frames).
+  - **Off-Axis Camera Grammar**: Avoid flat frontal staging via `0.4–0.8 m` off-axis offset, `> 30°` cut contrast across adjacent cuts, `0.8–1.2 s` eased camera moves, `0.1–0.2 m/s` subtle creep during holds, and damped sinusoidal impact shake.
+  - **8-Point Contact-Sheet Continuity QC**: Audit first/last-frame contact sheets across shots to verify: (1) immediate 1-second readability of subject and action, (2) clear line of sight without foreground obstructions, (3) balanced subject scale with directional lead room, (4) solid grounding and anchored contact shadows, (5) clean subject lighting, (6) true background perspective depth, (7) clear visual delta between adjacent frames/beats, and (8) reserved text/caption safe bands kept free of key visual subjects.
 
 ---
 
@@ -294,3 +317,5 @@ All Stitch Loops and coding agents operating on `mustafa-phd/bs` MUST follow the
 | **Unaudited `std.crypto`, `http.tls`, `tls.io` & Raw `Fs.read`** | **Forbidden** | Structurally banned across the workspace by `pipeline/structural_audit_rules.blood`; use pure-Blood `bs.security.sha256` and FD-based `bs.security.read_*_guarded*` instead. | `pipeline/structural_audit_rules.blood`, `components/security/` |
 | **`Smoothstep` Camera/Motion Easing** | **Rejected** | Replaced by physically grounded spring and ballistic deceleration curves (`eval_spring`, `eval_ballistic_decel`) for realistic documentary motion. | `components/motion/timing_springs.blood` |
 | **Invented Host Names (`د. مصطفى`) & `avatarPerimeterRing` in Brand Assets** | **Forbidden** | Channel branding strictly uses `الفرقدي العراقي` and the flat-2D interlocking orbital ring without invented host titles or outer perimeter rings. | `tools/brand_qc/rubric.blood` |
+| **`1080x1920` Vertical Shorts Aspect/Render Profile (`3d-what-if-shorts`)** | **Rejected (Main Episodes)** | Not used for `mustafa-phd/bs` main 16:9 YouTube (`8K60` H.265) and Facebook (`1080p60` H.264) episodes; retained strictly as a reference for vertical Shorts. | `standards/contract.v1.json`, `components/export/profiles.blood` |
+| **`cartoon-shorts` C++20/OpenGL 4.1 Engine, Characters, Sets & `1080x1920` Assets** | **Rejected / Prohibited** | Not used; `mustafa-phd/bs` uses native Blood + Bloodshot instead, and `cartoon-shorts/LICENSE.txt` prohibits redistributing its source files or assets (only its original directing & continuity principles were adopted). | `workspace.blood`, `STANDARDS_AND_ARCHITECTURE.md` (Section 3.8) |
