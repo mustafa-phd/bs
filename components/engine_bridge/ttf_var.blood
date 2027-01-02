@@ -1,0 +1,387 @@
+/// Pure-Blood OpenType Variable Font engine (`fvar`, `avar`, `gvar` + IUP, and `HVAR`)
+/// for `bs.engine_bridge`. Instantiates requested `wght` coordinates (`700`, `800`, etc.)
+/// on simple and composite TrueType outlines and advance widths with strict bounds checking.
+namespace bs.engine_bridge
+
+priv fn be_i32_var(b: [u8], off: u64) -> i64 {
+    if off + 4u64 > b.len() { return 0i64 }
+    let u = be_u32(b, off)
+    if u >= 2147483648u64 { u.to_i64() - 4294967296i64 } else { u.to_i64() }
+}
+
+priv fn be_fixed_16_16(b: [u8], off: u64) -> f64 { be_i32_var(b, off).to_f64() / 65536.0 }
+priv fn be_f2dot14(b: [u8], off: u64) -> f64 { be_i16(b, off).to_f64() / 16384.0 }
+
+/// Parses `fvar` table to locate the `wght` axis index and `(min, default, max)` bounds.
+priv fn parse_fvar_wght_info(b: [u8], fvar_off: u64) -> (u64, i64, f64, f64, f64) {
+    if fvar_off == 0u64 || fvar_off + 16u64 > b.len() { return (0u64, -1i64, 400.0, 400.0, 400.0) }
+    let maj = be_u16(b, fvar_off)
+    let axes_off = be_u16(b, fvar_off + 4u64)
+    let axis_cnt = be_u16(b, fvar_off + 8u64)
+    let axis_sz = be_u16(b, fvar_off + 10u64)
+    if maj != 1u64 || axes_off < 16u64 || axis_cnt == 0u64 || axis_sz < 20u64
+        || fvar_off + axes_off + axis_cnt * axis_sz > b.len()
+    {
+        return (0u64, -1i64, 400.0, 400.0, 400.0)
+    }
+    for a in 0u64..axis_cnt {
+        let ao = fvar_off + axes_off + a * axis_sz
+        if tag_eq(b, ao, 119u8, 103u8, 104u8, 116u8) {
+            return (axis_cnt, a.to_i64(), be_fixed_16_16(b, ao + 4u64), be_fixed_16_16(b, ao + 8u64), be_fixed_16_16(b, ao + 12u64))
+        }
+    }
+    (axis_cnt, -1i64, 400.0, 400.0, 400.0)
+}
+
+/// Applies `avar` piecewise-linear coordinate mapping for `axis_idx` if present and valid.
+priv fn apply_avar_mapping(b: [u8], avar_off: u64, axis_idx: u64, norm: f64) -> f64 {
+    if avar_off == 0u64 || avar_off + 8u64 > b.len() || be_u16(b, avar_off) != 1u64 { return norm }
+    let ac = be_u16(b, avar_off + 6u64)
+    if axis_idx >= ac { return norm }
+    let cur = avar_off + 8u64
+    for a in 0u64..ac {
+        if cur + 2u64 > b.len() { return norm }
+        let pcnt = be_u16(b, cur)
+        cur += 2u64
+        if cur + pcnt * 4u64 > b.len() { return norm }
+        if a == axis_idx {
+            if pcnt < 2u64 { return norm }
+            let f0 = be_f2dot14(b, cur); let t0 = be_f2dot14(b, cur + 2u64)
+            if norm <= f0 { return t0 }
+            let prev_f = f0; let prev_t = t0
+            for p in 1u64..pcnt {
+                let cf = be_f2dot14(b, cur + p * 4u64)
+                let ct = be_f2dot14(b, cur + p * 4u64 + 2u64)
+                if norm <= cf {
+                    if std.f64.abs(cf - prev_f) < 1e-9 { return ct }
+                    return prev_t + ((norm - prev_f) / (cf - prev_f)) * (ct - prev_t)
+                }
+                prev_f = cf; prev_t = ct
+            }
+            return prev_t
+        }
+        cur += pcnt * 4u64
+    }
+    norm
+}
+
+/// Computes the normalized `[-1.0, 1.0]` `wght` variation coordinate (after `fvar` + `avar`).
+pub fn ttf_normalized_wght(font: TtfFont) -> f64 {
+    if font.wght_axis_idx < 0i64 || font.fvar_axis_count == 0u64 { return 0.0 }
+    let w = std.num.clamp(font.wght_value, font.wght_min, font.wght_max)
+    let raw_norm = if w < font.wght_default && font.wght_default > font.wght_min {
+        (w - font.wght_default) / (font.wght_default - font.wght_min)
+    } else if w > font.wght_default && font.wght_max > font.wght_default {
+        (w - font.wght_default) / (font.wght_max - font.wght_default)
+    } else {
+        0.0
+    }
+    if std.f64.abs(raw_norm) < 1e-9 { return 0.0 }
+    std.num.clamp(apply_avar_mapping(font.data.view_of(), font.avar_off, font.wght_axis_idx.to_u64(), raw_norm), -1.0, 1.0)
+}
+
+priv fn region_axis_scalar(v: f64, st: f64, pk: f64, en: f64) -> f64 {
+    if pk == 0.0 || v == pk { return 1.0 }
+    if v <= st || v >= en { return 0.0 }
+    if v < pk {
+        if pk == st { 0.0 } else { (v - st) / (pk - st) }
+    } else {
+        if en == pk { 0.0 } else { (en - v) / (en - pk) }
+    }
+}
+
+/// Evaluates the `HVAR` advance-width delta in font units for `gid` at `font.wght_value`.
+pub fn ttf_hvar_advance_delta(font: TtfFont, gid: u64) -> f64 {
+    if font.hvar_off == 0u64 || font.wght_axis_idx < 0i64 { return 0.0 }
+    let norm = ttf_normalized_wght(font)
+    if std.f64.abs(norm) < 1e-9 { return 0.0 }
+    let b = font.data.view_of()
+    let h = font.hvar_off
+    if h + 20u64 > b.len() || be_u16(b, h) != 1u64 { return 0.0 }
+    let ivs_rel = be_u32(b, h + 4u64)
+    let adv_map_rel = be_u32(b, h + 8u64)
+    if ivs_rel == 0u64 || h + ivs_rel + 8u64 > b.len() { return 0.0 }
+
+    let outer_idx = 0u64
+    let inner_idx = gid
+    if adv_map_rel != 0u64 {
+        let am = h + adv_map_rel
+        if am + 4u64 > b.len() { return 0.0 }
+        let afmt = b[am].to_u64()
+        let efmt = b[am + 1u64].to_u64()
+        let inner_bits = (efmt % 16u64) + 1u64
+        let entry_sz = ((efmt / 16u64) % 4u64) + 1u64
+        let (mcnt, entries_off) = if afmt == 0u64 {
+            (be_u16(b, am + 2u64), am + 4u64)
+        } else if afmt == 1u64 && am + 6u64 <= b.len() {
+            (be_u32(b, am + 2u64), am + 6u64)
+        } else {
+            return 0.0
+        }
+        if mcnt == 0u64 { return 0.0 }
+        let idx = if gid < mcnt { gid } else { mcnt - 1u64 }
+        let epos = entries_off + idx * entry_sz
+        if epos + entry_sz > b.len() { return 0.0 }
+        let val = 0u64
+        for k in 0u64..entry_sz { val = val * 256u64 + b[epos + k].to_u64() }
+        let div = 1u64
+        for _ in 0u64..inner_bits { div *= 2u64 }
+        outer_idx = val / div
+        inner_idx = val % div
+    }
+
+    let ivs = h + ivs_rel
+    if be_u16(b, ivs) != 1u64 { return 0.0 }
+    let reg_rel = be_u32(b, ivs + 2u64)
+    let data_cnt = be_u16(b, ivs + 6u64)
+    if outer_idx >= data_cnt || ivs + 8u64 + (outer_idx + 1u64) * 4u64 > b.len() { return 0.0 }
+    let reg = ivs + reg_rel
+    if reg + 4u64 > b.len() { return 0.0 }
+    let reg_ac = be_u16(b, reg)
+    let reg_cnt = be_u16(b, reg + 2u64)
+    let data_rel = be_u32(b, ivs + 8u64 + outer_idx * 4u64)
+    if data_rel == 0u64 { return 0.0 }
+    let dsub = ivs + data_rel
+    if dsub + 6u64 > b.len() { return 0.0 }
+    let item_cnt = be_u16(b, dsub)
+    let word_cnt_raw = be_u16(b, dsub + 2u64)
+    let long_words = (word_cnt_raw / 32768u64) % 2u64 == 1u64
+    let word_cnt = word_cnt_raw % 32768u64
+    let ric = be_u16(b, dsub + 4u64)
+    if inner_idx >= item_cnt || word_cnt > ric || dsub + 6u64 + ric * 2u64 > b.len() { return 0.0 }
+    let row_sz = if long_words { word_cnt * 4u64 + (ric - word_cnt) * 2u64 } else { word_cnt * 2u64 + (ric - word_cnt) }
+    let row_off = dsub + 6u64 + ric * 2u64 + inner_idx * row_sz
+    if row_off + row_sz > b.len() { return 0.0 }
+
+    let total: f64 = 0.0
+    let w_idx = font.wght_axis_idx.to_u64()
+    let dp = row_off
+    for k in 0u64..ric {
+        let ridx = be_u16(b, dsub + 6u64 + k * 2u64)
+        let delta: i64 = if long_words {
+            if k < word_cnt { let v = be_i32_var(b, dp); dp += 4u64; v }
+            else { let v = be_i16(b, dp); dp += 2u64; v }
+        } else {
+            if k < word_cnt { let v = be_i16(b, dp); dp += 2u64; v }
+            else { let raw = b[dp].to_i64(); dp += 1u64; if raw >= 128i64 { raw - 256i64 } else { raw } }
+        }
+        if ridx >= reg_cnt { continue }
+        let sc: f64 = 1.0
+        for a in 0u64..reg_ac {
+            let ao = reg + 4u64 + (ridx * reg_ac + a) * 6u64
+            if ao + 6u64 > b.len() { sc = 0.0; break }
+            let v = if a == w_idx { norm } else { 0.0 }
+            sc *= region_axis_scalar(v, be_f2dot14(b, ao), be_f2dot14(b, ao + 2u64), be_f2dot14(b, ao + 4u64))
+            if sc == 0.0 { break }
+        }
+        total += delta.to_f64() * sc
+    }
+    total
+}
+
+priv fn read_packed_points(b: [u8], pos: u64, limit: u64) -> (bool, Vec<u64>, u64) {
+    if pos >= limit || pos >= b.len() { return (false, [], pos) }
+    let first = b[pos].to_u64()
+    let cur = pos + 1u64
+    if first == 0u64 { return (true, [], cur) }
+    let count = if first >= 128u64 {
+        if cur >= limit || cur >= b.len() { return (false, [], cur) }
+        let lo = b[cur].to_u64(); cur += 1u64
+        (first - 128u64) * 256u64 + lo
+    } else { first }
+    let pts: Vec<u64> = Vec.with_capacity(count)
+    let acc = 0u64
+    while pts.len() < count && cur < limit && cur < b.len() {
+        let ctrl = b[cur].to_u64(); cur += 1u64
+        let is_16 = ctrl >= 128u64
+        let run_len = (ctrl % 128u64) + 1u64
+        for _ in 0u64..run_len {
+            if pts.len() >= count { break }
+            if is_16 {
+                if cur + 2u64 > limit || cur + 2u64 > b.len() { return (false, pts, cur) }
+                acc += be_u16(b, cur); cur += 2u64
+            } else {
+                if cur >= limit || cur >= b.len() { return (false, pts, cur) }
+                acc += b[cur].to_u64(); cur += 1u64
+            }
+            pts.push(acc)
+        }
+    }
+    (false, pts, cur)
+}
+
+priv fn read_packed_deltas(b: [u8], pos: u64, limit: u64, count: u64) -> (Vec<f64>, u64) {
+    let out: Vec<f64> = Vec.with_capacity(count)
+    let cur = pos
+    while out.len() < count && cur < limit && cur < b.len() {
+        let ctrl = b[cur].to_u64(); cur += 1u64
+        let is_zero = (ctrl / 128u64) % 2u64 == 1u64
+        let is_word = (ctrl / 64u64) % 2u64 == 1u64
+        let run_len = (ctrl % 64u64) + 1u64
+        for _ in 0u64..run_len {
+            if out.len() >= count { break }
+            if is_zero {
+                out.push(0.0)
+            } else if is_word {
+                if cur + 2u64 > limit || cur + 2u64 > b.len() { return (out, cur) }
+                out.push(be_i16(b, cur).to_f64()); cur += 2u64
+            } else {
+                if cur >= limit || cur >= b.len() { return (out, cur) }
+                let raw = b[cur].to_i64(); cur += 1u64
+                out.push((if raw >= 128i64 { raw - 256i64 } else { raw }).to_f64())
+            }
+        }
+    }
+    (out, cur)
+}
+
+priv fn iup_contour_axis(orig: Vec<f64>, mut delta: Vec<f64>, touched: Vec<bool>, start: u64, end_inc: u64) {
+    let t_idxs: Vec<u64> = []
+    for p in start..=end_inc { if p < touched.len() && touched[p] { t_idxs.push(p) } }
+    if t_idxs.is_empty() { return }
+    if t_idxs.len() == 1u64 {
+        let d = delta[t_idxs[0]]
+        for p in start..=end_inc { if p < delta.len() { delta[p] = d } }
+        return
+    }
+    let nt = t_idxs.len()
+    for ti in 0u64..nt {
+        let p0 = t_idxs[ti]; let p1 = t_idxs[(ti + 1u64) % nt]
+        let c0 = orig[p0]; let c1 = orig[p1]
+        let d0 = delta[p0]; let d1 = delta[p1]
+        let u = if p0 == end_inc { start } else { p0 + 1u64 }
+        while u != p1 {
+            let cu = orig[u]
+            if std.f64.abs(c0 - c1) < 1e-9 {
+                delta[u] = if std.f64.abs(d0 - d1) < 1e-9 { d0 } else { 0.0 }
+            } else if cu <= std.num.min(c0, c1) {
+                delta[u] = if c0 < c1 { d0 } else { d1 }
+            } else if cu >= std.num.max(c0, c1) {
+                delta[u] = if c0 > c1 { d0 } else { d1 }
+            } else {
+                delta[u] = d0 + ((cu - c0) / (c1 - c0)) * (d1 - d0)
+            }
+            u = if u == end_inc { start } else { u + 1u64 }
+        }
+    }
+}
+
+/// Evaluates `gvar` point deltas `(dx, dy)` for glyph `gid` (length `n_pts`).
+/// When `ends` is non-empty (simple glyph), applies TrueType IUP interpolation per contour.
+/// When `ends` is empty (composite glyph), returns raw component translation deltas.
+pub fn ttf_gvar_glyph_deltas(
+    font: TtfFont, gid: u64, n_pts: u64, orig_xs: Vec<f64>, orig_ys: Vec<f64>, ends: Vec<u64>,
+) -> (Vec<f64>, Vec<f64>) {
+    let acc_dx: Vec<f64> = Vec.filled(n_pts, 0.0)
+    let acc_dy: Vec<f64> = Vec.filled(n_pts, 0.0)
+    if font.gvar_off == 0u64 || font.wght_axis_idx < 0i64 || n_pts == 0u64 { return (acc_dx, acc_dy) }
+    let norm = ttf_normalized_wght(font)
+    if std.f64.abs(norm) < 1e-9 { return (acc_dx, acc_dy) }
+    let b = font.data.view_of()
+    let g = font.gvar_off
+    if g + 20u64 > b.len() || be_u16(b, g) != 1u64 { return (acc_dx, acc_dy) }
+    let ac = be_u16(b, g + 4u64)
+    let stc = be_u16(b, g + 6u64)
+    let sto = be_u32(b, g + 8u64)
+    let gcnt = be_u16(b, g + 12u64)
+    let flags = be_u16(b, g + 14u64)
+    let gdo = be_u32(b, g + 16u64)
+    if ac == 0u64 || gid >= gcnt { return (acc_dx, acc_dy) }
+    let (d0, d1) = if (flags % 2u64) == 0u64 {
+        let o = g + 20u64 + gid * 2u64
+        if o + 4u64 > b.len() { return (acc_dx, acc_dy) }
+        (be_u16(b, o) * 2u64, be_u16(b, o + 2u64) * 2u64)
+    } else {
+        let o = g + 20u64 + gid * 4u64
+        if o + 8u64 > b.len() { return (acc_dx, acc_dy) }
+        (be_u32(b, o), be_u32(b, o + 4u64))
+    }
+    if d0 >= d1 || g + gdo + d1 > b.len() { return (acc_dx, acc_dy) }
+    let gvd = g + gdo + d0
+    let gvd_end = g + gdo + d1
+    if gvd + 4u64 > gvd_end { return (acc_dx, acc_dy) }
+    let tv_raw = be_u16(b, gvd)
+    let has_shared_pts = (tv_raw / 32768u64) % 2u64 == 1u64
+    let tv_cnt = tv_raw % 4096u64
+    let ser_pos = gvd + be_u16(b, gvd + 2u64)
+    if ser_pos > gvd_end { return (acc_dx, acc_dy) }
+    let shared_all = true
+    let shared_pts: Vec<u64> = []
+    if has_shared_pts {
+        let (sa, sp, nxt) = read_packed_points(b, ser_pos, gvd_end)
+        shared_all = sa; shared_pts = sp; ser_pos = nxt
+    }
+    let total_pts = n_pts + 4u64
+    let w_idx = font.wght_axis_idx.to_u64()
+    let hdr_pos = gvd + 4u64
+    for _ in 0u64..tv_cnt {
+        if hdr_pos + 4u64 > gvd_end { break }
+        let vdata_sz = be_u16(b, hdr_pos)
+        let tidx = be_u16(b, hdr_pos + 2u64)
+        hdr_pos += 4u64
+        let emb_peak = (tidx / 32768u64) % 2u64 == 1u64
+        let has_inter = (tidx / 16384u64) % 2u64 == 1u64
+        let priv_pts = (tidx / 8192u64) % 2u64 == 1u64
+        let s_idx = tidx % 4096u64
+        let peak_off = if emb_peak { let po = hdr_pos; hdr_pos += ac * 2u64; po } else {
+            if s_idx >= stc { break }
+            g + sto + s_idx * ac * 2u64
+        }
+        let start_off = if has_inter { let so = hdr_pos; hdr_pos += ac * 2u64; so } else { 0u64 }
+        let end_off = if has_inter { let eo = hdr_pos; hdr_pos += ac * 2u64; eo } else { 0u64 }
+        if hdr_pos > gvd_end || peak_off + ac * 2u64 > b.len() { break }
+        let t_end = ser_pos + vdata_sz
+        if t_end > gvd_end { break }
+        let sc: f64 = 1.0
+        for a in 0u64..ac {
+            let pk = be_f2dot14(b, peak_off + a * 2u64)
+            let v = if a == w_idx { norm } else { 0.0 }
+            if has_inter {
+                sc *= region_axis_scalar(v, be_f2dot14(b, start_off + a * 2u64), pk, be_f2dot14(b, end_off + a * 2u64))
+            } else {
+                if pk == 0.0 || v == pk { continue }
+                if v == 0.0 || (v < 0.0 && pk > 0.0) || (v > 0.0 && pk < 0.0) || std.f64.abs(v) > std.f64.abs(pk) {
+                    sc = 0.0; break
+                }
+                sc *= v / pk
+            }
+            if sc == 0.0 { break }
+        }
+        if sc != 0.0 {
+            let dp = ser_pos
+            let (all_pts, pts) = if priv_pts {
+                let (pa, pp, nxt) = read_packed_points(b, dp, t_end)
+                dp = nxt; (pa, pp)
+            } else { (shared_all, shared_pts.clone()) }
+            let dcnt = if all_pts { total_pts } else { pts.len() }
+            let (dxs, dp2) = read_packed_deltas(b, dp, t_end, dcnt)
+            let (dys, _) = read_packed_deltas(b, dp2, t_end, dcnt)
+            let tdx: Vec<f64> = Vec.filled(n_pts, 0.0)
+            let tdy: Vec<f64> = Vec.filled(n_pts, 0.0)
+            if all_pts {
+                let lim = std.num.min(n_pts, std.num.min(dxs.len(), dys.len()))
+                for i in 0u64..lim { tdx[i] = dxs[i]; tdy[i] = dys[i] }
+            } else {
+                let touched: Vec<bool> = Vec.filled(n_pts, false)
+                let lim = std.num.min(pts.len(), std.num.min(dxs.len(), dys.len()))
+                for i in 0u64..lim {
+                    let pi = pts[i]
+                    if pi < n_pts { tdx[pi] = dxs[i]; tdy[pi] = dys[i]; touched[pi] = true }
+                }
+                if !ends.is_empty() && orig_xs.len() == n_pts && orig_ys.len() == n_pts {
+                    let c_start = 0u64
+                    for end_pt in ends {
+                        if end_pt < n_pts && end_pt >= c_start {
+                            iup_contour_axis(orig_xs, mut tdx, touched, c_start, end_pt)
+                            iup_contour_axis(orig_ys, mut tdy, touched, c_start, end_pt)
+                        }
+                        c_start = end_pt + 1u64
+                    }
+                }
+            }
+            for i in 0u64..n_pts { acc_dx[i] += sc * tdx[i]; acc_dy[i] += sc * tdy[i] }
+        }
+        ser_pos = t_end
+    }
+    (acc_dx, acc_dy)
+}

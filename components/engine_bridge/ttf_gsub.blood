@@ -1,0 +1,405 @@
+/// Pure-Blood OpenType `GSUB` execution engine for LookupTypes `1`, `2`, `4`, `5`, and `6`
+/// plus optional `GDEF` mark-class filtering (`bs.engine_bridge`).
+namespace bs.engine_bridge
+
+priv fn gdef_glyph_class(b: [u8], gdef_off: u64, gid: u64) -> u64 {
+    if gdef_off == 0u64 || gdef_off + 12u64 > b.len() { return 0u64 }
+    let cdef_rel = be_u16(b, gdef_off + 4u64)
+    if cdef_rel == 0u64 { return 0u64 }
+    class_def_lookup(b, gdef_off + cdef_rel, gid)
+}
+
+priv fn class_def_lookup(b: [u8], cdef_off: u64, gid: u64) -> u64 {
+    if cdef_off == 0u64 || cdef_off + 4u64 > b.len() { return 0u64 }
+    let fmt = be_u16(b, cdef_off)
+    if fmt == 1u64 {
+        if cdef_off + 6u64 > b.len() { return 0u64 }
+        let start_gid = be_u16(b, cdef_off + 2u64)
+        let cnt = be_u16(b, cdef_off + 4u64)
+        if gid >= start_gid && gid - start_gid < cnt {
+            return be_u16(b, cdef_off + 6u64 + (gid - start_gid) * 2u64)
+        }
+        return 0u64
+    }
+    if fmt == 2u64 {
+        let rcnt = be_u16(b, cdef_off + 2u64)
+        for i in 0u64..rcnt {
+            let rec = cdef_off + 4u64 + i * 6u64
+            if rec + 6u64 > b.len() { break }
+            if gid >= be_u16(b, rec) && gid <= be_u16(b, rec + 2u64) {
+                return be_u16(b, rec + 4u64)
+            }
+        }
+    }
+    0u64
+}
+
+priv fn is_ignored_glyph(b: [u8], gdef_off: u64, lookup_flag: u64, gid: u64) -> bool {
+    ((lookup_flag / 8u64) % 2u64) == 1u64 && gdef_glyph_class(b, gdef_off, gid) == 3u64
+}
+
+priv fn next_non_ignored(b: [u8], gdef_off: u64, lflag: u64, gids: Vec<u64>, start: u64) -> Option<u64> {
+    let p = start
+    while p < gids.len() {
+        if !is_ignored_glyph(b, gdef_off, lflag, gids[p]) { return .Some(p) }
+        p += 1u64
+    }
+    .None
+}
+
+priv fn prev_non_ignored(b: [u8], gdef_off: u64, lflag: u64, gids: Vec<u64>, before: u64) -> Option<u64> {
+    let p = before
+    while p > 0u64 {
+        p -= 1u64
+        if !is_ignored_glyph(b, gdef_off, lflag, gids[p]) { return .Some(p) }
+    }
+    .None
+}
+
+priv fn match_single_sub(b: [u8], sub: u64, gid: u64) -> Option<u64> {
+    if sub + 6u64 > b.len() { return .None }
+    let fmt = be_u16(b, sub)
+    let cov = sub + be_u16(b, sub + 2u64)
+    let .Some(cidx) = coverage_index(b, cov, gid) else { return .None }
+    if fmt == 1u64 {
+        let delta = be_i16(b, sub + 4u64)
+        return .Some(((gid.to_i64() + delta) % 65536i64 + 65536i64).to_u64() % 65536u64)
+    }
+    if fmt == 2u64 {
+        let cnt = be_u16(b, sub + 4u64)
+        if cidx < cnt && sub + 6u64 + (cidx + 1u64) * 2u64 <= b.len() {
+            return .Some(be_u16(b, sub + 6u64 + cidx * 2u64))
+        }
+    }
+    .None
+}
+
+priv fn match_multiple_sub(b: [u8], sub: u64, gid: u64) -> Option<Vec<u64>> {
+    if sub + 6u64 > b.len() || be_u16(b, sub) != 1u64 { return .None }
+    let cov = sub + be_u16(b, sub + 2u64)
+    let .Some(cidx) = coverage_index(b, cov, gid) else { return .None }
+    let seq_cnt = be_u16(b, sub + 4u64)
+    if cidx >= seq_cnt || sub + 6u64 + (cidx + 1u64) * 2u64 > b.len() { return .None }
+    let seq = sub + be_u16(b, sub + 6u64 + cidx * 2u64)
+    if seq + 2u64 > b.len() { return .None }
+    let gcnt = be_u16(b, seq)
+    if seq + 2u64 + gcnt * 2u64 > b.len() { return .None }
+    let out: Vec<u64> = Vec.with_capacity(gcnt)
+    for k in 0u64..gcnt { out.push(be_u16(b, seq + 2u64 + k * 2u64)) }
+    .Some(out)
+}
+
+priv fn match_ligature_sub(b: [u8], gdef_off: u64, lflag: u64, sub: u64, gids: Vec<u64>, pos: u64) -> Option<(Vec<u64>, u64)> {
+    if sub + 6u64 > b.len() || be_u16(b, sub) != 1u64 { return .None }
+    let cov = sub + be_u16(b, sub + 2u64)
+    let .Some(cidx) = coverage_index(b, cov, gids[pos]) else { return .None }
+    let set_cnt = be_u16(b, sub + 4u64)
+    if cidx >= set_cnt || sub + 6u64 + (cidx + 1u64) * 2u64 > b.len() { return .None }
+    let lset = sub + be_u16(b, sub + 6u64 + cidx * 2u64)
+    if lset + 2u64 > b.len() { return .None }
+    let lcnt = be_u16(b, lset)
+    for li in 0u64..lcnt {
+        if lset + 2u64 + (li + 1u64) * 2u64 > b.len() { break }
+        let lig = lset + be_u16(b, lset + 2u64 + li * 2u64)
+        if lig + 4u64 > b.len() { continue }
+        let lig_gid = be_u16(b, lig)
+        let comp_cnt = be_u16(b, lig + 2u64)
+        if comp_cnt < 2u64 || lig + 4u64 + (comp_cnt - 1u64) * 2u64 > b.len() { continue }
+        let cur_p = pos
+        let skipped: Vec<u64> = []
+        let ok = for ci in 1u64..comp_cnt {
+            let want = be_u16(b, lig + 4u64 + (ci - 1u64) * 2u64)
+            let scan = cur_p + 1u64
+            let found = false
+            while scan < gids.len() {
+                if is_ignored_glyph(b, gdef_off, lflag, gids[scan]) {
+                    skipped.push(gids[scan])
+                    scan += 1u64
+                } else {
+                    if gids[scan] == want { cur_p = scan; found = true }
+                    break
+                }
+            }
+            if !found { break false }
+        } else { true }
+        if ok {
+            let rep: Vec<u64> = Vec.with_capacity(1u64 + skipped.len())
+            rep.push(lig_gid)
+            for mk in skipped { rep.push(mk) }
+            return .Some((rep, cur_p - pos + 1u64))
+        }
+    }
+    .None
+}
+
+priv fn apply_nested_subst_records(
+    font: TtfFont, b: [u8], gids: Vec<u64>, input_positions: Vec<u64>, recs_off: u64, subst_cnt: u64, depth: u64,
+) -> (Vec<u64>, u64) {
+    let cur = gids.clone()
+    let shift: i64 = 0i64
+    for ri in 0u64..subst_cnt {
+        let roff = recs_off + ri * 4u64
+        if roff + 4u64 > b.len() { break }
+        let seq_idx = be_u16(b, roff)
+        let nested_lidx = be_u16(b, roff + 2u64)
+        if seq_idx >= input_positions.len() || nested_lidx >= font.gsub_lookup_offs.len() { continue }
+        let orig_p = input_positions[seq_idx].to_i64() + shift
+        if orig_p < 0i64 { continue }
+        let target = orig_p.to_u64()
+        if target >= cur.len() { continue }
+        let nested_loff = font.gsub_lookup_offs[nested_lidx]
+        if apply_lookup_at(font, nested_loff, cur, target, depth + 1u64) is .Some((rep, consumed)) {
+            let rebuilt: Vec<u64> = Vec.with_capacity(cur.len() + rep.len())
+            for k in 0u64..target { rebuilt.push(cur[k]) }
+            for g in rep { rebuilt.push(g) }
+            let after = std.num.min(cur.len(), target + consumed)
+            for k in after..cur.len() { rebuilt.push(cur[k]) }
+            shift += rep.len().to_i64() - consumed.to_i64()
+            cur = rebuilt
+        }
+    }
+    let last_orig = if input_positions.is_empty() { 0u64 } else { input_positions[input_positions.len() - 1u64] }
+    let min_next = if input_positions.is_empty() { 1u64 } else { input_positions[0] + 1u64 }
+    let next_i = std.num.max(min_next, std.num.max(0i64, last_orig.to_i64() + shift + 1i64).to_u64())
+    (cur, next_i)
+}
+
+priv fn match_context_sub(font: TtfFont, b: [u8], lflag: u64, sub: u64, gids: Vec<u64>, pos: u64) -> Option<(Vec<u64>, u64, u64)> {
+    if sub + 6u64 > b.len() { return .None }
+    let fmt = be_u16(b, sub)
+    if fmt == 3u64 {
+        let gcnt = be_u16(b, sub + 2u64)
+        let scnt = be_u16(b, sub + 4u64)
+        if gcnt == 0u64 || sub + 6u64 + gcnt * 2u64 + scnt * 4u64 > b.len() { return .None }
+        let positions: Vec<u64> = Vec.with_capacity(gcnt)
+        let cur_p = pos
+        for j in 0u64..gcnt {
+            if j > 0u64 {
+                let .Some(np) = next_non_ignored(b, font.gdef_off, lflag, gids, cur_p + 1u64) else { return .None }
+                cur_p = np
+            }
+            if coverage_index(b, sub + be_u16(b, sub + 6u64 + j * 2u64), gids[cur_p]).is_none() { return .None }
+            positions.push(cur_p)
+        }
+        return .Some((positions, sub + 6u64 + gcnt * 2u64, scnt))
+    }
+    if fmt == 1u64 || fmt == 2u64 {
+        let .Some(cidx) = coverage_index(b, sub + be_u16(b, sub + 2u64), gids[pos]) else { return .None }
+        let cdef_off = if fmt == 2u64 { sub + be_u16(b, sub + 4u64) } else { 0u64 }
+        let set_cnt = be_u16(b, sub + (if fmt == 2u64 { 6u64 } else { 4u64 }))
+        let set_idx = if fmt == 2u64 { class_def_lookup(b, cdef_off, gids[pos]) } else { cidx }
+        let arr_base = sub + (if fmt == 2u64 { 8u64 } else { 6u64 })
+        if set_idx >= set_cnt || arr_base + (set_idx + 1u64) * 2u64 > b.len() { return .None }
+        let rset_rel = be_u16(b, arr_base + set_idx * 2u64)
+        if rset_rel == 0u64 { return .None }
+        let rset = sub + rset_rel
+        if rset + 2u64 > b.len() { return .None }
+        let rcnt = be_u16(b, rset)
+        for ri in 0u64..rcnt {
+            if rset + 2u64 + (ri + 1u64) * 2u64 > b.len() { break }
+            let rule = rset + be_u16(b, rset + 2u64 + ri * 2u64)
+            if rule + 4u64 > b.len() { continue }
+            let gcnt = be_u16(b, rule)
+            let scnt = be_u16(b, rule + 2u64)
+            if gcnt == 0u64 || rule + 4u64 + (gcnt - 1u64) * 2u64 + scnt * 4u64 > b.len() { continue }
+            let positions: Vec<u64> = Vec.with_capacity(gcnt)
+            positions.push(pos)
+            let cur_p = pos
+            let ok = for j in 1u64..gcnt {
+                let .Some(np) = next_non_ignored(b, font.gdef_off, lflag, gids, cur_p + 1u64) else { break false }
+                cur_p = np
+                let want = be_u16(b, rule + 4u64 + (j - 1u64) * 2u64)
+                let got = if fmt == 2u64 { class_def_lookup(b, cdef_off, gids[cur_p]) } else { gids[cur_p] }
+                if got != want { break false }
+                positions.push(cur_p)
+            } else { true }
+            if ok { return .Some((positions, rule + 4u64 + (gcnt - 1u64) * 2u64, scnt)) }
+        }
+    }
+    .None
+}
+
+priv fn match_chain_context_sub(font: TtfFont, b: [u8], lflag: u64, sub: u64, gids: Vec<u64>, pos: u64) -> Option<(Vec<u64>, u64, u64)> {
+    if sub + 6u64 > b.len() { return .None }
+    let fmt = be_u16(b, sub)
+    if fmt == 3u64 {
+        let p = sub + 2u64
+        let bcnt = be_u16(b, p); p += 2u64
+        let bcov_base = p; p += bcnt * 2u64
+        if p + 2u64 > b.len() { return .None }
+        let icnt = be_u16(b, p); p += 2u64
+        let icov_base = p; p += icnt * 2u64
+        if icnt == 0u64 || p + 2u64 > b.len() { return .None }
+        let lcnt = be_u16(b, p); p += 2u64
+        let lcov_base = p; p += lcnt * 2u64
+        if p + 2u64 > b.len() { return .None }
+        let scnt = be_u16(b, p); p += 2u64
+        if p + scnt * 4u64 > b.len() { return .None }
+        let positions: Vec<u64> = Vec.with_capacity(icnt)
+        let cur_p = pos
+        for j in 0u64..icnt {
+            if j > 0u64 {
+                let .Some(np) = next_non_ignored(b, font.gdef_off, lflag, gids, cur_p + 1u64) else { return .None }
+                cur_p = np
+            }
+            if coverage_index(b, sub + be_u16(b, icov_base + j * 2u64), gids[cur_p]).is_none() { return .None }
+            positions.push(cur_p)
+        }
+        let bp = pos
+        for j in 0u64..bcnt {
+            let .Some(pp) = prev_non_ignored(b, font.gdef_off, lflag, gids, bp) else { return .None }
+            bp = pp
+            if coverage_index(b, sub + be_u16(b, bcov_base + j * 2u64), gids[bp]).is_none() { return .None }
+        }
+        let lp = cur_p
+        for j in 0u64..lcnt {
+            let .Some(np) = next_non_ignored(b, font.gdef_off, lflag, gids, lp + 1u64) else { return .None }
+            lp = np
+            if coverage_index(b, sub + be_u16(b, lcov_base + j * 2u64), gids[lp]).is_none() { return .None }
+        }
+        return .Some((positions, p, scnt))
+    }
+    if fmt == 1u64 || fmt == 2u64 {
+        let .Some(cidx) = coverage_index(b, sub + be_u16(b, sub + 2u64), gids[pos]) else { return .None }
+        let b_cdef = if fmt == 2u64 { sub + be_u16(b, sub + 4u64) } else { 0u64 }
+        let i_cdef = if fmt == 2u64 { sub + be_u16(b, sub + 6u64) } else { 0u64 }
+        let l_cdef = if fmt == 2u64 { sub + be_u16(b, sub + 8u64) } else { 0u64 }
+        let set_cnt = be_u16(b, sub + (if fmt == 2u64 { 10u64 } else { 4u64 }))
+        let set_idx = if fmt == 2u64 { class_def_lookup(b, i_cdef, gids[pos]) } else { cidx }
+        let arr_base = sub + (if fmt == 2u64 { 12u64 } else { 6u64 })
+        if set_idx >= set_cnt || arr_base + (set_idx + 1u64) * 2u64 > b.len() { return .None }
+        let rset_rel = be_u16(b, arr_base + set_idx * 2u64)
+        if rset_rel == 0u64 { return .None }
+        let rset = sub + rset_rel
+        if rset + 2u64 > b.len() { return .None }
+        let rcnt = be_u16(b, rset)
+        for ri in 0u64..rcnt {
+            if rset + 2u64 + (ri + 1u64) * 2u64 > b.len() { break }
+            let p = rset + be_u16(b, rset + 2u64 + ri * 2u64)
+            if p + 2u64 > b.len() { continue }
+            let bcnt = be_u16(b, p); p += 2u64
+            let b_base = p; p += bcnt * 2u64
+            if p + 2u64 > b.len() { continue }
+            let icnt = be_u16(b, p); p += 2u64
+            if icnt == 0u64 { continue }
+            let i_base = p; p += (icnt - 1u64) * 2u64
+            if p + 2u64 > b.len() { continue }
+            let lcnt = be_u16(b, p); p += 2u64
+            let l_base = p; p += lcnt * 2u64
+            if p + 2u64 > b.len() { continue }
+            let scnt = be_u16(b, p); p += 2u64
+            if p + scnt * 4u64 > b.len() { continue }
+            let positions: Vec<u64> = Vec.with_capacity(icnt)
+            positions.push(pos)
+            let cur_p = pos
+            let ok_i = for j in 1u64..icnt {
+                let .Some(np) = next_non_ignored(b, font.gdef_off, lflag, gids, cur_p + 1u64) else { break false }
+                cur_p = np
+                let want = be_u16(b, i_base + (j - 1u64) * 2u64)
+                let got = if fmt == 2u64 { class_def_lookup(b, i_cdef, gids[cur_p]) } else { gids[cur_p] }
+                if got != want { break false }
+                positions.push(cur_p)
+            } else { true }
+            if !ok_i { continue }
+            let bp = pos
+            let ok_b = for j in 0u64..bcnt {
+                let .Some(pp) = prev_non_ignored(b, font.gdef_off, lflag, gids, bp) else { break false }
+                bp = pp
+                let want = be_u16(b, b_base + j * 2u64)
+                let got = if fmt == 2u64 { class_def_lookup(b, b_cdef, gids[bp]) } else { gids[bp] }
+                if got != want { break false }
+            } else { true }
+            if !ok_b { continue }
+            let lp = cur_p
+            let ok_l = for j in 0u64..lcnt {
+                let .Some(np) = next_non_ignored(b, font.gdef_off, lflag, gids, lp + 1u64) else { break false }
+                lp = np
+                let want = be_u16(b, l_base + j * 2u64)
+                let got = if fmt == 2u64 { class_def_lookup(b, l_cdef, gids[lp]) } else { gids[lp] }
+                if got != want { break false }
+            } else { true }
+            if ok_l { return .Some((positions, p, scnt)) }
+        }
+    }
+    .None
+}
+
+priv fn apply_lookup_at(font: TtfFont, lookup_off: u64, gids: Vec<u64>, pos: u64, depth: u64) -> Option<(Vec<u64>, u64)> {
+    let b = font.data.view_of()
+    if depth >= 4u64 || lookup_off == 0u64 || lookup_off + 6u64 > b.len() || pos >= gids.len() { return .None }
+    let ltype = be_u16(b, lookup_off)
+    let lflag = be_u16(b, lookup_off + 2u64)
+    if is_ignored_glyph(b, font.gdef_off, lflag, gids[pos]) { return .None }
+    let sc = be_u16(b, lookup_off + 4u64)
+    for si in 0u64..sc {
+        if lookup_off + 6u64 + (si + 1u64) * 2u64 > b.len() { break }
+        let sub = lookup_off + be_u16(b, lookup_off + 6u64 + si * 2u64)
+        if ltype == 1u64 {
+            if match_single_sub(b, sub, gids[pos]) is .Some(ng) { return .Some(([ng], 1u64)) }
+        } else if ltype == 2u64 {
+            if match_multiple_sub(b, sub, gids[pos]) is .Some(seq) { return .Some((seq, 1u64)) }
+        } else if ltype == 4u64 {
+            if match_ligature_sub(b, font.gdef_off, lflag, sub, gids, pos) is .Some(res) { return .Some(res) }
+        }
+    }
+    .None
+}
+
+/// Applies a single GSUB lookup (LookupTypes 1, 2, 4, 5, 6) across a glyph ID stream.
+pub fn ttf_apply_gsub_lookup(font: TtfFont, lookup_off: u64, gids: Vec<u64>) -> Vec<u64> {
+    let b = font.data.view_of()
+    if lookup_off == 0u64 || lookup_off + 6u64 > b.len() || gids.is_empty() { return gids.clone() }
+    let ltype = be_u16(b, lookup_off)
+    let lflag = be_u16(b, lookup_off + 2u64)
+    let sc = be_u16(b, lookup_off + 4u64)
+    if ltype == 1u64 || ltype == 2u64 || ltype == 4u64 {
+        let out: Vec<u64> = Vec.with_capacity(gids.len())
+        let i = 0u64
+        while i < gids.len() {
+            if apply_lookup_at(font, lookup_off, gids, i, 0u64) is .Some((rep, consumed)) {
+                for g in rep { out.push(g) }
+                i += std.num.max(1u64, consumed)
+            } else {
+                out.push(gids[i])
+                i += 1u64
+            }
+        }
+        return out
+    }
+    if ltype == 5u64 || ltype == 6u64 {
+        let cur = gids.clone()
+        let i = 0u64
+        while i < cur.len() {
+            if is_ignored_glyph(b, font.gdef_off, lflag, cur[i]) { i += 1u64; continue }
+            let matched = false
+            for si in 0u64..sc {
+                if lookup_off + 6u64 + (si + 1u64) * 2u64 > b.len() { break }
+                let sub = lookup_off + be_u16(b, lookup_off + 6u64 + si * 2u64)
+                let m = if ltype == 5u64 {
+                    match_context_sub(font, b, lflag, sub, cur, i)
+                } else {
+                    match_chain_context_sub(font, b, lflag, sub, cur, i)
+                }
+                if m is .Some((positions, recs_off, scnt)) {
+                    let (updated, next_i) = apply_nested_subst_records(font, b, cur, positions, recs_off, scnt, 0u64)
+                    cur = updated
+                    i = next_i
+                    matched = true
+                    break
+                }
+            }
+            if !matched { i += 1u64 }
+        }
+        return cur
+    }
+    gids.clone()
+}
+
+/// Applies an ordered list of GSUB lookup offsets to a glyph stream.
+pub fn ttf_apply_gsub_lookups(font: TtfFont, lookup_offs: Vec<u64>, gids: Vec<u64>) -> Vec<u64> {
+    let cur = gids.clone()
+    for loff in lookup_offs {
+        cur = ttf_apply_gsub_lookup(font, loff, cur)
+    }
+    cur
+}

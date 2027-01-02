@@ -1,0 +1,256 @@
+/// Comprehensive unit tests for full OpenType GSUB (LookupTypes 1/2/4/5/6),
+/// variable font `fvar`/`avar`/`gvar`/`HVAR` weight instantiation at 720p & 8K,
+/// zero-width control handling, RTL mirroring/normalization parity, and isolate-safe wrapping.
+namespace bs.engine_bridge
+
+priv fn load_bundled_font_for_test(rel: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = if (std.sys.Fs.exists(rel) ?? false) { rel } else { std.path.join("../..", rel) }
+    std.sys.Fs.read(p)?
+}
+
+priv fn count_ink_and_axis_thickness(
+    font: TtfFont,
+    text: str,
+    size_pt: f64,
+    sy: f64,
+) -> (u64, u64, u64) {
+    let px_size = pt_to_px(size_pt, sy)
+    let scale = px_size / font.units_per_em.to_f64()
+    let gids = shape_text_to_visual_gids(font, text)
+    let lw = measure_gids_width(font, gids, scale)
+    let asc = font.ascender.to_f64() * scale
+    let desc = std.f64.abs(font.descender.to_f64()) * scale
+    let w = std.num.max(32u64, std.f64.ceil(lw + 24.0).to_u64())
+    let h = std.num.max(32u64, std.f64.ceil(asc + desc + 24.0).to_u64())
+    let baseline_y = 12.0 + asc
+    let cx = 12.0
+    let edges: Vec<EdgeSeg> = []
+    for gid in gids {
+        let outline = ttf_decode_glyph(font, gid, 0u64)
+        for e in flatten_outline_edges(outline, cx, baseline_y, scale) { edges.push(e) }
+        cx += outline.advance * scale
+    }
+    let cov = rasterize_edges_mask(edges, 0u64, 0u64, w, h)
+    let ink_px = 0u64
+    let horiz_sum = 0u64
+    let vert_sum = 0u64
+    for y in 0u64..h {
+        let row_ink = 0u64
+        for x in 0u64..w {
+            if cov[y * w + x] > 0.25 {
+                ink_px += 1u64
+                row_ink += 1u64
+            }
+        }
+        horiz_sum += row_ink
+    }
+    for x in 0u64..w {
+        let col_ink = 0u64
+        for y in 0u64..h {
+            if cov[y * w + x] > 0.25 { col_ink += 1u64 }
+        }
+        if col_ink > 0u64 { vert_sum += col_ink }
+    }
+    (ink_px, horiz_sum, vert_sum)
+}
+
+test "NotoKufiArabic GSUB collects all ordered lookups and shapes init/medi/fina and Lam-Alef rlig" {
+    provide { std.sys.Host } {
+        let raw = load_bundled_font_for_test("assets/fonts/NotoKufiArabic[wght].ttf")?
+        let .Some(font) = parse_ttf_font(raw) else { assert false; return }
+
+        assert font.init_lookup_offs.len() >= 2u64
+        assert font.medi_lookup_offs.len() >= 2u64
+        assert font.fina_lookup_offs.len() >= 1u64
+        assert font.rlig_lookup_offs.len() >= 5u64
+        assert font.gsub_lookup_offs.len() >= 40u64
+
+        // Non-identity contextual substitutions for Lam (U+0644) and Alef (U+0627)
+        let lam_isol = ttf_cmap_lookup(font, 0x0644u32)
+        let alef_isol = ttf_cmap_lookup(font, 0x0627u32)
+        assert lam_isol != 0u64 && alef_isol != 0u64
+
+        let lam_init = ttf_apply_gsub_lookups(font, font.init_lookup_offs, [lam_isol])
+        let lam_medi = ttf_apply_gsub_lookups(font, font.medi_lookup_offs, [lam_isol])
+        let lam_fina = ttf_apply_gsub_lookups(font, font.fina_lookup_offs, [lam_isol])
+        let alef_fina = ttf_apply_gsub_lookups(font, font.fina_lookup_offs, [alef_isol])
+        assert lam_init.len() == 1u64 && lam_init[0] != lam_isol
+        assert lam_medi.len() == 1u64 && lam_medi[0] != lam_isol && lam_medi[0] != lam_init[0]
+        assert lam_fina.len() == 1u64 && lam_fina[0] != lam_isol && lam_fina[0] != lam_init[0]
+        assert alef_fina.len() == 1u64 && alef_fina[0] != alef_isol
+
+        // rlig LookupType 5/6 produces Lam-Alef ligature forms distinct from pre-rlig [lam_init, alef_fina]
+        let pre_rlig: Vec<u64> = [lam_init[0], alef_fina[0]]
+        let post_rlig = ttf_apply_rlig(font, pre_rlig)
+        assert !post_rlig.is_empty()
+        assert post_rlig[0] != pre_rlig[0]
+
+        let la_vis = shape_text_to_visual_gids(font, "لا")
+        assert !la_vis.is_empty()
+        for g in la_vis { assert g != 0u64 }
+        // Visual reversal of post_rlig
+        assert la_vis.len() == post_rlig.len()
+        assert la_vis[la_vis.len() - 1u64] == post_rlig[0]
+    }
+}
+
+test "variable font gvar and HVAR instantiate weight 800 vs 400 with thicker strokes at 720p and 8K" {
+    provide { std.sys.Host } {
+        let paths: Vec<str> = [
+            "assets/fonts/NotoKufiArabic[wght].ttf",
+            "assets/fonts/Kufam[wght].ttf",
+        ]
+        for fpath in paths {
+            let raw = load_bundled_font_for_test(fpath)?
+            let .Some(f400) = parse_ttf_font_with_weight(raw, 400.0) else { assert false; return }
+            let .Some(f700) = parse_ttf_font_with_weight(raw, 700.0) else { assert false; return }
+            let .Some(f800) = parse_ttf_font_with_weight(raw, 800.0) else { assert false; return }
+
+            assert f400.wght_axis_idx >= 0i64
+            assert f400.gvar_off > 0u64
+            assert f400.hvar_off > 0u64
+            assert std.f64.abs(ttf_normalized_wght(f400)) < 1e-6
+            assert ttf_normalized_wght(f700) > 0.5
+            assert ttf_normalized_wght(f800) > ttf_normalized_wght(f700)
+
+            // 720p (sy = 1.0, 25.5pt -> 34px em): weight 800 strictly thicker than weight 400
+            let (ink400_720, h400_720, v400_720) = count_ink_and_axis_thickness(f400, "البيانات", 25.5, 1.0)
+            let (ink800_720, h800_720, v800_720) = count_ink_and_axis_thickness(f800, "البيانات", 25.5, 1.0)
+            assert ink400_720 > 100u64
+            assert ink800_720 > ink400_720
+            assert h800_720 > h400_720
+            assert v800_720 > v400_720
+
+            // 8K scale (sy = 6.0, 25.5pt -> 204px em): weight 800 strictly thicker than weight 400
+            let (ink400_8k, h400_8k, v400_8k) = count_ink_and_axis_thickness(f400, "لا", 25.5, 6.0)
+            let (ink800_8k, h800_8k, v800_8k) = count_ink_and_axis_thickness(f800, "لا", 25.5, 6.0)
+            assert ink400_8k > 500u64
+            assert ink800_8k > ink400_8k
+            assert h800_8k > h400_8k
+            assert v800_8k > v400_8k
+        }
+
+        // Verify Kufam avar non-linear mapping: 700 -> raw 0.6 -> avar 0.7; 800 -> raw 0.8 -> avar 0.85
+        let kufam_raw = load_bundled_font_for_test("assets/fonts/Kufam[wght].ttf")?
+        let .Some(k700) = parse_ttf_font_with_weight(kufam_raw, 700.0) else { assert false; return }
+        let .Some(k800) = parse_ttf_font_with_weight(kufam_raw, 800.0) else { assert false; return }
+        assert std.f64.abs(ttf_normalized_wght(k700) - 0.7) < 0.01
+        assert std.f64.abs(ttf_normalized_wght(k800) - 0.85) < 0.01
+    }
+}
+
+test "zero-width controls emit zero gid=0 tofu and ZWNJ/ZWJ govern Arabic joining before stripping" {
+    provide { std.sys.Host } {
+        let raw = load_bundled_font_for_test("assets/fonts/Kufam[wght].ttf")?
+        let .Some(font) = parse_ttf_font(raw) else { assert false; return }
+
+        // U+061C (ALM), U+200C (ZWNJ), U+200D (ZWJ), U+FEFF (BOM) must never produce gid=0
+        let sample = "\u{FEFF}\u{061C}ب\u{200C}ب \u{200D}ب\u{200D} العراق"
+        let gids = shape_text_to_visual_gids(font, sample)
+        assert !gids.is_empty()
+        for g in gids {
+            assert g != 0u64
+        }
+
+        // ZWNJ breaks joining between two Behs -> both Isol, and ZWNJ is stripped
+        let zwnj_specs = shape_arabic_logical("ب\u{200C}ب")
+        assert zwnj_specs.len() == 2u64
+        assert zwnj_specs[0].form == .Isol
+        assert zwnj_specs[1].form == .Isol
+
+        // ZWJ forces joining -> Init / Medi / Fina, and ZWJ is stripped
+        let zwj_init = shape_arabic_logical("ب\u{200D}")
+        assert zwj_init.len() == 1u64 && zwj_init[0].form == .Init
+        let zwj_fina = shape_arabic_logical("\u{200D}ب")
+        assert zwj_fina.len() == 1u64 && zwj_fina[0].form == .Fina
+        let zwj_medi = shape_arabic_logical("\u{200D}ب\u{200D}")
+        assert zwj_medi.len() == 1u64 && zwj_medi[0].form == .Medi
+    }
+}
+
+test "mirror_rtl_punct and normalize_scalars match bs.rtl_qc parity rules" {
+    // Mirroring for guillemets, braces, angle brackets, parentheses, square brackets
+    assert mirror_rtl_punct(171u32) == 187u32 && mirror_rtl_punct(187u32) == 171u32
+    assert mirror_rtl_punct(123u32) == 125u32 && mirror_rtl_punct(125u32) == 123u32
+    assert mirror_rtl_punct(60u32) == 62u32 && mirror_rtl_punct(62u32) == 60u32
+
+    let vis_guil = reorder_visual_rtl(shape_arabic_logical("«العراق»"))
+    assert vis_guil.len() >= 3u64
+    assert vis_guil[0].cp == 171u32
+    assert vis_guil[vis_guil.len() - 1u64].cp == 187u32
+
+    // Normalization parity: U+066B -> '.', U+066C -> ',', U+06D5+U+0654 -> U+06C0, Shadda+Fatha -> Fatha+Shadda
+    let num_specs = shape_arabic_logical("١٬٢٥٠٫٥")
+    let num_str = ""
+    for s in num_specs { std.text.push_scalar(mut num_str, s.cp) }
+    assert num_str == "1,250.5"
+
+    let heh_specs = shape_arabic_logical("\u{06D5}\u{0654}")
+    assert heh_specs.len() == 1u64 && heh_specs[0].cp == 1728u32
+
+    let shadda_specs = shape_arabic_logical("ب\u{0651}\u{064E}")
+    assert shadda_specs.len() == 3u64
+    assert shadda_specs[1].cp == 1614u32 // Fatha first
+    assert shadda_specs[2].cp == 1617u32 // Shadda second
+}
+
+priv fn check_balanced_isolates(line: str) -> bool {
+    let depth: i64 = 0i64
+    for ch in line.chars() {
+        let cp: u32 = ch
+        if cp == SHAPER_LRI || cp == SHAPER_RLI || cp == SHAPER_FSI {
+            depth += 1i64
+        } else if cp == SHAPER_PDI {
+            depth -= 1i64
+            if depth < 0i64 { return false }
+        }
+    }
+    depth == 0i64
+}
+
+test "wrap_text_lines closes and reopens LRI/RLI/FSI spans cleanly across wrapped lines" {
+    provide { std.sys.Host } {
+        let raw = load_bundled_font_for_test("assets/fonts/NotoKufiArabic[wght].ttf")?
+        let .Some(font) = parse_ttf_font(raw) else { assert false; return }
+        let scale = 32.0 / font.units_per_em.to_f64()
+
+        let text = "\u{2067}مشروع \u{2066}Iraq Digital Government 2027\u{2069} الوطني\u{2069}"
+        // Force wrapping into multiple narrow lines
+        let lines = wrap_text_lines(font, text, scale, 220.0)
+        assert lines.len() >= 2u64
+
+        let saw_iraq = false
+        let saw_2027 = false
+        for ln in lines {
+            assert check_balanced_isolates(ln)
+            let gids = shape_text_to_visual_gids(font, ln)
+            assert !gids.is_empty()
+            for g in gids { assert g != 0u64 }
+            let vis = reorder_visual_rtl(shape_arabic_logical(ln))
+            let ascii = ""
+            for s in vis {
+                if s.cp >= 32u32 && s.cp <= 126u32 { std.text.push_scalar(mut ascii, s.cp) }
+            }
+            if ascii.contains("Iraq") { saw_iraq = true }
+            if ascii.contains("2027") { saw_2027 = true }
+        }
+        assert saw_iraq && saw_2027
+    }
+}
+
+test "truncated variable and GSUB tables fail safely without panicking" {
+    provide { std.sys.Host } {
+        let raw = load_bundled_font_for_test("assets/fonts/NotoKufiArabic[wght].ttf")?
+        let .Some(font) = parse_ttf_font_with_weight(raw, 800.0) else { assert false; return }
+        // Corrupt offsets past end of data
+        let bad = font.clone()
+        bad.gvar_off = bad.data.len() - 4u64
+        bad.hvar_off = bad.data.len() - 4u64
+        bad.avar_off = bad.data.len() - 4u64
+        let (dx, dy) = ttf_gvar_glyph_deltas(bad, 1u64, 4u64, [0.0, 1.0, 2.0, 3.0], [0.0, 1.0, 2.0, 3.0], [3u64])
+        assert dx.len() == 4u64 && dy.len() == 4u64
+        assert std.f64.abs(ttf_hvar_advance_delta(bad, 1u64)) < 1e-9
+        let g = ttf_apply_gsub_lookup(bad, bad.data.len() - 2u64, [73u64, 8u64])
+        assert g.len() == 2u64 && g[0] == 73u64 && g[1] == 8u64
+    }
+}

@@ -187,6 +187,60 @@ pub fn parse_fvar_wght_axis(bytes: [u8]) -> Option<FvarWghtAxis> fails { FontRes
     .None
 }
 
+/// Validates that an OpenType `gvar` table exists and has a valid, bounds-checked header.
+/// Returns `false` when no `gvar` table is present. Fails closed with `FONT_GVAR_TRUNCATED`
+/// if a `gvar` table is present but truncated or malformed.
+pub fn has_valid_gvar_table(bytes: [u8]) -> bool fails { FontResolveError } {
+    let num_tables = validate_sfnt_dir(bytes)?
+    for i in 0u64..num_tables {
+        let rec = 12u64 + i * 16u64
+        // Tag "gvar" = 0x67, 0x76, 0x61, 0x72
+        if bytes[rec] == 103u8 && bytes[rec + 1] == 118u8 && bytes[rec + 2] == 97u8 && bytes[rec + 3] == 114u8 {
+            let tbl_off = read_u32_be(bytes, rec + 8u64).to_u64()
+            let tbl_len = read_u32_be(bytes, rec + 12u64).to_u64()
+            if tbl_len < 20u64 || tbl_off > bytes.len() || tbl_len > bytes.len() - tbl_off {
+                fail FontResolveError {
+                    code: "FONT_GVAR_TRUNCATED",
+                    message: "gvar table truncated at offset $tbl_off (len $tbl_len)",
+                }
+            }
+            let maj = read_u16_be(bytes, tbl_off)
+            let minv = read_u16_be(bytes, tbl_off + 2u64)
+            let axis_cnt = read_u16_be(bytes, tbl_off + 4u64).to_u64()
+            let shared_cnt = read_u16_be(bytes, tbl_off + 6u64).to_u64()
+            let shared_off = read_u32_be(bytes, tbl_off + 8u64).to_u64()
+            let glyph_cnt = read_u16_be(bytes, tbl_off + 12u64).to_u64()
+            let flags = read_u16_be(bytes, tbl_off + 14u64).to_u64()
+            let data_off = read_u32_be(bytes, tbl_off + 16u64).to_u64()
+            if maj != 1u16 || minv != 0u16 || axis_cnt == 0u64 || glyph_cnt == 0u64 {
+                fail FontResolveError {
+                    code: "FONT_GVAR_TRUNCATED",
+                    message: "invalid gvar header (version=$maj.$minv, axes=$axis_cnt, glyphs=$glyph_cnt)",
+                }
+            }
+            let off_sz = if (flags % 2u64) == 0u64 { 2u64 } else { 4u64 }
+            let off_arr_bytes = (glyph_cnt + 1u64) * off_sz
+            if off_arr_bytes > tbl_len - 20u64 || data_off > tbl_len {
+                fail FontResolveError {
+                    code: "FONT_GVAR_TRUNCATED",
+                    message: "gvar glyph offset array or data offset exceeds table bounds ($tbl_len B)",
+                }
+            }
+            if shared_cnt > 0u64 {
+                let shared_bytes = shared_cnt * axis_cnt * 2u64
+                if shared_off > tbl_len || shared_bytes > tbl_len - shared_off {
+                    fail FontResolveError {
+                        code: "FONT_GVAR_TRUNCATED",
+                        message: "gvar shared tuples exceed table bounds ($tbl_len B)",
+                    }
+                }
+            }
+            return true
+        }
+    }
+    false
+}
+
 priv fn path_matches_family(family: ArabicFontFamily, path: str) -> bool {
     let lower = std.text.ascii_lower_str(path)
     match family {
@@ -200,7 +254,8 @@ priv fn path_matches_family(family: ArabicFontFamily, path: str) -> bool {
 }
 
 /// Validates an Arabic bold font from raw OpenType bytes and path/family metadata.
-/// Accepts the font when either `OS/2.usWeightClass >= 700` or `fvar` `wght` `max_value >= 700.0`.
+/// Accepts the font when either `OS/2.usWeightClass >= 700`, or `fvar` `wght` `max_value >= 700.0`
+/// backed by a valid `gvar` glyph variation table.
 pub fn validate_arabic_bold_font_bytes(
     family: ArabicFontFamily,
     path: str,
@@ -216,11 +271,18 @@ pub fn validate_arabic_bold_font_bytes(
     let weight = parse_os2_weight_class(bytes)?
     let fvar_wght = parse_fvar_wght_axis(bytes)?
     let fvar_max = if fvar_wght is .Some(ax) { ax.max_value } else { 0.0 }
-    let supports_bold = weight >= NOTO_KUFI_MIN_WEIGHT_CLASS || fvar_max >= ARABIC_BOLD_MIN_WEIGHT_F64
-    if !supports_bold {
-        fail FontResolveError {
-            code: "FONT_WEIGHT_TOO_LIGHT",
-            message: "$fam_name requires OS/2 usWeightClass >= 700 or fvar wght max >= 700.0, got OS/2=$weight fvar_wght_max=$fvar_max",
+    if weight < NOTO_KUFI_MIN_WEIGHT_CLASS {
+        if fvar_max < ARABIC_BOLD_MIN_WEIGHT_F64 {
+            fail FontResolveError {
+                code: "FONT_WEIGHT_TOO_LIGHT",
+                message: "$fam_name requires OS/2 usWeightClass >= 700 or fvar wght max >= 700.0, got OS/2=$weight fvar_wght_max=$fvar_max",
+            }
+        }
+        if !has_valid_gvar_table(bytes)? {
+            fail FontResolveError {
+                code: "FONT_MISSING_GVAR",
+                message: "$fam_name variable font declares fvar wght max=$fvar_max with OS/2=$weight but lacks a valid gvar table",
+            }
         }
     }
     FontFace {
