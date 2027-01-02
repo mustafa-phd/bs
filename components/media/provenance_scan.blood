@@ -171,3 +171,153 @@ pub fn scan_disk_assets_for_provenance(
     }
     diags
 }
+
+/// Execution mode for `reconcile_orphan_plates_and_hdris`.
+@derive(Copy, Eq)
+pub enum OrphanPruneMode {
+    DryRun
+    Apply
+}
+
+/// Summary report emitted by `reconcile_orphan_plates_and_hdris` and `bs_media prune-orphans`.
+@derive(std.Json)
+pub struct OrphanPruneReport {
+    pub dry_run: bool
+    pub scanned_manifests: u64
+    pub active_assets: u64
+    pub orphan_paths: Vec<str>
+    pub deleted_paths: Vec<str>
+    pub reclaimed_bytes: u64
+}
+
+/// Aggregates all active `asset_path` entries across every `videos/*/media_manifest.json` under `repo_root`.
+pub fn collect_active_manifest_asset_paths(repo_root: str) -> (Set<str>, u64) needs { std.sys.Fs } {
+    let active = Set.new<str>()
+    let scanned: u64 = 0u64
+    let videos_dir = bs.security.check_contained_path(repo_root, "videos") catch {
+        bs.security.SecurityError { .. } => return (active, scanned)
+    }
+    let entries = std.sys.Fs.list(videos_dir) catch {
+        std.sys.IoError { .. } => return (active, scanned)
+    }
+    let ep_names: Vec<str> = []
+    for e in entries {
+        if !e.name.starts_with(".") && (e.kind is .Dir) {
+            ep_names.push(e.name.clone())
+        }
+    }
+    ep_names.sort()
+    for ep in ep_names {
+        let rel_mm = "videos/$ep/media_manifest.json"
+        let mm_path = bs.security.check_contained_path(repo_root, rel_mm) catch {
+            bs.security.SecurityError { .. } => continue
+        }
+        if !(std.sys.Fs.exists(mm_path) ?? false) {
+            continue
+        }
+        let raw_opt: Option<str> = try bs.security.read_text_guarded(mm_path)
+        if raw_opt is .Some(raw) {
+            if (try std.json.decode<MediaManifest>(raw)) is .Ok(mm) {
+                scanned += 1u64
+                for sm in mm.mappings {
+                    active.insert(sm.asset_path.clone())
+                }
+            }
+        }
+    }
+    (active, scanned)
+}
+
+/// Reconciles `assets/plates/` and `assets/hdri/` against all `videos/*/media_manifest.json` files.
+/// Never touches `assets/icons/`, `assets/brand/`, hidden files, directories, or `.json` metadata.
+/// Enforces `bs.security.check_contained_path` and `check_symlink_target` before any deletion.
+pub fn reconcile_orphan_plates_and_hdris(
+    repo_root: str,
+    mode: OrphanPruneMode,
+) -> OrphanPruneReport needs { std.sys.Fs } {
+    let (active, scanned_manifests) = collect_active_manifest_asset_paths(repo_root)
+    let orphan_paths: Vec<str> = []
+    let deleted_paths: Vec<str> = []
+    let reclaimed_bytes: u64 = 0u64
+    let is_dry = mode == .DryRun
+
+    if scanned_manifests == 0u64 {
+        return OrphanPruneReport {
+            dry_run: is_dry,
+            scanned_manifests,
+            active_assets: active.len(),
+            orphan_paths,
+            deleted_paths,
+            reclaimed_bytes,
+        }
+    }
+
+    let target_dirs: Vec<str> = ["assets/plates", "assets/hdri"]
+    for rel_dir in target_dirs {
+        let abs_dir = bs.security.check_contained_path(repo_root, rel_dir) catch {
+            bs.security.SecurityError { .. } => continue
+        }
+        let entries = std.sys.Fs.list(abs_dir) catch { std.sys.IoError { .. } => continue }
+        let names: Vec<str> = []
+        for e in entries {
+            if !e.name.starts_with(".") && !(e.kind is .Dir) && !std.text.ascii_lower_str(e.name).ends_with(".json") {
+                names.push(e.name.clone())
+            }
+        }
+        names.sort()
+        for fname in names {
+            let rel_path = "${rel_dir}/$fname"
+            if active.contains(rel_path) {
+                continue
+            }
+            if !rel_path.starts_with("assets/plates/") && !rel_path.starts_with("assets/hdri/") {
+                continue
+            }
+            let abs_path = bs.security.check_contained_path(repo_root, rel_path) catch {
+                bs.security.SecurityError { .. } => continue
+            }
+            if (try bs.security.check_symlink_target(repo_root, abs_path)) is .Err(_) {
+                continue
+            }
+            orphan_paths.push(rel_path.clone())
+            if mode == .Apply {
+                let fsize = match (try std.sys.Fs.stat(abs_path)) {
+                    .Ok(st) => st.len
+                    .Err(_) => 0u64
+                }
+                if (try std.sys.Fs.remove(abs_path)) is .Ok(_) {
+                    deleted_paths.push(rel_path)
+                    reclaimed_bytes += fsize
+                }
+            }
+        }
+    }
+
+    OrphanPruneReport {
+        dry_run: is_dry,
+        scanned_manifests,
+        active_assets: active.len(),
+        orphan_paths,
+        deleted_paths,
+        reclaimed_bytes,
+    }
+}
+
+/// CLI handler for `bs.media prune-orphans [--repo-root <dir>] [--dry-run] [--json]`.
+pub fn run_prune_orphans_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let rr = bs.cli_runtime.flag_value(args, "--repo-root")
+    let repo_root = if rr.is_empty() { "." } else { rr }
+    let mode = if args.contains("--dry-run") { OrphanPruneMode.DryRun } else { OrphanPruneMode.Apply }
+    let rep = reconcile_orphan_plates_and_hdris(repo_root, mode)
+    if args.contains("--json") {
+        bs.cli_runtime.write_line(std.json.encode(rep))
+    } else if rep.dry_run {
+        bs.cli_runtime.write_line("Prune Orphans [DRY-RUN]: manifests=${rep.scanned_manifests} active=${rep.active_assets} orphans=${rep.orphan_paths.len()}")
+        for p in rep.orphan_paths {
+            bs.cli_runtime.write_line("  ORPHAN: $p")
+        }
+    } else {
+        bs.cli_runtime.write_line("Prune Orphans [APPLIED]: manifests=${rep.scanned_manifests} active=${rep.active_assets} deleted=${rep.deleted_paths.len()} reclaimed_bytes=${rep.reclaimed_bytes}")
+    }
+    0u8
+}
