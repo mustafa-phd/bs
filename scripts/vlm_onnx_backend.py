@@ -127,6 +127,12 @@ def _norm_vec(np: Any, out: Any) -> list[float]:
     return l2_normalize(out.tolist())
 
 
+def _resolve_onnx_intra_op_threads() -> int:
+    cpus = max(1, os.cpu_count() or 1)
+    raw = os.environ.get("BS_VLM_ONNX_THREADS", "").strip()
+    return min(int(raw), cpus) if raw.isdigit() and int(raw) >= 1 else min(4, cpus)
+
+
 class _SiglipRuntime:
     def __init__(self, model_dir: Path) -> None:
         try:
@@ -145,7 +151,7 @@ class _SiglipRuntime:
         self._sha_by_name = {fn: sha for fn, _u, sha in PINNED_ARTIFACTS}
         self._sess_opts = ort.SessionOptions()
         self._sess_opts.inter_op_num_threads = 1
-        self._sess_opts.intra_op_num_threads = max(1, min(4, os.cpu_count() or 1))
+        self._sess_opts.intra_op_num_threads = _resolve_onnx_intra_op_threads()
         self._vis_sess = self._txt_sess = None
         try:
             tok_b = _read_verified_artifact_bytes(
