@@ -1,0 +1,120 @@
+/// Golden baseline manifest (`golden_manifest.json`) parsing and on-disk SHA-256 integrity
+/// verification for `bs.lookdev` Pillar 2 episode measurement.
+namespace bs.lookdev
+
+/// Single golden file entry in `golden_manifest.json`.
+@derive(Eq, std.Json)
+pub struct GoldenManifestEntry {
+    pub file: str = ""
+    pub sha256: str = ""
+}
+
+/// Schema matching `Makefile` `update-golden` (`golden/golden_manifest.json`).
+@derive(Eq, std.Json)
+pub struct GoldenManifest {
+    pub episode: str = ""
+    pub files: Vec<GoldenManifestEntry> = []
+}
+
+/// Target directories for golden manifest verification (avoids swappable string params).
+@derive(Eq, std.Json)
+pub struct GoldenCheckTarget {
+    pub episode_dir: str
+    pub golden_dir: str
+}
+
+/// Result of verifying `golden_manifest.json` and on-disk SHA-256 digests for episode clips.
+@derive(Eq, std.Json)
+pub struct GoldenManifestCheck {
+    pub verified_clips: Map<str, str>
+    pub defects: Vec<str>
+}
+
+priv fn is_valid_sha256_hex(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    for i in 0u64..64u64 {
+        let b = s.byte(i)
+        let is_digit = b >= 48u8 && b <= 57u8
+        let is_lower = b >= 97u8 && b <= 102u8
+        let is_upper = b >= 65u8 && b <= 70u8
+        if !is_digit && !is_lower && !is_upper { return false }
+    }
+    true
+}
+
+/// Returns the canonical remediation hint for missing or mismatched golden baselines.
+pub fn golden_remediation_cmd(episode_dir: str) -> str {
+    "make update-golden EPISODE=$episode_dir"
+}
+
+/// Parses `<golden_dir>/golden_manifest.json`, confirms every clip PNG in `clip_pngs` has a
+/// manifest entry with a valid 64-hex SHA-256, and verifies each golden PNG on disk via
+/// `bs.security.sha256_file`.
+pub fn verify_lookdev_golden_manifest(
+    target: GoldenCheckTarget,
+    clip_pngs: Vec<str>,
+) -> GoldenManifestCheck needs { std.sys.Fs } {
+    let verified: Map<str, str> = Map.new()
+    let defects: Vec<str> = []
+    let rem = golden_remediation_cmd(target.episode_dir)
+    let manifest_path = std.path.join(target.golden_dir, "golden_manifest.json")
+    if !(std.sys.Fs.exists(manifest_path) ?? false) {
+        defects.push("episode Pillar 2 FAIL: missing golden_manifest.json in ${target.golden_dir} (run: $rem)")
+        return GoldenManifestCheck { verified_clips: verified, defects }
+    }
+    let raw = bs.security.read_text_guarded(manifest_path) catch {
+        bs.security.GuardedReadError { message, .. } => {
+            defects.push("episode Pillar 2 FAIL: unable to read $manifest_path: $message (run: $rem)")
+            return GoldenManifestCheck { verified_clips: verified, defects }
+        }
+    }
+    let doc = std.json.decode<GoldenManifest>(raw) catch {
+        std.json.Bad { .. } => {
+            defects.push("episode Pillar 2 FAIL: invalid JSON in $manifest_path (run: $rem)")
+            return GoldenManifestCheck { verified_clips: verified, defects }
+        }
+    }
+    if doc.files.is_empty() {
+        defects.push("episode Pillar 2 FAIL: golden_manifest.json has 0 file entries in ${target.golden_dir} (run: $rem)")
+        return GoldenManifestCheck { verified_clips: verified, defects }
+    }
+    let expected_by_file: Map<str, str> = Map.new()
+    for entry in doc.files {
+        let fname = entry.file.trim()
+        let sha = std.text.ascii_lower_str(entry.sha256.trim())
+        if fname.is_empty() || !is_valid_sha256_hex(sha) {
+            defects.push("episode Pillar 2 FAIL: invalid manifest entry for '$fname' in $manifest_path (run: $rem)")
+            continue
+        }
+        if expected_by_file.contains(fname) {
+            defects.push("episode Pillar 2 FAIL: duplicate manifest entry for '$fname' in $manifest_path (run: $rem)")
+            continue
+        }
+        expected_by_file.insert(fname.clone(), sha)
+    }
+    for cname in clip_pngs {
+        let exp_opt = expected_by_file.lookup(cname)
+        let .Some(expected_sha) = exp_opt else {
+            defects.push("episode Pillar 2 FAIL: clip $cname missing from golden_manifest.json in ${target.golden_dir} (run: $rem)")
+            continue
+        }
+        let g_path = std.path.join(target.golden_dir, cname)
+        if !(std.sys.Fs.exists(g_path) ?? false) {
+            defects.push("episode Pillar 2 FAIL: clip $cname has no matching golden PNG in ${target.golden_dir} (run: $rem)")
+            continue
+        }
+        let actual_sha = bs.security.sha256_file(g_path) catch {
+            bs.security.SecurityError { message, .. } => {
+                defects.push("episode Pillar 2 FAIL: unable to hash golden PNG $g_path: $message (run: $rem)")
+                continue
+            }
+        }
+        let actual_low = std.text.ascii_lower_str(actual_sha)
+        if actual_low != expected_sha {
+            defects.push("episode Pillar 2 FAIL: golden SHA-256 mismatch for $cname (expected $expected_sha, actual $actual_low; run: $rem)")
+            continue
+        }
+        verified.insert(cname.clone(), actual_low)
+    }
+    GoldenManifestCheck { verified_clips: verified, defects }
+}
