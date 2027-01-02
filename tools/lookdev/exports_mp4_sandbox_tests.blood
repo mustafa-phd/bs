@@ -1,0 +1,191 @@
+/// Regression tests for `bs_lookdev` scanning `exports/` + `clips/` for MP4s,
+/// missing-CLI fail-closed behavior, stills-only mode, and `LookdevStageTelemetry.sandbox_bypass`.
+namespace bs.lookdev
+
+priv fn write_clean_episode_stills(ep_dir: str) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError, bs.security.SecurityError } {
+    let clips_dir = std.path.join(ep_dir, "clips")
+    let golden_dir = std.path.join(ep_dir, "golden")
+    std.sys.Fs.make_dir_all(clips_dir)?
+    std.sys.Fs.make_dir_all(golden_dir)?
+    let png = make_hd_contrast_png_bytes(
+        (12u8, 14u8, 22u8),
+        (245u8, 248u8, 252u8),
+        (15u8, 23u8, 42u8),
+        (56u8, 189u8, 248u8),
+    )
+    std.sys.Fs.write(std.path.join(clips_dir, "ch01_s01.png"), png)?
+    std.sys.Fs.write(std.path.join(golden_dir, "ch01_s01.png"), png)?
+    write_golden_manifest(golden_dir, ["ch01_s01.png"])?
+    std.sys.write_text(
+        std.path.join(ep_dir, "layout.json"),
+        "{\"frame_w\":1280,\"frame_h\":720,\"clip_text_boxes\":[{\"clip_name\":\"ch01_s01.png\",\"text_boxes\":[{\"label\":\"title\",\"x\":100,\"y\":100,\"w\":200,\"h\":60}]}]}",
+    )?
+    let lint_path = std.path.join(ep_dir, "lint.json")
+    std.sys.write_text(lint_path, "{\"status\":\"CLEAN\",\"defects\":[]}\n")?
+    (golden_dir, lint_path)
+}
+
+test "collect_episode_mp4s discovers .mp4 and .MP4 across exports/ and clips/ in deterministic sorted order" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_ld_mp4_scan_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let clips_dir = std.path.join(td.path(), "clips")
+        std.sys.Fs.make_dir_all(clips_dir)?
+
+        // Missing exports/ is tolerated cleanly
+        assert(collect_episode_mp4s(td.path()).is_empty())
+
+        let exports_dir = std.path.join(td.path(), "exports")
+        std.sys.Fs.make_dir_all(exports_dir)?
+        std.sys.Fs.write(std.path.join(exports_dir, "z_final.MP4"), [0u8, 0u8])?
+        std.sys.Fs.write(std.path.join(exports_dir, "a_master.mp4"), [0u8, 0u8])?
+        std.sys.Fs.write(std.path.join(exports_dir, "thumb.png"), [0u8, 0u8])?
+        std.sys.Fs.write(std.path.join(clips_dir, "b_clip.MP4"), [0u8, 0u8])?
+        std.sys.Fs.write(std.path.join(clips_dir, "a_clip.mp4"), [0u8, 0u8])?
+        std.sys.Fs.write(std.path.join(clips_dir, "still.png"), [0u8, 0u8])?
+
+        let found = collect_episode_mp4s(td.path())
+        assert(found.len() == 4u64)
+        assert(found[0u64] == std.path.join(exports_dir, "a_master.mp4"))
+        assert(found[1u64] == std.path.join(exports_dir, "z_final.MP4"))
+        assert(found[2u64] == std.path.join(clips_dir, "a_clip.mp4"))
+        assert(found[3u64] == std.path.join(clips_dir, "b_clip.MP4"))
+    }
+}
+
+test "audit_episode_clips_detailed runs bloodshot qa on exports/*.mp4 and ignores exports/*.png" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_ld_exp_qa_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let (golden_dir, lint_path) = write_clean_episode_stills(td.path())?
+        let exports_dir = std.path.join(td.path(), "exports")
+        std.sys.Fs.make_dir_all(exports_dir)?
+        let export_mp4 = std.path.join(exports_dir, "episode_master.MP4")
+        std.sys.Fs.write(export_mp4, [0u8, 0u8, 0u8, 8u8])?
+        // Extra PNG in exports/ must NOT be counted as a clip still in Pillar 4
+        std.sys.Fs.write(std.path.join(exports_dir, "poster.png"), [0u8, 1u8])?
+
+        let seen_file = std.path.join(td.path(), "seen_mp4.txt")
+        let mock_sh = std.path.join(td.path(), "mock_bloodshot.sh")
+        let sh_body = "#!/bin/sh\nif [ \"$1\" = \"qa\" ] && [ \"$3\" = \"--json\" ]; then\n  printf '%s\\n' \"$2\" >> \"$seen_file\"\n  printf '{\"passed\":true,\"flashes_per_sec\":1,\"red_flashes_per_sec\":0,\"pass_saturated_red\":true,\"pixel_flash_checked\":true}'\n  exit 0\nfi\nexit 2\n"
+        std.sys.Fs.write(mock_sh, std.bytes.of_str(sh_body))?
+        let ch = std.sys.command("chmod")
+        ch.args.push("+x")
+        ch.args.push(mock_sh.clone())
+        let _ = std.sys.Process.run(ch)?
+
+        let patch = std.sys.EnvPatch.new().set("BLOODSHOT_BIN", mock_sh)?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let (card, audit) = evaluate_visual_gate_for_episode(EpisodeVisualGateRequest {
+                episode_dir: td.path().clone(),
+                golden_dir,
+                lint_file: lint_path,
+                gate_opts: EpisodeGateOptions { require_bloodshot_cli: true, allow_stills_only: false, use_cache: false },
+                allow_incomplete_sandbox: false,
+            })
+            assert(audit.clips_checked == 1u64)
+            assert(audit.flash_backend == "bloodshot_qa_cli")
+            assert(audit.pixel_flash_checked && audit.pass_saturated_red && audit.passed && audit.status == "PASS")
+            assert(card.passed && card.total_score == 100u64)
+            assert(!lookdev_gate_used_sandbox_bypass(card))
+        }
+        let logged = bs.security.read_text_guarded(seen_file)?
+        assert(logged.trim() == export_mp4)
+    }
+}
+
+test "exports/*.mp4 fails closed when bloodshot CLI is missing and records sandbox_bypass when sandbox allowed" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_ld_exp_miss_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let (golden_dir, lint_path) = write_clean_episode_stills(td.path())?
+        let exports_dir = std.path.join(td.path(), "exports")
+        std.sys.Fs.make_dir_all(exports_dir)?
+        std.sys.Fs.write(std.path.join(exports_dir, "episode.mp4"), [0u8, 0u8, 0u8, 8u8])?
+
+        let patch = std.sys.EnvPatch.new().set("BLOODSHOT_BIN", "/nonexistent/bloodshot-missing-bin")?
+        provide { std.sys.Env.Overlay(move patch) } {
+            // 1. Strict mode (--require-bloodshot-cli): fails closed with FLASH_CHECK_INCOMPLETE
+            let (strict_card, strict_audit) = evaluate_visual_gate_for_episode(EpisodeVisualGateRequest {
+                episode_dir: td.path().clone(),
+                golden_dir: golden_dir.clone(),
+                lint_file: lint_path.clone(),
+                gate_opts: EpisodeGateOptions { require_bloodshot_cli: true, allow_stills_only: false, use_cache: false },
+                allow_incomplete_sandbox: false,
+            })
+            assert(!strict_audit.passed && strict_audit.status == "INCOMPLETE")
+            assert(strict_audit.flash_backend == "incomplete")
+            assert(std.text.join(strict_audit.defects, "\n").contains("FLASH_CHECK_INCOMPLETE"))
+            assert(!strict_card.passed && !strict_card.pillars[2u64].passed)
+            assert(!lookdev_gate_used_sandbox_bypass(strict_card))
+            assert(resolve_episode_gate_exit_code(strict_audit, true) == 1u8)
+
+            // 2. Sandbox bypass mode (ALLOW_INCOMPLETE_SANDBOX=1, require_bloodshot_cli=false)
+            let (sb_card, sb_audit) = evaluate_visual_gate_for_episode(EpisodeVisualGateRequest {
+                episode_dir: td.path().clone(),
+                golden_dir,
+                lint_file: lint_path,
+                gate_opts: EpisodeGateOptions { require_bloodshot_cli: false, allow_stills_only: false, use_cache: false },
+                allow_incomplete_sandbox: true,
+            })
+            assert(sb_audit.status == "INCOMPLETE" && sb_audit.defects.is_empty())
+            assert(sb_card.passed && sb_card.total_score == 100u64)
+            assert(lookdev_gate_used_sandbox_bypass(sb_card))
+            assert(resolve_episode_gate_exit_code_opts(sb_audit, EpisodeGateExitOpts { require_bloodshot_cli: false, allow_incomplete_sandbox: true }) == 0u8)
+        }
+    }
+}
+
+test "stills-only mode emits sandbox_bypass=false and empty-MP4 diagnostics reference exports/ and clips/" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_ld_stills_sb_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let (golden_dir, lint_path) = write_clean_episode_stills(td.path())?
+
+        // 1. Stills-only mode passes cleanly with sandbox_bypass=false even if allow_incomplete_sandbox=true
+        let (stills_card, stills_audit) = evaluate_visual_gate_for_episode(EpisodeVisualGateRequest {
+            episode_dir: td.path().clone(),
+            golden_dir: golden_dir.clone(),
+            lint_file: lint_path.clone(),
+            gate_opts: EpisodeGateOptions { require_bloodshot_cli: false, allow_stills_only: true, use_cache: false },
+            allow_incomplete_sandbox: true,
+        })
+        assert(stills_audit.passed && stills_audit.flash_backend == "stills_only_not_applicable")
+        assert(stills_card.passed && stills_card.total_score == 100u64)
+        assert(!lookdev_gate_used_sandbox_bypass(stills_card))
+        let stills_warn = std.text.join(stills_audit.warnings, "\n")
+        assert(stills_warn.contains("exports/") && stills_warn.contains("clips/"))
+
+        // 2. Video mode with 0 MP4s fails closed and mentions both exports and clips
+        let empty_strict = audit_episode_clips_for_lookdev_with_mode(
+            td.path(),
+            EpisodeGateOptions { require_bloodshot_cli: true, allow_stills_only: false, use_cache: false },
+        )
+        assert(!empty_strict.passed && empty_strict.status == "INCOMPLETE")
+        let err_txt = std.text.join(empty_strict.defects, "\n")
+        assert(err_txt.contains("FLASH_CHECK_INCOMPLETE") && err_txt.contains("exports") && err_txt.contains("clips"))
+    }
+}
+
+test "LookdevStageTelemetry sandbox_bypass serializes and remains backward-compatible with legacy JSON" {
+    let legacy = "{\"measure_ran\":true,\"measure_ok\":true,\"ssim\":0.995,\"delta_e\":0.25}"
+    let dec_legacy = std.json.decode<LookdevStageTelemetry>(legacy)?
+    assert(dec_legacy.measure_ran && dec_legacy.measure_ok && !dec_legacy.sandbox_bypass)
+
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_ld_tel_sb_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let out_path = std.path.join(td.path(), "lookdev_tel.json")
+        write_lookdev_stage_telemetry(out_path, LookdevStageTelemetry {
+            measure_ran: true,
+            measure_ok: true,
+            ssim: 0.999,
+            delta_e: 0.05,
+            sandbox_bypass: true,
+        })
+        let raw = bs.security.read_text_guarded(out_path)?
+        assert(raw.contains("\"sandbox_bypass\":true"))
+        let dec = std.json.decode<LookdevStageTelemetry>(raw)?
+        assert(dec.measure_ran && dec.measure_ok && dec.sandbox_bypass && dec.ssim > 0.99)
+    }
+}
