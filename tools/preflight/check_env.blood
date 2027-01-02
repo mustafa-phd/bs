@@ -104,6 +104,7 @@ priv fn eval_check_env_stages(
     repo_root: str,
     opts: CheckEnvOpts,
     audit: bs.engine_bridge.BloodshotCapabilityAudit,
+    accel: bs.engine_bridge.RenderAccelProfile,
 ) -> CheckEnvOutcome needs { std.sys.Fs, std.sys.Stdio } {
     let hard_errors: u64 = 0u64
     let stages_run: u64 = 0u64
@@ -128,10 +129,19 @@ priv fn eval_check_env_stages(
 
     // Stage 2: Standards contract & bundled Arabic variable fonts (non-waivable hard errors)
     stages_run += 1u64
+    let verified_clauses: u64 = 0u64
+    let total_clauses: u64 = 0u64
     let contract_path = std.path.join(repo_root, "standards/contract.v1.json")
-    if (try bs.standards.load_contract(contract_path)) is .Err(e) {
-        std.sys.Stdio.eprintln("STANDARDS FAIL [${e.code}]: ${e.message}")
-        hard_errors += 1u64
+    match try bs.standards.load_contract(contract_path) {
+        .Ok(contract) => {
+            let (vc, tc) = bs.standards.verified_clause_count(contract)
+            verified_clauses = vc
+            total_clauses = tc
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("STANDARDS FAIL [${e.code}]: ${e.message}")
+            hard_errors += 1u64
+        }
     }
     let noto_font_path = std.path.join(repo_root, bs.rtl_qc.bundled_font_rel_path(.NotoKufiArabic))
     if (try bs.rtl_qc.resolve_noto_kufi_bold(noto_font_path)) is .Err(e) {
@@ -159,9 +169,8 @@ priv fn eval_check_env_stages(
         }
     }
 
-    // Stage 4: Render acceleration flags audit
+    // Stage 4: Live render acceleration flags audit (Makefile defaults + environment overrides)
     stages_run += 1u64
-    let accel = bs.engine_bridge.RenderAccelProfile.studio_preview(bs.engine_bridge.BLOOD_JOBS_FALLBACK)
     let accel_errs = bs.engine_bridge.audit_render_acceleration(accel)
     for err in accel_errs {
         std.sys.Stdio.eprintln("ACCEL FAIL: $err")
@@ -175,7 +184,7 @@ priv fn eval_check_env_stages(
     if exit_code == CHECK_ENV_EXIT_STRICT_WARNINGS {
         std.sys.Stdio.eprintln("GUARDRAIL STRICT FAIL: $unwaived_n unwaived warning(s), $unused_n stale waiver(s) ($waived_n waived)")
     } else if exit_code == CHECK_ENV_EXIT_OK {
-        bs.cli_runtime.write_line("CLEAN: checked ${rep.files_checked} .blood files, ${unwaived_n} unwaived warnings (${waived_n} waived), ${unused_n} stale waivers, 20/20 standards clauses verified, Bloodshot runtime=${audit.runtime_covered_count}/${audit.runtime_total_count} cli=${audit.cli_covered_count}/${audit.cli_total_count} (${audit.native_material_recipes} OpenPBR recipes), accel=--release --opt=${accel.compiler.opt_level} --lto=${accel.compiler.lto} BLOOD_CPU=${accel.compiler.cpu} BLOODSHOT_TRACE=${accel.bloodshot.trace_mode}")
+        bs.cli_runtime.write_line("CLEAN: checked ${rep.files_checked} .blood files, ${unwaived_n} unwaived warnings (${waived_n} waived), ${unused_n} stale waivers, ${verified_clauses}/${total_clauses} standards clauses verified, workspace_pkgs=${audit.bloodshot_pkg_deps_present}/${audit.bloodshot_pkg_deps_total}, Bloodshot runtime=${audit.runtime_covered_count}/${audit.runtime_total_count} cli=${audit.cli_covered_count}/${audit.cli_total_count} (${audit.native_material_recipes} OpenPBR recipes), accel=--release --opt=${accel.compiler.opt_level} --lto=${accel.compiler.lto} BLOOD_CPU=${accel.compiler.cpu} BLOODSHOT_TRACE=${accel.bloodshot.trace_mode}")
     }
 
     CheckEnvOutcome {
@@ -188,11 +197,12 @@ priv fn eval_check_env_stages(
     }
 }
 
-/// Runs `check-env` against `repo_root` with an injected capability audit (deterministic for `MemFs` tests).
-priv fn run_check_env_with_audit(
+/// Runs `check-env` against `repo_root` with an injected capability audit and env map (deterministic for `MemFs` tests).
+priv fn run_check_env_with_audit_and_env(
     repo_root: str,
     args: Vec<str>,
     audit: bs.engine_bridge.BloodshotCapabilityAudit,
+    env_overrides: Map<str, str>,
 ) -> CheckEnvOutcome needs { std.sys.Fs, std.sys.Stdio } {
     let opts = parse_check_env_args(args, 1u64) catch {
         e => {
@@ -200,7 +210,17 @@ priv fn run_check_env_with_audit(
             return CheckEnvOutcome { exit_code: CHECK_ENV_EXIT_INVALID_ARGS }
         }
     }
-    eval_check_env_stages(repo_root, opts, audit)
+    let accel = load_accel_profile_with_env(repo_root, env_overrides)
+    eval_check_env_stages(repo_root, opts, audit, accel)
+}
+
+/// Runs `check-env` against `repo_root` with an injected capability audit (deterministic for `MemFs` tests).
+priv fn run_check_env_with_audit(
+    repo_root: str,
+    args: Vec<str>,
+    audit: bs.engine_bridge.BloodshotCapabilityAudit,
+) -> CheckEnvOutcome needs { std.sys.Fs, std.sys.Stdio } {
+    run_check_env_with_audit_and_env(repo_root, args, audit, Map.new<str, str>())
 }
 
 /// Runs all four live `check-env` verification stages against `repo_root` using `bloodshot_path`.
@@ -208,7 +228,7 @@ pub fn run_check_env(
     repo_root: str,
     args: Vec<str>,
     bloodshot_path: str,
-) -> CheckEnvOutcome needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+) -> CheckEnvOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
     let opts = parse_check_env_args(args, 1u64) catch {
         e => {
             std.sys.Stdio.eprintln("check-env ARGS FAIL: ${e.message}")
@@ -216,6 +236,7 @@ pub fn run_check_env(
         }
     }
     let desc = bs.engine_bridge.build_studio_film_descriptor("preflight_check", bs.params.FilmParams.defaults().controls)
-    let audit = probe_bloodshot_capabilities(desc, bloodshot_path)
-    eval_check_env_stages(repo_root, opts, audit)
+    let audit = probe_bloodshot_capabilities_in_workspace(desc, repo_root, bloodshot_path)
+    let accel = load_live_accel_profile(repo_root)
+    eval_check_env_stages(repo_root, opts, audit, accel)
 }

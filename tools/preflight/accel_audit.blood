@@ -1,0 +1,201 @@
+/// Live acceleration profile loader for `bs.preflight check-env` and `engine-audit`.
+/// Parses defaults from `<repo_root>/Makefile` and overlays active environment variables
+/// (`BLOOD_CPU`, `BLOOD_JOBS`, `BLOOD_THREADS`, `BLOOD_BUILD_OPT`, `BLOOD_BUILD_LTO`,
+/// `BLOOD_BUILD_FLAGS`, `BLOODSHOT_TRACE`, `BLOODSHOT_SPP`, `BLOODSHOT_CACHE_DIR`).
+namespace bs.preflight
+
+priv fn parse_make_assignment(line: str) -> Option<(str, str)> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() || trimmed.starts_with("#") {
+        return .None
+    }
+    let sep_idx: u64 = 0u64
+    let sep_len: u64 = 0u64
+    if (try trimmed.find("?=")) is .Ok(idx) {
+        sep_idx = idx
+        sep_len = 2u64
+    } else if (try trimmed.find(":=")) is .Ok(idx) {
+        sep_idx = idx
+        sep_len = 2u64
+    } else if (try trimmed.find("=")) is .Ok(idx) {
+        sep_idx = idx
+        sep_len = 1u64
+    } else {
+        return .None
+    }
+    let key = trimmed[0u64..sep_idx].trim()
+    if key.is_empty() || key.contains(" ") || key.contains("\t") {
+        return .None
+    }
+    let val = trimmed[(sep_idx + sep_len)..trimmed.len()].trim()
+    .Some((key.clone(), val.clone()))
+}
+
+priv fn resolve_makefile_cpu_default(raw: str) -> str {
+    let t = raw.trim()
+    if !t.starts_with("$(") {
+        return t.clone()
+    }
+    // Resolve `$(if $(filter x86_64,$(HOST_ARCH)),x86-64-v3,)` -> `x86-64-v3`
+    let close_cond = t.find("),") catch { NotFound => return t.clone() }
+    let after = t[(close_cond + 2u64)..t.len()].clone()
+    let end_idx = after.find(",") catch {
+        NotFound => after.find(")") catch { NotFound => after.len() }
+    }
+    after[0u64..end_idx].trim().clone()
+}
+
+priv fn resolve_makefile_u64_default(raw: str, fallback: u64) -> u64 {
+    let t = raw.trim()
+    let direct: Option<u64> = try std.num.parse_u64(t)
+    if direct is .Some(v) {
+        return v
+    }
+    // Resolve `$(shell nproc 2>/dev/null || echo 4)` -> `4`
+    if (try t.find("echo ")) is .Ok(idx) {
+        let rest = t[(idx + 5u64)..t.len()].clone()
+        let end_idx = rest.find(")") catch { NotFound => rest.len() }
+        let tok = rest[0u64..end_idx].trim()
+        let echoed: Option<u64> = try std.num.parse_u64(tok)
+        if echoed is .Some(v) {
+            return v
+        }
+    }
+    fallback
+}
+
+priv fn resolve_makefile_cache_dir(raw: str) -> str {
+    let t = raw.trim()
+    if t.starts_with("$(CURDIR)/") {
+        return t[10u64..t.len()].clone()
+    }
+    t.clone()
+}
+
+priv fn parse_u64_or_zero(val: str) -> u64 {
+    let parsed: Option<u64> = try std.num.parse_u64(val)
+    parsed ?? 0u64
+}
+
+priv fn apply_accel_var(
+    mut profile: bs.engine_bridge.RenderAccelProfile,
+    key: str,
+    raw_val: str,
+    from_env: bool,
+    mut threads_follows_jobs: bool,
+) {
+    let val = raw_val.trim()
+    match key {
+        "BLOOD_CPU" => {
+            profile.compiler.cpu = if from_env { val.clone() } else { resolve_makefile_cpu_default(val) }
+        }
+        "BLOOD_JOBS" => {
+            let parsed = if from_env {
+                parse_u64_or_zero(val)
+            } else {
+                resolve_makefile_u64_default(val, bs.engine_bridge.BLOOD_JOBS_FALLBACK)
+            }
+            profile.compiler.jobs = parsed
+            if threads_follows_jobs {
+                profile.compiler.threads = parsed
+            }
+        }
+        "BLOOD_THREADS" => {
+            if !from_env && val == "$(BLOOD_JOBS)" {
+                threads_follows_jobs = true
+                profile.compiler.threads = profile.compiler.jobs
+            } else {
+                threads_follows_jobs = false
+                profile.compiler.threads = if from_env {
+                    parse_u64_or_zero(val)
+                } else {
+                    resolve_makefile_u64_default(val, profile.compiler.jobs)
+                }
+            }
+        }
+        "BLOOD_BUILD_OPT" => {
+            profile.compiler.opt_level = val.clone()
+        }
+        "BLOOD_BUILD_LTO" => {
+            profile.compiler.lto = val.clone()
+        }
+        "BLOOD_BUILD_FLAGS" => {
+            profile.compiler.release = val.contains("--release")
+        }
+        "BLOODSHOT_TRACE" => {
+            profile.bloodshot.trace_mode = val.clone()
+        }
+        "BLOODSHOT_SPP" => {
+            profile.bloodshot.spp = if from_env {
+                parse_u64_or_zero(val)
+            } else {
+                resolve_makefile_u64_default(val, bs.engine_bridge.BLOODSHOT_PREVIEW_SPP)
+            }
+        }
+        "BLOODSHOT_CACHE_DIR" => {
+            profile.bloodshot.cache_dir = if from_env { val.clone() } else { resolve_makefile_cache_dir(val) }
+        }
+        _ => {}
+    }
+}
+
+/// Loads `RenderAccelProfile` by parsing `<repo_root>/Makefile` defaults (when present)
+/// and overlaying `env_overrides`. Pure `.Fs` for deterministic `MemFs` tests.
+pub fn load_accel_profile_with_env(
+    repo_root: str,
+    env_overrides: Map<str, str>,
+) -> bs.engine_bridge.RenderAccelProfile needs { std.sys.Fs } {
+    let profile = bs.engine_bridge.RenderAccelProfile.studio_preview(bs.engine_bridge.BLOOD_JOBS_FALLBACK)
+    let threads_follows_jobs = true
+    let mk_path = std.path.join(repo_root, "Makefile")
+    if (try bs.security.read_text_guarded(mk_path)) is .Ok(mk_src) {
+        for line in mk_src.lines() {
+            if parse_make_assignment(line) is .Some((k, v)) {
+                apply_accel_var(mut profile, k, v, false, mut threads_follows_jobs)
+            }
+        }
+    }
+    let env_keys: Vec<str> = [
+        "BLOOD_CPU",
+        "BLOOD_JOBS",
+        "BLOOD_THREADS",
+        "BLOOD_BUILD_OPT",
+        "BLOOD_BUILD_LTO",
+        "BLOOD_BUILD_FLAGS",
+        "BLOODSHOT_TRACE",
+        "BLOODSHOT_SPP",
+        "BLOODSHOT_CACHE_DIR",
+    ]
+    for k in env_keys {
+        if env_overrides.lookup(k) is .Some(v) {
+            apply_accel_var(mut profile, k, v, true, mut threads_follows_jobs)
+        }
+    }
+    profile
+}
+
+/// Loads `RenderAccelProfile` from `<repo_root>/Makefile` defaults overlaid with live process
+/// environment variables (`BLOOD_CPU`, `BLOOD_JOBS`, `BLOOD_THREADS`, `BLOOD_BUILD_OPT`,
+/// `BLOOD_BUILD_LTO`, `BLOOD_BUILD_FLAGS`, `BLOODSHOT_TRACE`, `BLOODSHOT_SPP`, `BLOODSHOT_CACHE_DIR`).
+pub fn load_live_accel_profile(
+    repo_root: str,
+) -> bs.engine_bridge.RenderAccelProfile needs { std.sys.Fs, std.sys.Env } {
+    let env_map = Map.new<str, str>()
+    let env_keys: Vec<str> = [
+        "BLOOD_CPU",
+        "BLOOD_JOBS",
+        "BLOOD_THREADS",
+        "BLOOD_BUILD_OPT",
+        "BLOOD_BUILD_LTO",
+        "BLOOD_BUILD_FLAGS",
+        "BLOODSHOT_TRACE",
+        "BLOODSHOT_SPP",
+        "BLOODSHOT_CACHE_DIR",
+    ]
+    for k in env_keys {
+        if std.sys.Env.var(k) is .Some(v) {
+            env_map.insert(k.clone(), v)
+        }
+    }
+    load_accel_profile_with_env(repo_root, env_map)
+}
