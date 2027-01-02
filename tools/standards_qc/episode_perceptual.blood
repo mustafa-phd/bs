@@ -1,0 +1,123 @@
+/// Episode-level perceptual gate evaluation (`PERCEPTUAL`, `PERCEPTUAL_VIDEO`, `PERCEPTUAL_STILLS`)
+/// and fail-closed Q10 stage telemetry decoding (`preflight_report.json`) for `bs.standards_qc`.
+namespace bs.standards_qc
+
+/// Structured multi-stage Q10 telemetry emitted by `bs_preflight`, `bs_lookdev`, and `Makefile`.
+/// Requires explicit execution booleans (`verify_ran`, `measure_ran`, `qa_ran`) and rejects
+/// `sandbox_bypass = true` or invalid `qa_mode`.
+@derive(std.Json)
+pub struct EpPreflightReportDoc {
+    pub verify_ran: bool
+    pub verify_clean: bool
+    pub sandbox_bypass: bool = false
+    pub lint_defects: u64
+    pub measure_ran: bool
+    pub measure_ok: bool
+    pub qa_ran: bool
+    pub qa_clean: bool
+    pub qa_mode: str = ""
+}
+
+/// Loads and validates `preflight_report.json` fail-closed.
+/// Returns `(verify_ok, lint_defects, qa_ok, measure_ok)`.
+priv fn load_real_preflight_flags(
+    ep_dir: str,
+    allow_stills_only: bool,
+    has_mp4s: bool,
+) -> (bool, u64, bool, bool) needs { std.sys.Fs } {
+    let pf_path = "$ep_dir/preflight_report.json"
+    if !(std.sys.Fs.exists(pf_path) ?? false) {
+        return (false, 1u64, false, false)
+    }
+    let raw = bs.security.read_text_guarded(pf_path) catch {
+        bs.security.GuardedReadError { .. } => return (false, 1u64, false, false)
+    }
+    let doc = std.json.decode<EpPreflightReportDoc>(raw) catch {
+        std.json.Bad { .. } => return (false, 1u64, false, false)
+    }
+    let verify_ok = !doc.sandbox_bypass && doc.verify_ran && doc.verify_clean
+    let measure_ok = !doc.sandbox_bypass && doc.measure_ran && doc.measure_ok
+    let qa_mode_ok = if doc.qa_mode == "stills_only" {
+        allow_stills_only && !has_mp4s
+    } else {
+        doc.qa_mode.is_empty() || doc.qa_mode == "media"
+    }
+    let qa_ok = !doc.sandbox_bypass && doc.qa_ran && doc.qa_clean && qa_mode_ok
+    (verify_ok, doc.lint_defects, qa_ok, measure_ok)
+}
+
+priv fn failed_missing_perceptual_gate(gate_id: str, reason: str) -> GateResult {
+    let (name, threshold) = match gate_id {
+        "PERCEPTUAL_VIDEO" => (
+            "Perceptual Video Quality Gate (VMAF & XPSNR)",
+            "vmaf>=93.0 xpsnr>=42.0dB",
+        )
+        "PERCEPTUAL_STILLS" => (
+            "Perceptual Stills Quality Gate (SSIMULACRA2 & OCR)",
+            "ssimulacra2>=80.0 ocr>=95.0%",
+        )
+        _ => (
+            "Perceptual Quality Gate (VMAF, XPSNR, SSIMULACRA2 & OCR)",
+            "vmaf>=93.0 xpsnr>=42.0dB ssimulacra2>=80.0 ocr>=95.0%",
+        )
+    }
+    GateResult {
+        gate_id: gate_id.clone(),
+        name,
+        passed: false,
+        points: 0u64,
+        max_points: 10u64,
+        measured: reason.clone(),
+        threshold,
+        remediation: "Run bs_shot_qc run-perceptual or provide --perceptual-json / <episode>/perceptual_report.json with passing VMAF, XPSNR, SSIMULACRA2, and OCR scores",
+    }
+}
+
+/// Evaluates episode perceptual quality (`PERCEPTUAL`, `PERCEPTUAL_VIDEO`, or `PERCEPTUAL_STILLS`)
+/// from `--perceptual-json <path>` or `<ep_dir>/perceptual_report.json`, failing closed on missing
+/// or malformed inputs.
+pub fn eval_episode_perceptual_gate(
+    ep_dir: str,
+    perceptual_json: str,
+    gate_id: str,
+) -> GateResult needs { std.sys.Fs } {
+    let path = if !perceptual_json.trim().is_empty() {
+        perceptual_json.trim().clone()
+    } else {
+        "$ep_dir/perceptual_report.json"
+    }
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return failed_missing_perceptual_gate(gate_id, "missing perceptual report: $path")
+    }
+    let raw = bs.security.read_text_guarded(path) catch {
+        bs.security.GuardedReadError { message, .. } => {
+            return failed_missing_perceptual_gate(gate_id, "unreadable perceptual report $path: $message")
+        }
+    }
+    match gate_id {
+        "PERCEPTUAL_VIDEO" => {
+            let parsed = std.json.decode<PerceptualVideoInput>(raw) catch {
+                std.json.Bad { .. } => {
+                    return failed_missing_perceptual_gate(gate_id, "invalid PerceptualVideoInput JSON in $path")
+                }
+            }
+            eval_gate_perceptual_video(parsed)
+        }
+        "PERCEPTUAL_STILLS" => {
+            let parsed = std.json.decode<PerceptualStillsInput>(raw) catch {
+                std.json.Bad { .. } => {
+                    return failed_missing_perceptual_gate(gate_id, "invalid PerceptualStillsInput JSON in $path")
+                }
+            }
+            eval_gate_perceptual_stills(parsed)
+        }
+        _ => {
+            let parsed = std.json.decode<PerceptualQcInput>(raw) catch {
+                std.json.Bad { .. } => {
+                    return failed_missing_perceptual_gate("PERCEPTUAL", "invalid PerceptualQcInput JSON in $path")
+                }
+            }
+            eval_gate_perceptual(parsed)
+        }
+    }
+}

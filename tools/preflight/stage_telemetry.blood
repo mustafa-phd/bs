@@ -1,0 +1,366 @@
+/// Structured Q10 stage telemetry and CLI handlers for `bs.preflight preflight` and `bs.preflight qa`.
+/// Never fabricates `verify_clean=true` or `qa_clean=true` when `bloodshot` is absent or bypassed.
+namespace bs.preflight
+
+/// Outcome of executing `bloodshot verify <film>`.
+@derive(Copy, Eq, std.Json)
+pub struct PreflightVerifyOutcome {
+    pub verify_ran: bool
+    pub verify_clean: bool
+    pub sandbox_bypass: bool
+}
+
+/// Structured telemetry emitted by `bs.preflight preflight --report-out <path>`.
+@derive(Copy, Eq, std.Json)
+pub struct PreflightStageTelemetry {
+    pub verify_ran: bool
+    pub verify_clean: bool
+    pub sandbox_bypass: bool
+    pub lint_defects: u64
+}
+
+/// Structured telemetry emitted by `bs.preflight qa --report-out <path>`.
+@derive(Eq, std.Json)
+pub struct QaStageTelemetry {
+    pub qa_ran: bool
+    pub qa_clean: bool
+    pub qa_mode: str
+    pub sandbox_bypass: bool
+}
+
+priv fn write_stage_telemetry_json(path: str, payload: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if path.trim().is_empty() {
+        return ()
+    }
+    if (try std.path.parent(path)) is .Ok(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent) catch {
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("WARN [preflight] failed to create parent dir $parent")
+            }
+        }
+    }
+    std.sys.write_text(path, "$payload\n") catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("WARN [preflight] failed to write stage telemetry to $path")
+    }
+}
+
+priv fn episode_has_any_mp4(ep_dir: str) -> bool needs { std.sys.Fs } {
+    let dirs: Vec<str> = ["$ep_dir/clips", "$ep_dir/exports"]
+    for d in dirs {
+        let entries = std.sys.Fs.list(d) catch { std.sys.IoError { .. } => [] }
+        for e in entries {
+            if std.text.ascii_lower_str(e.name).ends_with(".mp4") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Runs `bloodshot verify <film>` and records whether verification actually ran, passed, or was
+/// bypassed in an incomplete sandbox (always `verify_clean = false` when bypassed).
+pub fn run_preflight_verify_outcome(
+    bin: str,
+    film: str,
+    allow_sandbox: bool,
+) -> PreflightVerifyOutcome needs { std.sys.Process, std.sys.Stdio } {
+    let _ = exec_command(bs.cli_guard.build_verify_cmd(bin, film)) catch {
+        std.sys.IoError { .. } => {
+            if allow_sandbox && !bs.cli_runtime.is_binary_available(bin) {
+                std.sys.Stdio.eprintln("NON-RELEASE SANDBOX BYPASS [ALLOW_INCOMPLETE_SANDBOX=1]: '$bin verify $film' unavailable; continuing with native --lint and --dump-layout (NOT valid for release)")
+                return PreflightVerifyOutcome {
+                    verify_ran: false,
+                    verify_clean: false,
+                    sandbox_bypass: true,
+                }
+            }
+            std.sys.Stdio.eprintln("preflight FAIL: unable to execute '$bin verify $film' (install bloodshot or pass ALLOW_INCOMPLETE_SANDBOX=1 for non-release sandbox runs)")
+            return PreflightVerifyOutcome {
+                verify_ran: false,
+                verify_clean: false,
+                sandbox_bypass: false,
+            }
+        }
+        std.sys.Nonzero { output } => {
+            let err_msg = output.stderr.trim()
+            if err_msg.is_empty() {
+                std.sys.Stdio.eprintln("preflight FAIL: '$bin verify $film' exited non-zero")
+            } else {
+                std.sys.Stdio.eprintln("preflight FAIL: '$bin verify $film' exited non-zero: $err_msg")
+            }
+            return PreflightVerifyOutcome {
+                verify_ran: true,
+                verify_clean: false,
+                sandbox_bypass: false,
+            }
+        }
+    }
+    PreflightVerifyOutcome {
+        verify_ran: true,
+        verify_clean: true,
+        sandbox_bypass: false,
+    }
+}
+
+/// Compatibility helper returning `true` when `bloodshot verify` succeeded or was explicitly
+/// bypassed in an incomplete sandbox (`verify_clean` remains `false` in structured telemetry).
+priv fn run_preflight_verify(
+    bin: str,
+    film: str,
+    allow_sandbox: bool,
+) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let outcome = run_preflight_verify_outcome(bin, film, allow_sandbox)
+    outcome.verify_clean || outcome.sandbox_bypass
+}
+
+/// CLI handler for `bs.preflight preflight <film> [at] [from] [to] [--lint-file <path>] [--skip-dump-layout] [--report-out <path>] [--allow-incomplete-sandbox]`.
+pub fn handle_preflight_cmd(
+    args: Vec<str>,
+    bin: str,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        std.sys.Stdio.eprintln("Usage: bs.preflight preflight <film> [at_frame] [from_frame] [to_frame] [--lint-file <path>] [--skip-dump-layout] [--report-out <path>] [--allow-incomplete-sandbox]")
+        return 2u8
+    }
+    let allow_sandbox = is_preflight_sandbox_allowed(args)
+    let lint_file = ""
+    let report_out = ""
+    let skip_dump = false
+    let pos: Vec<str> = []
+    let idx = 1u64
+    while idx < args.len() {
+        if args[idx] == "--allow-incomplete-sandbox" {
+            idx += 1u64
+        } else if args[idx] == "--skip-dump-layout" {
+            skip_dump = true
+            idx += 1u64
+        } else if args[idx] == "--lint-file" && idx + 1u64 < args.len() {
+            lint_file = args[idx + 1u64].clone()
+            idx += 2u64
+        } else if args[idx] == "--report-out" && idx + 1u64 < args.len() {
+            report_out = args[idx + 1u64].clone()
+            idx += 2u64
+        } else {
+            pos.push(args[idx].clone())
+            idx += 1u64
+        }
+    }
+    if pos.is_empty() {
+        std.sys.Stdio.eprintln("Usage: bs.preflight preflight <film> [at_frame] [from_frame] [to_frame] [--lint-file <path>] [--skip-dump-layout] [--report-out <path>] [--allow-incomplete-sandbox]")
+        return 2u8
+    }
+    let film = pos[0]
+    let at_frame = if pos.len() > 1u64 { pos[1] } else { "f0" }
+    let raw_from = if pos.len() > 2u64 { pos[2] } else { bs.cli_guard.PREVIEW_DEFAULT_FROM }
+    let raw_to = if pos.len() > 3u64 { pos[3] } else { bs.cli_guard.PREVIEW_DEFAULT_TO }
+    let from_frame = if raw_from == "all" { "" } else { raw_from }
+    let to_frame = if raw_to == "all" { "" } else { raw_to }
+
+    let outcome = run_preflight_verify_outcome(bin, film, allow_sandbox)
+    if !outcome.verify_clean && !outcome.sandbox_bypass {
+        let tel = PreflightStageTelemetry {
+            verify_ran: outcome.verify_ran,
+            verify_clean: false,
+            sandbox_bypass: false,
+            lint_defects: 1u64,
+        }
+        write_stage_telemetry_json(report_out, std.json.encode(tel))
+        return 1u8
+    }
+
+    let film_bin = if (std.sys.Fs.exists(film) ?? false) { film.clone() } else { "./target/$film" }
+    let lint_raw = if !lint_file.is_empty() {
+        bs.security.read_text_guarded(lint_file) catch {
+            _ => {
+                let tel = PreflightStageTelemetry {
+                    verify_ran: outcome.verify_ran,
+                    verify_clean: outcome.verify_clean,
+                    sandbox_bypass: outcome.sandbox_bypass,
+                    lint_defects: 1u64,
+                }
+                write_stage_telemetry_json(report_out, std.json.encode(tel))
+                std.sys.Stdio.eprintln("preflight FAIL: unable to read --lint-file $lint_file")
+                return 1u8
+            }
+        }
+    } else {
+        exec_command(bs.cli_guard.build_lint_cmd(film_bin, from_frame, to_frame, false)) catch {
+            _ => {
+                let tel = PreflightStageTelemetry {
+                    verify_ran: outcome.verify_ran,
+                    verify_clean: outcome.verify_clean,
+                    sandbox_bypass: outcome.sandbox_bypass,
+                    lint_defects: 1u64,
+                }
+                write_stage_telemetry_json(report_out, std.json.encode(tel))
+                std.sys.Stdio.eprintln("preflight FAIL: --lint --json failed for $film_bin")
+                return 1u8
+            }
+        }
+    }
+    let parsed = bs.cli_guard.parse_lint_report(lint_raw) catch {
+        _ => {
+            let tel = PreflightStageTelemetry {
+                verify_ran: outcome.verify_ran,
+                verify_clean: outcome.verify_clean,
+                sandbox_bypass: outcome.sandbox_bypass,
+                lint_defects: 1u64,
+            }
+            write_stage_telemetry_json(report_out, std.json.encode(tel))
+            std.sys.Stdio.eprintln("preflight FAIL: invalid lint JSON")
+            return 1u8
+        }
+    }
+    let defect_count = if parsed.status == "CLEAN" {
+        parsed.defects.len()
+    } else if parsed.defects.is_empty() {
+        1u64
+    } else {
+        parsed.defects.len()
+    }
+    let tel = PreflightStageTelemetry {
+        verify_ran: outcome.verify_ran,
+        verify_clean: outcome.verify_clean,
+        sandbox_bypass: outcome.sandbox_bypass,
+        lint_defects: defect_count,
+    }
+    write_stage_telemetry_json(report_out, std.json.encode(tel))
+
+    if parsed.status != "CLEAN" || !parsed.defects.is_empty() {
+        std.sys.Stdio.eprintln("preflight FAIL: ${parsed.defects.len()} layout defects")
+        return 1u8
+    }
+    if !skip_dump {
+        let layout_out = exec_command(bs.cli_guard.build_dump_layout_cmd(film_bin, at_frame)) catch {
+            _ => {
+                std.sys.Stdio.eprintln("preflight FAIL: --dump-layout failed")
+                return 1u8
+            }
+        }
+        bs.cli_runtime.write_line(layout_out)
+    }
+    bs.cli_runtime.write_line("CLEAN")
+    0u8
+}
+
+/// CLI handler for `bs.preflight qa (<media_path> | --allow-stills-only [--episode <ep_dir>]) [--audio] [--strict-peak] [--report-out <path>] [--allow-incomplete-sandbox]`.
+pub fn handle_qa_cmd(
+    args: Vec<str>,
+    bin: str,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        std.sys.Stdio.eprintln("Usage: bs.preflight qa (<media_path> | --allow-stills-only [--episode <ep_dir>]) [--audio] [--strict-peak] [--report-out <path>] [--allow-incomplete-sandbox]")
+        return 2u8
+    }
+    let allow_sandbox = is_preflight_sandbox_allowed(args)
+    let allow_stills_only = false
+    let audio = false
+    let strict_peak = false
+    let report_out = ""
+    let ep_dir = ""
+    let media = ""
+    let idx = 1u64
+    while idx < args.len() {
+        if args[idx] == "--audio" {
+            audio = true
+            idx += 1u64
+        } else if args[idx] == "--strict-peak" {
+            strict_peak = true
+            idx += 1u64
+        } else if args[idx] == "--allow-stills-only" {
+            allow_stills_only = true
+            idx += 1u64
+        } else if args[idx] == "--allow-incomplete-sandbox" {
+            idx += 1u64
+        } else if args[idx] == "--report-out" && idx + 1u64 < args.len() {
+            report_out = args[idx + 1u64].clone()
+            idx += 2u64
+        } else if args[idx] == "--episode" && idx + 1u64 < args.len() {
+            ep_dir = args[idx + 1u64].clone()
+            idx += 2u64
+        } else if args[idx].starts_with("--") {
+            std.sys.Stdio.eprintln("qa FAIL: unknown or incomplete flag ${args[idx]}")
+            return 2u8
+        } else if media.is_empty() {
+            media = args[idx].clone()
+            idx += 1u64
+        } else {
+            std.sys.Stdio.eprintln("qa FAIL: unexpected extra argument ${args[idx]}")
+            return 2u8
+        }
+    }
+
+    if media.is_empty() {
+        if !allow_stills_only {
+            std.sys.Stdio.eprintln("Usage: bs.preflight qa (<media_path> | --allow-stills-only [--episode <ep_dir>]) [--audio] [--strict-peak] [--report-out <path>]")
+            return 2u8
+        }
+        if !ep_dir.is_empty() && episode_has_any_mp4(ep_dir) {
+            let tel = QaStageTelemetry {
+                qa_ran: false,
+                qa_clean: false,
+                qa_mode: "media",
+                sandbox_bypass: false,
+            }
+            write_stage_telemetry_json(report_out, std.json.encode(tel))
+            std.sys.Stdio.eprintln("qa FAIL: --allow-stills-only rejected because MP4 media exists under $ep_dir")
+            return 1u8
+        }
+        let tel = QaStageTelemetry {
+            qa_ran: true,
+            qa_clean: true,
+            qa_mode: "stills_only",
+            sandbox_bypass: false,
+        }
+        let encoded = std.json.encode(tel)
+        write_stage_telemetry_json(report_out, encoded)
+        bs.cli_runtime.write_line(encoded)
+        return 0u8
+    }
+
+    let opts = bs.cli_guard.QaOptions { audio, strict_peak }
+    let out = exec_command(bs.cli_guard.build_qa_cmd(bin, media, opts)) catch {
+        std.sys.IoError { .. } => {
+            if allow_sandbox && !bs.cli_runtime.is_binary_available(bin) {
+                std.sys.Stdio.eprintln("NON-RELEASE SANDBOX BYPASS [ALLOW_INCOMPLETE_SANDBOX=1]: '$bin qa $media' unavailable (NOT valid for release)")
+                let tel = QaStageTelemetry {
+                    qa_ran: false,
+                    qa_clean: false,
+                    qa_mode: "sandbox_bypass",
+                    sandbox_bypass: true,
+                }
+                write_stage_telemetry_json(report_out, std.json.encode(tel))
+                return 0u8
+            }
+            let tel = QaStageTelemetry {
+                qa_ran: false,
+                qa_clean: false,
+                qa_mode: "media",
+                sandbox_bypass: false,
+            }
+            write_stage_telemetry_json(report_out, std.json.encode(tel))
+            std.sys.Stdio.eprintln("qa FAIL: unable to execute '$bin qa $media'")
+            return 1u8
+        }
+        std.sys.Nonzero { .. } => {
+            let tel = QaStageTelemetry {
+                qa_ran: true,
+                qa_clean: false,
+                qa_mode: "media",
+                sandbox_bypass: false,
+            }
+            write_stage_telemetry_json(report_out, std.json.encode(tel))
+            std.sys.Stdio.eprintln("qa FAIL: bloodshot qa reported errors for $media")
+            return 1u8
+        }
+    }
+    let tel = QaStageTelemetry {
+        qa_ran: true,
+        qa_clean: true,
+        qa_mode: "media",
+        sandbox_bypass: false,
+    }
+    write_stage_telemetry_json(report_out, std.json.encode(tel))
+    bs.cli_runtime.write_line(out)
+    0u8
+}

@@ -56,10 +56,10 @@ lk=(); command -v flock >/dev/null 2>&1 && lk=(flock "$(BLOOD_DB_LOCK)"); \
 "$${lk[@]}" bash -euo pipefail -c "$$cmd" _ "$(1)" "$(BLOOD)" "$(DB_FLAGS)" "$(BLOOD_BUILD_FLAGS)" "$(2)" "$(3)" "$(BLOOD_BUILD_LTO)" "$(BLOOD_BUILD_OPT)"
 endef
 
-.PHONY: help setup pkg-fetch shot-gate-report build-release preflight-bins qc-bins standards py-check py-test check test gate install-hooks preflight glb-export geom-qa sheet flash-limit smoke preview project-preview tune qc cache-prune bench profile
+.PHONY: help setup pkg-fetch shot-gate-report update-golden build-release preflight-bins qc-bins standards py-check py-test check test gate install-hooks preflight glb-export geom-qa sheet flash-limit smoke preview project-preview tune qc cache-prune bench profile
 
 help:
-	@printf '%s\n' "Targets: setup pkg-fetch build-release standards check test gate install-hooks" "  geom-qa glb-export preflight qc shot-gate-report sheet flash-limit smoke preview project-preview tune cache-prune bench profile"
+	@printf '%s\n' "Targets: setup pkg-fetch build-release standards check test gate install-hooks" "  geom-qa glb-export preflight qc shot-gate-report update-golden sheet flash-limit smoke preview project-preview tune cache-prune bench profile"
 
 setup:
 	@command -v clang >/dev/null || { echo "ERROR: clang not found"; exit 1; }
@@ -81,6 +81,15 @@ pkg-fetch:
 
 shot-gate-report: preflight-bins
 	@for ep in videos/*/episode.json; do if [ -f "$$ep" ]; then "$(QC_BIN_DIR)/bs_shot_qc" generate-report "$$(dirname "$$ep")" --write --require-vlm || exit 1; fi; done
+
+update-golden: preflight-bins
+	@found=0; for ep in videos/*/episode.json; do [ -f "$$ep" ] || continue; ep_dir=$$(dirname "$$ep"); \
+	  if [ -n "$${EPISODE:-}" ] && [ "$$ep_dir" != "$$EPISODE" ] && [ "$$(basename "$$ep_dir")" != "$$EPISODE" ]; then continue; fi; \
+	  found=1; "$(SQC)" check-episode-pngs "$$ep_dir"; \
+	  mkdir -p "$$ep_dir/golden"; \
+	  $(PYTHON) -c 'import hashlib,json,pathlib,shutil,sys; ep=pathlib.Path(sys.argv[1]); clips=sorted((ep/"clips").glob("*.png")); assert clips, f"no clips/*.png in {ep}"; gdir=ep/"golden"; gdir.mkdir(parents=True,exist_ok=True); entries=[]; [ (shutil.copy2(c, gdir/c.name), entries.append({"file": c.name, "sha256": hashlib.sha256((gdir/c.name).read_bytes()).hexdigest()})) for c in clips ]; (gdir/"golden_manifest.json").write_text(json.dumps({"episode": ep.name, "files": entries}, indent=2)+"\n", encoding="utf-8")' "$$ep_dir"; \
+	  echo "UPDATED: $$ep_dir/golden/golden_manifest.json"; done; \
+	  [ "$$found" != "0" ] || { echo "ERROR: no matching videos/*/episode.json for update-golden" >&2; exit 1; }
 
 build-release:
 	@mkdir -p "$(BLOOD_DB)" "$(BLOODSHOT_CACHE_DIR)" target
@@ -210,24 +219,22 @@ preflight: standards test geom-qa
 	    if [ -f "$$ep_dir/package.blood" ]; then \
 	      ep_entry=$$(sed -n 's/^[[:space:]]*entry:[[:space:]]*"\([^"]*\)".*/\1/p' "$$ep_dir/package.blood" | head -n1); \
 	      if [ -n "$$ep_entry" ]; then ep_bin="$(QC_BIN_DIR)/ep_$$(printf '%s' "$$ep_entry" | tr '.-' '__')"; \
-	        ( set -euo pipefail; ll=$$(mktemp); ly=$$(mktemp); lt=$$(mktemp); pf_tmp=$$(mktemp); live_beat_grid=$$(mktemp); \
-	          trap 'rm -f "$$ll" "$$ly" "$$lt" "$$pf_tmp" "$$live_beat_grid"' EXIT; \
+	        ( set -euo pipefail; ll=$$(mktemp); ly=$$(mktemp); lt=$$(mktemp); pf_tmp=$$(mktemp); pf_stage=$$(mktemp); live_beat_grid=$$(mktemp); \
+	          trap 'rm -f "$$ll" "$$ly" "$$lt" "$$pf_tmp" "$$pf_stage" "$$live_beat_grid"' EXIT; \
 	          "$$ep_bin" --lint --json >"$$ll"; "$$ep_bin" --dump-all-layouts f0 >"$$ly"; "$$ep_bin" --dump-retention-timeline >"$$lt"; "$$ep_bin" --params --json >/dev/null; "$$ep_bin" --dump-beat-grid-manifest >"$$live_beat_grid"; \
 	          [ -s "$$live_beat_grid" ] || { echo "ERROR: empty beat-grid" >&2; exit 1; }; \
 	          "$(QC_BIN_DIR)/bs_audio_master" beat-grid --manifest "$$live_beat_grid" >/dev/null; \
 	          for f in "$$ll" "$$ly" "$$lt"; do [ -s "$$f" ] || { echo "ERROR: empty $$f" >&2; exit 1; }; done; \
 	          "$(QC_BIN_DIR)/bs_retention_qa" audit --episode "$$ep_dir" --live-lint "$$ll" --live-layout "$$ly" --live-timeline "$$lt"; \
-	          [ -n "$${FILM:-}" ] || "$(QC_BIN_DIR)/bs_preflight" preflight "$$ep_bin" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)" --lint-file "$$ll" --skip-dump-layout $${sb[@]+"$${sb[@]}"}; \
-	          "$(QC_BIN_DIR)/bs_lookdev" preflight --at "$(PREVIEW_STILLS)" --episode "$$ep_dir"; \
-	          vc=false; qc=false; mo=false; \
-	          if command -v "$(BLOODSHOT)" >/dev/null 2>&1; then \
-	            "$(BLOODSHOT)" verify "$$ep_bin" >/dev/null 2>&1 && vc=true || vc=false; \
-	            probe_media=$$(find "$$ep_dir/exports" "$$ep_dir/clips" "$$ep_dir/thumbnails" -maxdepth 1 -type f \( -iname '*.mp4' -o -iname '*.png' \) 2>/dev/null | sort | head -n1); \
-	            if [ -n "$$probe_media" ]; then "$(BLOODSHOT)" qa "$$probe_media" --json >/dev/null 2>&1 && qc=true || qc=false; fi; \
-	            "$(BLOODSHOT)" measure "$$ep_bin" --at "$${AT_FRAME:-f0}" --json >/dev/null 2>&1 && mo=true || mo=false; \
+	          if [ -z "$${FILM:-}" ]; then \
+	            "$(QC_BIN_DIR)/bs_preflight" preflight "$$ep_bin" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)" --lint-file "$$ll" --skip-dump-layout --report-out "$$pf_stage" $${sb[@]+"$${sb[@]}"}; \
+	          else \
+	            ld=$$($(PYTHON) -c 'import json,sys; d=json.load(open(sys.argv[1])); ds=d.get("defects",[]); print(len(ds) if d.get("status")=="CLEAN" else max(1,len(ds)))' "$$ll"); \
+	            printf '{"verify_ran":false,"verify_clean":false,"sandbox_bypass":false,"lint_defects":%s}\n' "$$ld" >"$$pf_stage"; \
 	          fi; \
-	          ld=$$($(PYTHON) -c 'import json,sys; d=json.load(open(sys.argv[1])); ds=d.get("defects",[]); print(len(ds) if d.get("status")=="CLEAN" else max(1,len(ds)))' "$$ll"); \
-	          printf '{"verify_clean":%s,"lint_defects":%s,"qa_clean":%s,"measure_ok":%s}\n' "$$vc" "$$ld" "$$qc" "$$mo" >"$$pf_tmp"; mv -f "$$pf_tmp" "$$ep_dir/preflight_report.json"; ); fi; fi; \
+	          "$(QC_BIN_DIR)/bs_lookdev" preflight --at "$(PREVIEW_STILLS)" --episode "$$ep_dir"; \
+	          $(PYTHON) -c 'import json,sys; p=json.load(open(sys.argv[1])); out={"verify_ran":bool(p.get("verify_ran",False)),"verify_clean":bool(p.get("verify_clean",False)),"sandbox_bypass":bool(p.get("sandbox_bypass",False)),"lint_defects":int(p.get("lint_defects",1)),"measure_ran":False,"measure_ok":False,"qa_ran":False,"qa_clean":False,"qa_mode":""}; open(sys.argv[2],"w").write(json.dumps(out)+"\n")' "$$pf_stage" "$$pf_tmp"; \
+	          mv -f "$$pf_tmp" "$$ep_dir/preflight_report.json"; ); fi; fi; \
 	    "$(SQC)" check-episode-pngs "$$ep_dir"; "$(QC_BIN_DIR)/bs_shot_qc" episode-live "$$ep_dir" --strict-cicp; done; \
 	  "$(QC_BIN_DIR)/bs_shot_qc" audit-workspace . --qc-bin-dir "$(QC_BIN_DIR)" "$${ocr_flags[@]}"; \
 	  [ -z "$${FILM:-}" ] || "$(QC_BIN_DIR)/bs_preflight" preflight "$$FILM" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)" $${sb[@]+"$${sb[@]}"}
@@ -250,7 +257,7 @@ tune: standards test
 
 qc: qc-bins preflight
 	@for ep in videos/*/episode.json; do [ -f "$$ep" ] || continue; ep_dir=$$(dirname "$$ep"); \
-	  ( set -euo pipefail; dig=$$(mktemp); trap 'rm -f "$$dig"' EXIT; \
+	  ( set -euo pipefail; dig=$$(mktemp); ld_rep=$$(mktemp); qa_rep=$$(mktemp); pf_tmp=$$(mktemp); trap 'rm -f "$$dig" "$$ld_rep" "$$qa_rep" "$$pf_tmp"' EXIT; \
 	    has_mp4=0; mp4_dirs=(); [ -d "$$ep_dir/clips" ] && mp4_dirs+=("$$ep_dir/clips"); [ -d "$$ep_dir/exports" ] && mp4_dirs+=("$$ep_dir/exports"); \
 	    if [ "$${#mp4_dirs[@]}" -gt 0 ] && [ -n "$$(find "$${mp4_dirs[@]}" -maxdepth 1 -type f -iname '*.mp4' -print -quit)" ]; then has_mp4=1; fi; \
 	    has_stems=0; stem_dirs=(); [ -d "$$ep_dir/stems" ] && stem_dirs+=("$$ep_dir/stems"); [ -d "$$ep_dir/clips" ] && stem_dirs+=("$$ep_dir/clips"); [ -d "$$ep_dir/exports" ] && stem_dirs+=("$$ep_dir/exports"); \
@@ -259,9 +266,20 @@ qc: qc-bins preflight
 	    if [ "$${ALLOW_INCOMPLETE_SANDBOX:-0}" = "1" ]; then echo "NON-RELEASE SANDBOX BYPASS [ALLOW_INCOMPLETE_SANDBOX=1]: qc $$ep_dir" >&2; lookdev_flags+=(--allow-incomplete-sandbox); sb+=(--allow-incomplete-sandbox); else lookdev_flags+=(--require-bloodshot-cli); fi; \
 	    if [ "$${STRICT_MEDIA:-0}" != "1" ] && [ "$$has_mp4" = "0" ]; then lookdev_flags+=(--allow-stills-only); mp4_f+=(--allow-empty); std_f+=(--allow-stills-only); fi; \
 	    if [ "$${STRICT_MEDIA:-0}" != "1" ] && [ "$$has_mp4" = "0" ] && [ "$$has_stems" = "0" ]; then audio_f+=(--allow-stills-only); fi; \
-	    "$(QC_BIN_DIR)/bs_lookdev" gate --at "$(PREVIEW_STILLS)" --episode "$$ep_dir" $${lookdev_flags[@]+"$${lookdev_flags[@]}"}; \
-	    "$(QC_BIN_DIR)/bs_shot_qc" episode-gate --episode "$$ep_dir" --repo-root . --qc-bin-dir "$(QC_BIN_DIR)" $${sb[@]+"$${sb[@]}"}; \
-	    "$(QC_BIN_DIR)/bs_standards_qc" gate --episode "$$ep_dir" --repo . $${sb[@]+"$${sb[@]}"} $${std_f[@]+"$${std_f[@]}"}; \
+	    "$(QC_BIN_DIR)/bs_lookdev" gate --at "$(PREVIEW_STILLS)" --episode "$$ep_dir" $${GOLDEN_DIR:+--golden-dir "$$GOLDEN_DIR"} --report-out "$$ld_rep" $${lookdev_flags[@]+"$${lookdev_flags[@]}"}; \
+	    if [ "$$has_mp4" = "1" ]; then \
+	      while IFS= read -r ep_media; do [ -n "$$ep_media" ] || continue; \
+	        "$(QC_BIN_DIR)/bs_preflight" qa "$$ep_media" --audio --strict-peak --report-out "$$qa_rep" $${sb[@]+"$${sb[@]}"}; \
+	      done < <(find "$${mp4_dirs[@]}" -maxdepth 1 -type f -iname '*.mp4' | sort); \
+	    elif [ "$${STRICT_MEDIA:-0}" != "1" ]; then \
+	      "$(QC_BIN_DIR)/bs_preflight" qa --allow-stills-only --episode "$$ep_dir" --report-out "$$qa_rep"; \
+	    else \
+	      printf '{"qa_ran":false,"qa_clean":false,"qa_mode":"media","sandbox_bypass":false}\n' >"$$qa_rep"; \
+	    fi; \
+	    $(PYTHON) -c 'import json,pathlib,sys; pf_p,ld_p,qa_p,out_p=sys.argv[1:5]; pf=json.loads(pathlib.Path(pf_p).read_text()) if pathlib.Path(pf_p).is_file() else {}; ld=json.loads(pathlib.Path(ld_p).read_text()) if pathlib.Path(ld_p).is_file() and pathlib.Path(ld_p).stat().st_size else {}; qa=json.loads(pathlib.Path(qa_p).read_text()) if pathlib.Path(qa_p).is_file() and pathlib.Path(qa_p).stat().st_size else {}; merged={"verify_ran":bool(pf.get("verify_ran",False)),"verify_clean":bool(pf.get("verify_clean",False)),"sandbox_bypass":bool(pf.get("sandbox_bypass",False)) or bool(qa.get("sandbox_bypass",False)),"lint_defects":int(pf.get("lint_defects",1)),"measure_ran":bool(ld.get("measure_ran",False)),"measure_ok":bool(ld.get("measure_ok",False)),"qa_ran":bool(qa.get("qa_ran",False)),"qa_clean":bool(qa.get("qa_clean",False)),"qa_mode":str(qa.get("qa_mode",""))}; pathlib.Path(out_p).write_text(json.dumps(merged)+"\n")' "$$ep_dir/preflight_report.json" "$$ld_rep" "$$qa_rep" "$$pf_tmp"; \
+	    mv -f "$$pf_tmp" "$$ep_dir/preflight_report.json"; \
+	    "$(QC_BIN_DIR)/bs_shot_qc" episode-gate --episode "$$ep_dir" --repo-root . --qc-bin-dir "$(QC_BIN_DIR)" $${GOLDEN_DIR:+--golden-dir "$$GOLDEN_DIR"} $${sb[@]+"$${sb[@]}"}; \
+	    "$(QC_BIN_DIR)/bs_standards_qc" gate --episode "$$ep_dir" --repo . $${PERCEPTUAL_JSON:+--perceptual-json "$$PERCEPTUAL_JSON"} $${sb[@]+"$${sb[@]}"} $${std_f[@]+"$${std_f[@]}"}; \
 	    "$(QC_BIN_DIR)/bs_shot_qc" editorial "$$ep_dir/metadata_seo.md"; \
 	    for r in asset_manifest.json media_manifest.json media_themes.json; do [ -f "$$ep_dir/$$r" ] || { echo "ERROR: missing $$ep_dir/$$r" >&2; exit 1; }; done; \
 	    "$(BMD)" verify-episode-bundle "$$ep_dir" --repo-root . --plates-dir assets/plates --strict-allowlist --write-plate-digests "$$dig" --json; \
@@ -294,13 +312,7 @@ qc: qc-bins preflight
 	@"$(QC_BIN_DIR)/bs_retention_qa" selftest
 	@"$(QC_BIN_DIR)/bs_retention_qa" audit-all --repo-root . --cadence-only
 	@"$(QC_BIN_DIR)/bs_seo_qc" validate --all --repo-root .
-	@if [ -n "$${MEDIA:-}" ]; then "$(QC_BIN_DIR)/bs_preflight" qa "$$MEDIA" --audio --strict-peak; \
-	else for ep in videos/*/episode.json; do [ -f "$$ep" ] || continue; ep_dir=$$(dirname "$$ep"); \
-	  mp4_dirs=(); [ -d "$$ep_dir/exports" ] && mp4_dirs+=("$$ep_dir/exports"); [ -d "$$ep_dir/clips" ] && mp4_dirs+=("$$ep_dir/clips"); \
-	  [ "$${#mp4_dirs[@]}" -gt 0 ] || continue; \
-	  while IFS= read -r ep_media; do [ -n "$$ep_media" ] || continue; \
-	    if command -v "$(BLOODSHOT)" >/dev/null 2>&1; then "$(QC_BIN_DIR)/bs_preflight" qa "$$ep_media" --audio --strict-peak; elif [ "$${ALLOW_INCOMPLETE_SANDBOX:-0}" = "1" ]; then echo "NON-RELEASE SANDBOX BYPASS [ALLOW_INCOMPLETE_SANDBOX=1]: skip qa $$ep_media" >&2; else echo "ERROR: $(BLOODSHOT) not found" >&2; exit 1; fi; \
-	  done < <(find "$${mp4_dirs[@]}" -maxdepth 1 -type f -iname '*.mp4' | sort); done; fi
+	@if [ -n "$${MEDIA:-}" ]; then "$(QC_BIN_DIR)/bs_preflight" qa "$$MEDIA" --audio --strict-peak; fi
 
 cache-prune:
 	@$(call RUN_WITH_DB_LOCK,$(BLOOD) --db "$(BLOOD_DB)" cache prune --max-gb $(MAX_GB) $(if $(filter 1,$(DRY_RUN)),--dry-run,))

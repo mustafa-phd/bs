@@ -1,0 +1,115 @@
+/// Wave 2B unit tests for `bs.shot_qc`: audio provenance/headroom/disk-hash fail-closed,
+/// exact CIE Lab Delta-E, 10-bit perceptual adapter profiles, `bloodshot_interface` HDRI
+/// deserialization, `layout.json` input digest + active VLM model version + chapter scoping,
+/// and rendered-text OCR extraction.
+namespace bs.shot_qc
+
+priv fn make_w2b_passing_shot_input(qa: QaReport) -> ShotQcInput {
+    let inp = make_passing_shot_input("ch01_s01")
+    inp.qa = qa
+    inp
+}
+
+test "wave2b: evaluate_shot_gate fails closed on unverified audio provenance, headroom, or disk hash" {
+    let base_qa = make_passing_shot_input("ch01_s01").qa
+    base_qa.aac_headroom_dbtp = -1.6
+    base_qa.pre_aac_headroom_measured = true
+    base_qa.audio_provenance_verified = true
+    base_qa.audio_disk_hash_verified = true
+    assert(evaluate_shot_gate(make_w2b_passing_shot_input(base_qa)).passed)
+
+    let no_prov = base_qa
+    no_prov.audio_provenance_verified = false
+    assert(!evaluate_shot_gate(make_w2b_passing_shot_input(no_prov)).passed)
+
+    let no_headroom = base_qa
+    no_headroom.pre_aac_headroom_measured = false
+    assert(!evaluate_shot_gate(make_w2b_passing_shot_input(no_headroom)).passed)
+
+    let hot_headroom = base_qa
+    hot_headroom.aac_headroom_dbtp = -1.0
+    assert(!evaluate_shot_gate(make_w2b_passing_shot_input(hot_headroom)).passed)
+
+    let no_hash = base_qa
+    no_hash.audio_disk_hash_verified = false
+    assert(!evaluate_shot_gate(make_w2b_passing_shot_input(no_hash)).passed)
+}
+
+test "wave2b: cie_lab_delta_e_rgb computes exact CIE76 Lab distance" {
+    assert(cie_lab_delta_e_rgb(128u8, 128u8, 128u8, 128u8, 128u8, 128u8) < 1e-6)
+    let bw = cie_lab_delta_e_rgb(0u8, 0u8, 0u8, 255u8, 255u8, 255u8)
+    assert(bw > 99.9 && bw < 100.1)
+    let rg = cie_lab_delta_e_rgb(255u8, 0u8, 0u8, 0u8, 255u8, 0u8)
+    assert(rg > 150.0)
+    let subtle = cie_lab_delta_e_rgb(128u8, 128u8, 128u8, 129u8, 129u8, 129u8)
+    assert(subtle > 0.0 && subtle < 1.0)
+}
+
+test "wave2b: 10-bit perceptual adapter threads yuv420p10le vs yuv420p by profile" {
+    let yt_args = parse_run_perceptual_args([
+        "run-perceptual",
+        "xpsnr",
+        "ref.mp4",
+        "dist.mp4",
+        "--profile",
+        "youtube_8k60",
+    ])?
+    assert(yt_args.pix_fmt == bs.standards.PerceptualPixFmt.Yuv420p10le)
+
+    let fb_args = parse_run_perceptual_args([
+        "run-perceptual",
+        "xpsnr",
+        "ref.mp4",
+        "dist.mp4",
+        "--profile",
+        "facebook_1080p60",
+    ])?
+    assert(fb_args.pix_fmt == bs.standards.PerceptualPixFmt.Yuv420p)
+
+    let cmd10 = build_xpsnr_cmd_with_pix_fmt("ffmpeg", "ref.mp4", "dist.mp4", bs.standards.PerceptualPixFmt.Yuv420p10le)?
+    let joined10 = std.text.join(cmd10.args, " ")
+    assert(joined10.contains("yuv420p10le"))
+
+    let cmd8 = build_xpsnr_cmd_with_pix_fmt("ffmpeg", "ref.mp4", "dist.mp4", bs.standards.PerceptualPixFmt.Yuv420p)?
+    let joined8 = std.text.join(cmd8.args, " ")
+    assert(joined8.contains("format=yuv420p") && !joined8.contains("yuv420p10le"))
+}
+
+test "wave2b: MediaManifestMapping accepts bloodshot_interface HDRI binding and layout.json affects inputs_sha256" {
+    provide { std.sys.Host } {
+        let m_json = "{\"shot_id\":\"ch01_s01\",\"asset_path\":\"assets/plates/env.hdr\",\"bloodshot_interface\":\"Color2D.upload_env_hdr\",\"binding_api\":\"\"}"
+        let m = std.json.decode<MediaManifestMapping>(m_json)?
+        assert(m.bloodshot_interface == "Color2D.upload_env_hdr")
+        assert(m.binding_api.is_empty())
+
+        assert(chapter_prefix_of("ch01_s01_hook.png") == .Some("ch01_"))
+        assert(chapter_prefix_of("ch02_s03_map.png") == .Some("ch02_"))
+
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_sqc_w2b_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let p = td.path()
+        std.sys.Fs.make_dir_all("$p/clips")?
+        std.sys.write_text("$p/episode.json", "{\"slug\":\"ep\"}")?
+        std.sys.write_text("$p/asset_manifest.json", "{}")?
+        std.sys.write_text("$p/layout.json", "{\"frame_w\":1280,\"frame_h\":720}")?
+        let h1 = compute_episode_inputs_sha256(p) ?? ""
+        std.sys.write_text("$p/layout.json", "{\"frame_w\":1920,\"frame_h\":1080}")?
+        let h2 = compute_episode_inputs_sha256(p) ?? ""
+        assert(!h1.is_empty() && !h2.is_empty() && h1 != h2)
+    }
+}
+
+test "wave2b: extract_frame_rendered_ocr_text collects non-empty rendered text elements" {
+    let frame = DumpLayoutFrameText {
+        shot_id: "ch01_s01",
+        elements: [
+            DumpLayoutElementText { id: "title", role: "title", text: "Iraq Digital Government" },
+            DumpLayoutElementText { id: "panel", role: "panel", text: "   " },
+            DumpLayoutElementText { id: "sub", role: "subtitle", text: "Baghdad 2026" },
+        ],
+    }
+    let (out, box_count) = extract_frame_rendered_ocr_text([frame], "ch01_s01", 0u64)
+    assert(box_count == 2u64)
+    assert(out.contains("Iraq Digital Government"))
+    assert(out.contains("Baghdad 2026"))
+}
