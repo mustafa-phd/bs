@@ -1,25 +1,25 @@
-# Runbook: Purging Historical 4K/8K Plates & Deleted `pr-assets/` from Git History
+# Runbook: Purging Historical 4K/8K Plates, HDRIs & Deleted `pr-assets/` from Git History
 
 > **Maintenance Window & Approval Required**: Do **NOT** execute this runbook automatically from a coding task. Rewriting Git history changes commit SHAs across all branches and requires explicit user approval, a coordinated maintenance window with no active PRs in flight, and a subsequent force-push to `origin`.
 
 ## Background & Objective
 
-At HEAD `27e0a290`, the `mustafa-phd/bs` packfile reached **3.11 GiB** (`3,182.6 MiB`) across `38,463` objects:
-- `assets/plates/` accounts for **2,533.9 MiB (79.6%)** across 208 blobs (including 1,559.8 MiB of 134 replaced historical plates; ~0.07% zlib compression).
+At HEAD `8cf208f9`, the `mustafa-phd/bs` packfile reached **3.12 GiB** (`3,182.6+ MiB`) across `38,463+` objects:
+- `assets/plates/` accounts for **2,533.9 MiB (79.6%)** across 208 blobs (74 currently tracked plates plus 134 replaced historical plates; ~0.07% zlib compression).
+- `assets/hdri/` contains **4 tracked Radiance `.hdr` files** (~23 MiB total, 3 of which exceed the 5 MiB `git_blob_guard` cap at 5.8–7.0 MiB).
 - Deleted `pr-assets/` accounts for **203.0 MiB (6.4%)**.
 
-With `.gitignore` excluding `assets/plates/*.png`, `bs_media materialize-plates` / `make sync-plates` hydrating plates externally from `videos/*/media_manifest.json`, and the 5 MiB tracked-blob guard active in `.githooks/pre-push` and `bs_standards_qc check-git-blobs`, this one-time cleanup reclaims ~2.7 GiB of dead Git history so `size-pack` drops below **500 MiB**.
+With `.gitignore` excluding `assets/plates/*.png` and `assets/hdri/*.hdr`, `bs_media materialize-plates` / `make sync-plates` hydrating both plates (with dual-hash `sha256` / RGB24 `pixel_sha256` verification and optional `--mirror-url` / `BS_PLATE_MIRROR_URL`) and HDRIs (`admit_hdri_bytes` + exact raw SHA-256) externally from `videos/*/media_manifest.json`, and the 5 MiB tracked-blob guard active in `.githooks/pre-push` and `bs_standards_qc check-git-blobs`, this one-time cleanup reclaims ~2.75 GiB of dead Git history so `size-pack` drops below **500 MiB**.
 
 ## Preserved Directories (NEVER Purged)
 
-The filter command strictly targets **only** `assets/plates/` and deleted `pr-assets/`. All curated and read-only asset directories remain completely untouched in Git history:
+The filter command strictly targets **only** `assets/plates/`, `assets/hdri/`, and deleted `pr-assets/`. All curated and read-only asset directories remain completely untouched in Git history:
 - `assets/brand/`
 - `assets/icons/`
 - `assets/fonts/`
 - `assets/emblems/`
 - `assets/products/`
 - `assets/people/`
-- `assets/hdri/`
 - `assets/models/`
 - `assets/image-source-domains.json`
 
@@ -55,10 +55,11 @@ WORK_DIR="$(mktemp -d -t bs-history-cleanup.XXXXXX)"
 git clone --no-local "$BACKUP_DIR" "$WORK_DIR/bs"
 cd "$WORK_DIR/bs"
 
-# Purge all historical blobs under assets/plates/ and deleted pr-assets/
+# Purge all historical blobs under assets/plates/, assets/hdri/, and deleted pr-assets/
 git filter-repo \
   --invert-paths \
   --path assets/plates/ \
+  --path assets/hdri/ \
   --path pr-assets/
 ```
 
@@ -73,8 +74,8 @@ git gc --prune=now --aggressive
 # Target: size-pack < 500 MiB (down from 3.11 GiB)
 git count-objects -vH
 
-# Verify assets/plates/ and pr-assets/ have zero tracked files
-test -z "$(git ls-files assets/plates pr-assets)"
+# Verify assets/plates/, assets/hdri/, and pr-assets/ have zero tracked files
+test -z "$(git ls-files assets/plates assets/hdri pr-assets)"
 
 # Verify read-only brand and icon assets are intact
 git ls-files assets/brand/ | wc -l
@@ -85,10 +86,11 @@ test -f assets/image-source-domains.json
 
 ### Verification Targets
 
-| Metric | Pre-Cleanup Baseline (`27e0a290`) | Post-Cleanup Target |
+| Metric | Pre-Cleanup Baseline (`8cf208f9`) | Post-Cleanup Target |
 | :--- | :--- | :--- |
-| `size-pack` (`git count-objects -vH`) | `3.11 GiB` | `< 500 MiB` |
+| `size-pack` (`git count-objects -vH`) | `3.12 GiB` | `< 500 MiB` |
 | Tracked files under `assets/plates/` | `74` (208 historical blobs) | `0` |
+| Tracked files under `assets/hdri/` | `4` (3 exceeding 5 MiB cap) | `0` |
 | Tracked files under `pr-assets/` | `0` (203.0 MiB dead blobs) | `0` |
 | `assets/brand/` & `assets/icons/` | Intact | 100% intact (unchanged) |
 
@@ -115,8 +117,8 @@ git clone git@github.com:mustafa-phd/bs.git bs-clean
 cd bs-clean
 git count-objects -vH          # Confirm < 500 MiB
 make install-hooks             # Activate .githooks/pre-push 5 MiB guard
-make sync-plates               # Materialize assets/plates/*.png from videos/*/media_manifest.json
+make sync-plates               # Materialize assets/plates/*.png and assets/hdri/*.hdr from videos/*/media_manifest.json
 make standards                 # Confirm standards + check-git-blobs pass
 ```
 
-If an offline mirror of pre-normalized plates is available, pass `PLATE_CACHE_DIR=/path/to/plate-cache make sync-plates` (or set `BS_PLATE_CACHE_DIR`).
+If an offline mirror of pre-normalized plates and HDRIs is available, pass `PLATE_CACHE_DIR=/path/to/plate-cache make sync-plates` (or set `BS_PLATE_CACHE_DIR`). For an allowlisted HTTPS mirror, pass `BS_PLATE_MIRROR_URL=https://<allowlisted-host>/path make sync-plates`.

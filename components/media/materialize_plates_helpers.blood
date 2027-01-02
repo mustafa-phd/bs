@@ -1,0 +1,327 @@
+/// Dual-hash RGB24 pixel verification, pre-normalization image admission,
+/// allowlisted HTTPS mirror hydration, cache hydration, and HDRI hydration helpers for `materialize_plates.blood`.
+namespace bs.media
+
+priv fn plate_basename(rel_path: str) -> str {
+    let parts = rel_path.replace("\\", "/").split("/")
+    if parts.is_empty() { rel_path.clone() } else { parts[parts.len() - 1u64].clone() }
+}
+
+priv fn ensure_plate_target_guarded(
+    repo_root: str,
+    rel_path: str,
+) -> str needs { std.sys.Fs } fails { bs.security.SecurityError } {
+    let dest_abs = bs.security.check_contained_path(repo_root, rel_path)?
+    let assets_dir = bs.security.check_contained_path(repo_root, "assets")?
+    if (std.sys.Fs.exists(assets_dir) ?? false) || (try std.sys.Fs.lstat(assets_dir)).is_ok() {
+        bs.security.check_symlink_target(repo_root, assets_dir)?
+    }
+    let sub_rel = if rel_path.starts_with("assets/hdri/") { "assets/hdri" } else { "assets/plates" }
+    let sub_dir = bs.security.check_contained_path(repo_root, sub_rel)?
+    if (std.sys.Fs.exists(sub_dir) ?? false) || (try std.sys.Fs.lstat(sub_dir)).is_ok() {
+        bs.security.check_symlink_target(repo_root, sub_dir)?
+    } else {
+        std.sys.Fs.make_dir_all(sub_dir) catch {
+            std.sys.IoError { .. } => fail bs.security.SecurityError {
+                code: "CACHE_MKDIR_FAIL",
+                message: "cannot create target directory $sub_dir",
+            }
+        }
+        bs.security.check_symlink_target(repo_root, sub_dir)?
+    }
+    if (std.sys.Fs.exists(dest_abs) ?? false) || (try std.sys.Fs.lstat(dest_abs)).is_ok() {
+        bs.security.check_symlink_target(repo_root, dest_abs)?
+    }
+    dest_abs
+}
+
+/// Verifies an existing on-disk plate or HDRI against exact SHA-256 (or canonical RGB24 `pixel_sha256`
+/// fallback for W3C-valid PNG plates) and format headers.
+priv fn is_plate_verified_on_disk(
+    repo_root: str,
+    t: PlateLockTarget,
+    plate_cap: u64,
+    hdri_cap: u64,
+) -> bool needs { std.sys.Fs } {
+    let dest = bs.security.check_contained_path(repo_root, t.asset_path) catch { bs.security.SecurityError { .. } => return false }
+    if !(std.sys.Fs.exists(dest) ?? false) { return false }
+    if t.is_hdri {
+        if verify_asset_file_sha256(repo_root, t.asset_path, t.sha256).is_some() { return false }
+        return verify_hdri_on_disk_capped(repo_root, t.asset_path, t.width, t.height, hdri_cap).error.is_empty()
+    }
+    if verify_asset_file_sha256(repo_root, t.asset_path, t.sha256).is_none()
+        && verify_plate_png_on_disk_capped(repo_root, t.asset_path, t.width, t.height, plate_cap).is_none()
+    {
+        return true
+    }
+    if t.pixel_sha256.is_empty() { return false }
+    if (try bs.security.check_symlink_target(repo_root, dest)) is .Err(_) { return false }
+    let bytes = bs.security.read_bytes_guarded_capped(dest, plate_cap) catch {
+        bs.security.GuardedReadError { .. } => return false
+    }
+    verify_plate_png_bytes_dual_hash(bytes.view_of(), t, plate_cap).is_ok()
+}
+
+/// Checks `<cache_dir>/<basename>` then `<cache_dir>/<sha256>.<ext>` and atomically writes verified bytes.
+priv fn try_hydrate_from_cache(
+    repo_root: str,
+    cache_dir: str,
+    t: PlateLockTarget,
+    plate_cap: u64,
+    hdri_cap: u64,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    if cache_dir.trim().is_empty() { return .Ok(false) }
+    if !(std.sys.Fs.exists(cache_dir) ?? false) { return .Ok(false) }
+    let ext = if t.is_hdri { "hdr" } else { "png" }
+    let cap = if t.is_hdri { hdri_cap } else { plate_cap }
+    let candidates: Vec<str> = [plate_basename(t.asset_path), "${t.sha256}.${ext}"]
+    for rel_cand in candidates {
+        let cand_abs = bs.security.check_contained_path(cache_dir, rel_cand) catch { bs.security.SecurityError { .. } => continue }
+        if !(std.sys.Fs.exists(cand_abs) ?? false) { continue }
+        if (try bs.security.check_symlink_target(cache_dir, cand_abs)) is .Err(e) {
+            return .Err("CACHE_SYMLINK_FAIL: [${e.code}] ${e.message}")
+        }
+        let bytes = bs.security.read_bytes_guarded_capped(cand_abs, cap) catch {
+            bs.security.GuardedReadError { message, .. } => return .Err("CACHE_READ_FAIL: $message")
+        }
+        if t.is_hdri {
+            if verify_hdri_bytes_exact(bytes.view_of(), t, hdri_cap) is .Err(err) {
+                return .Err("CACHE_HDRI_INVALID: $err")
+            }
+        } else {
+            if verify_plate_png_bytes_dual_hash(bytes.view_of(), t, plate_cap) is .Err(err) {
+                return .Err("CACHE_VERIFY_FAIL: $err")
+            }
+        }
+        let dest_abs = ensure_plate_target_guarded(repo_root, t.asset_path) catch {
+            e => return .Err("[${e.code}] ${e.message}")
+        }
+        bs.security.write_bytes_guarded_atomic(dest_abs, bytes.view_of()) catch {
+            e => return .Err("CACHE_WRITE_FAIL: [${e.code}] ${e.message}")
+        }
+        if !is_plate_verified_on_disk(repo_root, t, plate_cap, hdri_cap) {
+            return .Err("PLATE_POST_WRITE_VERIFY_FAIL: post-write check failed for ${t.asset_path}")
+        }
+        return .Ok(true)
+    }
+    .Ok(false)
+}
+
+/// Decodes a PNG buffer to canonical 8-bit RGB24 pixels and returns its lowercase SHA-256 hex digest.
+pub fn compute_png_rgb24_pixel_sha256(
+    png_bytes: [u8],
+    expected_w: u64,
+    expected_h: u64,
+) -> Result<str, str> {
+    let decoded = bs.png.decode_png_rgb(png_bytes) catch {
+        bs.png.PngDecodeError { message } => return .Err("PNG_DECODE_FAIL: $message")
+    }
+    if expected_w > 0u64 && expected_h > 0u64 && (decoded.width != expected_w || decoded.height != expected_h) {
+        return .Err("PNG_DECODE_DIM_MISMATCH: expected ${expected_w}x${expected_h}, got ${decoded.width}x${decoded.height}")
+    }
+    .Ok(bs.security.sha256_bytes(decoded.rgb.view_of()))
+}
+
+/// Validates a normalized SDR plate PNG against W3C PNG Third Edition headers, then accepts when
+/// exact file `sha256` matches OR when decoded canonical RGB24 `pixel_sha256` matches.
+pub fn verify_plate_png_bytes_dual_hash(
+    png_bytes: [u8],
+    t: PlateLockTarget,
+    plate_cap: u64,
+) -> Result<(), str> {
+    if validate_tagged_plate_png_bytes(png_bytes, t.width, t.height, plate_cap) is .Some(err) {
+        return .Err("PNG_VERIFY_FAIL: $err")
+    }
+    let actual_sha = bs.security.sha256_bytes(png_bytes)
+    if actual_sha == t.sha256 {
+        return .Ok(())
+    }
+    if !t.pixel_sha256.is_empty() {
+        let actual_pix = match compute_png_rgb24_pixel_sha256(png_bytes, t.width, t.height) {
+            .Ok(h) => h
+            .Err(e) => return .Err("PLATE_PIXEL_DECODE_FAIL: $e")
+        }
+        if actual_pix == t.pixel_sha256 {
+            return .Ok(())
+        }
+        return .Err("PLATE_PIXEL_SHA256_MISMATCH: decoded RGB24 pixel_sha256=$actual_pix != lockfile ${t.pixel_sha256} for '${t.asset_path}'")
+    }
+    .Err("PLATE_SHA256_MISMATCH: normalized '${t.asset_path}' sha256=$actual_sha != lockfile ${t.sha256} (provide --cache-dir or --mirror-url if encoder version differs)")
+}
+
+/// Validates raw Radiance `.hdr` bytes via `admit_hdri_bytes`, exact dimensions, and exact raw SHA-256.
+pub fn verify_hdri_bytes_exact(
+    raw_bytes: [u8],
+    t: PlateLockTarget,
+    hdri_cap: u64,
+) -> Result<(), str> {
+    let hdr_info = admit_hdri_bytes(raw_bytes, hdri_cap, HDRI_MIN_WIDTH, HDRI_MIN_HEIGHT) catch {
+        e => return .Err("[${e.code}] ${e.message}")
+    }
+    if hdr_info.width != t.width || hdr_info.height != t.height {
+        return .Err("HDRI_DIMENSION_MISMATCH: expected ${t.width}x${t.height}, got ${hdr_info.width}x${hdr_info.height}")
+    }
+    let actual_sha = bs.security.sha256_bytes(raw_bytes)
+    if actual_sha != t.sha256 {
+        return .Err("HDRI_SHA256_MISMATCH: '${t.asset_path}' sha256=$actual_sha != lockfile ${t.sha256}")
+    }
+    .Ok(())
+}
+
+/// Probes raw downloaded image dimensions and enforces `bs.security.check_image_admission`
+/// BEFORE running `normalize_plate_to_sdr_png` (preventing decompression bombs).
+pub fn admit_raw_plate_file_for_normalization(
+    raw_path: str,
+    raw_size: u64,
+    t: PlateLockTarget,
+    list: bs.security.HostAllowlist,
+) -> Result<ProbeDimensions, str> needs { std.sys.Process } {
+    let probed = probe_media_dimensions(raw_path) catch {
+        e => return .Err("[${e.code}] ${e.message}")
+    }
+    let policy = admission_policy_from_allowlist(list)
+    if t.is_8k && policy.max_plate_bytes > policy.max_bytes {
+        policy.max_bytes = policy.max_plate_bytes
+    }
+    let _ = bs.security.check_image_admission(probed.width, probed.height, raw_size, policy) catch {
+        e => return .Err("[${e.code}] ${e.message}")
+    }
+    .Ok(probed)
+}
+
+/// Validates optional `--mirror-url` / `BS_PLATE_MIRROR_URL` against the SSRF `HostAllowlist`.
+pub fn validate_mirror_base_url(
+    mirror_url: str,
+    list: bs.security.HostAllowlist,
+) -> Result<str, str> {
+    let trimmed = mirror_url.trim().clone()
+    if trimmed.is_empty() {
+        return .Ok("")
+    }
+    while trimmed.ends_with("/") && trimmed.len() > 1u64 {
+        trimmed = trimmed[0..(trimmed.len() - 1u64)].clone()
+    }
+    if (try list.validate_url(trimmed)) is .Err(e) {
+        return .Err("MIRROR_URL_ALLOWLIST_FAIL: [${e.code}] ${e.message}")
+    }
+    .Ok(trimmed)
+}
+
+/// Builds candidate mirror URLs (`<base>/<basename>` and `<base>/<sha256>.<ext>`) for a target.
+pub fn mirror_candidate_urls(mirror_base: str, t: PlateLockTarget) -> Vec<str> {
+    if mirror_base.is_empty() {
+        return []
+    }
+    let ext = if t.is_hdri { "hdr" } else { "png" }
+    ["${mirror_base}/${plate_basename(t.asset_path)}", "${mirror_base}/${t.sha256}.${ext}"]
+}
+
+/// Attempts to hydrate a plate or HDRI from an allowlisted HTTPS mirror before falling back upstream.
+priv fn try_hydrate_from_mirror(
+    repo_root: str,
+    mirror_base: str,
+    t: PlateLockTarget,
+    list: bs.security.HostAllowlist,
+    plate_cap: u64,
+    hdri_cap: u64,
+) -> Result<bool, str> needs { std.sys.Fs, std.sys.Process } {
+    if mirror_base.is_empty() {
+        return .Ok(false)
+    }
+    let cap = if t.is_hdri { hdri_cap } else { plate_cap }
+    for cand_url in mirror_candidate_urls(mirror_base, t) {
+        if (try list.validate_url(cand_url)) is .Err(e) {
+            return .Err("MIRROR_URL_ALLOWLIST_FAIL: [${e.code}] ${e.message}")
+        }
+        let tmp_dir = create_fetch_temp_dir() catch {
+            e => return .Err("[${e.code}] ${e.message}")
+        }
+        defer {
+            match try std.sys.Fs.remove_tree(tmp_dir) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+        let tmp_path = std.path.join(tmp_dir, "mirror_download")
+        let dl_res = try guarded_download_file_capped(cand_url, list, tmp_path, cap)
+        match dl_res {
+            .Err(_) => continue
+            .Ok(_) => {}
+        }
+        let bytes = bs.security.read_bytes_guarded_capped(tmp_path, cap) catch {
+            bs.security.GuardedReadError { message, .. } => return .Err("MIRROR_READ_FAIL: $message")
+        }
+        if t.is_hdri {
+            if verify_hdri_bytes_exact(bytes.view_of(), t, hdri_cap) is .Err(err) {
+                return .Err("MIRROR_HDRI_INVALID: $err")
+            }
+        } else {
+            if verify_plate_png_bytes_dual_hash(bytes.view_of(), t, plate_cap) is .Err(err) {
+                return .Err("MIRROR_PNG_INVALID: $err")
+            }
+        }
+        let dest_abs = ensure_plate_target_guarded(repo_root, t.asset_path) catch {
+            e => return .Err("[${e.code}] ${e.message}")
+        }
+        bs.security.write_bytes_guarded_atomic(dest_abs, bytes.view_of()) catch {
+            e => return .Err("CACHE_WRITE_FAIL: [${e.code}] ${e.message}")
+        }
+        if !is_plate_verified_on_disk(repo_root, t, plate_cap, hdri_cap) {
+            return .Err("PLATE_POST_WRITE_VERIFY_FAIL: post-write check failed for ${t.asset_path}")
+        }
+        return .Ok(true)
+    }
+    .Ok(false)
+}
+
+/// Downloads a Radiance `.hdr` environment from an allowlisted HTTPS `source_url`, validates via
+/// `admit_hdri_bytes` + exact raw SHA-256, and writes atomically into `assets/hdri/`.
+priv fn hydrate_hdri_from_https(
+    repo_root: str,
+    t: PlateLockTarget,
+    list: bs.security.HostAllowlist,
+    plate_cap: u64,
+    hdri_cap: u64,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    if is_forbidden_background_text(t.asset_path) || is_forbidden_background_text(t.source_url) {
+        return .Err("POLICY_FORBIDDEN_BACKGROUND: '${t.asset_path}' references forbidden Iraq flag or map")
+    }
+    if (try list.validate_url(t.source_url)) is .Err(e) {
+        return .Err("URL_ALLOWLIST_FAIL: [${e.code}] ${e.message}")
+    }
+    if !is_direct_media_url(t.source_url, true) {
+        return .Err("NON_DIRECT_MEDIA_URL: source_url '${t.source_url}' is not a direct HTTPS HDRI URL")
+    }
+    if t.width < HDRI_MIN_WIDTH || t.height < HDRI_MIN_HEIGHT {
+        return .Err("HDRI_RESOLUTION_LOW: target ${t.width}x${t.height} must be >= ${HDRI_MIN_WIDTH}x${HDRI_MIN_HEIGHT}")
+    }
+    let tmp_dir = create_fetch_temp_dir() catch {
+        e => return .Err("[${e.code}] ${e.message}")
+    }
+    defer {
+        match try std.sys.Fs.remove_tree(tmp_dir) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+    let raw_path = std.path.join(tmp_dir, "raw_hdri.hdr")
+    let _ = guarded_download_file_capped(t.source_url, list, raw_path, hdri_cap) catch {
+        e => return .Err("[${e.code}] ${e.message}")
+    }
+    let raw_bytes = bs.security.read_bytes_guarded_capped(raw_path, hdri_cap) catch {
+        bs.security.GuardedReadError { message, .. } => return .Err("DOWNLOAD_READ_FAIL: $message")
+    }
+    if verify_hdri_bytes_exact(raw_bytes.view_of(), t, hdri_cap) is .Err(err) {
+        return .Err(err)
+    }
+    let dest_abs = ensure_plate_target_guarded(repo_root, t.asset_path) catch {
+        e => return .Err("[${e.code}] ${e.message}")
+    }
+    bs.security.write_bytes_guarded_atomic(dest_abs, raw_bytes.view_of()) catch {
+        e => return .Err("CACHE_WRITE_FAIL: [${e.code}] ${e.message}")
+    }
+    if !is_plate_verified_on_disk(repo_root, t, plate_cap, hdri_cap) {
+        return .Err("PLATE_POST_WRITE_VERIFY_FAIL: post-write verification failed for ${t.asset_path}")
+    }
+    .Ok(())
+}

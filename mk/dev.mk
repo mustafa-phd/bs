@@ -34,7 +34,7 @@ setup:
 	@$(MAKE) --no-print-directory sync-plates
 
 sync-plates: $(BMD)
-	@"$(BMD)" materialize-plates . $(if $(PLATE_CACHE_DIR),--cache-dir "$(PLATE_CACHE_DIR)",) $(if $(filter 1,$(OFFLINE_PLATES)),--offline,)
+	@"$(BMD)" materialize-plates . $(if $(PLATE_CACHE_DIR),--cache-dir "$(PLATE_CACHE_DIR)",) $(if $(BS_PLATE_MIRROR_URL),--mirror-url "$(BS_PLATE_MIRROR_URL)",) $(if $(filter 1,$(OFFLINE_PLATES)),--offline,)
 
 pkg-fetch:
 	@[ ! -f package.lock ] || $(BLOOD) pkg fetch
