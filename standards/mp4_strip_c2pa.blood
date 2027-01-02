@@ -1,0 +1,308 @@
+/// Shared C2PA/JUMBF box detection helpers for in-memory and streaming MP4 strippers
+/// (`bs.standards`, Tier 3). Split from `mp4_strip.blood` and `mp4_strip_file.blood` to
+/// stay under the 450-line / 25 KB module guardrail.
+namespace bs.standards
+
+priv fn is_c2pa_nested_container(kind: str) -> bool {
+    kind == "moov" || kind == "trak" || kind == "mdia" || kind == "minf"
+        || kind == "stbl" || kind == "edts" || kind == "udta"
+        || kind == "moof" || kind == "traf" || kind == "meco"
+        || kind == "iprp" || kind == "ipco"
+}
+
+priv fn slice_range_has_c2pa_box(
+    data: [u8],
+    start: u64,
+    end: u64,
+    depth: u64,
+) -> bool fails { Mp4StripError } {
+    if depth > 10u64 {
+        fail Mp4StripError {
+            code: "MP4_MAX_DEPTH",
+            message: "MP4 box nesting depth exceeds maximum (10) during C2PA scan",
+        }
+    }
+    let off = start
+    while off < end {
+        let hdr = parse_box_header_slice(data, off, end)?
+        let body_start = off + hdr.hdr_len
+        let body_end = off + hdr.box_size
+        let body_len = body_end - body_start
+        if should_strip_c2pa_box_slice(data, hdr.kind, body_start, body_end, depth)? {
+            return true
+        }
+        if hdr.kind == "meta" {
+            if body_len >= 4u64 && slice_range_has_c2pa_box(data, body_start + 4u64, body_end, depth + 1u64)? {
+                return true
+            }
+        } else if hdr.kind == "stsd" {
+            if body_len >= 8u64 && slice_range_has_c2pa_box(data, body_start + 8u64, body_end, depth + 1u64)? {
+                return true
+            }
+        } else if is_c2pa_nested_container(hdr.kind) {
+            if slice_range_has_c2pa_box(data, body_start, body_end, depth + 1u64)? {
+                return true
+            }
+        }
+        off = body_end
+    }
+    false
+}
+
+/// Returns `true` when an in-memory MP4 box is a C2PA JUMBF box (`jumb`/`c2pa`) or a
+/// `uuid`/`free`/`skip` box carrying C2PA bytes or nested C2PA box headers.
+/// Fails closed with `Mp4StripError` if a `uuid`/`free`/`skip` payload exceeds `MP4_UUID_SCAN_CAP`
+/// or contains malformed nested box headers.
+priv fn should_strip_c2pa_box_slice(
+    data: [u8],
+    kind: str,
+    body_start: u64,
+    body_end: u64,
+    depth: u64,
+) -> bool fails { Mp4StripError } {
+    if kind == "jumb" || kind == "c2pa" {
+        return true
+    }
+    let body_len = body_end - body_start
+    if kind == "uuid" {
+        if body_len > MP4_UUID_SCAN_CAP {
+            fail Mp4StripError {
+                code: "MP4_UUID_TOO_LARGE",
+                message: "MP4 uuid payload ($body_len B) exceeds ${MP4_UUID_SCAN_CAP}-byte scan cap",
+            }
+        }
+        return body_len >= 4u64 && mp4_blob_has_c2pa_bytes(data[body_start..body_end], true)
+    }
+    if kind == "free" || kind == "skip" {
+        if body_len > MP4_UUID_SCAN_CAP {
+            fail Mp4StripError {
+                code: "MP4_C2PA_SCAN_CAP",
+                message: "MP4 '$kind' payload ($body_len B) exceeds ${MP4_UUID_SCAN_CAP}-byte scan cap",
+            }
+        }
+        if body_len >= 4u64 && mp4_blob_has_c2pa_bytes(data[body_start..body_end], false) {
+            return true
+        }
+        if body_len >= 8u64 {
+            let probe_len = if body_len >= 16u64 { 16u64 } else { 8u64 }
+            if mp4_looks_like_box_header(data[body_start..(body_start + probe_len)], body_len) {
+                return slice_range_has_c2pa_box(data, body_start, body_end, depth + 1u64)?
+            }
+        }
+    }
+    false
+}
+
+priv fn read_fd_jumbf_hdr_strip(
+    fd: std.os.Fd,
+    off: u64,
+    limit: u64,
+) -> (bool, u64, u64, str) needs { std.sys.Fs } fails { Mp4StripError } {
+    if off + 8u64 > limit { return (false, 0u64, 0u64, "") }
+    let hdr = fd_read_exact_strip(fd, off, 8u64, "JUMBF header")?
+    let size32 = mp4_be_u32(hdr.view_of(), 0u64)
+    let kind = mp4_fourcc(hdr.view_of(), 4u64)
+    if size32 == 0u64 {
+        let box_size = limit - off
+        if box_size < 24u64 { return (false, 0u64, 0u64, kind) }
+        return (true, 8u64, box_size, kind)
+    }
+    if size32 == 1u64 {
+        if off + 16u64 > limit { return (false, 0u64, 0u64, kind) }
+        let ext = fd_read_exact_strip(fd, off + 8u64, 8u64, "64-bit JUMBF header")?
+        let xlbox = mp4_be_u64(ext.view_of(), 0u64)
+        if xlbox < 24u64 || xlbox > limit - off { return (false, 0u64, 0u64, kind) }
+        return (true, 16u64, xlbox, kind)
+    }
+    if size32 < 24u64 || size32 > limit - off { return (false, 0u64, 0u64, kind) }
+    (true, 8u64, size32, kind)
+}
+
+priv fn probe_fd_c2pa_jumd_strip(
+    fd: std.os.Fd,
+    jumd_off: u64,
+    limit: u64,
+) -> bool needs { std.sys.Fs } fails { Mp4StripError } {
+    let (d_ok, d_hdr, d_sz, d_kind) = read_fd_jumbf_hdr_strip(fd, jumd_off, limit)?
+    if !d_ok || d_kind != "jumd" { return false }
+    let uuid_off = jumd_off + d_hdr
+    let jumd_end = jumd_off + d_sz
+    if uuid_off + 16u64 > jumd_end { return false }
+    let pay_len = jumd_end - uuid_off
+    let to_read = if pay_len > 65536u64 { 65536u64 } else { pay_len }
+    let dbuf = fd_read_exact_strip(fd, uuid_off, to_read, "jumd payload")?
+    if bs.png.is_c2pa_uuid_16(dbuf.view_of(), 0u64) { return true }
+    if dbuf.len() > 17u64 && (dbuf[16u64] & 0x02u8) != 0u8
+        && bs.png.range_has_c2pa_ascii(dbuf.view_of(), 17u64, dbuf.len())
+    {
+        return true
+    }
+    false
+}
+
+priv fn probe_fd_c2pa_jumbf_strip(
+    fd: std.os.Fd,
+    box_off: u64,
+    body_end: u64,
+) -> bool needs { std.sys.Fs } fails { Mp4StripError } {
+    let (j_ok, j_hdr, j_sz, j_kind) = read_fd_jumbf_hdr_strip(fd, box_off, body_end)?
+    if !j_ok || j_kind != "jumb" { return false }
+    probe_fd_c2pa_jumd_strip(fd, box_off + j_hdr, box_off + j_sz)?
+}
+
+priv fn scan_fd_blob_c2pa_strip(
+    fd: std.os.Fd,
+    body_start: u64,
+    body_len: u64,
+    kind: str,
+) -> bool needs { std.sys.Fs } fails { Mp4StripError } {
+    if body_len == 0u64 { return false }
+    if body_len > MP4_UUID_SCAN_CAP {
+        let err_code = if kind == "uuid" { "MP4_UUID_TOO_LARGE" } else { "MP4_C2PA_SCAN_CAP" }
+        fail Mp4StripError {
+            code: err_code,
+            message: "MP4 '$kind' payload ($body_len B) exceeds ${MP4_UUID_SCAN_CAP}-byte streaming scan cap",
+        }
+    }
+    let body_end = body_start + body_len
+    if body_len >= 24u64 && probe_fd_c2pa_jumd_strip(fd, body_start, body_end)? {
+        return true
+    }
+    let chunk_sz: u64 = 65536u64
+    let overlap: u64 = 64u64
+    let pos: u64 = 0u64
+    while pos < body_len {
+        let rem = body_len - pos
+        let to_read = if rem > chunk_sz { chunk_sz } else { rem }
+        let buf = fd_read_exact_strip(fd, body_start + pos, to_read, kind)?
+        let v = buf.view_of()
+        let at_start = pos == 0u64
+        let at_end = pos + to_read >= body_len
+        if kind == "uuid" && at_start && v.len() >= 4u64
+            && v[0] == 216u8 && v[1] == 254u8 && v[2] == 195u8 && v[3] == 214u8
+        {
+            return true
+        }
+        if bs.png.range_has_c2pa_ascii_chunk(
+            v,
+            0u64,
+            v.len(),
+            bs.png.ChunkScanBounds { at_blob_start: at_start, at_blob_end: at_end },
+        ) {
+            return true
+        }
+        if v.len() >= 8u64 {
+            let lim = v.len() - 7u64
+            for i in 0u64..lim {
+                if v[i + 4u64] == 0x6Au8 && v[i + 5u64] == 0x75u8 && v[i + 6u64] == 0x6Du8 && v[i + 7u64] == 0x62u8 {
+                    if probe_fd_c2pa_jumbf_strip(fd, body_start + pos + i, body_end)? {
+                        return true
+                    }
+                }
+            }
+        }
+        if pos + to_read >= body_len { break }
+        pos += chunk_sz - overlap
+    }
+    false
+}
+
+priv fn fd_range_has_c2pa_box(
+    fd: std.os.Fd,
+    start: u64,
+    end: u64,
+    depth: u64,
+) -> bool needs { std.sys.Fs } fails { Mp4StripError } {
+    if depth > 10u64 {
+        fail Mp4StripError {
+            code: "MP4_MAX_DEPTH",
+            message: "MP4 box nesting depth exceeds maximum (10) during streaming C2PA scan",
+        }
+    }
+    let off = start
+    while off < end {
+        if end - off < 8u64 {
+            fail Mp4StripError {
+                code: "MP4_TRUNCATED_HEADER",
+                message: "truncated nested MP4 box header at offset $off",
+            }
+        }
+        let hdr8 = fd_read_exact_strip(fd, off, 8u64, "nested C2PA header")?
+        let size32 = mp4_be_u32(hdr8.view_of(), 0u64)
+        let kind = mp4_fourcc(hdr8.view_of(), 4u64)
+        let hdr_len: u64 = 8u64
+        let box_size: u64 = if size32 == 0u64 {
+            end - off
+        } else if size32 == 1u64 {
+            if end - off < 16u64 {
+                fail Mp4StripError {
+                    code: "MP4_TRUNCATED_HEADER",
+                    message: "truncated 64-bit nested MP4 box '$kind' header at offset $off",
+                }
+            }
+            let ext8 = fd_read_exact_strip(fd, off + 8u64, 8u64, "64-bit nested C2PA header")?
+            hdr_len = 16u64
+            mp4_be_u64(ext8.view_of(), 0u64)
+        } else {
+            size32
+        }
+        if box_size < hdr_len || box_size > end - off {
+            fail Mp4StripError {
+                code: "MP4_MALFORMED_BOX",
+                message: "malformed nested MP4 box '$kind' size $box_size at offset $off",
+            }
+        }
+        let body_start = off + hdr_len
+        let body_len = box_size - hdr_len
+        let body_end = off + box_size
+        if should_strip_c2pa_box_fd(fd, kind, body_start, body_len, depth)? {
+            return true
+        }
+        if kind == "meta" {
+            if body_len >= 4u64 && fd_range_has_c2pa_box(fd, body_start + 4u64, body_end, depth + 1u64)? {
+                return true
+            }
+        } else if kind == "stsd" {
+            if body_len >= 8u64 && fd_range_has_c2pa_box(fd, body_start + 8u64, body_end, depth + 1u64)? {
+                return true
+            }
+        } else if is_c2pa_nested_container(kind) {
+            if fd_range_has_c2pa_box(fd, body_start, body_end, depth + 1u64)? {
+                return true
+            }
+        }
+        off = body_end
+    }
+    false
+}
+
+/// Bounded streaming file-descriptor probe matching `scan_fd_blob_c2pa` in `mp4_scan_file.blood`.
+/// Returns `true` for `jumb`/`c2pa` boxes unconditionally, and for `uuid`/`free`/`skip` boxes
+/// carrying C2PA bytes or nested C2PA box headers. Enforces `MP4_UUID_SCAN_CAP` (16 MiB) fail-closed.
+priv fn should_strip_c2pa_box_fd(
+    fd: std.os.Fd,
+    kind: str,
+    body_start: u64,
+    body_len: u64,
+    depth: u64,
+) -> bool needs { std.sys.Fs } fails { Mp4StripError } {
+    if kind == "jumb" || kind == "c2pa" {
+        return true
+    }
+    if kind == "uuid" {
+        return scan_fd_blob_c2pa_strip(fd, body_start, body_len, kind)?
+    }
+    if kind == "free" || kind == "skip" {
+        if scan_fd_blob_c2pa_strip(fd, body_start, body_len, kind)? {
+            return true
+        }
+        if body_len >= 8u64 {
+            let probe_len = if body_len >= 16u64 { 16u64 } else { 8u64 }
+            let fh = fd_read_exact_strip(fd, body_start, probe_len, kind)?
+            if mp4_looks_like_box_header(fh.view_of(), body_len) {
+                return fd_range_has_c2pa_box(fd, body_start, body_start + body_len, depth + 1u64)?
+            }
+        }
+    }
+    false
+}

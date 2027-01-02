@@ -102,3 +102,131 @@ test "live FFmpeg direct_pipe encode and strip-mp4-meta pass verify_export_mp4_b
         verify_ffmpeg_zero_decode_errors(bins.ffmpeg_bin, remux_mp4)?
     }
 }
+
+priv fn live_mk_box32(kind: str, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be((8u64 + body.len()).to_u32())
+    b.push_str(kind)
+    b.push_bytes(body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn live_write_be_u32(mut buf: Vec<u8>, off: u64, val: u64) {
+    buf[off] = ((val >> 24u64) & 255u64).to_u8()
+    buf[off + 1u64] = ((val >> 16u64) & 255u64).to_u8()
+    buf[off + 2u64] = ((val >> 8u64) & 255u64).to_u8()
+    buf[off + 3u64] = (val & 255u64).to_u8()
+}
+
+priv fn live_shift_stco_forward(mut buf: Vec<u8>, start: u64, end: u64, delta: u64) {
+    let off = start
+    while off + 8u64 <= end {
+        let sz = bs.standards.mp4_be_u32(buf.view_of(), off)
+        let kind = bs.standards.mp4_fourcc(buf.view_of(), off + 4u64)
+        if sz < 8u64 || off + sz > end { break }
+        if kind == "stco" && sz >= 16u64 {
+            let count = bs.standards.mp4_be_u32(buf.view_of(), off + 12u64)
+            for i in 0u64..count {
+                let eoff = off + 16u64 + i * 4u64
+                if eoff + 4u64 <= off + sz {
+                    let cur = bs.standards.mp4_be_u32(buf.view_of(), eoff)
+                    live_write_be_u32(mut buf, eoff, cur + delta)
+                }
+            }
+        } else if kind == "moov" || kind == "trak" || kind == "mdia" || kind == "minf" || kind == "stbl" {
+            live_shift_stco_forward(mut buf, off + 8u64, off + sz, delta)
+        }
+        off += sz
+    }
+}
+
+test "live FFmpeg C2PA injection fails verify_export_mp4_boxes with PROBE_C2PA and passes Gate Q4 + decode after atomic strip" {
+    provide { std.sys.Host } {
+        let bins = resolve_toolchain_bins()
+        if !bs.cli_runtime.require_tool_or_sandbox_bypass(bins.ffmpeg_bin, "bs.export live FFmpeg C2PA strip test")? {
+            return
+        }
+        let out_dir = "target/bs_test_live_mp4_c2pa_strip"
+        defer { let _ = try std.sys.Fs.remove_tree(out_dir) }
+        std.sys.Fs.make_dir_all(out_dir)?
+
+        let src_mkv = "$out_dir/src_c2pa.mkv"
+        let gen_res = execute_export_command(
+            ExportCommand {
+                stage: "ffmpeg_gen_c2pa_src",
+                program: bins.ffmpeg_bin.clone(),
+                args: [
+                    "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=15:duration=1",
+                    "-c:v", "ffv1", "-pix_fmt", "yuv420p", src_mkv.clone(),
+                ],
+            },
+            true,
+        )?
+        assert(gen_res.exit_ok)
+
+        let clean_mp4 = "$out_dir/clean_base.mp4"
+        let enc_cmd = build_ffmpeg_encode_cmd(bins.ffmpeg_bin, preview_360p15(), src_mkv, "", clean_mp4)?
+        assert(execute_export_command(enc_cmd, true)?.exit_ok)
+        let _ = strip_export_mp4_udta_atomic(clean_mp4)?
+        let base_bytes = std.sys.Fs.read(clean_mp4)?
+        let base_boxes = inspect_mp4_boxes_file(clean_mp4)?
+        assert(!base_boxes.has_c2pa_jumbf && base_boxes.udta_count == 0u64 && base_boxes.meta_count == 0u64)
+
+        let c2pa_uuid: Vec<u8> = [
+            0xD8u8, 0xFEu8, 0xC3u8, 0xD6u8, 0x1Bu8, 0x0Eu8, 0x48u8, 0x3Cu8,
+            0x92u8, 0x97u8, 0x58u8, 0x28u8, 0x87u8, 0x7Eu8, 0xC4u8, 0x81u8,
+        ]
+        let c2pa_uuid_body = std.bytes.Bytes.new()
+        c2pa_uuid_body.push_bytes(c2pa_uuid.view_of())
+        c2pa_uuid_body.push_str("c2pa_live")
+        let box_jumb = live_mk_box32("jumb", [1u8, 2u8, 3u8, 4u8])
+        let box_c2pa = live_mk_box32("c2pa", [5u8, 6u8, 7u8, 8u8])
+        let box_c2pa_uuid = live_mk_box32("uuid", c2pa_uuid_body.view_of())
+        let box_c2pa_free = live_mk_box32("free", std.bytes.of_str("c2pa.manifest").view_of())
+        let box_benign_free = live_mk_box32("free", [0u8, 0u8, 0u8, 0u8])
+
+        // 1. Inject top-level jumb BEFORE moov + nested c2pa INSIDE moov + trailing C2PA boxes
+        let ftyp_sz = bs.standards.mp4_be_u32(base_bytes.view_of(), 0u64)
+        let moov_sz = bs.standards.mp4_be_u32(base_bytes.view_of(), ftyp_sz)
+        assert(bs.standards.mp4_fourcc(base_bytes.view_of(), ftyp_sz + 4u64) == "moov")
+        let pre_mdat_delta = box_jumb.len() + box_c2pa.len()
+
+        let moov_mod = std.bytes.Bytes.new()
+        moov_mod.push_u32_be((moov_sz + box_c2pa.len()).to_u32())
+        moov_mod.push_str("moov")
+        moov_mod.push_bytes(base_bytes.view_of()[(ftyp_sz + 8u64)..(ftyp_sz + moov_sz)])
+        moov_mod.push_bytes(box_c2pa.view_of())
+        let moov_vec = std.bytes.Bytes.into_vec(move moov_mod)
+        live_shift_stco_forward(mut moov_vec, 0u64, moov_vec.len(), pre_mdat_delta)
+
+        let tainted = std.bytes.Bytes.new()
+        tainted.push_bytes(base_bytes.view_of()[0u64..ftyp_sz])
+        tainted.push_bytes(box_jumb.view_of())
+        tainted.push_bytes(moov_vec.view_of())
+        tainted.push_bytes(base_bytes.view_of()[(ftyp_sz + moov_sz)..base_bytes.len()])
+        tainted.push_bytes(box_c2pa_uuid.view_of())
+        tainted.push_bytes(box_c2pa_free.view_of())
+        tainted.push_bytes(box_benign_free.view_of())
+        let tainted_mp4 = "$out_dir/tainted_c2pa.mp4"
+        std.sys.Fs.write(tainted_mp4, std.bytes.Bytes.into_vec(move tainted))?
+
+        // Before stripping: scanner flags has_c2pa_jumbf and verify_export_mp4_boxes fails PROBE_C2PA
+        let before_boxes = inspect_mp4_boxes_file(tainted_mp4)?
+        assert(!before_boxes.scan_error && before_boxes.has_c2pa_jumbf)
+        let before_verify = try verify_export_mp4_boxes(before_boxes)
+        assert(before_verify is .Err(e) && e.code == "PROBE_C2PA")
+
+        // Atomic strip removes all 4 C2PA boxes, rewrites stco, and preserves benign free
+        let rep = strip_export_mp4_udta_atomic(tainted_mp4)?
+        assert(rep.udta_removed == 0u64 && rep.meta_removed == 0u64)
+        assert(rep.c2pa_removed == 4u64 && rep.stco_entries_updated > 0u64)
+
+        // After stripping: passes Gate Q4 condition (!scan_error && !has_c2pa_jumbf), verify_export_mp4_boxes, and FFmpeg decode
+        let after_boxes = inspect_mp4_boxes_file(tainted_mp4)?
+        assert(!after_boxes.scan_error && !after_boxes.has_c2pa_jumbf)
+        verify_export_mp4_boxes(after_boxes)?
+        verify_ffmpeg_zero_decode_errors(bins.ffmpeg_bin, tainted_mp4)?
+        let stripped_len = std.sys.Fs.read(tainted_mp4)?.len()
+        assert(stripped_len == base_bytes.len() + box_benign_free.len())
+    }
+}
