@@ -124,7 +124,7 @@ jobs:
             local max_attempts=5
             local delay=2
             local attempt=1
-            local combined
+            local combined elapsed remaining_budget
 
             while true; do
               GH_RC=0
@@ -138,6 +138,18 @@ jobs:
 
               combined="${GH_STDERR}${GH_STDOUT:+$'\n'$GH_STDOUT}"
               if is_transient_error "$combined" && [ "$attempt" -lt "$max_attempts" ]; then
+                if declare -F elapsed_seconds >/dev/null 2>&1 && [ -n "${PR_ROUND_TIME_BUDGET_SECONDS:-}" ]; then
+                  elapsed=$(elapsed_seconds)
+                  remaining_budget=$(( PR_ROUND_TIME_BUDGET_SECONDS - elapsed ))
+                  if [ "$remaining_budget" -le 0 ] || [ "$delay" -gt "$remaining_budget" ]; then
+                    echo "Time budget insufficient (${elapsed}s/${PR_ROUND_TIME_BUDGET_SECONDS}s, need ${delay}s sleep) before retrying '$*'; aborting retry." >&2
+                    if declare -F check_pr_round_time_budget >/dev/null 2>&1; then
+                      PR_STOP_REASON="TIME_BUDGET"
+                      PR_OUTCOME="TIME_BUDGET"
+                    fi
+                    return "$GH_RC"
+                  fi
+                fi
                 echo "Transient error on attempt ${attempt}/${max_attempts} for '$*' (exit=${GH_RC}); retrying in ${delay}s: $(flatten_msg "$combined")" >&2
                 sleep "$delay"
                 delay=$(( delay * 2 ))
@@ -150,6 +162,19 @@ jobs:
 
               return "$GH_RC"
             done
+          }
+
+          run_gh_with_token() {
+            local override_token="$1"
+            shift
+            local saved_token="${GH_TOKEN:-}"
+            local rc=0
+            if [ -n "$override_token" ]; then
+              export GH_TOKEN="$override_token"
+            fi
+            run_gh_with_retry "$@" || rc=$?
+            export GH_TOKEN="$saved_token"
+            return "$rc"
           }
 
           set_commit_status() {
@@ -235,7 +260,7 @@ jobs:
             local sha="$2"
             local mergeable_val="$3"
             local merge_state_val="$4"
-            local short_sha comment_body desired_b64 filtered_comments existing_id existing_b64 combined
+            local short_sha comment_body desired_b64 filtered_comments existing_id existing_author existing_b64 comment_token combined
 
             short_sha="${sha:0:12}"
             if [ -z "$short_sha" ]; then
@@ -251,14 +276,18 @@ jobs:
 
             desired_b64=$(printf '%s' "$comment_body" | base64 | tr -d '\r\n')
             existing_id=""
+            existing_author=""
             existing_b64=""
 
             if run_gh_with_retry gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${pr_num}/comments?per_page=100"; then
               if [ -n "$GH_STDOUT" ]; then
-                filtered_comments=$(printf '%s\n' "$GH_STDOUT" | jq -r --arg marker "$STATUS_MARKER" --arg actor "${TOKEN_ACTOR:-}" \
-                  '.[] | select(((.body // "") | startswith($marker)) and ((.user.login // "") == "github-actions[bot]" or ($actor != "" and (.user.login // "") == $actor))) | [(.id | tostring), ((.body // "") | @base64)] | @tsv')
+                if ! filtered_comments=$(printf '%s\n' "$GH_STDOUT" | jq -r --arg marker "$STATUS_MARKER" --arg actor "${TOKEN_ACTOR:-}" \
+                  'if type == "array" then .[] else error("expected JSON array") end | select(((.body // "") | startswith($marker)) and ((.user.login // "") == "github-actions[bot]" or ($actor != "" and (.user.login // "") == $actor))) | [(.id | tostring), (.user.login // ""), ((.body // "") | @base64)] | @tsv'); then
+                  echo "WARNING: Failed to parse existing comments JSON on PR #${pr_num}; skipping conflict comment upsert." >&2
+                  return 0
+                fi
                 if [ -n "$filtered_comments" ]; then
-                  IFS=$'\t' read -r existing_id existing_b64 <<< "$filtered_comments"
+                  IFS=$'\t' read -r existing_id existing_author existing_b64 <<< "$filtered_comments"
                 fi
               fi
             else
@@ -276,7 +305,12 @@ jobs:
                 echo "Conflict status comment (id=${existing_id}) on PR #${pr_num} is already up to date."
                 return 0
               fi
-              if run_gh_with_retry gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${existing_id}" -f "body=${comment_body}"; then
+              if [ "$existing_author" = "github-actions[bot]" ]; then
+                comment_token="${COMMENT_GH_TOKEN:-$GH_TOKEN}"
+              else
+                comment_token="$GH_TOKEN"
+              fi
+              if run_gh_with_token "$comment_token" gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${existing_id}" -f "body=${comment_body}"; then
                 echo "Updated existing conflict status comment (id=${existing_id}) on PR #${pr_num}."
               else
                 combined="${GH_STDERR}${GH_STDOUT:+$'\n'$GH_STDOUT}"
@@ -287,7 +321,8 @@ jobs:
               fi
             else
               CONFLICT_COMMENT_CLEARED="false"
-              if run_gh_with_retry gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${pr_num}/comments" -f "body=${comment_body}"; then
+              comment_token="${COMMENT_GH_TOKEN:-$GH_TOKEN}"
+              if run_gh_with_token "$comment_token" gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${pr_num}/comments" -f "body=${comment_body}"; then
                 echo "Posted conflict status comment on PR #${pr_num}."
               else
                 combined="${GH_STDERR}${GH_STDOUT:+$'\n'$GH_STDOUT}"
@@ -301,8 +336,8 @@ jobs:
 
           clear_conflict_comment() {
             local pr_num="$1"
-            local combined comment_id filtered_ids all_cleared="true"
-            local -a comment_ids=()
+            local combined comment_entry comment_id comment_author comment_token filtered_comments all_cleared="true"
+            local -a comment_entries=()
 
             if [ "${CONFLICT_COMMENT_CLEARED:-false}" = "true" ]; then
               return 0
@@ -310,10 +345,13 @@ jobs:
 
             if run_gh_with_retry gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${pr_num}/comments?per_page=100"; then
               if [ -n "$GH_STDOUT" ]; then
-                filtered_ids=$(printf '%s\n' "$GH_STDOUT" | jq -r --arg marker "$STATUS_MARKER" --arg actor "${TOKEN_ACTOR:-}" \
-                  '.[] | select(((.body // "") | startswith($marker)) and ((.user.login // "") == "github-actions[bot]" or ($actor != "" and (.user.login // "") == $actor))) | .id')
-                if [ -n "$filtered_ids" ]; then
-                  mapfile -t comment_ids <<< "$filtered_ids"
+                if ! filtered_comments=$(printf '%s\n' "$GH_STDOUT" | jq -r --arg marker "$STATUS_MARKER" --arg actor "${TOKEN_ACTOR:-}" \
+                  'if type == "array" then .[] else error("expected JSON array") end | select(((.body // "") | startswith($marker)) and ((.user.login // "") == "github-actions[bot]" or ($actor != "" and (.user.login // "") == $actor))) | [(.id | tostring), (.user.login // "")] | @tsv'); then
+                  echo "WARNING: Failed to parse existing comments JSON on PR #${pr_num} for cleanup; skipping conflict comment cleanup." >&2
+                  return 0
+                fi
+                if [ -n "$filtered_comments" ]; then
+                  mapfile -t comment_entries <<< "$filtered_comments"
                 fi
               fi
             else
@@ -325,16 +363,25 @@ jobs:
               return 0
             fi
 
-            if [ "${#comment_ids[@]}" -eq 0 ]; then
+            if [ "${#comment_entries[@]}" -eq 0 ]; then
               CONFLICT_COMMENT_CLEARED="true"
               return 0
             fi
 
-            for comment_id in "${comment_ids[@]}"; do
+            for comment_entry in "${comment_entries[@]}"; do
+              if [ -z "$comment_entry" ]; then
+                continue
+              fi
+              IFS=$'\t' read -r comment_id comment_author <<< "$comment_entry"
               if [ -z "$comment_id" ]; then
                 continue
               fi
-              if run_gh_with_retry gh api -X DELETE "repos/${GITHUB_REPOSITORY}/issues/comments/${comment_id}"; then
+              if [ "$comment_author" = "github-actions[bot]" ]; then
+                comment_token="${COMMENT_GH_TOKEN:-$GH_TOKEN}"
+              else
+                comment_token="$GH_TOKEN"
+              fi
+              if run_gh_with_token "$comment_token" gh api -X DELETE "repos/${GITHUB_REPOSITORY}/issues/comments/${comment_id}"; then
                 echo "Deleted stale conflict status comment (id=${comment_id}) on PR #${pr_num}."
               else
                 combined="${GH_STDERR}${GH_STDOUT:+$'\n'$GH_STDOUT}"
@@ -373,7 +420,9 @@ jobs:
               echo "ERROR: Failed to fetch PR #${PR_NUMBER} state (exit=${GH_RC}):" >&2
               printf '%s\n' "$combined" >&2
               LAST_MERGE_ERROR="gh pr view failed (exit=${GH_RC}): $(flatten_msg "$combined")"
-              PR_STOP_REASON="FETCH_ERROR"
+              if [ "${PR_STOP_REASON:-}" != "TIME_BUDGET" ]; then
+                PR_STOP_REASON="FETCH_ERROR"
+              fi
               return 1
             fi
 
@@ -464,6 +513,11 @@ jobs:
               fi
 
               if [ "$idx" -lt "${#delays[@]}" ]; then
+                if declare -F check_pr_round_time_budget >/dev/null 2>&1; then
+                  if ! check_pr_round_time_budget "poll_mergeability sleep"; then
+                    return 1
+                  fi
+                fi
                 delay="${delays[$idx]}"
                 echo "PR #${PR_NUMBER} mergeability still computing (mergeable=${mergeable:-UNKNOWN}, mergeStateStatus=${merge_state:-UNKNOWN}); retrying in ${delay}s..."
                 sleep "$delay"
@@ -563,6 +617,7 @@ jobs:
           CONTINUATION_DEPTH: ${{ inputs.continuation_depth || '0' }}
           WORKFLOW_FILE: instant-merge.yml
           GH_TOKEN: ${{ secrets.AUTO_MERGE_TOKEN || secrets.GITHUB_TOKEN }}
+          COMMENT_GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
 
@@ -662,7 +717,7 @@ jobs:
             local max_attempts=5
             local delay=2
             local attempt=1
-            local combined
+            local combined elapsed remaining_budget
 
             while true; do
               GH_RC=0
@@ -676,6 +731,18 @@ jobs:
 
               combined="${GH_STDERR}${GH_STDOUT:+$'\n'$GH_STDOUT}"
               if is_transient_error "$combined" && [ "$attempt" -lt "$max_attempts" ]; then
+                if declare -F elapsed_seconds >/dev/null 2>&1 && [ -n "${PR_ROUND_TIME_BUDGET_SECONDS:-}" ]; then
+                  elapsed=$(elapsed_seconds)
+                  remaining_budget=$(( PR_ROUND_TIME_BUDGET_SECONDS - elapsed ))
+                  if [ "$remaining_budget" -le 0 ] || [ "$delay" -gt "$remaining_budget" ]; then
+                    echo "Time budget insufficient (${elapsed}s/${PR_ROUND_TIME_BUDGET_SECONDS}s, need ${delay}s sleep) before retrying '$*'; aborting retry." >&2
+                    if declare -F check_pr_round_time_budget >/dev/null 2>&1; then
+                      PR_STOP_REASON="TIME_BUDGET"
+                      PR_OUTCOME="TIME_BUDGET"
+                    fi
+                    return "$GH_RC"
+                  fi
+                fi
                 echo "Transient error on attempt ${attempt}/${max_attempts} for '$*' (exit=${GH_RC}); retrying in ${delay}s: $(flatten_msg "$combined")" >&2
                 sleep "$delay"
                 delay=$(( delay * 2 ))
@@ -688,6 +755,19 @@ jobs:
 
               return "$GH_RC"
             done
+          }
+
+          run_gh_with_token() {
+            local override_token="$1"
+            shift
+            local saved_token="${GH_TOKEN:-}"
+            local rc=0
+            if [ -n "$override_token" ]; then
+              export GH_TOKEN="$override_token"
+            fi
+            run_gh_with_retry "$@" || rc=$?
+            export GH_TOKEN="$saved_token"
+            return "$rc"
           }
 
           set_commit_status() {
@@ -773,7 +853,7 @@ jobs:
             local sha="$2"
             local mergeable_val="$3"
             local merge_state_val="$4"
-            local short_sha comment_body desired_b64 filtered_comments existing_id existing_b64 combined
+            local short_sha comment_body desired_b64 filtered_comments existing_id existing_author existing_b64 comment_token combined
 
             short_sha="${sha:0:12}"
             if [ -z "$short_sha" ]; then
@@ -789,14 +869,18 @@ jobs:
 
             desired_b64=$(printf '%s' "$comment_body" | base64 | tr -d '\r\n')
             existing_id=""
+            existing_author=""
             existing_b64=""
 
             if run_gh_with_retry gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${pr_num}/comments?per_page=100"; then
               if [ -n "$GH_STDOUT" ]; then
-                filtered_comments=$(printf '%s\n' "$GH_STDOUT" | jq -r --arg marker "$STATUS_MARKER" --arg actor "${TOKEN_ACTOR:-}" \
-                  '.[] | select(((.body // "") | startswith($marker)) and ((.user.login // "") == "github-actions[bot]" or ($actor != "" and (.user.login // "") == $actor))) | [(.id | tostring), ((.body // "") | @base64)] | @tsv')
+                if ! filtered_comments=$(printf '%s\n' "$GH_STDOUT" | jq -r --arg marker "$STATUS_MARKER" --arg actor "${TOKEN_ACTOR:-}" \
+                  'if type == "array" then .[] else error("expected JSON array") end | select(((.body // "") | startswith($marker)) and ((.user.login // "") == "github-actions[bot]" or ($actor != "" and (.user.login // "") == $actor))) | [(.id | tostring), (.user.login // ""), ((.body // "") | @base64)] | @tsv'); then
+                  echo "WARNING: Failed to parse existing comments JSON on PR #${pr_num}; skipping conflict comment upsert." >&2
+                  return 0
+                fi
                 if [ -n "$filtered_comments" ]; then
-                  IFS=$'\t' read -r existing_id existing_b64 <<< "$filtered_comments"
+                  IFS=$'\t' read -r existing_id existing_author existing_b64 <<< "$filtered_comments"
                 fi
               fi
             else
@@ -814,7 +898,12 @@ jobs:
                 echo "Conflict status comment (id=${existing_id}) on PR #${pr_num} is already up to date."
                 return 0
               fi
-              if run_gh_with_retry gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${existing_id}" -f "body=${comment_body}"; then
+              if [ "$existing_author" = "github-actions[bot]" ]; then
+                comment_token="${COMMENT_GH_TOKEN:-$GH_TOKEN}"
+              else
+                comment_token="$GH_TOKEN"
+              fi
+              if run_gh_with_token "$comment_token" gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${existing_id}" -f "body=${comment_body}"; then
                 echo "Updated existing conflict status comment (id=${existing_id}) on PR #${pr_num}."
               else
                 combined="${GH_STDERR}${GH_STDOUT:+$'\n'$GH_STDOUT}"
@@ -825,7 +914,8 @@ jobs:
               fi
             else
               CONFLICT_COMMENT_CLEARED="false"
-              if run_gh_with_retry gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${pr_num}/comments" -f "body=${comment_body}"; then
+              comment_token="${COMMENT_GH_TOKEN:-$GH_TOKEN}"
+              if run_gh_with_token "$comment_token" gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${pr_num}/comments" -f "body=${comment_body}"; then
                 echo "Posted conflict status comment on PR #${pr_num}."
               else
                 combined="${GH_STDERR}${GH_STDOUT:+$'\n'$GH_STDOUT}"
@@ -839,8 +929,8 @@ jobs:
 
           clear_conflict_comment() {
             local pr_num="$1"
-            local combined comment_id filtered_ids all_cleared="true"
-            local -a comment_ids=()
+            local combined comment_entry comment_id comment_author comment_token filtered_comments all_cleared="true"
+            local -a comment_entries=()
 
             if [ "${CONFLICT_COMMENT_CLEARED:-false}" = "true" ]; then
               return 0
@@ -848,10 +938,13 @@ jobs:
 
             if run_gh_with_retry gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${pr_num}/comments?per_page=100"; then
               if [ -n "$GH_STDOUT" ]; then
-                filtered_ids=$(printf '%s\n' "$GH_STDOUT" | jq -r --arg marker "$STATUS_MARKER" --arg actor "${TOKEN_ACTOR:-}" \
-                  '.[] | select(((.body // "") | startswith($marker)) and ((.user.login // "") == "github-actions[bot]" or ($actor != "" and (.user.login // "") == $actor))) | .id')
-                if [ -n "$filtered_ids" ]; then
-                  mapfile -t comment_ids <<< "$filtered_ids"
+                if ! filtered_comments=$(printf '%s\n' "$GH_STDOUT" | jq -r --arg marker "$STATUS_MARKER" --arg actor "${TOKEN_ACTOR:-}" \
+                  'if type == "array" then .[] else error("expected JSON array") end | select(((.body // "") | startswith($marker)) and ((.user.login // "") == "github-actions[bot]" or ($actor != "" and (.user.login // "") == $actor))) | [(.id | tostring), (.user.login // "")] | @tsv'); then
+                  echo "WARNING: Failed to parse existing comments JSON on PR #${pr_num} for cleanup; skipping conflict comment cleanup." >&2
+                  return 0
+                fi
+                if [ -n "$filtered_comments" ]; then
+                  mapfile -t comment_entries <<< "$filtered_comments"
                 fi
               fi
             else
@@ -863,16 +956,25 @@ jobs:
               return 0
             fi
 
-            if [ "${#comment_ids[@]}" -eq 0 ]; then
+            if [ "${#comment_entries[@]}" -eq 0 ]; then
               CONFLICT_COMMENT_CLEARED="true"
               return 0
             fi
 
-            for comment_id in "${comment_ids[@]}"; do
+            for comment_entry in "${comment_entries[@]}"; do
+              if [ -z "$comment_entry" ]; then
+                continue
+              fi
+              IFS=$'\t' read -r comment_id comment_author <<< "$comment_entry"
               if [ -z "$comment_id" ]; then
                 continue
               fi
-              if run_gh_with_retry gh api -X DELETE "repos/${GITHUB_REPOSITORY}/issues/comments/${comment_id}"; then
+              if [ "$comment_author" = "github-actions[bot]" ]; then
+                comment_token="${COMMENT_GH_TOKEN:-$GH_TOKEN}"
+              else
+                comment_token="$GH_TOKEN"
+              fi
+              if run_gh_with_token "$comment_token" gh api -X DELETE "repos/${GITHUB_REPOSITORY}/issues/comments/${comment_id}"; then
                 echo "Deleted stale conflict status comment (id=${comment_id}) on PR #${pr_num}."
               else
                 combined="${GH_STDERR}${GH_STDOUT:+$'\n'$GH_STDOUT}"
@@ -911,7 +1013,9 @@ jobs:
               echo "ERROR: Failed to fetch PR #${PR_NUMBER} state (exit=${GH_RC}):" >&2
               printf '%s\n' "$combined" >&2
               LAST_MERGE_ERROR="gh pr view failed (exit=${GH_RC}): $(flatten_msg "$combined")"
-              PR_STOP_REASON="FETCH_ERROR"
+              if [ "${PR_STOP_REASON:-}" != "TIME_BUDGET" ]; then
+                PR_STOP_REASON="FETCH_ERROR"
+              fi
               return 1
             fi
 
@@ -1002,6 +1106,11 @@ jobs:
               fi
 
               if [ "$idx" -lt "${#delays[@]}" ]; then
+                if declare -F check_pr_round_time_budget >/dev/null 2>&1; then
+                  if ! check_pr_round_time_budget "poll_mergeability sleep"; then
+                    return 1
+                  fi
+                fi
                 delay="${delays[$idx]}"
                 echo "PR #${PR_NUMBER} mergeability still computing (mergeable=${mergeable:-UNKNOWN}, mergeStateStatus=${merge_state:-UNKNOWN}); retrying in ${delay}s..."
                 sleep "$delay"
@@ -1079,6 +1188,9 @@ jobs:
 
             echo "PR #${PR_NUMBER} branch is behind base (headRefOid=${orig_head_sha}); updating branch via GitHub API."
             if ! run_gh_with_retry gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/update-branch" -f "expected_head_sha=$orig_head_sha"; then
+              if [ "${PR_STOP_REASON:-}" = "TIME_BUDGET" ]; then
+                return 1
+              fi
               combined="${GH_STDERR}${GH_STDOUT:+$'\n'$GH_STDOUT}"
               if is_auth_error "$combined"; then
                 fail_auth_error "gh api update-branch #${PR_NUMBER}" "$combined"
@@ -1102,6 +1214,9 @@ jobs:
             echo "Branch update accepted: $(flatten_msg "${GH_STDOUT:-accepted}")"
 
             for delay in "${update_poll_delays[@]}"; do
+              if ! check_pr_round_time_budget "update_behind_branch_and_poll sleep"; then
+                return 1
+              fi
               sleep "$delay"
               if ! fetch_pr_state; then
                 return 1
@@ -1164,17 +1279,30 @@ jobs:
             if is_transient_error "$msg" || is_auth_error "$msg" || is_merge_strategy_not_allowed_error "$msg"; then
               return 1
             fi
+            if printf '%s' "$msg" | grep -qiE '(base[[:space:]]+branch[[:space:]]+was[[:space:]]+modified|head[[:space:]]+branch[[:space:]]+was[[:space:]]+modified)'; then
+              return 1
+            fi
             printf '%s' "$msg" | grep -qiE \
               '((^|[^[:alnum:]_])(HTTP(/[0-9.]+)?[[:space:]]+|(status([[:space:]_]+code)?|statusCode|code)"?[[:space:]]*[:=][[:space:]]*"?)(405|422)"?([^0-9]|$)|method[[:space:]]+not[[:space:]]+allowed|unprocessable[[:space:]]+entity|base[[:space:]]+branch[[:space:]]+policy[[:space:]]+prohibits|required[[:space:]]+status[[:space:]]+check|approving[[:space:]]+review[[:space:]]+is[[:space:]]+required|pull[[:space:]]+request[[:space:]]+is[[:space:]]+in[[:space:]]+clean[[:space:]]+status|auto[[:space:]-]+merge[[:space:]]+is[[:space:]]+not[[:space:]]+allowed)'
           }
 
           try_merge() {
             local extra_flag="${1:-}"
+            local attempted_sha="$HEAD_SHA"
+            local strategy_idx=0
             local flag combined saved_stop_reason saved_last_error
             local -a cmd
             TRY_MERGE_RESULT=""
 
             for flag in "${merge_flags[@]}"; do
+              if [ "$strategy_idx" -gt 0 ]; then
+                if ! check_pr_round_time_budget "try_merge retry (${flag}${extra_flag:+ $extra_flag})"; then
+                  TRY_MERGE_RESULT="STOPPED"
+                  return 1
+                fi
+              fi
+              strategy_idx=$(( strategy_idx + 1 ))
+
               cmd=(gh pr merge "$PR_URL" "$flag")
               if [ -n "$extra_flag" ]; then
                 cmd+=("$extra_flag")
@@ -1199,6 +1327,10 @@ jobs:
                 fi
                 return 0
               fi
+              if [ "${PR_STOP_REASON:-}" = "TIME_BUDGET" ]; then
+                TRY_MERGE_RESULT="STOPPED"
+                return 1
+              fi
               combined="${GH_STDERR}${GH_STDOUT:+$'\n'$GH_STDOUT}"
               LAST_MERGE_ERROR=$(flatten_msg "$combined")
               echo "Merge attempt failed (${flag}${extra_flag:+ $extra_flag} --delete-branch, exit=${GH_RC}): ${LAST_MERGE_ERROR}" >&2
@@ -1220,6 +1352,11 @@ jobs:
                 TRY_MERGE_RESULT="STOPPED"
                 return 1
               fi
+              if [ -n "$attempted_sha" ] && [ -n "$HEAD_SHA" ] && [ "$HEAD_SHA" != "$attempted_sha" ]; then
+                echo "PR #${PR_NUMBER} head commit changed during merge attempt (${attempted_sha} -> ${HEAD_SHA}); aborting current try_merge to re-poll mergeability." >&2
+                TRY_MERGE_RESULT="HEAD_CHANGED"
+                return 1
+              fi
               if is_merge_strategy_not_allowed_error "$combined"; then
                 echo "Merge strategy '${flag}${extra_flag:+ $extra_flag}' is not allowed on this repository; trying next strategy." >&2
                 continue
@@ -1230,6 +1367,10 @@ jobs:
                 return 1
               fi
 
+              if ! check_pr_round_time_budget "try_merge fallback (${flag}${extra_flag:+ $extra_flag})"; then
+                TRY_MERGE_RESULT="STOPPED"
+                return 1
+              fi
               if run_gh_with_retry "${cmd[@]}" --match-head-commit "$HEAD_SHA"; then
                 echo "Merge succeeded with strategy '${flag}${extra_flag:+ $extra_flag}' (without --delete-branch)."
                 [ -n "$GH_STDOUT" ] && echo "$GH_STDOUT"
@@ -1251,6 +1392,10 @@ jobs:
                 fi
                 return 0
               fi
+              if [ "${PR_STOP_REASON:-}" = "TIME_BUDGET" ]; then
+                TRY_MERGE_RESULT="STOPPED"
+                return 1
+              fi
               combined="${GH_STDERR}${GH_STDOUT:+$'\n'$GH_STDOUT}"
               LAST_MERGE_ERROR=$(flatten_msg "$combined")
               echo "Merge attempt failed (${flag}${extra_flag:+ $extra_flag}, exit=${GH_RC}): ${LAST_MERGE_ERROR}" >&2
@@ -1270,6 +1415,11 @@ jobs:
               fi
               if ! check_terminal_or_benign_state; then
                 TRY_MERGE_RESULT="STOPPED"
+                return 1
+              fi
+              if [ -n "$attempted_sha" ] && [ -n "$HEAD_SHA" ] && [ "$HEAD_SHA" != "$attempted_sha" ]; then
+                echo "PR #${PR_NUMBER} head commit changed during merge attempt (${attempted_sha} -> ${HEAD_SHA}); aborting current try_merge to re-poll mergeability." >&2
+                TRY_MERGE_RESULT="HEAD_CHANGED"
                 return 1
               fi
               if is_merge_strategy_not_allowed_error "$combined"; then
@@ -1314,6 +1464,9 @@ jobs:
                   echo "::warning title=Failed to fetch PR state::PR #${PR_NUMBER}: ${LAST_MERGE_ERROR}; continuing sweep." >&2
                 fi
                 PR_OUTCOME="FAILED"
+                ;;
+              TIME_BUDGET)
+                PR_OUTCOME="TIME_BUDGET"
                 ;;
               *)
                 PR_OUTCOME="FAILED"
@@ -1411,6 +1564,15 @@ jobs:
                 finalize_stop_reason "$mode"
                 return 0
               fi
+              if [ "$direct_merge_result" = "HEAD_CHANGED" ]; then
+                if [ "$round" -lt "$MAX_MERGE_ROUNDS" ]; then
+                  echo "PR #${PR_NUMBER} head commit changed during direct merge; re-polling mergeability on next round."
+                  round=$(( round + 1 ))
+                  continue
+                fi
+                echo "PR #${PR_NUMBER} head commit changed on final merge round ${round}/${MAX_MERGE_ROUNDS}; stopping without merging unpolled commit." >&2
+                break
+              fi
 
               if ! fetch_pr_state || ! check_terminal_or_benign_state; then
                 finalize_stop_reason "$mode"
@@ -1448,6 +1610,15 @@ jobs:
                 if [ -n "$PR_STOP_REASON" ]; then
                   finalize_stop_reason "$mode"
                   return 0
+                fi
+                if [ "$TRY_MERGE_RESULT" = "HEAD_CHANGED" ]; then
+                  if [ "$round" -lt "$MAX_MERGE_ROUNDS" ]; then
+                    echo "PR #${PR_NUMBER} head commit changed during --auto merge; re-polling mergeability on next round."
+                    round=$(( round + 1 ))
+                    continue
+                  fi
+                  echo "PR #${PR_NUMBER} head commit changed on final merge round ${round}/${MAX_MERGE_ROUNDS}; stopping without merging unpolled commit." >&2
+                  break
                 fi
 
                 if ! fetch_pr_state || ! check_terminal_or_benign_state; then
