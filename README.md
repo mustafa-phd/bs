@@ -56,6 +56,7 @@ make profile           # Run BLOODSHOT_GPU_INFO=1 diagnostics and blood profile
 
 Every episode directory must contain:
 - `clips/`
+- `golden/` (verified `golden_manifest.json` + reference PNG baselines)
 - `captions/`
 - `thumbnails/` (4K & 1080p PNG masters only; JPEGs are forbidden inside `thumbnails/`)
 - `metadata_seo.md`

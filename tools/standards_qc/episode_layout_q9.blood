@@ -78,20 +78,21 @@ priv fn count_episode_clip_pngs_q9(ep_dir: str, active_chapters: Vec<str>) -> u6
 priv fn read_shot_gate_worst_contrast(
     ep_dir: str,
     active_chapters: Vec<str>,
-) -> (bool, f64, f64) needs { std.sys.Fs } {
+) -> (bool, f64, f64, f64) needs { std.sys.Fs } {
     let raw = bs.security.read_text_guarded("$ep_dir/shot_gate_report.json") catch {
-        bs.security.GuardedReadError { .. } => return (false, 0.0, 0.0)
+        bs.security.GuardedReadError { .. } => return (false, 0.0, 0.0, 0.0)
     }
     let sgr = std.json.decode<EpShotGateReport>(raw) catch {
-        std.json.Bad { .. } => return (false, 0.0, 0.0)
+        std.json.Bad { .. } => return (false, 0.0, 0.0, 0.0)
     }
     if sgr.shots.is_empty() {
-        return (false, 0.0, 0.0)
+        return (false, 0.0, 0.0, 0.0)
     }
     let measured_shots: u64 = 0u64
     let required_shots: u64 = 0u64
     let min_wcag: f64 = 0.0
     let min_apca: f64 = 0.0
+    let min_nontext: f64 = 0.0
     for sh in sgr.shots {
         if !bs.standards.is_shot_in_active_chapters(sh.shot_id, active_chapters) {
             continue
@@ -106,8 +107,10 @@ priv fn read_shot_gate_worst_contrast(
                 }
                 let got_w = false
                 let got_a = false
+                let got_nt = false
                 let shot_w: f64 = 0.0
                 let shot_a: f64 = 0.0
+                let shot_nt: f64 = 0.0
                 for tok in cat.measured.split(" ") {
                     if tok.starts_with("wcag=") {
                         if (try std.num.parse_f64(tok[5..tok.len()].trim())) is .Ok(v) {
@@ -117,15 +120,24 @@ priv fn read_shot_gate_worst_contrast(
                         if (try std.num.parse_f64(tok[8..tok.len()].trim())) is .Ok(v) {
                             if std.f64.is_finite(v) { shot_a = abs_f64_q9(v); got_a = true }
                         }
+                    } else if tok.starts_with("nontext_wcag=") {
+                        let raw_nt = tok[13..tok.len()].trim()
+                        if raw_nt != "none" {
+                            if (try std.num.parse_f64(raw_nt)) is .Ok(v) {
+                                if std.f64.is_finite(v) { shot_nt = v; got_nt = true }
+                            }
+                        }
                     }
                 }
-                if got_w && got_a {
+                if got_w && got_a && got_nt {
                     if measured_shots == 0u64 {
                         min_wcag = shot_w
                         min_apca = shot_a
+                        min_nontext = shot_nt
                     } else {
                         if shot_w < min_wcag { min_wcag = shot_w }
                         if shot_a < min_apca { min_apca = shot_a }
+                        if shot_nt < min_nontext { min_nontext = shot_nt }
                     }
                     shot_ok = true
                 }
@@ -134,16 +146,16 @@ priv fn read_shot_gate_worst_contrast(
         if !is_plate {
             required_shots += 1u64
             if !shot_ok {
-                return (false, 0.0, 0.0)
+                return (false, 0.0, 0.0, 0.0)
             }
             measured_shots += 1u64
         }
     }
     let clip_count = count_episode_clip_pngs_q9(ep_dir, active_chapters)
     if clip_count > 0u64 && measured_shots < clip_count {
-        return (false, 0.0, 0.0)
+        return (false, 0.0, 0.0, 0.0)
     }
-    if measured_shots > 0u64 && measured_shots == required_shots { (true, min_wcag, min_apca) } else { (false, 0.0, 0.0) }
+    if measured_shots > 0u64 && measured_shots == required_shots { (true, min_wcag, min_apca, min_nontext) } else { (false, 0.0, 0.0, 0.0) }
 }
 
 priv fn check_box_geometry(
@@ -261,8 +273,8 @@ pub fn eval_episode_gate_q9(ep_dir: str) -> GateResult needs { std.sys.Fs } {
             text_overflow,
         )
 
-    let (sgr_measured, sgr_ratio, sgr_lc) = read_shot_gate_worst_contrast(ep_dir, active_chapters)
-    let (contrast_measured, ratio, lc): (bool, f64, f64) = if doc.fg_r is .Some(fr)
+    let (sgr_measured, sgr_ratio, sgr_lc, sgr_nontext) = read_shot_gate_worst_contrast(ep_dir, active_chapters)
+    let (contrast_measured, ratio, lc, nontext_ratio): (bool, f64, f64, f64) = if doc.fg_r is .Some(fr)
         && doc.fg_g is .Some(fg)
         && doc.fg_b is .Some(fb)
         && doc.bg_r is .Some(br)
@@ -276,16 +288,18 @@ pub fn eval_episode_gate_q9(ep_dir: str) -> GateResult needs { std.sys.Fs } {
         if sgr_measured {
             let min_r = if sgr_ratio < rgb_ratio { sgr_ratio } else { rgb_ratio }
             let min_lc = if sgr_lc < rgb_lc { sgr_lc } else { rgb_lc }
-            (true, min_r, min_lc)
+            (true, min_r, min_lc, sgr_nontext)
         } else if (std.sys.Fs.exists("$ep_dir/shot_gate_report.json") ?? false) {
-            (false, 0.0, 0.0)
+            (false, 0.0, 0.0, 0.0)
         } else {
-            (true, rgb_ratio, rgb_lc)
+            (true, rgb_ratio, rgb_lc, rgb_ratio)
         }
     } else {
-        (sgr_measured, sgr_ratio, sgr_lc)
+        (sgr_measured, sgr_ratio, sgr_lc, sgr_nontext)
     }
-    let contrast_ok = contrast_measured && bs.tokens.passes_episode_text_contrast(ratio, lc)
+    let contrast_ok = contrast_measured
+        && bs.tokens.passes_episode_text_contrast(ratio, lc)
+        && nontext_ratio >= bs.rtl_qc.WCAG_NON_TEXT_CONTRAST
     let ok = dims_ok && safe10_ok && smpte_action_ok && smpte_title_ok && ebu_r95_ok && ts_clear_ok && title_top_right_ok && is_rtl && typo_ok && contrast_ok
 
     GateResult {
@@ -294,8 +308,8 @@ pub fn eval_episode_gate_q9(ep_dir: str) -> GateResult needs { std.sys.Fs } {
         passed: ok,
         points: if ok { 10u64 } else { 0u64 },
         max_points: 10u64,
-        measured: "boxes=$boxes_audited safe10=$safe10_ok smpte2046_action93=$smpte_action_ok smpte2046_title90=$smpte_title_ok ebu_r95=$ebu_r95_ok ts_clear=$ts_clear_ok title_tr=$title_top_right_ok rtl=$is_rtl title=${title_pt}pt min=${min_text_pt}pt wcag=$ratio apca_lc=$lc",
-        threshold: "boxes>0 safe10=true smpte2046_action93=true smpte2046_title90=true ebu_r95=true ts_clear=true title_tr=true rtl=true title=22.5..26.25pt min>=11.25pt wcag>=7.0 apca>=75",
-        remediation: if ok { "" } else { "Keep all text_boxes and clip_text_boxes inside 10% safe margin, SMPTE ST 2046-1 & EBU R95 zones, clear of timestamp box, standalone titles top-right, RTL=true, title 22.5..26.25pt, min>=11.25pt, and measured WCAG>=7.0 + APCA>=75" },
+        measured: "boxes=$boxes_audited safe10=$safe10_ok smpte2046_action93=$smpte_action_ok smpte2046_title90=$smpte_title_ok ebu_r95=$ebu_r95_ok ts_clear=$ts_clear_ok title_tr=$title_top_right_ok rtl=$is_rtl title=${title_pt}pt min=${min_text_pt}pt wcag=$ratio apca_lc=$lc nontext_wcag=$nontext_ratio",
+        threshold: "boxes>0 safe10=true smpte2046_action93=true smpte2046_title90=true ebu_r95=true ts_clear=true title_tr=true rtl=true title=22.5..26.25pt min>=11.25pt wcag>=7.0 apca>=75 nontext_wcag>=3.0",
+        remediation: if ok { "" } else { "Keep all text_boxes and clip_text_boxes inside 10% safe margin, SMPTE ST 2046-1 & EBU R95 zones, clear of timestamp box, standalone titles top-right, RTL=true, title 22.5..26.25pt, min>=11.25pt, and measured WCAG>=7.0 + APCA>=75 + nontext_wcag>=3.0" },
     }
 }

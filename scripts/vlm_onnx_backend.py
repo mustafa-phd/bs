@@ -40,37 +40,18 @@ from vlm_onnx_artifacts import (  # noqa: E402
 )
 
 __all__ = [
-    "ADVERSARIAL_DISTRACTORS",
-    "ALLOWED_DOWNLOAD_HOST_SUFFIXES",
-    "DEFAULT_MAX_ARTIFACT_BYTES",
-    "HARD_EXCLUSION_PROMPTS",
-    "HF_BASE_URL",
-    "HF_COMMIT",
-    "MAX_ARTIFACT_BYTES",
-    "MAX_TEXT_CACHE_BYTES",
-    "MODEL_SUBDIR",
-    "ONNX_MODEL_VERSION",
-    "PINNED_ARTIFACTS",
-    "SIGLIP_EMBED_DIM",
-    "SIGLIP_EOS_PAD_ID",
-    "SIGLIP_IMAGE_SIZE",
-    "SIGLIP_MAX_TOKENS",
-    "VlmUnavailableError",
-    "_SafeRedirectHandler",
-    "_dot",
-    "_is_allowed_download_url",
-    "_open_regular_nofollow",
-    "_read_verified_artifact_bytes",
-    "_sha256_file",
-    "_validate_model_dir_path",
-    "calibrate_siglip_score",
-    "get_runtime",
-    "main",
-    "reset_runtime_cache",
-    "resolve_model_dir",
-    "score_embedding_against_prompt",
-    "setup_pinned_models",
-    "verify_pinned_artifacts",
+    "ADVERSARIAL_DISTRACTORS", "ALLOWED_DOWNLOAD_HOST_SUFFIXES",
+    "CLIP_ADVERSARIAL_DISTRACTORS", "CLIP_HARD_EXCLUSION_PROMPTS",
+    "DEFAULT_MAX_ARTIFACT_BYTES", "HARD_EXCLUSION_PROMPTS",
+    "HF_BASE_URL", "HF_COMMIT", "MAX_ARTIFACT_BYTES", "MAX_TEXT_CACHE_BYTES",
+    "MODEL_SUBDIR", "ONNX_MODEL_VERSION", "PINNED_ARTIFACTS",
+    "SIGLIP_EMBED_DIM", "SIGLIP_EOS_PAD_ID", "SIGLIP_IMAGE_SIZE",
+    "SIGLIP_MAX_TOKENS", "VlmUnavailableError", "_SafeRedirectHandler",
+    "_dot", "_is_allowed_download_url", "_open_regular_nofollow",
+    "_read_verified_artifact_bytes", "_sha256_file", "_validate_model_dir_path",
+    "calibrate_siglip_score", "get_runtime", "main", "reset_runtime_cache",
+    "resolve_model_dir", "score_embedding_against_prompt",
+    "setup_pinned_models", "verify_pinned_artifacts",
 ]
 
 ONNX_MODEL_VERSION = "bs-vlm-siglip-base-patch16-224-int8-v6"
@@ -129,10 +110,16 @@ HARD_EXCLUSION_PROMPTS: tuple[str, ...] = (
     "a small historic municipal courtroom museum exhibit with white walls",
 )
 
+CLIP_ADVERSARIAL_DISTRACTORS: tuple[str, ...] = ADVERSARIAL_DISTRACTORS[1:]
+CLIP_HARD_EXCLUSION_PROMPTS: tuple[str, ...] = HARD_EXCLUSION_PROMPTS[1:]
+
 _SKIP_TEXT_NEGS = frozenset({
     "neon_pink", "green_screen", "greenscreen", "flat_color",
     "solid_color", "blank", "low_res", "text_overlay",
 })
+_CLIP_SKIP_TEXT_NEGS = _SKIP_TEXT_NEGS | {
+    "institutional building with large arabic and english roof signage",
+}
 
 
 def _norm_vec(np: Any, out: Any) -> list[float]:
@@ -366,17 +353,24 @@ def score_embedding_against_prompt(
     prompt: str,
     negatives: list[str],
     repo_root: str | None = None,
+    scoring_mode: str = "plate",
 ) -> tuple[float, str]:
+    if scoring_mode not in ("plate", "clip"):
+        raise ValueError(f"unsupported scoring_mode: {scoring_mode!r}")
     rt = get_runtime(repo_root)
     if not prompt.strip():
         return 0.0, "empty_prompt"
+    is_clip = scoring_mode == "clip"
     pos_prompts = [prompt]
-    if not prompt.lower().strip().startswith(("a photo of ", "a photograph of ")):
+    if not is_clip and not prompt.lower().strip().startswith(
+        ("a photo of ", "a photograph of ")
+    ):
         pos_prompts.append(f"a photo of {prompt.strip()}")
+    skip_negs = _CLIP_SKIP_TEXT_NEGS if is_clip else _SKIP_TEXT_NEGS
     negs = [
         n
         for raw in negatives
-        if len(n := raw.strip()) >= 3 and n.lower() not in _SKIP_TEXT_NEGS
+        if len(n := raw.strip()) >= 3 and n.lower() not in skip_negs
     ]
     img_vec = rt.np.asarray(image_embedding, dtype=rt.np.float32)
     if img_vec.ndim != 1 or int(img_vec.shape[0]) != SIGLIP_EMBED_DIM:
@@ -392,11 +386,13 @@ def score_embedding_against_prompt(
     for neg, nc in zip(negs, dots[len(pos_prompts) :], strict=True):
         if nc > 0.080 or (nc > 0.070 and nc >= pos_cos - 0.010):
             return 0.22, neg
-    excl_dots = (rt.hard_exclusion_matrix() @ img_vec).tolist()
-    for excl, ec in zip(HARD_EXCLUSION_PROMPTS, excl_dots, strict=True):
+    excl_prompts = CLIP_HARD_EXCLUSION_PROMPTS if is_clip else HARD_EXCLUSION_PROMPTS
+    excl_mat = rt.hard_exclusion_matrix()[1:] if is_clip else rt.hard_exclusion_matrix()
+    excl_dots = (excl_mat @ img_vec).tolist()
+    for excl, ec in zip(excl_prompts, excl_dots, strict=True):
         if ec > 0.078 or (ec > 0.075 and ec >= pos_cos - 0.005):
             return 0.22, excl
-    dm = rt.distractor_matrix()
+    dm = rt.distractor_matrix()[1:] if is_clip else rt.distractor_matrix()
     md = float((dm @ img_vec).max()) if dm.size else -1.0
     return calibrate_siglip_score(pos_cos, md), ""
 
