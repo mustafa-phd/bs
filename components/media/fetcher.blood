@@ -89,7 +89,64 @@ priv fn save_fetch_url_cache(repo_root: str, cache: Map<str, MediaCandidate>) ne
     }
 }
 
-priv fn seed_verified_existing_plates(
+/// Evaluates unified candidate, provenance, and foreign institutional context policies on a cached plate.
+pub fn is_cached_plate_policy_compliant(cand: MediaCandidate) -> bool {
+    if !is_direct_media_url(cand.source_url, false) {
+        return false
+    }
+    let norm_url = normalize_url_for_landmark_check(cand.source_url)
+    if has_foreign_landmark_exclusion(norm_url) {
+        return false
+    }
+    if check_candidate_policy(cand) is .Some(_) {
+        return false
+    }
+    let prov = check_metadata_provenance_policy(MetadataPolicyInput {
+        title: cand.candidate_id.clone(),
+        description: cand.creator.clone(),
+        categories: cand.cluster_id.clone(),
+        source_url: cand.source_url.clone(),
+        tags: cand.tags.clone(),
+    })
+    if prov is .Some(_) {
+        return false
+    }
+    let hay = "${cand.candidate_id} ${cand.creator} ${cand.source_url} ${std.text.join(cand.tags, " ")}"
+    if is_foreign_institutional_context(hay) {
+        return false
+    }
+    true
+}
+
+/// Filters a cached candidate for reuse with unified policy checks and global `source_url` deduplication.
+pub fn try_reuse_cached_plate(
+    repo_root: str,
+    prev_cached: MediaCandidate,
+    cluster_id: str,
+    list: bs.security.HostAllowlist,
+    mut seen_source_urls: Set<str>,
+) -> Option<MediaCandidate> needs { std.sys.Fs } {
+    if seen_source_urls.contains(prev_cached.source_url) {
+        return .None
+    }
+    let rel_p = cache_path_for_candidate(prev_cached)
+    let abs_p = std.path.join(repo_root, rel_p)
+    if !(std.sys.Fs.exists(abs_p) ?? false) {
+        return .None
+    }
+    if !is_cached_plate_policy_compliant(prev_cached) {
+        return .None
+    }
+    if filter_candidate_with_allowlist(prev_cached, list, prev_cached.redirect_hops, prev_cached.byte_size) is .Some(_) {
+        return .None
+    }
+    seen_source_urls.insert(prev_cached.source_url.clone())
+    let cloned = prev_cached.clone()
+    cloned.cluster_id = cluster_id.clone()
+    .Some(cloned)
+}
+
+pub fn seed_verified_existing_plates(
     repo_root: str,
     manifest_path: str,
     plan: ShotPlan,
@@ -113,8 +170,7 @@ priv fn seed_verified_existing_plates(
         if sm.bloodshot_interface == "Color2D.upload_env_hdr" { continue }
         let .Some(req) = shot_by_id.lookup(sm.shot_id) else { continue }
         let (cid, _) = classify_shot_motif(req)
-        let seed_key = "$cid|${sm.source_url}"
-        if seen_urls.contains(seed_key) { continue }
+        if seen_urls.contains(sm.source_url) { continue }
         if (try list.validate_url(sm.source_url)) is .Err(_) { continue }
         if !is_direct_media_url(sm.source_url, false) { continue }
         if has_foreign_landmark_exclusion(normalize_url_for_landmark_check(sm.source_url)) { continue }
@@ -124,8 +180,7 @@ priv fn seed_verified_existing_plates(
         let abs_p = std.path.join(repo_root, sm.asset_path)
         let st = std.sys.Fs.stat(abs_p) catch { std.sys.IoError { .. } => continue }
         if st.len == 0u64 || st.len > bs.security.DEFAULT_MAX_PLATE_BYTES { continue }
-        seen_urls.insert(seed_key)
-        plate_pool.push(build_plate_candidate(PlateCandidateSpec {
+        let cand = build_plate_candidate(PlateCandidateSpec {
             candidate_id: "seed_${sm.shot_id}",
             provider: sm.provider.clone(),
             role: "background_plate",
@@ -141,7 +196,10 @@ priv fn seed_verified_existing_plates(
             byte_size: st.len,
             redirect_hops: [sm.source_url.clone()],
             cluster_id: cid,
-        }))
+        })
+        if !is_cached_plate_policy_compliant(cand) { continue }
+        seen_urls.insert(sm.source_url.clone())
+        plate_pool.push(cand)
     }
 }
 
@@ -209,7 +267,7 @@ pub fn run_fetch_media_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env
     let clusters = cluster_shot_plan_queries(plan)
     let plate_pool: Vec<MediaCandidate> = []
     let cached_by_url = load_fetch_url_cache(repo_root)
-    let seen_cluster_urls = Set.new<str>()
+    let seen_source_urls = Set.new<str>()
     let idx: u64 = 0u64
 
     for cluster in clusters {
@@ -225,26 +283,17 @@ pub fn run_fetch_media_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env
             if cached_for_cluster >= cache_cap {
                 break
             }
-            let ckey = "${cluster.cluster_id}|${cand.source_url}"
-            if seen_cluster_urls.contains(ckey) {
+            if seen_source_urls.contains(cand.source_url) {
                 continue
             }
-            seen_cluster_urls.insert(ckey)
             if cached_by_url.lookup(cand.source_url) is .Some(prev_cached) {
-                let rel_p = cache_path_for_candidate(prev_cached)
-                let abs_p = std.path.join(repo_root, rel_p)
-                if (std.sys.Fs.exists(abs_p) ?? false)
-                    && is_direct_media_url(prev_cached.source_url, false)
-                    && !has_foreign_landmark_exclusion(normalize_url_for_landmark_check(prev_cached.source_url))
-                    && filter_candidate_with_allowlist(prev_cached, list, prev_cached.redirect_hops, prev_cached.byte_size) is .None
-                {
-                    let cloned = prev_cached.clone()
-                    cloned.cluster_id = cluster.cluster_id.clone()
-                    plate_pool.push(cloned)
+                if try_reuse_cached_plate(repo_root, prev_cached, cluster.cluster_id, list, mut seen_source_urls) is .Some(reused) {
+                    plate_pool.push(reused)
                     cached_for_cluster += 1u64
                     continue
                 }
             }
+            seen_source_urls.insert(cand.source_url.clone())
             let raw_tmp = "$tmp_dir/raw_${idx}.img"
             let png_tmp = "$tmp_dir/norm_${idx}.png"
             let plate_dl_cap = if admission_policy.max_plate_bytes > 0u64 { admission_policy.max_plate_bytes } else { list.max_bytes }
@@ -256,10 +305,22 @@ pub fn run_fetch_media_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env
             }
             let meta = cand.clone()
             meta.redirect_hops = hops
-            let cached = store_normalized_plate_with_policy(repo_root, raw_tmp, png_tmp, meta, admission_policy) catch {
-                bs.security.SecurityError { code, message } => {
-                    std.sys.Stdio.eprintln("WARN: normalize skipped (${cluster.cluster_id}): [$code] $message")
-                    continue
+            let cached = if admission_policy.max_plate_bytes == admission_policy.max_bytes
+                && admission_policy.max_pixels == bs.security.MAX_UNTRUSTED_PIXELS
+                && admission_policy.max_dimension == 16384u64
+            {
+                store_normalized_plate(repo_root, raw_tmp, png_tmp, meta, admission_policy.max_bytes) catch {
+                    bs.security.SecurityError { code, message } => {
+                        std.sys.Stdio.eprintln("WARN: normalize skipped (${cluster.cluster_id}): [$code] $message")
+                        continue
+                    }
+                }
+            } else {
+                store_normalized_plate_with_policy(repo_root, raw_tmp, png_tmp, meta, admission_policy) catch {
+                    bs.security.SecurityError { code, message } => {
+                        std.sys.Stdio.eprintln("WARN: normalize skipped (${cluster.cluster_id}): [$code] $message")
+                        continue
+                    }
                 }
             }
             if filter_candidate_with_allowlist(cached, list, cached.redirect_hops, cached.byte_size) is .None {
@@ -272,25 +333,13 @@ pub fn run_fetch_media_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env
         for k_url in cached_by_url.keys_view() {
             let .Some(prev_c) = cached_by_url.lookup(k_url) else { continue }
             if prev_c.cluster_id != cluster.cluster_id { continue }
-            let ckey = "${cluster.cluster_id}|$k_url"
-            if seen_cluster_urls.contains(ckey) { continue }
-            let rel_p = cache_path_for_candidate(prev_c)
-            let abs_p = std.path.join(repo_root, rel_p)
-            if !(std.sys.Fs.exists(abs_p) ?? false) { continue }
-            if !is_direct_media_url(prev_c.source_url, false) { continue }
-            if has_foreign_landmark_exclusion(normalize_url_for_landmark_check(prev_c.source_url)) { continue }
-            if filter_candidate_with_allowlist(prev_c, list, prev_c.redirect_hops, prev_c.byte_size) is .None {
-                seen_cluster_urls.insert(ckey)
-                plate_pool.push(prev_c.clone())
+            if try_reuse_cached_plate(repo_root, prev_c, cluster.cluster_id, list, mut seen_source_urls) is .Some(reused) {
+                plate_pool.push(reused)
             }
         }
     }
     save_fetch_url_cache(repo_root, cached_by_url)
-    let seeded_urls = Set.new<str>()
-    for p in plate_pool {
-        seeded_urls.insert("${p.cluster_id}|${p.source_url}")
-    }
-    seed_verified_existing_plates(repo_root, validated_out, plan, list, mut plate_pool, mut seeded_urls)
+    seed_verified_existing_plates(repo_root, validated_out, plan, list, mut plate_pool, mut seen_source_urls)
 
     // Fetch and cache thematic CC0 Poly Haven HDRIs under assets/hdri/ and push into plate_pool
     let hdri_idx: u64 = 0u64
@@ -348,6 +397,7 @@ pub fn run_fetch_media_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env
         build_media_manifest(plan, plate_pool)
     }
     let encoded = std.json.encode(manifest)
+    let prune_orphans = (!validated_out.is_empty() || args.contains("--prune-orphans")) && !args.contains("--keep-orphans")
     if !validated_out.is_empty() {
         std.sys.write_text(validated_out, "$encoded\n") catch {
             std.sys.IoError { .. } => {
@@ -356,6 +406,10 @@ pub fn run_fetch_media_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env
             }
         }
         bs.cli_runtime.write_line("Wrote media manifest (${manifest.mappings.len()} shots, res=${manifest.resolution_compliance_pct}%, prov=${manifest.provenance_coverage_pct}%) to $validated_out")
+        if prune_orphans {
+            let prune_rep = reconcile_orphan_plates_and_hdris(repo_root, OrphanPruneMode.Apply)
+            bs.cli_runtime.write_line("Pruned ${prune_rep.deleted_paths.len()} orphan plate/HDRI file(s) (reclaimed ${prune_rep.reclaimed_bytes} bytes)")
+        }
     } else {
         bs.cli_runtime.write_line(encoded)
     }

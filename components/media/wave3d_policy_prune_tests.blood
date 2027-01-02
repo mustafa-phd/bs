@@ -1,0 +1,441 @@
+/// Wave 3D unit tests: unified metadata provenance policy, cluster foreign-context checks,
+/// cache revalidation & global source_url dedup, 8K->4K fallback, store_normalized_plate
+/// max_plate_bytes propagation, orphan reconciliation/pruning, and golden/ layout scaffolding.
+namespace bs.media
+
+priv fn wave3d_test_allowlist() -> bs.security.HostAllowlist needs { std.sys.Random } fails { bs.security.SecurityError } {
+    bs.security.HostAllowlist.from_config(bs.security.DomainAllowlistConfig {
+        schema_version: "1.0.0",
+        require_https: true,
+        allow_redirects_to_unlisted_hosts: false,
+        max_redirects: 3u64,
+        max_megapixels: 64u64,
+        max_bytes: bs.security.DEFAULT_MAX_IMAGE_BYTES,
+        max_plate_bytes: bs.security.DEFAULT_MAX_PLATE_BYTES,
+        allowed_hosts: ["upload.wikimedia.org", "commons.wikimedia.org", "dl.polyhaven.org"],
+        denied_hosts: ["localhost"],
+        denied_cidrs: ["127.0.0.0/8"],
+    })?
+}
+
+priv fn wave3d_make_png_bytes(w: u32, h: u32, pad_bytes: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(pad_bytes + 1024u64)
+    out.push_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8])
+    let ihdr = std.bytes.Bytes.with_capacity(13u64)
+    ihdr.push_u32_be(w)
+    ihdr.push_u32_be(h)
+    ihdr.push_bytes([8u8, 2u8, 0u8, 0u8, 0u8])
+    bs.png.push_png_chunk(mut out, "IHDR", ihdr.view_of())
+    bs.png.push_srgb_color_chunks(mut out)
+    let pad = Vec.filled(pad_bytes, 0u8)
+    bs.png.push_png_chunk(mut out, "IDAT", pad.view_of())
+    let empty: Vec<u8> = []
+    bs.png.push_png_chunk(mut out, "IEND", empty.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv layer Mock8kTo4kFallbackProcess(
+    png_path: str,
+    payload_8k: Vec<u8>,
+    payload_4k: Vec<u8>,
+): std.sys.Process needs { std.sys.Fs, std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "ffprobe" {
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 0u8 },
+                stdout: "7680x4320\n",
+                stderr: "",
+            }
+        }
+        if cmd.program == "python3" && cmd.args.len() >= 6u64 {
+            if cmd.args[4] == "7680" && cmd.args[5] == "4320" {
+                std.sys.Fs.write(png_path, payload_8k)?
+            } else {
+                assert(cmd.args[4] == "3840" && cmd.args[5] == "2160")
+                std.sys.Fs.write(png_path, payload_4k)?
+            }
+            return std.sys.Output { status: std.sys.Exit.Code { code: 0u8 }, stdout: "", stderr: "" }
+        }
+        std.sys.Output { status: std.sys.Exit.Code { code: 1u8 }, stdout: "", stderr: "unexpected" }
+    }
+    ..
+}
+
+test "wave3d metadata policy rejects Brussels, Bern, DeKalb, Glasgow, Victorian museum, counterfeit IQD, 3D gavel, Fediverse, and DVIDS/LRMC" {
+    let bad_cases: Vec<MetadataPolicyInput> = [
+        MetadataPolicyInput {
+            title: "File:20110712_bruxelles034.jpg",
+            description: "Palais de Justice Brussels",
+            categories: "Brussels",
+            source_url: "https://upload.wikimedia.org/wikipedia/commons/2/28/20110712_bruxelles034.jpg",
+            tags: ["courthouse"],
+        },
+        MetadataPolicyInput {
+            title: "File:Bernerhof_Large_Salon.jpg",
+            description: "Bernerhof in Bern, Switzerland",
+            categories: "Bern",
+            source_url: "https://upload.wikimedia.org/wikipedia/commons/3/31/Bernerhof_Large_Salon.jpg",
+            tags: ["cabinet"],
+        },
+        MetadataPolicyInput {
+            title: "File:DeKalb_IL_Altgeld_Press_conference2.jpg",
+            description: "Press conference in DeKalb, Illinois",
+            categories: "Illinois",
+            source_url: "https://upload.wikimedia.org/wikipedia/commons/d/db/DeKalb_IL_Altgeld_Press_conference2.jpg",
+            tags: ["conference"],
+        },
+        MetadataPolicyInput {
+            title: "File:Gallery_of_Modern_Art_Main_Entrance.JPG",
+            description: "Gallery of Modern Art Glasgow",
+            categories: "Glasgow",
+            source_url: "https://upload.wikimedia.org/wikipedia/commons/a/ae/Gallery_of_Modern_Art_Main_Entrance.JPG",
+            tags: ["building"],
+        },
+        MetadataPolicyInput {
+            title: "File:Victorian_Civil_Courtroom,_National_Justice_Museum,_June_2010.jpg",
+            description: "Historic courtroom exhibit",
+            categories: "Nottingham",
+            source_url: "https://upload.wikimedia.org/wikipedia/commons/9/92/Victorian_Civil_Courtroom.jpg",
+            tags: ["courtroom"],
+        },
+        MetadataPolicyInput {
+            title: "File:Counterfeit_25,000_Iraqi_Dinar_banknote,_Bad_forgery.jpg",
+            description: "Forged banknote",
+            categories: "Banknotes_of_Iraq",
+            source_url: "https://upload.wikimedia.org/wikipedia/commons/6/65/Counterfeit_25%2C000_Iraqi_Dinar_banknote.jpg",
+            tags: ["dinar"],
+        },
+        MetadataPolicyInput {
+            title: "File:3D_illustration_image_of_a_gavel_-_auction_hammer_-_free_to_use_in_your_projects_01.jpg",
+            description: "3D render of a wooden gavel",
+            categories: "Gavels",
+            source_url: "https://upload.wikimedia.org/wikipedia/commons/e/e2/3D_illustration_image_of_a_gavel.jpg",
+            tags: ["gavel"],
+        },
+        MetadataPolicyInput {
+            title: "File:Fediverse_smartphone_apps.jpg",
+            description: "Mastodon and Pixelfed smartphone apps",
+            categories: "Fediverse",
+            source_url: "https://upload.wikimedia.org/wikipedia/commons/6/66/Fediverse_smartphone_apps.jpg",
+            tags: ["smartphone"],
+        },
+        MetadataPolicyInput {
+            title: "File:Groups_Work_to_Kindle_Commerce_at_New_Baghdad_Market_DVIDS75052.jpg",
+            description: "U.S. Army photo/Spc. Nicholas Hernandez",
+            categories: "Baghdad",
+            source_url: "https://upload.wikimedia.org/wikipedia/commons/3/36/Groups_Work_DVIDS75052.jpg",
+            tags: ["market"],
+        },
+        MetadataPolicyInput {
+            title: "File:LRMC_process_for_COVID-19_testing.jpg",
+            description: "Landstuhl Regional Medical Center",
+            categories: "Military_hospitals",
+            source_url: "https://upload.wikimedia.org/wikipedia/commons/8/85/LRMC_process_for_COVID-19_testing.jpg",
+            tags: ["medical"],
+        },
+    ]
+    for bc in bad_cases {
+        assert(check_metadata_provenance_policy(bc).is_some())
+    }
+
+    // courthouse_facade and ministry_office invoke is_foreign_institutional_context
+    let facade_cluster = MotifQueryCluster {
+        cluster_id: "courthouse_facade",
+        search_query: "courthouse building facade architecture",
+        tags: ["courthouse", "facade"],
+        role: "background_8k",
+        prefer_8k: true,
+        shot_count: 2u64,
+    }
+    let ministry_cluster = MotifQueryCluster {
+        cluster_id: "ministry_office",
+        search_query: "conference room office interior",
+        tags: ["ministry", "office"],
+        role: "background_8k",
+        prefer_8k: true,
+        shot_count: 3u64,
+    }
+    assert(is_foreign_landmark_mismatch("20110712_bruxelles034", "Brussels Belgium", "Courthouses", facade_cluster))
+    assert(is_foreign_landmark_mismatch("Gallery_of_Modern_Art_Main_Entrance", "Glasgow Scotland", "Architecture", facade_cluster))
+    assert(is_foreign_landmark_mismatch("Bernerhof_Large_Salon", "Bern Switzerland", "Offices", ministry_cluster))
+    assert(is_foreign_landmark_mismatch("DeKalb_IL_Altgeld_Press_conference2", "DeKalb Illinois", "Halls", ministry_cluster))
+    assert(!is_foreign_landmark_mismatch("Modern Civic Hall Facade", "Marble portico daylight", "Architecture", facade_cluster))
+    assert(!is_foreign_landmark_mismatch("Baghdad Civic Hall", "Baghdad Iraq architecture", "Baghdad", ministry_cluster))
+}
+
+test "wave3d seed_verified_existing_plates and try_reuse_cached_plate reject DVIDS/foreign plates and dedup source_url globally" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let list = wave3d_test_allowlist()?
+        let repo = "ws_wave3d_cache"
+        std.sys.Fs.make_dir_all("$repo/assets/plates")?
+        std.sys.Fs.make_dir_all("$repo/videos/ep")?
+
+        let sha_ok = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let sha_dvids = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let sha_dup = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        let rel_ok = "assets/plates/wikimedia_commons_aaaaaaaaaaaa.png"
+        let rel_dvids = "assets/plates/wikimedia_commons_bbbbbbbbbbbb.png"
+        let rel_dup = "assets/plates/wikimedia_commons_cccccccccccc.png"
+        std.sys.Fs.write("$repo/$rel_ok", [137u8, 80u8, 78u8, 71u8])?
+        std.sys.Fs.write("$repo/$rel_dvids", [137u8, 80u8, 78u8, 71u8])?
+        std.sys.Fs.write("$repo/$rel_dup", [137u8, 80u8, 78u8, 71u8])?
+
+        let ok_url = "https://upload.wikimedia.org/wikipedia/commons/a/aa/Modern_Office_Desk_Clean.jpg"
+        let dvids_url = "https://upload.wikimedia.org/wikipedia/commons/3/36/Market_DVIDS75052.jpg"
+        let mm = MediaManifest {
+            schema_version: "1.0.0",
+            video_slug: "ep",
+            resolution_compliance_pct: 100.0,
+            provenance_coverage_pct: 100.0,
+            mappings: [
+                ShotMapping {
+                    shot_id: "s1_ok",
+                    bloodshot_interface: "Tex2D",
+                    asset_path: rel_ok.clone(),
+                    provider: "wikimedia_commons",
+                    source_url: ok_url.clone(),
+                    creator: "Clean Author",
+                    license: "CC0",
+                    width: 3840u64,
+                    height: 2160u64,
+                    is_8k: false,
+                    color_space: "ITU-R BT.709",
+                    sha256: sha_ok,
+                },
+                ShotMapping {
+                    shot_id: "s2_dup",
+                    bloodshot_interface: "Tex2D",
+                    asset_path: rel_dup.clone(),
+                    provider: "wikimedia_commons",
+                    source_url: ok_url.clone(),
+                    creator: "Clean Author",
+                    license: "CC0",
+                    width: 3840u64,
+                    height: 2160u64,
+                    is_8k: false,
+                    color_space: "ITU-R BT.709",
+                    sha256: sha_dup,
+                },
+                ShotMapping {
+                    shot_id: "s3_dvids",
+                    bloodshot_interface: "Tex2D",
+                    asset_path: rel_dvids.clone(),
+                    provider: "wikimedia_commons",
+                    source_url: dvids_url,
+                    creator: "U.S. Army photo",
+                    license: "Public-Domain",
+                    width: 3840u64,
+                    height: 2160u64,
+                    is_8k: false,
+                    color_space: "ITU-R BT.709",
+                    sha256: sha_dvids.clone(),
+                },
+            ],
+        }
+        let mm_path = "$repo/videos/ep/media_manifest.json"
+        std.sys.write_text(mm_path, std.json.encode(mm))?
+        let plan = ShotPlan {
+            schema_version: "1.0.0",
+            video_slug: "ep",
+            shots: [
+                ShotRequest { shot_id: "s1_ok", prompt: "modern office desk", required_tags: ["office"], negative_tags: [], role: "background_4k", prefer_8k: false },
+                ShotRequest { shot_id: "s2_dup", prompt: "archive paper signing", required_tags: ["archive"], negative_tags: [], role: "background_4k", prefer_8k: false },
+                ShotRequest { shot_id: "s3_dvids", prompt: "baghdad market bazaar", required_tags: ["market"], negative_tags: [], role: "background_4k", prefer_8k: false },
+            ],
+        }
+        let pool: Vec<MediaCandidate> = []
+        let seen = Set.new<str>()
+        seed_verified_existing_plates(repo, mm_path, plan, list, mut pool, mut seen)
+        assert(pool.len() == 1u64)
+        assert(pool[0].source_url == ok_url)
+
+        // Cached reuse rejects duplicate URL globally and rejects foreign/DVIDS cached entries
+        let dup_cand = pool[0].clone()
+        assert(try_reuse_cached_plate(repo, dup_cand, "government_archives", list, mut seen).is_none())
+
+        let foreign_cand = MediaCandidate {
+            candidate_id: "cached_brussels",
+            provider: "wikimedia_commons",
+            role: "background_4k",
+            source_url: "https://upload.wikimedia.org/wikipedia/commons/2/28/20110712_bruxelles034.jpg",
+            creator: "Jean Housen",
+            license: "CC-BY-SA-3.0",
+            width: 3840u64,
+            height: 2160u64,
+            color_space: "ITU-R BT.709",
+            pix_fmt: "yuv420p",
+            color_range: "tv",
+            hdr_enabled: false,
+            sha256: sha_dvids,
+            tags: ["courthouse"],
+            sharpness_score: 0.9,
+            byte_size: 4096u64,
+            redirect_hops: [],
+            cluster_id: "courthouse_facade",
+        }
+        assert(try_reuse_cached_plate(repo, foreign_cand, "courthouse_facade", list, mut seen).is_none())
+    }
+}
+
+test "wave3d cache_store falls back from oversized 8K PNG to 4K and store_normalized_plate propagates max_plate_bytes" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Random.Fixed } {
+        let repo = "ws_wave3d_8k_fb"
+        std.sys.Fs.make_dir_all("$repo/assets/plates")?
+        std.sys.Fs.make_dir_all("$repo/tmp")?
+
+        let raw_path = "$repo/tmp/raw_8k.jpg"
+        let png_path = "$repo/tmp/norm.png"
+        let png_8k = wave3d_make_png_bytes(7680u32, 4320u32, 200u64)
+        let png_4k = wave3d_make_png_bytes(3840u32, 2160u32, 16u64)
+        std.sys.Fs.write(raw_path, [1u8, 2u8, 3u8, 4u8])?
+
+        let cand = MediaCandidate {
+            candidate_id: "wiki_8k_fb",
+            provider: "wikimedia_commons",
+            role: "background_8k",
+            source_url: "https://upload.wikimedia.org/wikipedia/commons/clean_8k_plate.jpg",
+            creator: "Photographer",
+            license: "CC0",
+            width: 7680u64,
+            height: 4320u64,
+            color_space: "ITU-R BT.709",
+            pix_fmt: "yuv420p",
+            color_range: "tv",
+            hdr_enabled: false,
+            sha256: "",
+            tags: ["architecture"],
+            sharpness_score: 0.95,
+            byte_size: 1024u64,
+            redirect_hops: [],
+        }
+
+        // Configure max_plate_bytes so 8K PNG (png_8k.len()) exceeds it, while 4K fallback (png_4k.len()) fits
+        let cap = png_4k.len() + 64u64
+        assert(png_8k.len() > cap)
+        let policy = bs.security.ImageAdmissionPolicy {
+            max_pixels: bs.security.MAX_UNTRUSTED_PIXELS,
+            max_bytes: cap,
+            max_plate_bytes: cap,
+            max_dimension: 16384u64,
+        }
+        let stored_fb = provide { Mock8kTo4kFallbackProcess(png_path, png_8k.clone(), png_4k.clone()) } {
+            store_normalized_plate_with_policy(repo, raw_path, png_path, cand, policy)?
+        }
+        assert(stored_fb.width == 3840u64 && stored_fb.height == 2160u64)
+
+        // store_normalized_plate propagates max_plate_bytes > 50 MiB for 8K plates
+        let fake_60m: u64 = 62914560u64
+        let raw_60m_rule = bs.security.FdMockRule { target_path: raw_path.clone(), fake_len: .Some(fake_60m) }
+        let stored_8k = provide {
+            Mock8kTo4kFallbackProcess(png_path, png_8k.clone(), png_4k.clone()),
+            bs.security.FdTrackingMockFs(raw_60m_rule, bs.security.new_fd_mock_state()),
+        } {
+            store_normalized_plate(repo, raw_path, png_path, cand, bs.security.DEFAULT_MAX_PLATE_BYTES)?
+        }
+        assert(stored_8k.width == 7680u64 && stored_8k.height == 4320u64)
+    }
+}
+
+test "wave3d reconcile_orphan_plates_and_hdris aggregates multi-episode manifests, supports dry-run, deletes orphans, and protects icons/brand" {
+    provide { std.sys.MemFs } {
+        let repo = "ws_wave3d_prune"
+        std.sys.Fs.make_dir_all("$repo/videos/ep1")?
+        std.sys.Fs.make_dir_all("$repo/videos/ep2")?
+        std.sys.Fs.make_dir_all("$repo/assets/plates")?
+        std.sys.Fs.make_dir_all("$repo/assets/hdri")?
+        std.sys.Fs.make_dir_all("$repo/assets/icons")?
+        std.sys.Fs.make_dir_all("$repo/assets/brand")?
+
+        std.sys.Fs.write("$repo/assets/plates/active_ep1.png", [1u8, 2u8, 3u8])?
+        std.sys.Fs.write("$repo/assets/plates/active_ep2.png", [4u8, 5u8, 6u8])?
+        std.sys.Fs.write("$repo/assets/plates/orphan_stale.png", [7u8, 8u8, 9u8, 10u8])?
+        std.sys.Fs.write("$repo/assets/hdri/active_env.hdr", [11u8, 12u8])?
+        std.sys.Fs.write("$repo/assets/hdri/orphan_env.hdr", [13u8, 14u8, 15u8])?
+        std.sys.Fs.write("$repo/assets/icons/protected_icon.svg", [60u8, 115u8, 118u8, 103u8])?
+        std.sys.Fs.write("$repo/assets/brand/logo_final.svg", [60u8, 115u8, 118u8, 103u8])?
+
+        let m1 = MediaManifest {
+            schema_version: "1.0.0",
+            video_slug: "ep1",
+            resolution_compliance_pct: 100.0,
+            provenance_coverage_pct: 100.0,
+            mappings: [
+                ShotMapping {
+                    shot_id: "s1",
+                    bloodshot_interface: "Tex2D",
+                    asset_path: "assets/plates/active_ep1.png",
+                    provider: "wikimedia_commons",
+                    source_url: "https://upload.wikimedia.org/wikipedia/commons/a.jpg",
+                    creator: "A",
+                    license: "CC0",
+                    width: 3840u64,
+                    height: 2160u64,
+                    is_8k: false,
+                    color_space: "ITU-R BT.709",
+                    sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                },
+            ],
+        }
+        let m2 = MediaManifest {
+            schema_version: "1.0.0",
+            video_slug: "ep2",
+            resolution_compliance_pct: 100.0,
+            provenance_coverage_pct: 100.0,
+            mappings: [
+                ShotMapping {
+                    shot_id: "s2",
+                    bloodshot_interface: "Tex2D",
+                    asset_path: "assets/plates/active_ep2.png",
+                    provider: "wikimedia_commons",
+                    source_url: "https://upload.wikimedia.org/wikipedia/commons/b.jpg",
+                    creator: "B",
+                    license: "CC0",
+                    width: 3840u64,
+                    height: 2160u64,
+                    is_8k: false,
+                    color_space: "ITU-R BT.709",
+                    sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                },
+                ShotMapping {
+                    shot_id: "env1",
+                    bloodshot_interface: "Color2D.upload_env_hdr",
+                    asset_path: "assets/hdri/active_env.hdr",
+                    provider: "polyhaven",
+                    source_url: "https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/2k/studio.hdr",
+                    creator: "Poly Haven",
+                    license: "CC0",
+                    width: 2048u64,
+                    height: 1024u64,
+                    is_8k: false,
+                    color_space: "Linear",
+                    sha256: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                },
+            ],
+        }
+        std.sys.write_text("$repo/videos/ep1/media_manifest.json", std.json.encode(m1))?
+        std.sys.write_text("$repo/videos/ep2/media_manifest.json", std.json.encode(m2))?
+
+        // Dry run reports both orphans without deleting anything
+        let dry = reconcile_orphan_plates_and_hdris(repo, OrphanPruneMode.DryRun)
+        assert(dry.dry_run)
+        assert(dry.scanned_manifests == 2u64)
+        assert(dry.active_assets == 3u64)
+        assert(dry.orphan_paths.len() == 2u64)
+        assert(dry.deleted_paths.is_empty())
+        assert(std.sys.Fs.exists("$repo/assets/plates/orphan_stale.png") ?? false)
+        assert(std.sys.Fs.exists("$repo/assets/hdri/orphan_env.hdr") ?? false)
+
+        // Apply deletes only orphans in assets/plates and assets/hdri, never icons/brand or active assets
+        let applied = reconcile_orphan_plates_and_hdris(repo, OrphanPruneMode.Apply)
+        assert(!applied.dry_run)
+        assert(applied.deleted_paths.len() == 2u64)
+        assert(applied.reclaimed_bytes == 7u64)
+        assert(!(std.sys.Fs.exists("$repo/assets/plates/orphan_stale.png") ?? false))
+        assert(!(std.sys.Fs.exists("$repo/assets/hdri/orphan_env.hdr") ?? false))
+        assert(std.sys.Fs.exists("$repo/assets/plates/active_ep1.png") ?? false)
+        assert(std.sys.Fs.exists("$repo/assets/plates/active_ep2.png") ?? false)
+        assert(std.sys.Fs.exists("$repo/assets/hdri/active_env.hdr") ?? false)
+        assert(std.sys.Fs.exists("$repo/assets/icons/protected_icon.svg") ?? false)
+        assert(std.sys.Fs.exists("$repo/assets/brand/logo_final.svg") ?? false)
+    }
+}
