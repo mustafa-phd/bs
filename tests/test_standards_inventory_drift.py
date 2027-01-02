@@ -10,7 +10,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 INVENTORY_PATH = REPO_ROOT / "STANDARDS_AND_ARCHITECTURE.md"
 CONTRACT_PATH = REPO_ROOT / "standards" / "contract.v1.json"
-WAIVER_PIN_PATH = REPO_ROOT / "pipeline" / "ch01_waiver_pin.blood"
+RETIRED_WAIVER_PIN_PATH = REPO_ROOT / "pipeline" / "ch01_waiver_pin.blood"
 AUDIO_PLATFORM_CONTRACT_PATH = (
     REPO_ROOT / "components" / "audio_qc_core" / "platform_contract.blood"
 )
@@ -143,10 +143,12 @@ def parse_audio_platform_contract(source: str) -> tuple[dict[str, int], dict[str
 
 def parse_makefile_temp_waivers(makefile_text: str) -> list[str]:
     """Extracts pinned temporary waiver entries from `TEMP_PINNED_WAIVER_FLAGS`."""
-    m = re.search(r"^TEMP_PINNED_WAIVER_FLAGS\s*:=\s*(.+)$", makefile_text, re.M)
+    m = re.search(r"^TEMP_PINNED_WAIVER_FLAGS\s*:=[ \t]*(.*)$", makefile_text, re.M)
     if not m:
         return []
     rhs = m.group(1).strip()
+    if not rhs:
+        return []
     addprefix = re.search(r"\$\(addprefix\s+--allow-waived\s*,([^)]+)\)", rhs)
     if addprefix:
         return [tok for tok in addprefix.group(1).split() if tok]
@@ -288,11 +290,6 @@ def find_contract_and_waiver_drift(
     return findings
 
 
-def _ch01_waivers_are_retired() -> bool:
-    src = WAIVER_PIN_PATH.read_text(encoding="utf-8")
-    return "LEGACY_CH01_WAIVERS_RETIRED: bool = true" in src
-
-
 def test_standards_inventory_referenced_paths_exist() -> None:
     md = INVENTORY_PATH.read_text(encoding="utf-8")
     missing = find_missing_repo_paths(md, REPO_ROOT)
@@ -302,9 +299,11 @@ def test_standards_inventory_referenced_paths_exist() -> None:
 def test_standards_inventory_matches_contract_and_waiver_pin() -> None:
     md = INVENTORY_PATH.read_text(encoding="utf-8")
     contract = json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
-    retired = _ch01_waivers_are_retired()
-    assert retired is True
-    findings = find_contract_and_waiver_drift(md, contract, retired)
+    assert not RETIRED_WAIVER_PIN_PATH.exists(), (
+        "Retired pipeline/ch01_waiver_pin.blood must remain deleted"
+    )
+    assert parse_makefile_temp_waivers(MAKEFILE_PATH.read_text(encoding="utf-8")) == []
+    findings = find_contract_and_waiver_drift(md, contract, True)
     assert findings == [], f"Standards inventory drift detected: {findings}"
 
 
@@ -336,8 +335,8 @@ def test_standards_inventory_drift_gate_catches_stale_mutations() -> None:
 
     # 5. Stale Makefile temporary waiver count is caught
     stale_waiver_count_md = clean_md.replace(
-        "with 4 temporary non-Ch01 line-count waivers",
-        "with 3 temporary non-Ch01 line-count waivers",
+        "with 0 temporary non-Ch01 line-count waivers",
+        "with 1 temporary non-Ch01 line-count waiver",
         1,
     )
     assert stale_waiver_count_md != clean_md

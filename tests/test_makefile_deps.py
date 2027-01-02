@@ -11,6 +11,15 @@ import sys
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 WORKSPACE_PATH = REPO_ROOT / "workspace.blood"
 MAKEFILE_PATH = REPO_ROOT / "Makefile"
+MK_DIR = REPO_ROOT / "mk"
+
+
+def _read_all_makefiles() -> str:
+    parts = [MAKEFILE_PATH.read_text(encoding="utf-8")]
+    if MK_DIR.is_dir():
+        for mk_file in sorted(MK_DIR.glob("*.mk")):
+            parts.append(mk_file.read_text(encoding="utf-8"))
+    return "\n".join(parts)
 
 TOOL_BIN_PKGS_VARS: dict[str, str] = {
     "tools/preflight": "BS_PREFLIGHT_PKGS",
@@ -182,6 +191,7 @@ def test_makefile_hygiene_scoped_deps_cpu_and_schema_stamp() -> None:
         "standards/contract.schema.json standards/contract.v1.json"
     )
     assert stamp_rule in makefile_text
+    assert "include mk/qc.mk" in makefile_text
 
 
 def _extract_audio_telemetry_script(makefile_text: str) -> pathlib.Path:
@@ -197,7 +207,7 @@ def _extract_audio_telemetry_script(makefile_text: str) -> pathlib.Path:
 
 
 def test_makefile_qc_hooks_require_mp4_and_stem_wav() -> None:
-    makefile_text = MAKEFILE_PATH.read_text(encoding="utf-8")
+    makefile_text = _read_all_makefiles()
     assert "ERROR [VIDEO_PROBE_MP4]" in makefile_text
     assert "${VIDEO_PROBE_MP4:+--mp4" not in makefile_text
     assert '--mp4 "$$VIDEO_PROBE_MP4"' in makefile_text
@@ -220,7 +230,7 @@ def _run_telemetry_extractor(
 def test_makefile_audio_telemetry_fails_closed_on_null_platform(
     tmp_path: pathlib.Path,
 ) -> None:
-    makefile_text = MAKEFILE_PATH.read_text(encoding="utf-8")
+    makefile_text = _read_all_makefiles()
     script = _extract_audio_telemetry_script(makefile_text)
 
     multi_payload = {
@@ -303,7 +313,7 @@ def _extract_target_recipe(makefile_text: str, target: str) -> tuple[str, str]:
 
 
 def test_makefile_preflight_wires_audio_master_beat_grid() -> None:
-    makefile_text = MAKEFILE_PATH.read_text(encoding="utf-8")
+    makefile_text = _read_all_makefiles()
 
     preflight_prereqs, preflight_recipe = _extract_target_recipe(
         makefile_text, "preflight"
@@ -327,7 +337,7 @@ def test_makefile_preflight_wires_audio_master_beat_grid() -> None:
 
 
 def test_makefile_enforces_fail_closed_qc_gates_and_real_scorers() -> None:
-    makefile_text = MAKEFILE_PATH.read_text(encoding="utf-8")
+    makefile_text = _read_all_makefiles()
 
     _, geom_recipe = _extract_target_recipe(makefile_text, "geom-qa")
     assert '--chapter all' in geom_recipe
@@ -350,7 +360,7 @@ def test_makefile_enforces_fail_closed_qc_gates_and_real_scorers() -> None:
 def test_makefile_wave3b_waiver_stills_only_and_bloodshot_cli(
     tmp_path: pathlib.Path,
 ) -> None:
-    makefile_text = MAKEFILE_PATH.read_text(encoding="utf-8")
+    makefile_text = _read_all_makefiles()
     assert "scripts/vlm_scorer.py:line_count_450" not in makefile_text
 
     _, pf = _extract_target_recipe(makefile_text, "preflight")
