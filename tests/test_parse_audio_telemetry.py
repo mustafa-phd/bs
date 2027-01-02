@@ -109,3 +109,35 @@ def test_missing_required_fields_fails_closed(tmp_path: pathlib.Path) -> None:
     assert "ERROR [AUDIO_TELEMETRY_FIELDS]: missing" in res.stderr
     assert "resampler" in res.stderr
     assert "speech_separation_db" in res.stderr
+
+
+def test_rejects_symlink_fifo_and_oversized_telemetry_json(
+    tmp_path: pathlib.Path,
+) -> None:
+    import os
+
+    real_file = tmp_path / "real.json"
+    real_file.write_text(json.dumps(_base_payload()), encoding="utf-8")
+
+    # Symlink rejected via O_NOFOLLOW
+    sym_file = tmp_path / "sym.json"
+    os.symlink(real_file, sym_file)
+    res_sym = _run(sym_file, "youtube")
+    assert res_sym.returncode == 2
+    assert "symlink" in res_sym.stderr.lower()
+
+    # FIFO rejected immediately via O_NONBLOCK + S_ISREG
+    fifo_file = tmp_path / "pipe.json"
+    os.mkfifo(fifo_file)
+    res_fifo = _run(fifo_file, "youtube")
+    assert res_fifo.returncode == 2
+    assert "not a regular file" in res_fifo.stderr.lower()
+
+    # Oversized JSON exceeding 1 MiB cap rejected before reading into memory
+    big_file = tmp_path / "big.json"
+    with open(big_file, "wb") as f:
+        f.truncate(1 * 1024 * 1024 + 16)
+    res_big = _run(big_file, "youtube")
+    assert res_big.returncode == 2
+    assert "byte cap" in res_big.stderr.lower()
+

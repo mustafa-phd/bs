@@ -179,26 +179,43 @@ pub enum OrphanPruneMode {
     Apply
 }
 
+/// Fail-closed error returned when any episode `media_manifest.json` cannot be verified or decoded.
+pub struct ManifestScanError {
+    pub path: str
+    pub message: str
+}
+
 /// Summary report emitted by `reconcile_orphan_plates_and_hdris` and `bs_media prune-orphans`.
 @derive(std.Json)
 pub struct OrphanPruneReport {
     pub dry_run: bool
+    pub aborted: bool
     pub scanned_manifests: u64
     pub active_assets: u64
     pub orphan_paths: Vec<str>
     pub deleted_paths: Vec<str>
     pub reclaimed_bytes: u64
+    pub manifest_errors: Vec<str>
 }
 
 /// Aggregates all active `asset_path` entries across every `videos/*/media_manifest.json` under `repo_root`.
-pub fn collect_active_manifest_asset_paths(repo_root: str) -> (Set<str>, u64) needs { std.sys.Fs } {
+/// Fails closed with `ManifestScanError` if any episode manifest fails containment, guarded read, or JSON decode.
+pub fn collect_active_manifest_asset_paths(
+    repo_root: str,
+) -> (Set<str>, u64) needs { std.sys.Fs } fails { ManifestScanError } {
     let active = Set.new<str>()
     let scanned: u64 = 0u64
     let videos_dir = bs.security.check_contained_path(repo_root, "videos") catch {
-        bs.security.SecurityError { .. } => return (active, scanned)
+        bs.security.SecurityError { message, .. } => fail ManifestScanError { path: "videos", message }
+    }
+    if !(std.sys.Fs.exists(videos_dir) ?? false) {
+        return (active, scanned)
     }
     let entries = std.sys.Fs.list(videos_dir) catch {
-        std.sys.IoError { .. } => return (active, scanned)
+        std.sys.IoError { .. } => fail ManifestScanError {
+            path: videos_dir,
+            message: "failed to list videos directory",
+        }
     }
     let ep_names: Vec<str> = []
     for e in entries {
@@ -210,19 +227,26 @@ pub fn collect_active_manifest_asset_paths(repo_root: str) -> (Set<str>, u64) ne
     for ep in ep_names {
         let rel_mm = "videos/$ep/media_manifest.json"
         let mm_path = bs.security.check_contained_path(repo_root, rel_mm) catch {
-            bs.security.SecurityError { .. } => continue
+            bs.security.SecurityError { message, .. } => fail ManifestScanError { path: rel_mm, message }
         }
         if !(std.sys.Fs.exists(mm_path) ?? false) {
             continue
         }
-        let raw_opt: Option<str> = try bs.security.read_text_guarded(mm_path)
-        if raw_opt is .Some(raw) {
-            if (try std.json.decode<MediaManifest>(raw)) is .Ok(mm) {
-                scanned += 1u64
-                for sm in mm.mappings {
-                    active.insert(sm.asset_path.clone())
-                }
+        let raw = bs.security.read_text_guarded(mm_path) catch {
+            bs.security.GuardedReadError { message, .. } => fail ManifestScanError {
+                path: rel_mm,
+                message: "guarded read failed: $message",
             }
+        }
+        let mm = std.json.decode<MediaManifest>(raw) catch {
+            std.json.Bad { .. } => fail ManifestScanError {
+                path: rel_mm,
+                message: "invalid media_manifest.json",
+            }
+        }
+        scanned += 1u64
+        for sm in mm.mappings {
+            active.insert(sm.asset_path.clone())
         }
     }
     (active, scanned)
@@ -230,25 +254,39 @@ pub fn collect_active_manifest_asset_paths(repo_root: str) -> (Set<str>, u64) ne
 
 /// Reconciles `assets/plates/` and `assets/hdri/` against all `videos/*/media_manifest.json` files.
 /// Never touches `assets/icons/`, `assets/brand/`, hidden files, directories, or `.json` metadata.
+/// Aborts both `DryRun` and `Apply` modes with zero deletions whenever manifest collection fails.
 /// Enforces `bs.security.check_contained_path` and `check_symlink_target` before any deletion.
 pub fn reconcile_orphan_plates_and_hdris(
     repo_root: str,
     mode: OrphanPruneMode,
 ) -> OrphanPruneReport needs { std.sys.Fs } {
-    let (active, scanned_manifests) = collect_active_manifest_asset_paths(repo_root)
     let orphan_paths: Vec<str> = []
     let deleted_paths: Vec<str> = []
     let reclaimed_bytes: u64 = 0u64
     let is_dry = mode == .DryRun
+    let (active, scanned_manifests) = collect_active_manifest_asset_paths(repo_root) catch {
+        ManifestScanError { path, message } => return OrphanPruneReport {
+            dry_run: is_dry,
+            aborted: true,
+            scanned_manifests: 0u64,
+            active_assets: 0u64,
+            orphan_paths,
+            deleted_paths,
+            reclaimed_bytes,
+            manifest_errors: ["$path: $message"],
+        }
+    }
 
     if scanned_manifests == 0u64 {
         return OrphanPruneReport {
             dry_run: is_dry,
+            aborted: false,
             scanned_manifests,
             active_assets: active.len(),
             orphan_paths,
             deleted_paths,
             reclaimed_bytes,
+            manifest_errors: [],
         }
     }
 
@@ -295,11 +333,13 @@ pub fn reconcile_orphan_plates_and_hdris(
 
     OrphanPruneReport {
         dry_run: is_dry,
+        aborted: false,
         scanned_manifests,
         active_assets: active.len(),
         orphan_paths,
         deleted_paths,
         reclaimed_bytes,
+        manifest_errors: [],
     }
 }
 
@@ -309,6 +349,15 @@ pub fn run_prune_orphans_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.S
     let repo_root = if rr.is_empty() { "." } else { rr }
     let mode = if args.contains("--dry-run") { OrphanPruneMode.DryRun } else { OrphanPruneMode.Apply }
     let rep = reconcile_orphan_plates_and_hdris(repo_root, mode)
+    if rep.aborted {
+        if args.contains("--json") {
+            bs.cli_runtime.write_line(std.json.encode(rep))
+        }
+        for err in rep.manifest_errors {
+            std.sys.Stdio.eprintln("FAIL [ORPHAN_PRUNE_ABORTED]: $err")
+        }
+        return 1u8
+    }
     if args.contains("--json") {
         bs.cli_runtime.write_line(std.json.encode(rep))
     } else if rep.dry_run {

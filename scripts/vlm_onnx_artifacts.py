@@ -14,7 +14,11 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
-from vlm_io import open_regular_nofollow_bytes, sha256_file_chunked  # noqa: E402
+from vlm_io import (  # noqa: E402
+    open_atomic_temp_writer,
+    open_regular_nofollow_bytes,
+    sha256_file_chunked,
+)
 
 MODEL_SUBDIR = "siglip-base-patch16-224-int8"
 HF_COMMIT = "4649052661e53c7000355844105f8a1792088239"
@@ -110,9 +114,13 @@ def _sha256_file(path: Path) -> str:
 def _validate_model_dir_path(model_dir: Path, repo_root: str | None = None) -> Path:
     if model_dir.is_symlink():
         raise VlmUnavailableError(f"vlm_unavailable: symlink model dir: {model_dir}")
-    if repo_root is not None and not model_dir.is_absolute():
+    for p in (model_dir, *model_dir.parents):
+        if p.is_symlink():
+            raise VlmUnavailableError(f"vlm_unavailable: symlink in path: {p}")
+    if repo_root is not None:
         real_root = Path(repo_root).resolve()
-        candidate = (real_root / model_dir).resolve()
+        raw_cand = model_dir if model_dir.is_absolute() else (real_root / model_dir)
+        candidate = raw_cand.resolve()
         try:
             candidate.relative_to(real_root)
         except ValueError as exc:
@@ -120,9 +128,9 @@ def _validate_model_dir_path(model_dir: Path, repo_root: str | None = None) -> P
                 f"vlm_unavailable: BS_VLM_MODEL_DIR escapes repo_root: {model_dir}"
             ) from exc
         model_dir = candidate
-    for p in (model_dir, *model_dir.parents):
-        if p.is_symlink():
-            raise VlmUnavailableError(f"vlm_unavailable: symlink in path: {p}")
+        for p in (model_dir, *model_dir.parents):
+            if p.is_symlink():
+                raise VlmUnavailableError(f"vlm_unavailable: symlink in path: {p}")
     return model_dir
 
 
@@ -169,21 +177,19 @@ def setup_pinned_models_with(
         if not _is_allowed_download_url(url):
             raise ValueError(f"refusing disallowed artifact URL: {url}")
         cap = caps.get(fn, DEFAULT_MAX_ARTIFACT_BYTES)
-        tmp = model_dir / f".{fn}.tmp.{os.getpid()}"
         req = _urlreq.Request(url, headers={"User-Agent": "BloodshotSetup/1.0"})  # noqa: S310
         hasher, total = hashlib.sha256(), 0
-        try:
-            with opener.open(req, timeout=180) as resp, open(tmp, "wb") as out_f:
+        with open_atomic_temp_writer(dst, prefix=f".{fn}_") as (out_f, tmp_path):
+            with opener.open(req, timeout=180) as resp:
                 while chunk := resp.read(1024 * 1024):
                     if (total := total + len(chunk)) > cap:
                         sys.stderr.write(f"ERROR: {fn} exceeded byte cap ({cap})\n")
                         return 1
                     hasher.update(chunk)
                     out_f.write(chunk)
+            out_f.flush()
             if (actual := hasher.hexdigest()) != expected_sha:
                 sys.stderr.write(f"ERROR: SHA-256 mismatch for {fn}: {actual}\n")
                 return 1
-            os.replace(tmp, dst)
-        finally:
-            tmp.unlink(missing_ok=True)
+            os.replace(tmp_path, dst)
     return 0

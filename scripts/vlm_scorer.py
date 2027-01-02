@@ -17,6 +17,7 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 from vlm_io import (  # noqa: E402
+    atomic_write_text as _atomic_write_text,
     read_bounded_json_file as _read_bounded_json_file,
     resolve_contained_path as _resolve_contained_path,
     validate_cache_file_path as _validate_cache_file_path,
@@ -96,12 +97,10 @@ def _save_cached_record(
     cache_dir: str, mv: str, sha: str, rec: dict[str, Any], repo_root: str | None = None
 ) -> None:
     cdir, dst = _resolve_cache_target(cache_dir, mv, sha, repo_root)
-    tmp = _validate_cache_file_path(f"{dst}.tmp.{os.getpid()}", repo_root)
     try:
         os.makedirs(cdir, exist_ok=True)
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(rec, f, separators=(",", ":"), sort_keys=True)
-        os.replace(tmp, dst)
+        body = json.dumps(rec, separators=(",", ":"), sort_keys=True)
+        _atomic_write_text(dst, body, prefix=".vlm_cache_")
     except OSError:
         pass
 

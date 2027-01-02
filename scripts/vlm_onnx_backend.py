@@ -17,7 +17,7 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
-from vlm_io import l2_normalize  # noqa: E402
+from vlm_io import atomic_write_text, l2_normalize  # noqa: E402
 from vlm_onnx_artifacts import (  # noqa: E402
     ALLOWED_DOWNLOAD_HOST_SUFFIXES,
     DEFAULT_MAX_ARTIFACT_BYTES,
@@ -112,12 +112,12 @@ HARD_EXCLUSION_PROMPTS: tuple[str, ...] = (
     "a retro wood-paneled Cold War museum conference room with vintage chairs",
     "a close-up of a rapid medical antigen diagnostic test kit with printed text",
     "troops in foreign military uniform assembled in formation on a sandy courtyard",
-    "foreign military officers in dress uniforms signing a document at a ceremony desk",
+    "military officers in dress uniforms signing a document at a ceremony desk",
     "a flat close-up scan of the reverse side of an antique or counterfeit banknote",
     "a foreign non-Iraqi currency banknote with portraits and foreign script",
     "a faded sepia vintage archival photograph of a desert town",
     "a vintage 1950s black-and-white monochrome archival laboratory photograph",
-    "a commemorative souvenir gavel with plaque inside a museum glass case",
+    "a ceremonial gavel with metal plaque in a glass display case",
     "an antique museum interior artifact such as an ornate calligraphy inkwell",
     "a smartphone screen showing branded mobile app icons held in a hand",
     "a small commercial storefront with a painted signboard",
@@ -232,10 +232,12 @@ class _SiglipRuntime:
 
     def _save_text_cache(self) -> None:
         try:
-            tmp = self.model_dir / f".text_cache_{ONNX_MODEL_VERSION}.tmp.{os.getpid()}"
             body = json.dumps(self._text_cache, separators=(",", ":"))
-            tmp.write_text(body, encoding="utf-8")
-            os.replace(tmp, self._text_cache_path)
+            atomic_write_text(
+                self._text_cache_path,
+                body,
+                prefix=f".text_cache_{ONNX_MODEL_VERSION}_",
+            )
             self._text_cache_dirty = False
         except OSError:
             pass
@@ -412,8 +414,18 @@ def main() -> int:
     for fn in ("--setup", "--verify"):
         p.add_argument(fn, action="store_true")
     p.add_argument("--model-dir", default="")
+    p.add_argument("--repo-root", default="")
     args = p.parse_args()
-    md = Path(args.model_dir) if args.model_dir else resolve_model_dir()
+    repo_root = args.repo_root or os.getcwd()
+    try:
+        md = (
+            _validate_model_dir_path(Path(args.model_dir), repo_root=repo_root)
+            if args.model_dir
+            else resolve_model_dir(repo_root)
+        )
+    except VlmUnavailableError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 1
     if args.setup:
         return setup_pinned_models(md)
     if args.verify:

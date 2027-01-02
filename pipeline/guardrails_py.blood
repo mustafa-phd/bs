@@ -25,10 +25,104 @@ priv fn audit_text_size_caps(path: str, content: str, mut report: GuardrailRepor
     }
 }
 
-/// Checks a single `.py` source file for size ceiling (40 KB hard, 25 KB warn)
-/// and line-count ceiling (500 lines hard, 450 warn).
+/// Returns true if `b` is an ASCII identifier byte (`[A-Za-z0-9_]`).
+priv fn is_py_ident_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+}
+
+/// Returns true when `path` refers to a Python script under `scripts/`.
+priv fn is_scripts_python_path(path: str) -> bool {
+    path.ends_with(".py") && (path.starts_with("scripts/") || path.contains("/scripts/"))
+}
+
+/// Replaces single/double-quoted string contents with spaces and strips trailing `#` comments.
+priv fn strip_py_strings_and_comment(line: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(line.len())
+    let n = line.len()
+    let i: u64 = 0u64
+    let quote: u8 = 0u8
+    let escaped = false
+    while i < n {
+        let b = line.byte(i)
+        if quote != 0u8 {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == quote {
+                quote = 0u8
+            }
+            out.push_byte(32u8)
+        } else if b == 35u8 {
+            break
+        } else if b == 34u8 || b == 39u8 {
+            quote = b
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+/// Returns true if `code` (strings/comments stripped) contains a raw `open(` or `io.open(` call.
+priv fn has_banned_raw_open_call(code: str) -> bool {
+    if code.contains("io.open(") || code.contains("builtins.open(") {
+        return true
+    }
+    let pos: u64 = 0u64
+    while pos < code.len() {
+        let found = code.find_from("open(", pos) catch { NotFound => return false }
+        if found == 0u64 {
+            return true
+        }
+        let prev = code.byte(found - 1u64)
+        if !is_py_ident_byte(prev) && prev != 46u8 {
+            return true
+        }
+        pos = found + 5u64
+    }
+    false
+}
+
+/// Pure, `MemFs`-compatible security boundary audit for `scripts/*.py` files.
+priv fn audit_scripts_python_security(path: str, content: str, mut report: GuardrailReport) {
+    let base = std.path.file_name(path) ?? path
+    let allow_urllib = base == "vlm_onnx_artifacts.py"
+    let line_no: u64 = 0u64
+    for line in content.lines() {
+        line_no += 1u64
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        let code = strip_py_strings_and_comment(line)
+        if has_banned_raw_open_call(code) {
+            report.errors.push("$path:$line_no: banned raw open() in scripts/; use vlm_io helpers")
+        }
+        if code.contains(".read_text(") || code.contains(".write_text(") || code.contains(".read_bytes(") || code.contains(".write_bytes(") {
+            report.errors.push("$path:$line_no: banned unbounded Path I/O helper in scripts/; use vlm_io helpers")
+        }
+        if line.contains(".tmp.") {
+            report.errors.push("$path:$line_no: banned predictable .tmp. temporary filename pattern in scripts/; use vlm_io atomic temp helpers")
+        }
+        if code.contains("import subprocess") || code.contains("from subprocess ") || code.contains("subprocess.") || code.contains("os.system(") || code.contains("os.popen(") {
+            report.errors.push("$path:$line_no: unapproved subprocess execution in scripts/")
+        }
+        if !allow_urllib && (code.contains("import urllib") || code.contains("from urllib ") || code.contains("urllib.")) {
+            report.errors.push("$path:$line_no: unapproved urllib network import/call in scripts/")
+        }
+    }
+}
+
+/// Checks a single `.py` source file for size ceiling (40 KB hard, 25 KB warn),
+/// line-count ceiling (500 lines hard, 450 warn), and `scripts/*.py` security boundaries.
 pub fn audit_python_file(path: str, content: str, mut report: GuardrailReport) {
     audit_text_size_caps(path, content, mut report)
+    if is_scripts_python_path(path) {
+        audit_scripts_python_security(path, content, mut report)
+    }
 }
 
 /// Canonical list of directory names skipped during workspace source scans.

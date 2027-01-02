@@ -128,3 +128,46 @@ def test_vlm_scorer_rejects_symlinked_manifest_and_cache_json_via_nofollow(
         vlm_scorer._load_cached_record(str(cache_dir), mv, sha, repo_root=str(tmp_path))
     with pytest.raises(ValueError, match="symlink not allowed"):
         vlm_scorer._load_cached_record(str(cache_dir), mv, sha, repo_root=None)
+
+
+def test_vlm_io_fifo_nonblock_and_sha256_hardening(tmp_path: Path) -> None:
+    fifo_path = tmp_path / "pipe.fifo"
+    os.mkfifo(fifo_path)
+
+    # Both open_regular_nofollow_bytes and sha256_file_chunked reject FIFOs fast
+    with pytest.raises(ValueError, match="not a regular file"):
+        vlm_io.open_regular_nofollow_bytes(fifo_path, 1024, label="fifo")
+    with pytest.raises(ValueError, match="not a regular file"):
+        vlm_io.sha256_file_chunked(fifo_path, label="fifo")
+
+    # sha256_file_chunked rejects symlinks and enforces max_bytes
+    real_file = tmp_path / "data.bin"
+    real_file.write_bytes(b"0123456789abcdef")
+    sym_file = tmp_path / "sym.bin"
+    os.symlink(real_file, sym_file)
+    with pytest.raises(ValueError, match="symlink not allowed"):
+        vlm_io.sha256_file_chunked(sym_file, label="image")
+    with pytest.raises(ValueError, match="exceeds byte cap"):
+        vlm_io.sha256_file_chunked(real_file, max_bytes=8, label="image")
+
+
+def test_vlm_io_atomic_write_uses_unpredictable_temp_and_cleans_up_on_error(
+    tmp_path: Path,
+) -> None:
+    dst = tmp_path / "cache.json"
+    vlm_io.atomic_write_text(dst, '{"ok":1}', prefix=".cache_")
+    assert dst.read_text(encoding="utf-8") == '{"ok":1}'
+    assert list(tmp_path.glob("*.tmp.*")) == []
+    assert [p.name for p in tmp_path.iterdir()] == ["cache.json"]
+
+    # Error inside open_atomic_temp_writer cleans up the unpredictable temp file
+    seen_tmp = ""
+    with pytest.raises(RuntimeError, match="boom"):
+        with vlm_io.open_atomic_temp_writer(dst, prefix=".abort_") as (f, tmp_p):
+            seen_tmp = tmp_p
+            assert f".tmp.{os.getpid()}" not in tmp_p
+            f.write(b"partial")
+            raise RuntimeError("boom")
+    assert seen_tmp and not Path(seen_tmp).exists()
+    assert dst.read_text(encoding="utf-8") == '{"ok":1}'
+

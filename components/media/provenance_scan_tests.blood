@@ -1,0 +1,118 @@
+/// Unit tests for fail-closed orphan cleanup in `provenance_scan.blood`.
+namespace bs.media
+
+priv fn make_test_manifest(slug: str, asset_path: str) -> MediaManifest {
+    MediaManifest {
+        schema_version: "1.0.0",
+        video_slug: slug.clone(),
+        resolution_compliance_pct: 100.0,
+        provenance_coverage_pct: 100.0,
+        mappings: [
+            ShotMapping {
+                shot_id: "s1",
+                bloodshot_interface: "Tex2D",
+                asset_path: asset_path.clone(),
+                provider: "wikimedia_commons",
+                source_url: "https://upload.wikimedia.org/wikipedia/commons/a.jpg",
+                creator: "A",
+                license: "CC0",
+                width: 3840u64,
+                height: 2160u64,
+                is_8k: false,
+                color_space: "ITU-R BT.709",
+                sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            },
+        ],
+    }
+}
+
+test "corrupt manifest in one episode aborts DryRun and Apply with zero deletions and non-zero CLI exit" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let repo = "ws_corrupt_manifest"
+        std.sys.Fs.make_dir_all("$repo/videos/ep1")?
+        std.sys.Fs.make_dir_all("$repo/videos/ep2")?
+        std.sys.Fs.make_dir_all("$repo/assets/plates")?
+        std.sys.Fs.make_dir_all("$repo/assets/hdri")?
+
+        std.sys.Fs.write("$repo/assets/plates/active_ep1.png", [1u8, 2u8, 3u8])?
+        std.sys.Fs.write("$repo/assets/plates/active_ep2.png", [4u8, 5u8, 6u8])?
+        std.sys.Fs.write("$repo/assets/plates/orphan_stale.png", [7u8, 8u8, 9u8])?
+        std.sys.Fs.write("$repo/assets/hdri/active_ep2.hdr", [10u8, 11u8])?
+
+        let m1 = make_test_manifest("ep1", "assets/plates/active_ep1.png")
+        std.sys.write_text("$repo/videos/ep1/media_manifest.json", std.json.encode(m1))?
+        std.sys.write_text("$repo/videos/ep2/media_manifest.json", "{ broken json")?
+
+        // Direct collector fails closed with ManifestScanError
+        let scan_res = try collect_active_manifest_asset_paths(repo)
+        assert scan_res.is_err()
+
+        // DryRun aborts with zero orphans/deletions
+        let dry = reconcile_orphan_plates_and_hdris(repo, OrphanPruneMode.DryRun)
+        assert dry.dry_run
+        assert dry.aborted
+        assert !dry.manifest_errors.is_empty()
+        assert dry.manifest_errors[0].contains("videos/ep2/media_manifest.json")
+        assert dry.orphan_paths.is_empty()
+        assert dry.deleted_paths.is_empty()
+
+        // Apply aborts with zero deletions and preserves all plates and HDRIs
+        let applied = reconcile_orphan_plates_and_hdris(repo, OrphanPruneMode.Apply)
+        assert !applied.dry_run
+        assert applied.aborted
+        assert !applied.manifest_errors.is_empty()
+        assert applied.deleted_paths.is_empty()
+        assert applied.reclaimed_bytes == 0u64
+        assert std.sys.Fs.exists("$repo/assets/plates/active_ep1.png") ?? false
+        assert std.sys.Fs.exists("$repo/assets/plates/active_ep2.png") ?? false
+        assert std.sys.Fs.exists("$repo/assets/plates/orphan_stale.png") ?? false
+        assert std.sys.Fs.exists("$repo/assets/hdri/active_ep2.hdr") ?? false
+
+        // CLI exits non-zero on manifest failure
+        let rc = run_prune_orphans_cli(["--repo-root", repo])
+        assert rc == 1u8
+    }
+}
+
+test "unreadable or invalid-utf8 manifest in one episode aborts Apply mode with zero deletions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "bs_prune_unreadable_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let repo = tmp.path()
+
+        std.sys.Fs.make_dir_all("$repo/videos/ep1")?
+        std.sys.Fs.make_dir_all("$repo/videos/ep2")?
+        std.sys.Fs.make_dir_all("$repo/assets/plates")?
+        std.sys.Fs.make_dir_all("$repo/assets/hdri")?
+
+        std.sys.Fs.write("$repo/assets/plates/ep1_plate.png", [1u8, 2u8])?
+        std.sys.Fs.write("$repo/assets/plates/ep2_plate.png", [3u8, 4u8])?
+        std.sys.Fs.write("$repo/assets/hdri/ep2_env.hdr", [5u8, 6u8])?
+
+        let m1 = make_test_manifest("ep1", "assets/plates/ep1_plate.png")
+        std.sys.write_text("$repo/videos/ep1/media_manifest.json", std.json.encode(m1))?
+        // Invalid UTF-8 triggers read_text_guarded failure
+        std.sys.Fs.write("$repo/videos/ep2/media_manifest.json", [0xFFu8, 0xFEu8, 0x80u8])?
+
+        let applied = reconcile_orphan_plates_and_hdris(repo, OrphanPruneMode.Apply)
+        assert applied.aborted
+        assert applied.deleted_paths.is_empty()
+        assert !applied.manifest_errors.is_empty()
+        assert applied.manifest_errors[0].contains("videos/ep2/media_manifest.json")
+        assert std.sys.Fs.exists("$repo/assets/plates/ep1_plate.png") ?? false
+        assert std.sys.Fs.exists("$repo/assets/plates/ep2_plate.png") ?? false
+        assert std.sys.Fs.exists("$repo/assets/hdri/ep2_env.hdr") ?? false
+
+        // Symlinked manifest also fails guarded read and aborts Apply
+        std.sys.Fs.remove("$repo/videos/ep2/media_manifest.json")?
+        std.sys.Fs.symlink(
+            "$repo/videos/ep1/media_manifest.json",
+            "$repo/videos/ep2/media_manifest.json",
+        )?
+        let sym_rep = reconcile_orphan_plates_and_hdris(repo, OrphanPruneMode.Apply)
+        assert sym_rep.aborted
+        assert sym_rep.deleted_paths.is_empty()
+        assert std.sys.Fs.exists("$repo/assets/plates/ep2_plate.png") ?? false
+        assert std.sys.Fs.exists("$repo/assets/hdri/ep2_env.hdr") ?? false
+    }
+}
