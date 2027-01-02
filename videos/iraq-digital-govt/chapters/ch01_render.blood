@@ -43,32 +43,29 @@ pub fn pick_pixel_from_png_bytes(
 
 /// Inspects a single pixel (`--pick x,y`) from the final composited `1280x720` PNG at time `t_s` with `controls`.
 /// Reuses the committed `videos/iraq-digital-govt/clips/<clip_filename>` when sampling default `hero_t_s`
-/// and default controls; otherwise composites the full `1280x720` PNG on demand and samples it.
+/// and default controls; otherwise renders the `1280x720` PNG in-process and samples it.
 pub fn pick_ch01_pixel_at(
     spec: Ch01ShotSpec,
     x: u64,
     y: u64,
     t_s: f64,
     controls: bs.params.ShotControls,
-) -> Ch01PixelPick needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, bs.png.PngDecodeError, bs.visuals.AssetLayoutError } {
+) -> Ch01PixelPick needs { std.sys.Fs } fails { std.sys.IoError, bs.security.GuardedReadError, bs.png.PngDecodeError, bs.visuals.AssetLayoutError } {
     let is_default_hero = std.f64.abs(t_s - spec.hero_t_s) < 0.0001
         && std.f64.abs(controls.exposure_ev) < 0.0001
         && std.f64.abs(controls.bpm - 120.0) < 0.0001
         && std.f64.abs(controls.beat_offset_s) < 0.0001
         && controls.seed == 0u64
     let clip_path = "videos/iraq-digital-govt/clips/${spec.clip_filename}"
-    if is_default_hero && std.sys.Fs.exists(clip_path)? {
-        let raw = std.sys.Fs.read(clip_path)?
+    if is_default_hero && (std.sys.Fs.exists(clip_path) ?? false) {
+        let raw = bs.security.read_bytes_guarded_capped(clip_path, bs.security.DEFAULT_MAX_IMAGE_BYTES)?
         return pick_pixel_from_png_bytes(raw.view_of(), x, y)?
     }
     let tmp_dir = "/tmp/bs_ch01_pick_${spec.index}"
     let tmp_png = render_ch01_shot_png_at(spec, tmp_dir, "pick_frame.png", t_s, controls)?
-    let raw = std.sys.Fs.read(tmp_png)?
+    let raw = bs.security.read_bytes_guarded_capped(tmp_png, bs.security.DEFAULT_MAX_IMAGE_BYTES)?
     let picked = pick_pixel_from_png_bytes(raw.view_of(), x, y)?
-    let rm_cmd = std.sys.command("rm")
-    rm_cmd.args.push("-rf")
-    rm_cmd.args.push(tmp_dir)
-    let _ = std.sys.Process.run(rm_cmd)?
+    std.sys.Fs.remove_tree(tmp_dir)?
     picked
 }
 
@@ -77,80 +74,36 @@ pub fn pick_ch01_pixel(
     spec: Ch01ShotSpec,
     x: u64,
     y: u64,
-) -> Ch01PixelPick needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, bs.png.PngDecodeError, bs.visuals.AssetLayoutError } {
+) -> Ch01PixelPick needs { std.sys.Fs } fails { std.sys.IoError, bs.security.GuardedReadError, bs.png.PngDecodeError, bs.visuals.AssetLayoutError } {
     pick_ch01_pixel_at(spec, x, y, spec.hero_t_s, bs.params.ShotControls {})?
 }
 
-/// Resolves the headless Chromium binary from `BLOODSHOT_CHROME` / `CHROME_BIN` with standard fallback.
-pub fn resolve_browser_binary() -> str needs { std.sys.Env } {
-    if std.sys.Env.var("BLOODSHOT_CHROME") is .Some(p) {
-        if !p.trim().is_empty() { return p.trim() }
-    }
-    if std.sys.Env.var("CHROME_BIN") is .Some(p) {
-        if !p.trim().is_empty() { return p.trim() }
-    }
-    "google-chrome"
-}
-
-/// Resolves the absolute repository root directory for `file://` font and product asset URLs.
-priv fn resolve_asset_root() -> str needs { std.sys.Process } {
-    let out = std.sys.Process.run(std.sys.command("pwd")) catch {
-        std.sys.IoError { .. } | std.sys.Nonzero { .. } => return "/app/bs"
-    }
-    let trimmed = out.stdout.trim()
-    if trimmed.is_empty() { "/app/bs" } else { trimmed }
-}
-
-/// Renders an HTML overlay over a `1280x720` base RGB plate using headless Chromium
-/// (`resolve_browser_binary`), injects W3C `cICP`/`iCCP`/`sRGB` PNG chunks via
-/// `bs.seo.inject_srgb_png_chunks`, and removes `tmp_dir`.
-pub fn render_html_overlay_to_tagged_png(
-    plate_png: str,
+/// Encodes an RGB24 buffer to PNG, injects W3C ITU-R BT.709 `cICP`/`iCCP`/`sRGB` chunks
+/// via `bs.seo.inject_srgb_png_chunks`, and writes `out_png` purely in-process (zero `.Process`).
+priv fn write_tagged_rgb_png(
     plate_rgb: Vec<u8>,
-    html: str,
-    tmp_dir: str,
     out_png: str,
-) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
-    std.sys.Fs.make_dir_all(tmp_dir)?
-    std.sys.Fs.write(plate_png, encode_rgb_png(RENDER_W, RENDER_H, plate_rgb))?
-    let html_path = "$tmp_dir/overlay.html"
-    std.sys.write_text(html_path, html)?
-
-    let browser = resolve_browser_binary()
-    let cmd = std.sys.command(browser)
-    for a in [
-        "--headless=new", "--no-sandbox", "--disable-gpu", "--hide-scrollbars",
-        "--window-size=1280,720", "--force-device-scale-factor=1",
-        "--screenshot=$out_png", "file://$html_path",
-    ] { cmd.args.push(a.clone()) }
-    let _ = std.sys.Process.run(cmd)?
-
-    let raw_png = std.sys.Fs.read(out_png)?
+) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw_png = encode_rgb_png(RENDER_W, RENDER_H, plate_rgb)
     std.sys.Fs.write(out_png, bs.seo.inject_srgb_png_chunks(raw_png))?
-    let rm_cmd = std.sys.command("rm")
-    rm_cmd.args.push("-rf")
-    rm_cmd.args.push(tmp_dir.clone())
-    let _ = std.sys.Process.run(rm_cmd)?
     out_png.clone()
 }
 
 /// Renders a Chapter 1 shot at explicit timestamp `t_s` and `controls` to `out_dir/<filename>`,
 /// fail-closed validating resolved plate + studio HDRI via `MediaResolver` once before rendering
-/// and preserving ITU-R BT.709 `cICP` and `sRGB` chunks on the final PNG output.
+/// and preserving ITU-R BT.709 `cICP` and `sRGB` chunks on the final PNG output (pure `Fs`, zero `.Process`).
 pub fn render_ch01_shot_png_at(
     spec: Ch01ShotSpec,
     out_dir: str,
     filename: str,
     t_s: f64,
     controls: bs.params.ShotControls,
-) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, bs.visuals.AssetLayoutError } {
+) -> str needs { std.sys.Fs } fails { std.sys.IoError, bs.visuals.AssetLayoutError } {
     std.sys.Fs.make_dir_all(out_dir)?
     let resolver = load_episode_media_resolver()?
     let media = load_ch01_shot_media_with_resolver(resolver, resolve_episode_repo_root(), spec, RENDER_W, RENDER_H)?
 
-    let safe_tag = filename.replace("/", "_").replace(".", "_")
-    let tmp_dir = "/tmp/bs_ch01_still_${spec.index}_${safe_tag}"
-    let asset_root = resolve_asset_root()
+    let asset_root = resolve_chapter_asset_root()
     let glb_scene = load_ch01_glb_scene(spec.index, asset_root)
     let rgb = if spec.scene_key == .S01Ishtar {
         let textures = load_or_bake_ishtar_relief_textures()?
@@ -162,14 +115,20 @@ pub fn render_ch01_shot_png_at(
         let textures = load_or_bake_ch01_diegetic_textures(spec.index, asset_root)?
         render_ch01_3d_plate_with_media_glb_ssaa(spec, RENDER_W, RENDER_H, t_s, controls, textures, glb_scene, media, true)
     }
-    let plate_png = "$tmp_dir/plate_3d.png"
-    let html = build_ch01_overlay_html_at(spec, plate_png, asset_root, t_s)
-    render_html_overlay_to_tagged_png(plate_png, rgb, html, tmp_dir, std.path.join(out_dir, filename))?
+    let slug = ch01_scene_key_slug(spec.scene_key)
+    let ov_html = build_ch01_transparent_overlay_html_at(spec, t_s, asset_root)
+    if !ov_html.is_empty() {
+        let layer = bake_or_load_transparent_rgba("ch01_${slug}_ov_v5_b0", ov_html)?
+        if layer.width == RENDER_W && layer.height == RENDER_H {
+            composite_rgba_over_rgb(mut rgb, RENDER_W, RENDER_H, layer, 1.0)
+        }
+    }
+    write_tagged_rgb_png(rgb, std.path.join(out_dir, filename))?
 }
 
 /// Renders a targeted `1280x720` HD PNG still for any `ch-02`..`ch-14` shot:
-/// composites 3D monolith + resolved plate + studio HDRI IBL, invokes `build_chapter_overlay_html_at`
-/// at `t_s` via headless Chromium (`resolve_browser_binary`), and injects W3C `cICP`/`iCCP`/`sRGB` PNG chunks.
+/// composites 3D monolith + resolved plate + studio HDRI IBL and injects W3C `cICP`/`iCCP`/`sRGB` PNG chunks.
+/// External HTML overlay baking is delegated to Tier 5 `bs_preflight bake-html`.
 pub fn render_chapter_shot_png_at(
     spec: ChapterShotSpec,
     out_dir: str,
@@ -177,14 +136,10 @@ pub fn render_chapter_shot_png_at(
     t_s: f64,
     controls: bs.params.ShotControls,
     backend: bs.scene.RenderBackend,
-) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, bs.visuals.AssetLayoutError } {
+) -> str needs { std.sys.Fs } fails { std.sys.IoError, bs.visuals.AssetLayoutError } {
     std.sys.Fs.make_dir_all(out_dir)?
     let rgb = render_chapter_3d_plate(spec, RENDER_W, RENDER_H, t_s, controls, backend)?
-    let safe_tag = filename.replace("/", "_").replace(".", "_")
-    let tmp_dir = "/tmp/bs_chapter_still_${spec.chapter_id}_${spec.index}_${safe_tag}"
-    let plate_png = "$tmp_dir/plate_3d.png"
-    let html = build_chapter_overlay_html_at(spec, plate_png, resolve_chapter_asset_root(), t_s)
-    render_html_overlay_to_tagged_png(plate_png, rgb, html, tmp_dir, std.path.join(out_dir, filename))?
+    write_tagged_rgb_png(rgb, std.path.join(out_dir, filename))?
 }
 
 /// Decoded RGBA overlay layer (`1280x720`) for zero-jitter, zero-Chrome-overhead 60fps compositing.
@@ -194,12 +149,13 @@ pub struct OverlayRgbaLayer {
     pub rgba: Vec<u8>
 }
 
-/// Bakes or loads a transparent-background `1280x720` top-right header card PNG for `S02NoLaw`.
+/// Loads a cached transparent-background `1280x720` top-right header card PNG for `S02NoLaw`
+/// (or dumps its HTML for Tier 5 `bs_preflight bake-html --transparent`).
 pub fn bake_or_load_s02_header_rgba(
     spec: Ch01ShotSpec,
     asset_root: str,
     beat_idx: u64,
-) -> OverlayRgbaLayer needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+) -> OverlayRgbaLayer needs { std.sys.Fs } fails { std.sys.IoError } {
     bake_or_load_transparent_rgba("s02_hdr_v2_b${beat_idx}", build_s02_header_card_html(spec, asset_root, beat_idx))?
 }
 
@@ -220,27 +176,23 @@ priv fn pad4(n: u64) -> str {
     if n < 10u64 { "000$n" } else if n < 100u64 { "00$n" } else if n < 1000u64 { "0$n" } else { "$n" }
 }
 
-/// Bakes or loads a transparent-background `1280x720` RGBA overlay PNG into `/tmp/bs_ch01_paper_tex_v2`.
+/// Loads a cached transparent-background `1280x720` RGBA overlay PNG from `/tmp/bs_ch01_paper_tex_v2`
+/// via `bs.security.read_bytes_guarded_capped`, or dumps its `.html` for Tier 5 `bs_preflight bake-html`.
 pub fn bake_or_load_transparent_rgba(
     name: str,
     html: str,
-) -> OverlayRgbaLayer needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+) -> OverlayRgbaLayer needs { std.sys.Fs } fails { std.sys.IoError } {
     let cache_dir = "/tmp/bs_ch01_paper_tex_v2"
     std.sys.Fs.make_dir_all(cache_dir)?
     let png_path = "$cache_dir/$name.png"
     let html_path = "$cache_dir/$name.html"
     if !(std.sys.Fs.exists(png_path) ?? false) {
         std.sys.write_text(html_path, html)?
-        let browser = resolve_browser_binary()
-        let cmd = std.sys.command(browser)
-        for a in [
-            "--headless=new", "--no-sandbox", "--disable-gpu", "--hide-scrollbars",
-            "--default-background-color=00000000", "--window-size=1280,720",
-            "--force-device-scale-factor=1", "--screenshot=$png_path", "file://$html_path",
-        ] { cmd.args.push(a.clone()) }
-        let _ = std.sys.Process.run(cmd)?
+        return OverlayRgbaLayer { width: 0u64, height: 0u64, rgba: [] }
     }
-    let raw = std.sys.Fs.read(png_path)?
+    let raw = bs.security.read_bytes_guarded_capped(png_path, bs.security.DEFAULT_MAX_IMAGE_BYTES) catch {
+        bs.security.GuardedReadError { .. } => return OverlayRgbaLayer { width: 0u64, height: 0u64, rgba: [] }
+    }
     let dec = bs.png.decode_png_rgba(raw.view_of()) catch {
         bs.png.PngDecodeError { .. } => return OverlayRgbaLayer { width: 0u64, height: 0u64, rgba: [] }
     }
@@ -285,12 +237,12 @@ pub fn ch01_clamp_frame_range(shot_idx: u64, start_frame: u64, end_frame: u64, f
     if s > e { (s, s) } else { (s, e) }
 }
 
-/// Bakes (or loads from disk cache) 2x-downsampled `640x360` transparent RGBA overlay layers
+/// Loads from disk cache 2x-downsampled `640x360` transparent RGBA overlay layers
 /// once per beat state for any Chapter 1 shot (`1..=10`), avoiding per-frame Chrome launches.
 priv fn bake_ch01_shot_overlay_layers(
     spec: Ch01ShotSpec,
     asset_root: str,
-) -> Vec<OverlayRgbaLayer> needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+) -> Vec<OverlayRgbaLayer> needs { std.sys.Fs } fails { std.sys.IoError } {
     let beat_ts = ch01_beat_timestamps_for_shot(spec)
     let slug = ch01_scene_key_slug(spec.scene_key)
     let layers: Vec<OverlayRgbaLayer> = []
@@ -317,9 +269,9 @@ pub fn render_ch01_shot_frame_range(
     end_frame: u64,
     fps: u64,
     controls: bs.params.ShotControls,
-) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, bs.visuals.AssetLayoutError } {
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, bs.visuals.AssetLayoutError } {
     std.sys.Fs.make_dir_all(out_dir)?
-    let asset_root = resolve_asset_root()
+    let asset_root = resolve_chapter_asset_root()
     let specs = ch01_shot_specs()
     let clamped_idx = if shot_idx >= 1u64 && shot_idx <= specs.len() { shot_idx } else { 1u64 }
     let spec = specs[clamped_idx - 1u64]
@@ -354,7 +306,7 @@ pub fn render_s01_frame_range(
     end_frame: u64,
     fps: u64,
     controls: bs.params.ShotControls,
-) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, bs.visuals.AssetLayoutError } {
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, bs.visuals.AssetLayoutError } {
     render_ch01_shot_frame_range(ch01_shot_spec_by_key(.S01Ishtar).index, out_dir, start_frame, end_frame, fps, controls)?
 }
 
@@ -365,7 +317,7 @@ pub fn render_s02_frame_range(
     end_frame: u64,
     fps: u64,
     controls: bs.params.ShotControls,
-) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, bs.visuals.AssetLayoutError } {
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, bs.visuals.AssetLayoutError } {
     render_ch01_shot_frame_range(ch01_shot_spec_by_key(.S02Courthouse).index, out_dir, start_frame, end_frame, fps, controls)?
 }
 
@@ -373,6 +325,6 @@ pub fn render_s02_frame_range(
 pub fn render_ch01_shot_png(
     spec: Ch01ShotSpec,
     out_dir: str,
-) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, bs.visuals.AssetLayoutError } {
+) -> str needs { std.sys.Fs } fails { std.sys.IoError, bs.visuals.AssetLayoutError } {
     render_ch01_shot_png_at(spec, out_dir, spec.clip_filename, spec.hero_t_s, bs.params.ShotControls {})?
 }

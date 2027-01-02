@@ -1,0 +1,212 @@
+/// Tier 5 authorized headless Chromium HTML-to-PNG baker (`bs.preflight bake-html`).
+/// Consumes HTML dumped by episode binaries (`--dump-overlay-html`) or standalone `.html` files,
+/// renders via headless Chromium, and injects W3C ITU-R BT.709 `cICP`/`iCCP`/`sRGB` PNG chunks.
+namespace bs.preflight
+
+pub const BAKE_DEFAULT_W: u64 = 1280u64
+pub const BAKE_DEFAULT_H: u64 = 720u64
+
+@derive(Copy, Eq, std.Json)
+pub struct HtmlBakeOptions {
+    pub width_px: u64 = BAKE_DEFAULT_W
+    pub height_px: u64 = BAKE_DEFAULT_H
+    pub transparent: bool = false
+}
+
+pub struct HtmlBakeArgError {
+    pub message: str
+}
+
+/// Resolves the headless Chromium binary from `BLOODSHOT_CHROME` / `CHROME_BIN` with standard fallback.
+pub fn resolve_browser_binary() -> str needs { std.sys.Env } {
+    bs.cli_runtime.resolve_binary("BLOODSHOT_CHROME", "CHROME_BIN", "google-chrome")
+}
+
+/// Parses a `WxH` viewport string into `(width_px, height_px)`.
+pub fn parse_bake_size(raw: str) -> (u64, u64) fails { HtmlBakeArgError } {
+    let parts = raw.trim().split("x")
+    if parts.len() != 2u64 {
+        fail HtmlBakeArgError { message: "invalid --size '$raw' (expected WxH)" }
+    }
+    let w = std.num.parse_u64(parts[0].trim()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail HtmlBakeArgError { message: "invalid width in --size '$raw'" }
+    }
+    let h = std.num.parse_u64(parts[1].trim()) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail HtmlBakeArgError { message: "invalid height in --size '$raw'" }
+    }
+    if w == 0u64 || h == 0u64 || w > 7680u64 || h > 4320u64 {
+        fail HtmlBakeArgError { message: "--size '$raw' out of bounds (1..=7680 x 1..=4320)" }
+    }
+    (w, h)
+}
+
+/// Builds a headless Chromium screenshot command for `html_path` -> `out_png` with `opts`.
+pub fn build_headless_chrome_screenshot_cmd(
+    browser: str,
+    opts: HtmlBakeOptions,
+    html_path: str,
+    out_png: str,
+) -> std.sys.Command {
+    let cmd = std.sys.command(browser)
+    for a in [
+        "--headless=new",
+        "--no-sandbox",
+        "--disable-gpu",
+        "--hide-scrollbars",
+    ] {
+        cmd.args.push(a.clone())
+    }
+    if opts.transparent {
+        cmd.args.push("--default-background-color=00000000")
+    }
+    cmd.args.push("--window-size=${opts.width_px},${opts.height_px}")
+    cmd.args.push("--force-device-scale-factor=1")
+    cmd.args.push("--screenshot=$out_png")
+    cmd.args.push("file://$html_path")
+    cmd
+}
+
+/// Injects ITU-R BT.709 `cICP`/`iCCP`/`sRGB` chunks into raw PNG bytes via canonical `bs.png`.
+pub fn tag_baked_png_bytes(raw_png: [u8]) -> Vec<u8> fails { bs.png.PngError } {
+    bs.png.inject_srgb_png_chunks(raw_png)?
+}
+
+/// Renders one HTML file to a tagged PNG (`cICP`/`iCCP`/`sRGB`) via headless Chromium.
+pub fn bake_html_file_to_tagged_png(
+    html_path: str,
+    out_png: str,
+    opts: HtmlBakeOptions,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, bs.security.GuardedReadError, bs.png.PngError } {
+    let abs_html = std.path.resolve(html_path)?
+    let browser = resolve_browser_binary()
+    let cmd = build_headless_chrome_screenshot_cmd(browser, opts, abs_html, out_png)
+    let _ = std.sys.Process.run(cmd)?
+    let raw = bs.security.read_bytes_guarded_capped(out_png, bs.security.DEFAULT_MAX_IMAGE_BYTES)?
+    let tagged = tag_baked_png_bytes(raw.view_of())?
+    std.sys.Fs.write(out_png, tagged)?
+    out_png.clone()
+}
+
+/// Bakes every `.html` file inside `html_dir` to `<out_dir>/<stem>.png` with `cICP`/`sRGB` chunks.
+pub fn bake_html_dir_to_pngs(
+    html_dir: str,
+    out_dir: str,
+    opts: HtmlBakeOptions,
+) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, bs.security.GuardedReadError, bs.png.PngError } {
+    std.sys.Fs.make_dir_all(out_dir)?
+    let entries = std.sys.Fs.list(html_dir)?
+    let baked: u64 = 0u64
+    for e in entries {
+        if e.kind != std.sys.FileKind.File || !e.name.ends_with(".html") {
+            continue
+        }
+        let stem = e.name[0..(e.name.len() - 5u64)].clone()
+        let in_html = std.path.join(html_dir, e.name)
+        let out_png = std.path.join(out_dir, "$stem.png")
+        let _ = bake_html_file_to_tagged_png(in_html, out_png, opts)?
+        baked += 1u64
+    }
+    baked
+}
+
+/// CLI handler for `bs.preflight bake-html`.
+/// Modes:
+///   bake-html <in.html|html_dir> <out.png|out_dir> [--size WxH] [--transparent]
+///   bake-html --episode-bin <ep_bin> <out_dir> [--size WxH] [--transparent]
+pub fn handle_bake_html_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let opts = HtmlBakeOptions {}
+    let size_arg = bs.cli_runtime.flag_value(args, "--size")
+    if !size_arg.is_empty() {
+        let (w, h) = parse_bake_size(size_arg) catch {
+            e => { std.sys.Stdio.eprintln("bake-html ARGS FAIL: ${e.message}"); return 2u8 }
+        }
+        opts.width_px = w
+        opts.height_px = h
+    }
+    if args.contains("--transparent") {
+        opts.transparent = true
+    }
+
+    let ep_bin = bs.cli_runtime.flag_value(args, "--episode-bin")
+    if !ep_bin.is_empty() {
+        let pos: Vec<str> = []
+        let i: u64 = 1u64
+        while i < args.len() {
+            if args[i] == "--episode-bin" || args[i] == "--size" {
+                i += 2u64
+            } else if args[i] == "--transparent" {
+                i += 1u64
+            } else {
+                pos.push(args[i].clone())
+                i += 1u64
+            }
+        }
+        if pos.is_empty() {
+            std.sys.Stdio.eprintln("Usage: bs.preflight bake-html --episode-bin <ep_bin> <out_dir> [--size WxH] [--transparent]")
+            return 2u8
+        }
+        let out_dir = pos[0]
+        let tmp_html_dir = "/tmp/bs_preflight_overlay_html"
+        if (std.sys.Fs.exists(tmp_html_dir) ?? false) {
+            std.sys.Fs.remove_tree(tmp_html_dir) catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bake-html WARN: failed to clean $tmp_html_dir") }
+            }
+        }
+        let dump_cmd = std.sys.command(ep_bin)
+        dump_cmd.args.push("--dump-overlay-html")
+        dump_cmd.args.push(tmp_html_dir.clone())
+        let _ = std.sys.Process.run(dump_cmd) catch {
+            std.sys.IoError { .. } | std.sys.Nonzero { .. } => {
+                std.sys.Stdio.eprintln("bake-html FAIL: --dump-overlay-html failed for $ep_bin")
+                return 1u8
+            }
+        }
+        let n = bake_html_dir_to_pngs(tmp_html_dir, out_dir, opts) catch {
+            std.sys.IoError { .. } | std.sys.Nonzero { .. } | bs.security.GuardedReadError { .. } | bs.png.PngError { .. } => {
+                if (std.sys.Fs.exists(tmp_html_dir) ?? false) {
+                    std.sys.Fs.remove_tree(tmp_html_dir) catch {
+                        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bake-html WARN: failed to clean $tmp_html_dir") }
+                    }
+                }
+                std.sys.Stdio.eprintln("bake-html FAIL: headless Chromium baking failed")
+                return 1u8
+            }
+        }
+        if (std.sys.Fs.exists(tmp_html_dir) ?? false) {
+            std.sys.Fs.remove_tree(tmp_html_dir) catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bake-html WARN: failed to clean $tmp_html_dir") }
+            }
+        }
+        bs.cli_runtime.write_line("BAKED_HTML: $n PNG(s) -> $out_dir")
+        return 0u8
+    }
+
+    if args.len() < 3u64 {
+        std.sys.Stdio.eprintln("Usage: bs.preflight bake-html <in.html|html_dir> <out.png|out_dir> [--size WxH] [--transparent]")
+        return 2u8
+    }
+    let src = args[1]
+    let dst = args[2]
+    let st = std.sys.Fs.stat(src) catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bake-html FAIL: cannot stat $src"); return 1u8 }
+    }
+    if st.kind == std.sys.FileKind.Dir {
+        let n = bake_html_dir_to_pngs(src, dst, opts) catch {
+            std.sys.IoError { .. } | std.sys.Nonzero { .. } | bs.security.GuardedReadError { .. } | bs.png.PngError { .. } => {
+                std.sys.Stdio.eprintln("bake-html FAIL: directory bake failed for $src")
+                return 1u8
+            }
+        }
+        bs.cli_runtime.write_line("BAKED_HTML: $n PNG(s) -> $dst")
+        0u8
+    } else {
+        let out_p = bake_html_file_to_tagged_png(src, dst, opts) catch {
+            std.sys.IoError { .. } | std.sys.Nonzero { .. } | bs.security.GuardedReadError { .. } | bs.png.PngError { .. } => {
+                std.sys.Stdio.eprintln("bake-html FAIL: file bake failed for $src")
+                return 1u8
+            }
+        }
+        bs.cli_runtime.write_line("BAKED_HTML: $out_p")
+        0u8
+    }
+}

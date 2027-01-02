@@ -4,7 +4,6 @@ SHELL := /usr/bin/env bash
 export PATH := $(HOME)/.blood/bin:$(HOME)/.local/bin:$(PATH)
 BLOOD ?= blood
 BLOODSHOT ?= bloodshot
-BLOOD_VER ?= 0.0.28
 BLOOD_DB ?= $(CURDIR)/.blood-db
 BLOOD_DB_LOCK ?= $(BLOOD_DB)/.blood.lock
 QC_BIN_DIR ?= $(CURDIR)/target/qc-bin
@@ -27,21 +26,11 @@ export BLOOD_CPU
 endif
 export BLOODSHOT
 export BLOOD_JOBS BLOOD_THREADS BLOODSHOT_TRACE BLOODSHOT_CACHE_DIR BS_VLM_SCORER_BIN
-MAX_GB ?= 4
-PREVIEW_SIZE ?= 1280x720
-PREVIEW_VIDEO_SIZE ?= 640x360
-PREVIEW_VIDEO_FPS ?= 15
-PREVIEW_SCALE ?= 1
 PREVIEW_STILLS ?= f0,f30,f60
 PREVIEW_FROM ?= f0
 PREVIEW_TO ?= f60
-PREVIEW_CROP ?=
-PREVIEW_PICK ?=
-PREVIEW_SET ?=
-PREVIEW_PARAMS_JSON ?=
 FROZEN_FLAG := $(if $(wildcard package.lock),--frozen,)
 DB_FLAGS := --db $(BLOOD_DB) $(FROZEN_FLAG)
-TARGETED_EXTRA_FLAGS := $(if $(PREVIEW_CROP),--crop $(PREVIEW_CROP),) $(if $(PREVIEW_PICK),--pick $(PREVIEW_PICK),) $(if $(PREVIEW_PARAMS_JSON),--params-json $(PREVIEW_PARAMS_JSON),) $(if $(PREVIEW_SET),--set $(PREVIEW_SET),)
 SQC := $(QC_BIN_DIR)/bs_standards_qc
 BMD := $(QC_BIN_DIR)/bs_media
 BPF := $(QC_BIN_DIR)/bs_preflight
@@ -57,43 +46,6 @@ lk=(); command -v flock >/dev/null 2>&1 && lk=(flock "$(BLOOD_DB_LOCK)"); \
 endef
 
 .PHONY: help setup pkg-fetch shot-gate-report update-golden build-release preflight-bins qc-bins standards py-check py-test check test gate install-hooks preflight glb-export geom-qa sheet flash-limit smoke preview project-preview tune qc cache-prune bench profile
-
-help:
-	@printf '%s\n' "Targets: setup pkg-fetch build-release standards check test gate install-hooks" "  geom-qa glb-export preflight qc shot-gate-report update-golden sheet flash-limit smoke preview project-preview tune cache-prune bench profile"
-
-setup:
-	@command -v clang >/dev/null || { echo "ERROR: clang not found"; exit 1; }
-	@cm=$$(clang --version | head -n1 | sed -E 's/.*version ([0-9]+).*/\1/'); [ "$$cm" -ge 16 ] || { echo "ERROR: Clang 16+ required"; exit 1; }
-	@if ! command -v $(BLOOD) >/dev/null 2>&1; then \
-	  mkdir -p "$(HOME)/.blood/bin"; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
-	  arc="blood-$(BLOOD_VER)-linux-x86_64.tar.gz"; base="https://github.com/anomalyco/blood/releases/download/v$(BLOOD_VER)"; \
-	  curl -fsSL "$$base/$$arc" -o "$$tmp/$$arc"; curl -fsSL "$$base/SHA256SUMS.txt" -o "$$tmp/SHA256SUMS.txt"; \
-	  (cd "$$tmp" && grep "  $$arc\$$" SHA256SUMS.txt > a.sha256 && sha256sum -c a.sha256); \
-	  tar -xzf "$$tmp/$$arc" -C "$(HOME)/.blood/bin"; fi
-	@$(BLOOD) --version
-	@[ ! -f package.lock ] || $(BLOOD) pkg fetch
-	@$(PYTHON) -c "import onnxruntime, numpy, tokenizers" >/dev/null 2>&1 || $(PYTHON) -m pip install --quiet onnxruntime numpy tokenizers
-	@$(PYTHON) scripts/vlm_onnx_backend.py --setup
-	@for t in $(BLOODSHOT) glslc ffmpeg ffprobe check-jsonschema; do command -v $$t >/dev/null 2>&1 && echo "  [OK] $$t" || echo "  [MISSING] $$t"; done
-
-pkg-fetch:
-	@[ ! -f package.lock ] || $(BLOOD) pkg fetch
-
-shot-gate-report: preflight-bins
-	@for ep in videos/*/episode.json; do if [ -f "$$ep" ]; then "$(QC_BIN_DIR)/bs_shot_qc" generate-report "$$(dirname "$$ep")" --write --require-vlm || exit 1; fi; done
-
-update-golden: preflight-bins
-	@found=0; for ep in videos/*/episode.json; do [ -f "$$ep" ] || continue; ep_dir=$$(dirname "$$ep"); \
-	  if [ -n "$${EPISODE:-}" ] && [ "$$ep_dir" != "$$EPISODE" ] && [ "$$(basename "$$ep_dir")" != "$$EPISODE" ]; then continue; fi; \
-	  found=1; "$(SQC)" check-episode-pngs "$$ep_dir"; \
-	  mkdir -p "$$ep_dir/golden"; \
-	  $(PYTHON) -c 'import hashlib,json,pathlib,shutil,sys; ep=pathlib.Path(sys.argv[1]); clips=sorted((ep/"clips").glob("*.png")); assert clips, f"no clips/*.png in {ep}"; gdir=ep/"golden"; gdir.mkdir(parents=True,exist_ok=True); entries=[]; [ (shutil.copy2(c, gdir/c.name), entries.append({"file": c.name, "sha256": hashlib.sha256((gdir/c.name).read_bytes()).hexdigest()})) for c in clips ]; (gdir/"golden_manifest.json").write_text(json.dumps({"episode": ep.name, "files": entries}, indent=2)+"\n", encoding="utf-8")' "$$ep_dir"; \
-	  echo "UPDATED: $$ep_dir/golden/golden_manifest.json"; done; \
-	  [ "$$found" != "0" ] || { echo "ERROR: no matching videos/*/episode.json for update-golden" >&2; exit 1; }
-
-build-release:
-	@mkdir -p "$(BLOOD_DB)" "$(BLOODSHOT_CACHE_DIR)" target
-	@entry="$${ENTRY:-bs.preflight.main}"; out="$${OUT:-target/bs_preflight}"; $(call _LOCKED_BLOOD_BUILD,$(BLOOD_JOBS),$$entry,$$out)
 
 BLOOD_MANIFEST_SRCS := workspace.blood $(wildcard package.lock)
 pkg_blood_srcs = $(filter-out %_tests.blood,$(wildcard $(addsuffix /*.blood,$(1)) $(addsuffix /*/*.blood,$(1)) $(addsuffix /*/*/*.blood,$(1))))
@@ -124,11 +76,8 @@ $(QC_BIN_DIR)/$(1): $(BLOOD_MANIFEST_SRCS) $(call pkg_blood_srcs,$($(3))) | $(BL
 	@set -euo pipefail; tmp="$$@.tmp.$$$$"; trap 'rm -f "$$tmp"' EXIT; $$(call _LOCKED_BLOOD_BUILD,$(BLOOD_BIN_JOBS),$(2),$$tmp); mv -f "$$tmp" "$$@"; touch "$$@"
 endef
 
-# Frozen Chapter 1 legacy size/line waivers ONLY
-CH01_DIR := videos/iraq-digital-govt/chapters
-CH01_PINNED_WAIVER_FLAGS := $(addprefix --allow-waived $(CH01_DIR)/,ch01_ishtar_reliefs_tex.blood:file_size_25kb ch01_ishtar_reliefs_tex.blood:line_count_450 ch01_props3d.blood:file_size_25kb ch01_render.blood:line_count_450 ch01_scene3d.blood:line_count_450 ch01_tests.blood:file_size_25kb ch01_tests.blood:line_count_450)
 # Genuinely active temporary non-Ch01 waivers (outside this disjoint slice)
-TEMP_PINNED_WAIVER_FLAGS := $(addprefix --allow-waived ,tools/seo_qc/thumbnail_checks.blood:line_count_450 tools/standards_qc/svg_validator.blood:line_count_450 tests/test_vlm_scorer_core.py:line_count_450 tests/test_vlm_scorer_security.py:line_count_450)
+TEMP_PINNED_WAIVER_FLAGS := $(addprefix --allow-waived ,tools/seo_qc/thumbnail_checks.blood:line_count_450 tools/standards_qc/svg_validator.blood:line_count_450 tests/test_vlm_scorer_core.py:line_count_450)
 
 PREFLIGHT_BIN_FILES := $(addprefix $(QC_BIN_DIR)/,bs_preflight bs_standards_qc bs_lookdev bs_shot_qc bs_export bs_audio_master bs_retention_qa bs_media)
 QC_BIN_FILES := $(addprefix $(QC_BIN_DIR)/,bs_seo_qc bs_brand_qc)
@@ -165,7 +114,7 @@ standards: preflight-bins $(CONTRACT_SCHEMA_STAMP)
 	@for p in youtube_8k60 facebook_1080p60 mobile_preview_720p preview_360p15; do "$(QC_BIN_DIR)/bs_export" validate-profile "$$p"; done
 	@"$(QC_BIN_DIR)/bs_audio_master" validate-spec
 	@if [ "$${STRICT_ENV:-0}" = "1" ]; then "$(BPF)" check-env --strict; \
-	else "$(BPF)" check-env --strict $(CH01_PINNED_WAIVER_FLAGS) $(TEMP_PINNED_WAIVER_FLAGS) --allow-legacy-waiver; fi
+	else "$(BPF)" check-env --strict $(TEMP_PINNED_WAIVER_FLAGS); fi
 
 py-check:
 	@rf=$$(command -v $(RUFF) || echo /opt/pipx/bin/ruff); [ -x "$$rf" ] || { echo "ERROR: ruff not found"; exit 1; }; "$$rf" check .
@@ -181,35 +130,16 @@ check: py-check
 	  lk=(); command -v flock >/dev/null 2>&1 && lk=(flock "$(BLOOD_DB_LOCK)"); \
 	  out=$$("$${lk[@]}" $(BLOOD) $(DB_FLAGS) lint 2>&1); rc=$$?; set -e; \
 	  [ -z "$$out" ] || printf '%s\n' "$$out"; [ "$$rc" -eq 0 ] || exit "$$rc"; \
-	  if [ "$${STRICT_LINT:-0}" = "1" ]; then printf '%s\n' "$$out" | grep -q 'advice lint\[' && { echo "ERROR: blood lint advisories (STRICT_LINT=1)" >&2; exit 1; } || true; \
-	  else bad=$$(printf '%s\n' "$$out" | grep 'advice lint\[' | grep -Ev '^videos/iraq-digital-govt/chapters/ch01_papers_html\.blood:151:1: advice lint\[swappable_str_params\] \(bs\.iraq_digital_govt\.build_paper_tex_doc\):' || true); \
-	    [ -z "$$bad" ] || { echo "ERROR: blood lint advisories:" >&2; printf '%s\n' "$$bad" >&2; exit 1; }; fi
+	  printf '%s\n' "$$out" | grep -q 'advice lint\[' && { echo "ERROR: blood lint advisories" >&2; exit 1; } || true
 
 test: check py-test
 	@$(call RUN_WITH_DB_LOCK,$(BLOOD) $(DB_FLAGS) test)
 
 gate: standards test
 
-install-hooks:
-	@chmod +x .githooks/pre-push && git config core.hooksPath .githooks
-
-glb-export: preflight-bins
-	@mkdir -p target; "$(BPF)" glb-export "$${OUT_GLB:-target/studio_preflight.glb}" "$${SCENE_ID:-studio_preflight}"
-
 geom-qa: preflight-bins
 	@[ -z "$${SCENE_ID:-}" ] || "$(BPF)" geom-qa "$$SCENE_ID"
 	@found=0; for ep in videos/*/episode.json; do [ -f "$$ep" ] || continue; found=1; "$(BPF)" geom-qa "$$(basename "$$(dirname "$$ep")")" --chapter all; done; [ "$$found" != "0" ] || { echo "ERROR: no videos/*/episode.json for geom-qa" >&2; exit 1; }
-
-REQ_BS = [ "$${STRICT_MEDIA:-0}" != "1" ] || command -v "$(BLOODSHOT)" >/dev/null 2>&1 || { echo "ERROR: bloodshot not in PATH (STRICT_MEDIA=1)" >&2; exit 1; }
-
-sheet: preflight-bins
-	@[ -n "$${STILLS_DIR:-}" ] || { echo "ERROR: STILLS_DIR required" >&2; exit 2; }
-	@$(REQ_BS); "$(BPF)" sheet "$$STILLS_DIR" "$${OUT_SHEET:-$$STILLS_DIR/sheet.png}"
-
-flash-limit: preflight-bins
-	@$(REQ_BS)
-	@if [ -n "$${IN_DIR:-}$${OUT_DIR:-}" ]; then [ -n "$${IN_DIR:-}" ] && [ -n "$${OUT_DIR:-}" ] || { echo "ERROR: IN_DIR and OUT_DIR required" >&2; exit 2; }; "$(BPF)" flash-limit "$$IN_DIR" "$$OUT_DIR"; \
-	elif [ -n "$${MEDIA:-}" ]; then "$(BPF)" flash-limit --check "$$MEDIA"; else echo "ERROR: set MEDIA or IN_DIR+OUT_DIR" >&2; exit 2; fi
 
 preflight: standards test geom-qa
 	@"$(QC_BIN_DIR)/bs_lookdev" preflight --at "$(PREVIEW_STILLS)"
@@ -256,23 +186,7 @@ preflight: standards test geom-qa
 	          mv -f "$$pf_tmp" "$$ep_dir/preflight_report.json"; ); fi; fi; \
 	    "$(SQC)" check-episode-pngs "$$ep_dir"; "$(QC_BIN_DIR)/bs_shot_qc" episode-live "$$ep_dir" --strict-cicp; done; \
 	  "$(QC_BIN_DIR)/bs_shot_qc" audit-workspace . --qc-bin-dir "$(QC_BIN_DIR)" "$${ocr_flags[@]}"; \
-	  [ -z "$${FILM:-}" ] || "$(QC_BIN_DIR)/bs_preflight" preflight "$$FILM" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)" $${sb[@]+"$${sb[@]}"}
-
-define RUN_PREVIEW
-@mkdir -p "$(BLOODSHOT_CACHE_DIR)"; [ -z "$${$(1):-}" ] || BLOODSHOT_TRACE="$(BLOODSHOT_TRACE)" BLOODSHOT_SPP="$(BLOODSHOT_SPP)" "$(BPF)" $(2) $(TARGETED_EXTRA_FLAGS)
-endef
-
-smoke: standards test
-	$(call RUN_PREVIEW,FILM_BIN,smoke "$$FILM_BIN" "$${OUT_DIR:-target/smoke-stills}" --size "$(PREVIEW_SIZE)" --scale "$(PREVIEW_SCALE)" --at "$(PREVIEW_STILLS)")
-
-preview: standards test
-	$(call RUN_PREVIEW,FILM_BIN,preview "$$FILM_BIN" "$${OUT_MP4:-target/preview.mp4}" --size "$(PREVIEW_VIDEO_SIZE)" --fps "$(PREVIEW_VIDEO_FPS)" --scale "$(PREVIEW_SCALE)" --from "$(PREVIEW_FROM)" --to "$(PREVIEW_TO)")
-
-project-preview: standards test
-	$(call RUN_PREVIEW,PROJECT,project-preview "$$PROJECT" "$${OUT_DIR:-target/project-preview}" --at "$(PREVIEW_STILLS)")
-
-tune: standards test
-	$(call RUN_PREVIEW,FILM_BIN,tune "$$FILM_BIN" "$${OUT_DIR:-target/tune-stills}" --size "$(PREVIEW_SIZE)" --scale "$(PREVIEW_SCALE)" --at "$(PREVIEW_STILLS)")
+	  [ -z "$${FILM:-}" ] || "$(BPF)" preflight "$$FILM" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)" $${sb[@]+"$${sb[@]}"}
 
 qc: qc-bins preflight
 	@for ep in videos/*/episode.json; do [ -f "$$ep" ] || continue; ep_dir=$$(dirname "$$ep"); \
@@ -291,7 +205,7 @@ qc: qc-bins preflight
 	        "$(QC_BIN_DIR)/bs_preflight" qa "$$ep_media" --audio --strict-peak --report-out "$$qa_rep" $${sb[@]+"$${sb[@]}"}; \
 	      done < <(find "$${mp4_dirs[@]}" -maxdepth 1 -type f -iname '*.mp4' | sort); \
 	    elif [ "$${STRICT_MEDIA:-0}" != "1" ]; then \
-	      "$(QC_BIN_DIR)/bs_preflight" qa --allow-stills-only --episode "$$ep_dir" --report-out "$$qa_rep"; \
+	      "$(BPF)" qa --allow-stills-only --episode "$$ep_dir" --report-out "$$qa_rep"; \
 	    else \
 	      printf '{"qa_ran":false,"qa_clean":false,"qa_mode":"media","sandbox_bypass":false}\n' >"$$qa_rep"; \
 	    fi; \
@@ -344,14 +258,6 @@ qc: qc-bins preflight
 	@"$(QC_BIN_DIR)/bs_retention_qa" selftest
 	@"$(QC_BIN_DIR)/bs_retention_qa" audit-all --repo-root . --cadence-only
 	@"$(QC_BIN_DIR)/bs_seo_qc" validate --all --repo-root .
-	@if [ -n "$${MEDIA:-}" ]; then "$(QC_BIN_DIR)/bs_preflight" qa "$$MEDIA" --audio --strict-peak; fi
+	@if [ -n "$${MEDIA:-}" ]; then "$(BPF)" qa "$$MEDIA" --audio --strict-peak; fi
 
-cache-prune:
-	@$(call RUN_WITH_DB_LOCK,$(BLOOD) --db "$(BLOOD_DB)" cache prune --max-gb $(MAX_GB) $(if $(filter 1,$(DRY_RUN)),--dry-run,))
-
-bench:
-	@$(call RUN_WITH_DB_LOCK,$(BLOOD) $(DB_FLAGS) --self-profile check && $(BLOOD) $(DB_FLAGS) bench)
-
-profile:
-	@$(call RUN_WITH_DB_LOCK,BLOODSHOT_GPU_INFO=1 $(BLOOD) $(DB_FLAGS) --self-profile test)
-	@[ -z "$${ENTRY:-}" ] || $(call RUN_WITH_DB_LOCK,BLOODSHOT_GPU_INFO=1 $(BLOOD) $(DB_FLAGS) profile "$$ENTRY")
+include mk/dev.mk
