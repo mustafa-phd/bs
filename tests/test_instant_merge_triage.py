@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import base64
+import json
+import os
+import shutil
+import stat
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -13,7 +18,11 @@ _TESTS_DIR = str(Path(__file__).resolve().parent)
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 
-from instant_merge_runner import run_job_script  # noqa: E402
+from instant_merge_runner import (  # noqa: E402
+    get_job_script,
+    parse_github_output,
+    run_job_script,
+)
 
 
 def test_triage_job_clean_pr_sets_should_merge_true(tmp_path: Path) -> None:
@@ -276,3 +285,162 @@ def test_triage_job_fine_grained_pat_403_fails_fast(
             and any("/statuses/" in arg for arg in call)
             for call in calls
         )
+
+
+def _run_triage_with_custom_gh(
+    tmp_path: Path,
+    gh_script: str,
+    env_overrides: dict[str, str],
+) -> tuple[subprocess.CompletedProcess[str], list[list[str]], dict[str, str]]:
+    bin_dir = tmp_path / "custom_triage_bin"
+    bin_dir.mkdir(exist_ok=True)
+    log_path = tmp_path / "custom_triage_gh_calls.jsonl"
+    output_path = tmp_path / "custom_triage_output.txt"
+    for p in (log_path, output_path):
+        if p.exists():
+            p.unlink()
+
+    gh_path = bin_dir / "gh"
+    gh_path.write_text(gh_script, encoding="utf-8")
+    gh_path.chmod(gh_path.stat().st_mode | stat.S_IXUSR)
+
+    sleep_path = bin_dir / "sleep"
+    sleep_path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    sleep_path.chmod(sleep_path.stat().st_mode | stat.S_IXUSR)
+
+    script_path = tmp_path / "triage_custom.sh"
+    script_path.write_text(get_job_script("triage"), encoding="utf-8")
+
+    env = os.environ.copy()
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env["CUSTOM_GH_LOG"] = str(log_path)
+    env["GITHUB_OUTPUT"] = str(output_path)
+    env["GH_TOKEN"] = "test-token"  # noqa: S105
+    env["GITHUB_REPOSITORY"] = "mustafa-phd/bs"
+    env["GITHUB_RUN_ID"] = "999001"
+    env["GITHUB_SERVER_URL"] = "https://github.com"
+    env["EVENT_NAME"] = "pull_request"
+    env.update(env_overrides)
+
+    bash_exe = shutil.which("bash") or "/bin/bash"
+    proc = subprocess.run(  # noqa: S603
+        [bash_exe, str(script_path)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    calls: list[list[str]] = []
+    if log_path.exists():
+        for line in log_path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                calls.append(json.loads(line))
+    return proc, calls, parse_github_output(output_path)
+
+
+def test_triage_conflict_comment_ignores_non_bot_and_non_prefix_comments(
+    tmp_path: Path,
+) -> None:
+    comments = [
+        {
+            "id": 101,
+            "user": {"login": "alice"},
+            "body": "<!-- instant-merge-status -->\nHuman comment mentioning marker",
+        },
+        {
+            "id": 102,
+            "user": {"login": "github-actions[bot]"},
+            "body": "Quoted marker later:\n<!-- instant-merge-status -->",
+        },
+    ]
+    gh_script = f"""#!/usr/bin/env python3
+import json, os, sys
+
+args = sys.argv[1:]
+with open(os.environ["CUSTOM_GH_LOG"], "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+
+if args[:2] == ["pr", "view"]:
+    print("OPEN\\tfalse\\tCONFLICTING\\tDIRTY\\tdirty150sha\\tfeat/pr-150\\tmain\\tfalse")
+    sys.exit(0)
+if args[0] == "api":
+    if any("/issues/150/comments?per_page=100" in a for a in args):
+        print(json.dumps({comments!r}))
+        sys.exit(0)
+    sys.exit(0)
+sys.exit(1)
+"""
+    proc, calls, outputs = _run_triage_with_custom_gh(
+        tmp_path,
+        gh_script,
+        {
+            "TARGET_PR_NUMBER": "150",
+            "TARGET_PR_URL": "https://github.com/mustafa-phd/bs/pull/150",
+            "TARGET_HEAD_SHA": "dirty150sha",
+        },
+    )
+
+    assert proc.returncode == 1
+    assert outputs["should_merge"] == "false"
+    assert not any(call[0] == "api" and "PATCH" in call for call in calls)
+    assert any(
+        call[0] == "api"
+        and "POST" in call
+        and any(arg.endswith("/issues/150/comments") for arg in call)
+        for call in calls
+    )
+
+
+def test_triage_clear_conflict_comment_only_deletes_bot_prefixed_comments(
+    tmp_path: Path,
+) -> None:
+    comments = [
+        {
+            "id": 201,
+            "user": {"login": "alice"},
+            "body": "<!-- instant-merge-status -->\nHuman comment",
+        },
+        {
+            "id": 202,
+            "user": {"login": "github-actions[bot]"},
+            "body": "Not at start:\n<!-- instant-merge-status -->",
+        },
+        {
+            "id": 203,
+            "user": {"login": "github-actions[bot]"},
+            "body": "<!-- instant-merge-status -->\n### Instant Merge Blocked",
+        },
+    ]
+    gh_script = f"""#!/usr/bin/env python3
+import json, os, sys
+
+args = sys.argv[1:]
+with open(os.environ["CUSTOM_GH_LOG"], "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+
+if args[:2] == ["pr", "view"]:
+    print("OPEN\\tfalse\\tMERGEABLE\\tCLEAN\\tclean151sha\\tfeat/pr-151\\tmain\\tfalse")
+    sys.exit(0)
+if args[0] == "api":
+    if any("/issues/151/comments?per_page=100" in a for a in args):
+        print(json.dumps({comments!r}))
+        sys.exit(0)
+    sys.exit(0)
+sys.exit(1)
+"""
+    proc, calls, outputs = _run_triage_with_custom_gh(
+        tmp_path,
+        gh_script,
+        {
+            "TARGET_PR_NUMBER": "151",
+            "TARGET_PR_URL": "https://github.com/mustafa-phd/bs/pull/151",
+            "TARGET_HEAD_SHA": "clean151sha",
+        },
+    )
+
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert outputs["should_merge"] == "true"
+    delete_calls = [call for call in calls if call[0] == "api" and "DELETE" in call]
+    assert len(delete_calls) == 1
+    assert any(arg.endswith("/issues/comments/203") for arg in delete_calls[0])
+
