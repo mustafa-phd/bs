@@ -253,8 +253,8 @@ test "audit_workspace enforces 450/500-line and 25 KB/40 KB caps on Makefile and
 }
 
 test "audit_python_file enforces security boundaries on scripts/*.py while remaining MemFs-compatible" {
-    // Clean hardened script passes with zero errors (os.open, Image.open, comments allowed)
-    let clean_src = "# open('ignored')\nimport os\nfrom PIL import Image\nfd = os.open('x', os.O_RDONLY)\nim = Image.open('a.png')\n"
+    // Clean hardened script passes with zero errors (guarded os.open, Image.open, comments, docstrings, .compile method)
+    let clean_src = "# open('ignored')\n\"\"\"eval('doc')\"\"\"\nimport os\nimport re\nfrom PIL import Image\nfd = os.open('x', os.O_RDONLY | os.O_NOFOLLOW)\nim = Image.open('a.png')\np = re.compile('a')\n"
     let rep_clean = GuardrailReport { files_checked: 0u64, warnings: [], errors: [] }
     audit_python_file("scripts/clean_helper.py", clean_src, mut rep_clean)
     assert rep_clean.errors.is_empty()
@@ -277,8 +277,8 @@ test "audit_python_file enforces security boundaries on scripts/*.py while remai
     }
     assert saw_open && saw_path_io && saw_tmp && saw_subproc && saw_urllib
 
-    // Allowlisted vlm_onnx_artifacts.py permits urllib imports
-    let allow_src = "from urllib import request as _urlreq\n"
+    // Allowlisted vlm_onnx_artifacts.py permits urllib imports and opener.open
+    let allow_src = "from urllib import request as _urlreq\nopener = _urlreq.build_opener()\nresp = opener.open('https://example.com')\n"
     let rep_allow = GuardrailReport { files_checked: 0u64, warnings: [], errors: [] }
     audit_python_file("scripts/vlm_onnx_artifacts.py", allow_src, mut rep_allow)
     assert rep_allow.errors.is_empty()
@@ -287,5 +287,55 @@ test "audit_python_file enforces security boundaries on scripts/*.py while remai
     let rep_test = GuardrailReport { files_checked: 0u64, warnings: [], errors: [] }
     audit_python_file("tests/test_sample.py", bad_src, mut rep_test)
     assert rep_test.errors.is_empty()
+}
+
+test "audit_python_file catches expanded APIs, aliases, whitespace bypasses, unguarded os.open, and nested scripts" {
+    // 1. Expanded dynamic execution, deserialization, network, and os.exec*/spawn* APIs
+    let exp_src = "import os\nimport importlib\nimport pickle\nimport marshal\nimport http.client\nimport socket\nimport ftplib\nimport requests\nimport httpx\neval ('1')\nexec ('x=1')\ncompile ('1', '<x>', 'eval')\n__import__ ('os')\nos.execvp('sh', ['sh'])\nos.spawnl(0, '/bin/true')\n"
+    let rep_exp = GuardrailReport { files_checked: 0u64, warnings: [], errors: [] }
+    audit_python_file("scripts/expanded_bad.py", exp_src, mut rep_exp)
+    let saw_dyn = false; let saw_deser = false; let saw_net = false; let saw_exec = false; let saw_spawn = false
+    for e in rep_exp.errors {
+        if e.contains("banned dynamic execution") { saw_dyn = true }
+        if e.contains("unsafe deserialization") { saw_deser = true }
+        if e.contains("unapproved network API") { saw_net = true }
+        if e.contains("os.execvp") { saw_exec = true }
+        if e.contains("os.spawnl") { saw_spawn = true }
+    }
+    assert saw_dyn && saw_deser && saw_net && saw_exec && saw_spawn
+
+    // 2. Alias and whitespace bypasses
+    let bypass_src = "import os as o\nimport builtins as b\nfrom os import system\nfrom builtins import open as f\nfrom http import client as hc\nopen ('a.txt')\np . read_text ()\no . system ('id')\nsystem ('id')\nf ('b.txt')\nb . eval ('1')\nhc.HTTPConnection('example.com')\n"
+    let rep_byp = GuardrailReport { files_checked: 0u64, warnings: [], errors: [] }
+    audit_python_file("scripts/bypass.py", bypass_src, mut rep_byp)
+    let saw_byp_open = false; let saw_byp_io = false; let saw_byp_sub = false; let saw_byp_dyn = false; let saw_byp_net = false
+    for e in rep_byp.errors {
+        if e.contains("banned raw open()") { saw_byp_open = true }
+        if e.contains("banned unbounded Path I/O") { saw_byp_io = true }
+        if e.contains("unapproved subprocess") { saw_byp_sub = true }
+        if e.contains("banned dynamic execution") { saw_byp_dyn = true }
+        if e.contains("unapproved network API") { saw_byp_net = true }
+    }
+    assert saw_byp_open && saw_byp_io && saw_byp_sub && saw_byp_dyn && saw_byp_net
+
+    // 3. os.open without O_NOFOLLOW is rejected outside vlm_io.py, allowed inside vlm_io.py
+    let os_open_bad = "import os\nfd = os.open('x', os.O_RDONLY)\n"
+    let rep_os = GuardrailReport { files_checked: 0u64, warnings: [], errors: [] }
+    audit_python_file("scripts/other.py", os_open_bad, mut rep_os)
+    assert rep_os.errors.len() == 1u64 && rep_os.errors[0].contains("O_NOFOLLOW")
+    let rep_vlm_io = GuardrailReport { files_checked: 0u64, warnings: [], errors: [] }
+    audit_python_file("scripts/vlm_io.py", os_open_bad, mut rep_vlm_io)
+    assert rep_vlm_io.errors.is_empty()
+
+    // 4. Nested scripts/sub/bad.py audited in MemFs while __pycache__ is skipped
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("ws_nested_py/scripts/sub")?
+        std.sys.Fs.make_dir_all("ws_nested_py/scripts/__pycache__")?
+        std.sys.write_text("ws_nested_py/scripts/sub/bad.py", "open ('x')\n")?
+        std.sys.write_text("ws_nested_py/scripts/__pycache__/skip.py", "eval('1')\n")?
+        let rep_nested = audit_workspace("ws_nested_py")
+        assert rep_nested.errors.len() == 1u64
+        assert rep_nested.errors[0].contains("scripts/sub/bad.py")
+    }
 }
 

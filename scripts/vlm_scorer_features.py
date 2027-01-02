@@ -7,7 +7,11 @@ import os
 from typing import Any
 
 from PIL import Image
-from vlm_io import l2_normalize, sha256_file_chunked
+from vlm_io import (
+    l2_normalize,
+    open_regular_nofollow_reader,
+    sha256_file_chunked,
+)
 from vlm_onnx_backend import (
     VlmUnavailableError,
     get_runtime,
@@ -51,16 +55,10 @@ __all__ = [
 
 
 def _check_image_file_size(image_path: str) -> None:
-    if os.path.islink(image_path):
-        raise ValueError(f"symlink not allowed for image: {image_path}")
-    if not os.path.isfile(image_path):
-        raise FileNotFoundError(f"image not found: {image_path}")
-    file_size = os.path.getsize(image_path)
-    if file_size > MAX_IMAGE_FILE_BYTES:
-        raise ValueError(
-            f"image file exceeds {MAX_IMAGE_FILE_BYTES} byte cap "
-            f"({file_size} bytes): {image_path}"
-        )
+    with open_regular_nofollow_reader(
+        image_path, MAX_IMAGE_FILE_BYTES, label="image"
+    ):
+        pass
 
 
 def compute_file_sha256(path: str) -> str:
@@ -144,24 +142,26 @@ def encode_image_visual_features(
     model_version: str,
     repo_root: str | None = None,
 ) -> dict[str, Any]:
-    _check_image_file_size(image_path)
-    with Image.open(image_path) as raw_im:
-        orig_w, orig_h = raw_im.size
-        if orig_w <= 0 or orig_h <= 0:
-            raise ValueError(f"invalid image dimensions: {orig_w}x{orig_h}")
-        if (
-            Image.MAX_IMAGE_PIXELS is not None
-            and orig_w * orig_h > Image.MAX_IMAGE_PIXELS
-        ):
-            raise Image.DecompressionBombError(
-                f"image size ({orig_w * orig_h} pixels) exceeds limit of "
-                f"{Image.MAX_IMAGE_PIXELS} pixels"
-            )
-        png_meta = _extract_png_text_meta(raw_im)
-        rgb = raw_im.convert("RGB")
-        stats = _compute_basic_pixel_stats(rgb, orig_w, orig_h, png_meta)
-        runtime = get_runtime(repo_root)
-        embedding = runtime.encode_image_pil(rgb)
+    with open_regular_nofollow_reader(
+        image_path, MAX_IMAGE_FILE_BYTES, label="image"
+    ) as img_fp:
+        with Image.open(img_fp) as raw_im:
+            orig_w, orig_h = raw_im.size
+            if orig_w <= 0 or orig_h <= 0:
+                raise ValueError(f"invalid image dimensions: {orig_w}x{orig_h}")
+            if (
+                Image.MAX_IMAGE_PIXELS is not None
+                and orig_w * orig_h > Image.MAX_IMAGE_PIXELS
+            ):
+                raise Image.DecompressionBombError(
+                    f"image size ({orig_w * orig_h} pixels) exceeds limit of "
+                    f"{Image.MAX_IMAGE_PIXELS} pixels"
+                )
+            png_meta = _extract_png_text_meta(raw_im)
+            rgb = raw_im.convert("RGB")
+    stats = _compute_basic_pixel_stats(rgb, orig_w, orig_h, png_meta)
+    runtime = get_runtime(repo_root)
+    embedding = runtime.encode_image_pil(rgb)
 
     return {
         "model_version": model_version,

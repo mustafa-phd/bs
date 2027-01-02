@@ -171,3 +171,83 @@ def test_vlm_io_atomic_write_uses_unpredictable_temp_and_cleans_up_on_error(
     assert seen_tmp and not Path(seen_tmp).exists()
     assert dst.read_text(encoding="utf-8") == '{"ok":1}'
 
+
+def test_open_regular_nofollow_reader_enforces_nofollow_fstat_and_cap(
+    tmp_path: Path,
+) -> None:
+    real_file = tmp_path / "data.bin"
+    real_file.write_bytes(b"bloodshot-fd-test")
+
+    with vlm_io.open_regular_nofollow_reader(real_file, 1024, label="image") as fp:
+        assert fp.fileno() >= 0
+        assert fp.read() == b"bloodshot-fd-test"
+    assert fp.closed
+
+    link_file = tmp_path / "link.bin"
+    os.symlink(real_file, link_file)
+    with pytest.raises(ValueError, match="symlink not allowed"):
+        with vlm_io.open_regular_nofollow_reader(link_file, 1024, label="image"):
+            pass
+
+    fifo = tmp_path / "pipe.fifo"
+    os.mkfifo(fifo)
+    with pytest.raises(ValueError, match="not a regular file"):
+        with vlm_io.open_regular_nofollow_reader(fifo, 1024, label="image"):
+            pass
+
+    with pytest.raises(ValueError, match="exceeds byte cap"):
+        with vlm_io.open_regular_nofollow_reader(real_file, 4, label="image"):
+            pass
+
+    with pytest.raises(FileNotFoundError):
+        with vlm_io.open_regular_nofollow_reader(
+            tmp_path / "missing.png", 1024, label="image"
+        ):
+            pass
+
+
+def test_encode_image_visual_features_uses_nofollow_fd_not_raw_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PIL import Image
+    import vlm_scorer_features as features
+
+    img_path = tmp_path / "plate.png"
+    Image.new("RGB", (64, 64), (80, 120, 160)).save(img_path, format="PNG")
+
+    seen_targets: list[object] = []
+    real_open = Image.open
+
+    def _spy_open(fp: object, *args: object, **kwargs: object) -> Image.Image:
+        seen_targets.append(fp)
+        return real_open(fp, *args, **kwargs)  # type: ignore[arg-type]
+
+    class _FakeRuntime:
+        def encode_image_pil(self, _rgb: Image.Image) -> list[float]:
+            return [1.0, 0.0]
+
+    monkeypatch.setattr(Image, "open", _spy_open)
+    monkeypatch.setattr(features, "get_runtime", lambda _root=None: _FakeRuntime())
+
+    rec = features.encode_image_visual_features(
+        str(img_path), "a" * 64, "siglip-test", repo_root=str(tmp_path)
+    )
+    assert rec["embedding"] == [1.0, 0.0]
+    assert len(seen_targets) == 1
+    target = seen_targets[0]
+    assert not isinstance(target, (str, bytes, os.PathLike))
+    assert hasattr(target, "fileno")
+
+    # Symlink and directory are rejected atomically without reaching Image.open
+    sym_img = tmp_path / "sym_plate.png"
+    os.symlink(img_path, sym_img)
+    with pytest.raises(ValueError, match="symlink not allowed"):
+        features.encode_image_visual_features(str(sym_img), "a" * 64, "siglip-test")
+
+    dir_img = tmp_path / "dir_plate.png"
+    dir_img.mkdir()
+    with pytest.raises(ValueError, match="not a regular file"):
+        features.encode_image_visual_features(str(dir_img), "a" * 64, "siglip-test")
+
+    assert len(seen_targets) == 1
+
