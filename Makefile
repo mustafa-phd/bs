@@ -135,13 +135,10 @@ preflight: standards
 	              "$(QC_BIN_DIR)/bs_audio_master" beat-grid --manifest "$$live_beat_grid" >/dev/null; \
 	            fi; ) & ep_pids+=($$!); \
 	          "$(QC_BIN_DIR)/bs_retention_qa" audit --episode "$$ep_dir" --live-lint "$$ll" --live-layout "$$ly" --live-timeline "$$lt" $${ret_flags[@]+"$${ret_flags[@]}"} & ep_pids+=($$!); \
-	          ( if [ -z "$${FILM:-}" ]; then \
-	              "$(QC_BIN_DIR)/bs_preflight" preflight "$$ep_bin" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)" --lint-file "$$ll" --skip-dump-layout --report-out "$$pf_stage" $${sb[@]+"$${sb[@]}"}; \
-	            else \
-	              ld=$$($(PYTHON) scripts/qc_make_helper.py lint-defects "$$ll"); \
-	              printf '{"verify_ran":false,"verify_clean":false,"sandbox_bypass":false,"lint_defects":%s}\n' "$$ld" >"$$pf_stage"; \
-	            fi; \
-	            $(PYTHON) scripts/qc_make_helper.py init-preflight-report "$$pf_stage" "$$ep_dir/preflight_report.json"; ) & ep_pids+=($$!); \
+	          if [ -z "$${FILM:-}" ]; then \
+	            ( "$(QC_BIN_DIR)/bs_preflight" preflight "$$ep_bin" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)" --lint-file "$$ll" --skip-dump-layout --report-out "$$pf_stage" $${sb[@]+"$${sb[@]}"}; \
+	              $(PYTHON) scripts/qc_make_helper.py init-preflight-report "$$pf_stage" "$$ep_dir/preflight_report.json"; ) & ep_pids+=($$!); \
+	          fi; \
 	          "$(QC_BIN_DIR)/bs_lookdev" preflight --at "$(PREVIEW_STILLS)" --episode "$$ep_dir" & ep_pids+=($$!); \
 	          "$(SQC)" check-episode-pngs "$$ep_dir" & ep_pids+=($$!); \
 	          "$(BSQ)" episode-live "$$ep_dir" --strict-cicp & ep_pids+=($$!); \
@@ -159,7 +156,16 @@ preflight: standards
 	    fi; done; \
 	  [ "$$ep_lookdev_ran" -eq 1 ] || "$(QC_BIN_DIR)/bs_lookdev" preflight --at "$(PREVIEW_STILLS)" || pf_rc=1; \
 	  [ "$$audit_ws_ran" -eq 1 ] || OMP_THREAD_LIMIT=1 "$(BSQ)" audit-workspace . --qc-bin-dir "$(QC_BIN_DIR)" "$${ocr_flags[@]}" || pf_rc=1; \
-	  [ -z "$${FILM:-}" ] || "$(BPF)" preflight "$$FILM" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)" $${sb[@]+"$${sb[@]}"} || pf_rc=1; \
+	  if [ -n "$${FILM:-}" ]; then \
+	    film_pf_stage="$$pf_log_dir/film_pf_stage.json"; \
+	    "$(BPF)" preflight "$$FILM" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)" --report-out "$$film_pf_stage" $${sb[@]+"$${sb[@]}"} || pf_rc=1; \
+	    if [ -s "$$film_pf_stage" ]; then \
+	      for ep in videos/*/episode.json; do [ -f "$$ep" ] || continue; ep_dir=$$(dirname "$$ep"); \
+	        [ -f "$$ep_dir/package.blood" ] || continue; \
+	        $(PYTHON) scripts/qc_make_helper.py init-preflight-report "$$film_pf_stage" "$$ep_dir/preflight_report.json" || pf_rc=1; \
+	      done; \
+	    fi; \
+	  fi; \
 	  if ! wait "$$p_geom"; then pf_rc=1; echo "=== FAIL: geom-qa ===" >&2; cat "$$pf_log_dir/geom.log" >&2; else cat "$$pf_log_dir/geom.log"; fi; \
 	  if ! wait "$$p_test"; then pf_rc=1; echo "=== FAIL: test ===" >&2; cat "$$pf_log_dir/test.log" >&2; else cat "$$pf_log_dir/test.log"; fi; \
 	  exit "$$pf_rc"
