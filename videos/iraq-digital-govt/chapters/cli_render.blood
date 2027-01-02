@@ -4,65 +4,6 @@ namespace bs.iraq_digital_govt
 
 priv const MANIFEST_SAMPLE_RATE_HZ: u64 = 48000u64
 
-/// Beat-locked audio cue matching `bs.audio_master.SyncedAudioCue` and `BeatGridCueSpec`.
-@derive(std.Json)
-pub struct EpisodeSyncedAudioCue {
-    pub name: str
-    pub bus: str
-    pub beat: u64
-    pub start_ns: u64
-    pub start_sample: u64
-    pub gain_db: f64
-}
-
-/// Sample window spec matching `bs.audio_master.SampleWindowSpec`.
-@derive(Copy, std.Json)
-pub struct EpisodeSampleWindowSpec {
-    pub start_sample: u64
-    pub length_samples: u64
-}
-
-/// Deterministic sidechain ducking config matching `bs.audio_master.DuckingConfig` (`WCAG 2.2 SC 1.4.7`).
-@derive(std.Json)
-pub struct EpisodeDuckingConfig {
-    pub standard: str = "WCAG 2.2 SC 1.4.7"
-    pub speech_bus_db: f64 = 0.0
-    pub music_idle_db: f64 = -12.0
-    pub sfx_idle_db: f64 = -12.0
-    pub music_ducked_db: f64 = -22.0
-    pub dialogue_threshold_db: f64 = -36.0
-    pub attack_ms: f64 = 25.0
-    pub release_ms: f64 = 250.0
-    pub ratio: f64 = 8.0
-    pub speech_separation_db: f64 = 22.0
-}
-
-/// Speech-active ducking window derived from `captions/ar.srt` (excluding non-speech `[...]` cue tags).
-@derive(Copy, std.Json)
-pub struct EpisodeSpeechDuckingWindow {
-    pub cue_index: u64
-    pub start_ns: u64
-    pub end_ns: u64
-    pub start_sample: u64
-    pub end_sample: u64
-    pub music_gain_db: f64
-}
-
-/// Live episode `BeatGridManifest` compatible with `bs_audio_master beat-grid --manifest`.
-@derive(std.Json)
-pub struct EpisodeBeatGridManifest {
-    pub video_slug: str
-    pub bpm: f64
-    pub sample_rate_hz: u64
-    pub cues: Vec<EpisodeSyncedAudioCue>
-    pub silence_windows: Vec<EpisodeSampleWindowSpec>
-    pub loop_windows: Vec<EpisodeSampleWindowSpec>
-    pub max_loop_step_delta: f64
-    pub check_whole_file_loop: bool
-    pub ducking: EpisodeDuckingConfig
-    pub speech_windows: Vec<EpisodeSpeechDuckingWindow>
-}
-
 priv fn parse_srt_u64(raw: str) -> Option<u64> {
     try { .Some(std.num.parse_u64(raw.trim())?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
 }
@@ -95,37 +36,21 @@ priv fn is_non_speech_srt_tag(cleaned: str) -> bool {
     cleaned.is_empty() || (cleaned.starts_with("[") && cleaned.ends_with("]"))
 }
 
-priv fn ns_to_sample_48k(t_ns: u64) -> u64 {
-    std.f64.round((t_ns.to_f64() / 1000000000.0) * MANIFEST_SAMPLE_RATE_HZ.to_f64()).to_u64()
-}
-
-/// Derives deterministic `WCAG 2.2 SC 1.4.7` speech-active ducking windows from SRT caption text,
-/// excluding non-speech cue tags such as `[موسيقى تمهيدية]`.
-pub fn parse_srt_speech_ducking_windows(
-    srt_text: str,
-    ducking: EpisodeDuckingConfig,
-) -> Vec<EpisodeSpeechDuckingWindow> {
-    let windows: Vec<EpisodeSpeechDuckingWindow> = []
+/// Parses spoken dialogue spans from SRT caption text, excluding non-speech cue tags
+/// such as `[موسيقى تمهيدية]`, for `bs.audio_master.build_beat_grid_manifest_from_pacing`.
+pub fn parse_srt_dialogue_spans(srt_text: str) -> Vec<bs.retention.DialogueSpan> {
+    let spans: Vec<bs.retention.DialogueSpan> = []
     let has_ts = false
     let start_ns = 0u64
     let end_ns = 0u64
     let lines_buf: Vec<str> = []
-    let cue_idx = 0u64
     for line in srt_text.lines() {
         let t = line.trim().replace("\u{feff}", "")
         if t.is_empty() {
             if has_ts {
                 let cleaned = clean_srt_caption_text(std.text.join(lines_buf, " "))
                 if !is_non_speech_srt_tag(cleaned) && end_ns > start_ns {
-                    cue_idx += 1u64
-                    windows.push(EpisodeSpeechDuckingWindow {
-                        cue_index: cue_idx,
-                        start_ns,
-                        end_ns,
-                        start_sample: ns_to_sample_48k(start_ns),
-                        end_sample: ns_to_sample_48k(end_ns),
-                        music_gain_db: ducking.music_ducked_db,
-                    })
+                    spans.push(bs.retention.DialogueSpan { start_ns, end_ns })
                 }
                 has_ts = false
                 lines_buf = []
@@ -149,31 +74,22 @@ pub fn parse_srt_speech_ducking_windows(
     if has_ts {
         let cleaned = clean_srt_caption_text(std.text.join(lines_buf, " "))
         if !is_non_speech_srt_tag(cleaned) && end_ns > start_ns {
-            cue_idx += 1u64
-            windows.push(EpisodeSpeechDuckingWindow {
-                cue_index: cue_idx,
-                start_ns,
-                end_ns,
-                start_sample: ns_to_sample_48k(start_ns),
-                end_sample: ns_to_sample_48k(end_ns),
-                music_gain_db: ducking.music_ducked_db,
-            })
+            spans.push(bs.retention.DialogueSpan { start_ns, end_ns })
         }
     }
-    windows
+    spans
 }
 
-/// Builds the live episode `BeatGridManifest` with beat-locked `SyncedAudioCue` entries
-/// (`interrupt_4_8s` SFX hits, `focus_burst_25_35s` risers, `chapter_reset_150_210s` accents)
-/// and `WCAG 2.2 SC 1.4.7` dialogue ducking windows derived from `captions/ar.srt`.
+/// Builds the canonical episode `bs.audio_beat_grid.BeatGridManifest` by delegating directly to
+/// `bs.audio_beat_grid.build_beat_grid_manifest_from_pacing`, deriving beat-locked cues,
+/// non-empty `silence_windows`, non-empty `loop_windows`, and `WCAG 2.2 SC 1.4.7`
+/// dialogue ducking windows from `captions/ar.srt`.
 pub fn build_episode_beat_grid_manifest(
     controls: bs.params.ShotControls,
     backend: bs.scene.RenderBackend,
-) -> EpisodeBeatGridManifest needs { std.sys.Fs } fails { bs.security.GuardedReadError } {
+) -> bs.audio_beat_grid.BeatGridManifest needs { std.sys.Fs } fails { bs.security.GuardedReadError } {
     let cadence = build_live_retention_cadence(controls, backend)
-    let grid = bs.timing.BeatGrid.new(EPISODE_BPM)
-    let period_ns = grid.period_s() * 1000000000.0
-    let cues: Vec<EpisodeSyncedAudioCue> = []
+    let score_cues: Vec<bs.retention.ScoreCue> = []
     for ev in cadence.timeline.events {
         let (prefix, bus, gain_db): (str, str, f64) = match ev.kind {
             "interrupt_4_8s" => ("sfx_hit", "sfx", -6.0)
@@ -182,35 +98,35 @@ pub fn build_episode_beat_grid_manifest(
             _ => ("", "", 0.0)
         }
         if prefix.is_empty() { continue }
-        let snapped_ns = grid.snap_ns(ev.t_ns)
-        let beat = std.f64.round(snapped_ns.to_f64() / period_ns).to_u64()
-        let start_ns = grid.beat_ns(beat)
-        let start_sample = std.f64.round(grid.beat_s(beat) * MANIFEST_SAMPLE_RATE_HZ.to_f64()).to_u64()
-        cues.push(EpisodeSyncedAudioCue {
-            name: "${prefix}_${ev.id}",
+        score_cues.push(bs.retention.ScoreCue {
+            sfx_name: "${prefix}_${ev.id}",
             bus,
-            beat,
-            start_ns,
-            start_sample,
+            t_ns: ev.t_ns,
             gain_db,
         })
     }
-    let ducking = EpisodeDuckingConfig {}
     let srt_path = std.path.join(resolve_episode_repo_root(), "videos/iraq-digital-govt/captions/ar.srt")
     let srt_raw = bs.security.read_text_guarded(srt_path)?
-    let speech_windows = parse_srt_speech_ducking_windows(srt_raw, ducking)
-    EpisodeBeatGridManifest {
+    let dialogue_spans = parse_srt_dialogue_spans(srt_raw)
+    let plan = bs.retention.PacingPlan {
         video_slug: EPISODE_SLUG,
-        bpm: EPISODE_BPM,
-        sample_rate_hz: MANIFEST_SAMPLE_RATE_HZ,
-        cues,
-        silence_windows: [],
-        loop_windows: [],
-        max_loop_step_delta: 0.01,
-        check_whole_file_loop: true,
-        ducking,
-        speech_windows,
+        duration_ns: cadence.duration_ns,
+        fps: EPISODE_FPS,
+        grid: bs.timing.BeatGrid.new(EPISODE_BPM),
+        events: [],
+        seq_cues: [],
+        transitions: [],
+        score_cues,
+        dialogue_spans,
+        mix: bs.retention.MixGraphPlan {},
+        early_ending_cue_ns: .None,
+        ending_guard_s: cadence.ending_guard_s,
+        chapters: cadence.timeline.chapters,
     }
+    bs.audio_beat_grid.build_beat_grid_manifest_from_pacing(
+        plan,
+        bs.audio_beat_grid.BeatGridBuildOptions { sample_rate_hz: MANIFEST_SAMPLE_RATE_HZ },
+    )
 }
 
 priv fn collect_flag_values(args: Vec<str>, flag: str) -> Vec<str> {

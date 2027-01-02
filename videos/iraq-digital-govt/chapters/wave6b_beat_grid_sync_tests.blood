@@ -1,0 +1,98 @@
+/// Wave 6B regression tests for:
+/// 1. Episode beat-grid manifest delegation to `bs.audio_master.build_beat_grid_manifest_from_pacing`
+///    emitting non-empty `silence_windows` and `loop_windows` (`3923c618`).
+/// 2. Chapter 1 `episode.json` `lip_sync_cues`, `episode_facts.blood` `ch01_shot_specs()`, and
+///    `captions/ar.srt` zero-drift alignment under Wave 5C token-level stem matching (`9f6971a4`).
+namespace bs.iraq_digital_govt
+
+test "wave6b parse_srt_dialogue_spans excludes non-speech tags and preserves chronological spans" {
+    let sample_srt = "1\n00:00:00,000 --> 00:00:02,345\n\u{2067}معاملتك وفلوسك، الاثنين محور الاختبار.\u{2069}\n\n2\n00:00:02,445 --> 00:00:03,555\n\u{2067}[موسيقى تمهيدية]\u{2069}\n\n3\n00:00:03,655 --> 00:00:07,605\n\u{2067}وزارة الاقتصاد الرقمي الجديدة\u{2069}\n"
+    let spans = parse_srt_dialogue_spans(sample_srt)
+    assert spans.len() == 2u64
+    assert spans[0].start_ns == 0u64
+    assert spans[0].end_ns == 2345000000u64
+    assert spans[1].start_ns == 3655000000u64
+    assert spans[1].end_ns == 7605000000u64
+}
+
+test "wave6b build_episode_beat_grid_manifest delegates to audio_master with non-empty silence and loop windows" {
+    provide { std.sys.Host } {
+        let manifest = build_episode_beat_grid_manifest(bs.params.ShotControls {}, .BloodshotNative)?
+        assert manifest.bpm == EPISODE_BPM
+        assert manifest.sample_rate_hz == 48000u64
+        assert !manifest.cues.is_empty()
+        assert !manifest.silence_windows.is_empty()
+        assert !manifest.loop_windows.is_empty()
+        assert manifest.loop_windows.len() == 14u64
+        assert !manifest.speech_windows.is_empty()
+        let .Some(duck) = manifest.ducking else {
+            assert false
+            return
+        }
+        assert duck.standard == "WCAG 2.2 SC 1.4.7"
+        assert duck.speech_separation_db >= 20.0
+
+        // JSON round-trip through std.json.decode<bs.audio_beat_grid.BeatGridManifest>
+        let encoded = std.json.encode(manifest)
+        let parsed = std.json.decode<bs.audio_beat_grid.BeatGridManifest>(encoded)?
+        assert parsed.cues.len() == manifest.cues.len()
+        assert parsed.silence_windows.len() == manifest.silence_windows.len()
+        assert parsed.loop_windows.len() == manifest.loop_windows.len()
+        assert parsed.speech_windows.len() == manifest.speech_windows.len()
+        assert parsed.silence_windows[0].length_samples > 0u64
+        assert parsed.loop_windows[0].length_samples >= 2u64
+    }
+}
+
+test "wave6b ch01 episode.json lip_sync_cues align 1:1 with episode_facts.blood and captions/ar.srt with zero drift" {
+    provide { std.sys.Host } {
+        let root = resolve_episode_repo_root()
+        let ep_dir = std.path.join(root, "videos/iraq-digital-govt")
+        let ep_raw = bs.security.read_text_guarded(std.path.join(ep_dir, "episode.json"))?
+        let ar_srt = bs.security.read_text_guarded(std.path.join(ep_dir, "captions/ar.srt"))?
+        let facts_blood = bs.security.read_text_guarded(std.path.join(ep_dir, "chapters/episode_facts.blood"))?
+        let spec = bs.seo.parse_episode_spec(ep_raw)?
+
+        // Verify all 10 Ch01 specs sum to 120.0s and match Ch01 lip_sync_cues timing 1:1
+        let specs = ch01_shot_specs()
+        assert specs.len() == 10u64
+        let ch01_cues: Vec<bs.seo.LipSyncCue> = []
+        for c in spec.lip_sync_cues {
+            if c.chapter_id == "ch-01" {
+                ch01_cues.push(c.clone())
+            }
+        }
+        assert ch01_cues.len() == 10u64
+        let cursor_ns = 0u64
+        for i in 0u64..10u64 {
+            let s = specs[i]
+            let c = ch01_cues[i]
+            let expected_dur_ns = std.f64.round(s.duration_s * 1000000000.0).to_u64()
+            assert c.start_ns == cursor_ns
+            assert c.duration_ns == expected_dur_ns
+            cursor_ns += expected_dur_ns
+        }
+        assert cursor_ns == 120000000000u64
+
+        // Verify zero Bloodshot shot timing/topic drift against episode_facts.blood
+        let bs_issues = bs.seo.validate_bloodshot_chapter_specs(spec, facts_blood)
+        assert bs_issues.is_empty()
+
+        // Verify zero SYNC_CUE_CAPTION_DRIFT across all cues including Ch01
+        let rep = bs.seo.validate_timeline_sync(
+            spec,
+            bs.seo.SyncArtifacts {
+                metadata_seo_md: "",
+                localization_json: "",
+                ar_srt,
+                en_srt: "",
+            },
+        )
+        for iss in rep.issues {
+            assert iss.rule_id != "SYNC_CUE_CAPTION_DRIFT"
+            assert iss.rule_id != "SYNC_CUE_BOUNDS"
+            assert iss.rule_id != "SYNC_CUE_DURATION"
+            assert iss.rule_id != "SYNC_CUE_ORPHAN"
+        }
+    }
+}

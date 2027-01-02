@@ -1,0 +1,297 @@
+/// Pure `BeatGridManifest` schema and constructor deriving non-empty `silence_windows`,
+/// non-empty `loop_windows`, beat-locked cues, and WCAG 2.2 SC 1.4.7 `speech_windows`
+/// directly from `bs.retention.PacingPlan` (`bs.audio_beat_grid`, zero capabilities).
+namespace bs.audio_beat_grid
+
+/// Single beat-locked cue entry in a `beat-grid` manifest JSON file.
+@derive(std.Json)
+pub struct BeatGridCueSpec {
+    pub name: str
+    pub bus: str
+    pub beat: u64
+    pub start_ns: Option<u64> = .None
+    pub start_sample: Option<u64> = .None
+    pub gain_db: f64 = 0.0
+}
+
+/// Inclusive-start sample window `[start_sample, start_sample + length_samples)` in a WAV stem.
+@derive(Copy, std.Json)
+pub struct SampleWindowSpec {
+    pub start_sample: u64
+    pub length_samples: u64
+}
+
+/// Deterministic sidechain ducking config (`WCAG 2.2 SC 1.4.7`).
+@derive(std.Json)
+pub struct BeatGridDuckingSpec {
+    pub standard: str = "WCAG 2.2 SC 1.4.7"
+    pub speech_bus_db: f64 = 0.0
+    pub music_idle_db: f64 = -12.0
+    pub sfx_idle_db: f64 = -12.0
+    pub music_ducked_db: f64 = -22.0
+    pub dialogue_threshold_db: f64 = -36.0
+    pub attack_ms: f64 = 25.0
+    pub release_ms: f64 = 250.0
+    pub ratio: f64 = 8.0
+    pub speech_separation_db: f64 = 0.0
+}
+
+/// Speech-active ducking window derived from episode captions (`WCAG 2.2 SC 1.4.7`).
+@derive(Copy, std.Json)
+pub struct SpeechDuckingWindowSpec {
+    pub cue_index: u64
+    pub start_ns: u64
+    pub end_ns: u64
+    pub start_sample: u64
+    pub end_sample: u64
+    pub music_gain_db: f64
+}
+
+/// Canonical cue manifest JSON accepted by `bs_audio_master beat-grid`.
+@derive(std.Json)
+pub struct BeatGridManifest {
+    pub bpm: f64 = 120.0
+    pub phase_s: f64 = 0.0
+    pub sample_rate_hz: u64 = 48000u64
+    pub cues: Vec<BeatGridCueSpec> = []
+    pub silence_windows: Vec<SampleWindowSpec> = []
+    pub loop_windows: Vec<SampleWindowSpec> = []
+    pub max_loop_step_delta: f64 = 0.01
+    pub check_whole_file_loop: bool = true
+    pub ducking: Option<BeatGridDuckingSpec> = .None
+    pub speech_windows: Vec<SpeechDuckingWindowSpec> = []
+}
+
+/// Configuration options for constructing a verified `BeatGridManifest` from pacing and dialogue spans.
+@derive(std.Json)
+pub struct BeatGridBuildOptions {
+    pub sample_rate_hz: u64 = 48000u64
+    pub max_loop_step_delta: f64 = 0.01
+    pub min_silence_gap_ns: u64 = 100000000u64
+    pub silence_pad_ns: u64 = 25000000u64
+    pub loop_beats: u64 = 4u64
+    pub ducking: BeatGridDuckingSpec = BeatGridDuckingSpec {
+        standard: "WCAG 2.2 SC 1.4.7",
+        speech_bus_db: 0.0,
+        music_idle_db: -12.0,
+        sfx_idle_db: -12.0,
+        music_ducked_db: -22.0,
+        dialogue_threshold_db: -36.0,
+        attack_ms: 25.0,
+        release_ms: 250.0,
+        ratio: 8.0,
+        speech_separation_db: 22.0,
+    }
+}
+
+priv fn ns_to_sample_u64(t_ns: u64, sample_rate_hz: u64) -> u64 {
+    let scaled = std.f64.round((t_ns.to_f64() / 1000000000.0) * sample_rate_hz.to_f64())
+    if !std.f64.is_finite(scaled) || scaled <= 0.0 {
+        0u64
+    } else if scaled >= 18446744073709549568.0 {
+        std.u64.MAX
+    } else {
+        scaled.to_u64()
+    }
+}
+
+priv fn beat_s(bpm: f64, phase_s: f64, beat: u64) -> f64 {
+    phase_s + beat.to_f64() * (60.0 / bpm)
+}
+
+priv fn beat_ns(bpm: f64, phase_s: f64, beat: u64) -> u64 {
+    let scaled = std.f64.round(beat_s(bpm, phase_s, beat) * 1000000000.0)
+    if !std.f64.is_finite(scaled) || scaled <= 0.0 {
+        0u64
+    } else if scaled >= 18446744073709549568.0 {
+        std.u64.MAX
+    } else {
+        scaled.to_u64()
+    }
+}
+
+priv fn beat_sample(bpm: f64, phase_s: f64, sample_rate_hz: u64, beat: u64) -> u64 {
+    let scaled = std.f64.round(beat_s(bpm, phase_s, beat) * sample_rate_hz.to_f64())
+    if !std.f64.is_finite(scaled) || scaled <= 0.0 {
+        0u64
+    } else if scaled >= 18446744073709549568.0 {
+        std.u64.MAX
+    } else {
+        scaled.to_u64()
+    }
+}
+
+priv fn maybe_push_silence_gap(
+    mut out: Vec<SampleWindowSpec>,
+    gap_start_ns: u64,
+    gap_end_ns: u64,
+    pad_left: bool,
+    pad_right: bool,
+    opts: BeatGridBuildOptions,
+    sample_rate_hz: u64,
+    total_samples: u64,
+) {
+    if gap_end_ns <= gap_start_ns {
+        return
+    }
+    let span_ns = gap_end_ns - gap_start_ns
+    if span_ns < opts.min_silence_gap_ns {
+        return
+    }
+    let left_pad = if pad_left { opts.silence_pad_ns } else { 0u64 }
+    let right_pad = if pad_right { opts.silence_pad_ns } else { 0u64 }
+    if left_pad + right_pad >= span_ns {
+        return
+    }
+    let s_ns = gap_start_ns + left_pad
+    let e_ns = gap_end_ns - right_pad
+    let s_smp = std.num.min(ns_to_sample_u64(s_ns, sample_rate_hz), total_samples)
+    let e_smp = std.num.min(ns_to_sample_u64(e_ns, sample_rate_hz), total_samples)
+    if e_smp > s_smp {
+        out.push(SampleWindowSpec {
+            start_sample: s_smp,
+            length_samples: e_smp - s_smp,
+        })
+    }
+}
+
+/// Builds a canonical `BeatGridManifest` directly from a compiled `bs.retention.PacingPlan`,
+/// deriving beat-locked cues, WCAG 2.2 SC 1.4.7 `speech_windows`, non-empty `silence_windows`
+/// from inter-dialogue gaps, and non-empty beat-locked `loop_windows`.
+pub fn build_beat_grid_manifest_from_pacing(
+    plan: bs.retention.PacingPlan,
+    opts: BeatGridBuildOptions,
+) -> BeatGridManifest {
+    let safe_bpm = if std.f64.is_finite(plan.grid.bpm) && plan.grid.bpm > 0.0 {
+        plan.grid.bpm
+    } else {
+        120.0
+    }
+    let safe_phase_s = if std.f64.is_finite(plan.grid.phase_s) && plan.grid.phase_s >= 0.0 {
+        plan.grid.phase_s
+    } else {
+        0.0
+    }
+    let safe_sr = if opts.sample_rate_hz > 0u64 { opts.sample_rate_hz } else { 48000u64 }
+    let period_s = 60.0 / safe_bpm
+    let total_samples = ns_to_sample_u64(plan.duration_ns, safe_sr)
+
+    // 1. Beat-locked cues
+    let cues: Vec<BeatGridCueSpec> = []
+    for sc in plan.score_cues {
+        let t_s = sc.t_ns.to_f64() / 1000000000.0
+        let beat_f = std.f64.round(std.num.max(0.0, (t_s - safe_phase_s) / period_s))
+        let beat = if std.f64.is_finite(beat_f) && beat_f > 0.0 { beat_f.to_u64() } else { 0u64 }
+        let bus = if sc.bus == "dialogue" || sc.bus == "music" || sc.bus == "sfx" {
+            sc.bus.clone()
+        } else {
+            "music"
+        }
+        let gain_db = if std.f64.is_finite(sc.gain_db) { sc.gain_db } else { -12.0 }
+        cues.push(BeatGridCueSpec {
+            name: sc.sfx_name.clone(),
+            bus,
+            beat,
+            start_ns: .Some(beat_ns(safe_bpm, safe_phase_s, beat)),
+            start_sample: .Some(beat_sample(safe_bpm, safe_phase_s, safe_sr, beat)),
+            gain_db,
+        })
+    }
+    if cues.is_empty() {
+        cues.push(BeatGridCueSpec {
+            name: "bed_open",
+            bus: "music",
+            beat: 0u64,
+            start_ns: .Some(beat_ns(safe_bpm, safe_phase_s, 0u64)),
+            start_sample: .Some(beat_sample(safe_bpm, safe_phase_s, safe_sr, 0u64)),
+            gain_db: opts.ducking.music_idle_db,
+        })
+    }
+
+    // 2. WCAG 2.2 SC 1.4.7 ducking config and speech windows
+    let duck = opts.ducking.clone()
+    duck.speech_separation_db = duck.speech_bus_db - duck.music_ducked_db
+    let speech_windows: Vec<SpeechDuckingWindowSpec> = []
+    let cue_idx = 1u64
+    for sp in plan.dialogue_spans {
+        if sp.end_ns <= sp.start_ns { continue }
+        let s_smp = ns_to_sample_u64(sp.start_ns, safe_sr)
+        let e_smp = ns_to_sample_u64(sp.end_ns, safe_sr)
+        if e_smp <= s_smp { continue }
+        speech_windows.push(SpeechDuckingWindowSpec {
+            cue_index: cue_idx,
+            start_ns: sp.start_ns,
+            end_ns: sp.end_ns,
+            start_sample: s_smp,
+            end_sample: e_smp,
+            music_gain_db: duck.music_ducked_db,
+        })
+        cue_idx += 1u64
+    }
+
+    // 3. Non-empty silence windows derived from inter-dialogue gaps
+    let silence_windows: Vec<SampleWindowSpec> = []
+    if plan.dialogue_spans.is_empty() {
+        if total_samples > 0u64 {
+            let win_len = std.num.min(total_samples, std.num.max(1u64, safe_sr / 20u64))
+            silence_windows.push(SampleWindowSpec { start_sample: 0u64, length_samples: win_len })
+        }
+    } else {
+        let first = plan.dialogue_spans[0]
+        maybe_push_silence_gap(mut silence_windows, 0u64, first.start_ns, false, true, opts, safe_sr, total_samples)
+        for i in 1u64..plan.dialogue_spans.len() {
+            let prev = plan.dialogue_spans[i - 1u64]
+            let cur = plan.dialogue_spans[i]
+            maybe_push_silence_gap(mut silence_windows, prev.end_ns, cur.start_ns, true, true, opts, safe_sr, total_samples)
+        }
+        let last = plan.dialogue_spans[plan.dialogue_spans.len() - 1u64]
+        maybe_push_silence_gap(mut silence_windows, last.end_ns, plan.duration_ns, true, false, opts, safe_sr, total_samples)
+        if silence_windows.is_empty() && total_samples > 0u64 {
+            let fallback_len = std.num.min(total_samples, std.num.max(1u64, safe_sr / 200u64))
+            let start_s = if total_samples > fallback_len { total_samples - fallback_len } else { 0u64 }
+            silence_windows.push(SampleWindowSpec { start_sample: start_s, length_samples: fallback_len })
+        }
+    }
+
+    // 4. Non-empty beat-locked loop windows derived from chapter/pacing spans
+    let loop_windows: Vec<SampleWindowSpec> = []
+    let loop_beats = std.num.max(1u64, opts.loop_beats)
+    let raw_loop_s = loop_beats.to_f64() * period_s
+    let raw_loop_f = std.f64.round(raw_loop_s * safe_sr.to_f64())
+    let raw_loop_len = if !std.f64.is_finite(raw_loop_f) || raw_loop_f <= 0.0 {
+        0u64
+    } else if raw_loop_f >= 18446744073709549568.0 {
+        std.u64.MAX
+    } else {
+        raw_loop_f.to_u64()
+    }
+    let loop_len = std.num.min(total_samples, std.num.max(2u64, raw_loop_len))
+    if !plan.chapters.is_empty() && total_samples >= 2u64 {
+        for ch in plan.chapters {
+            let start_s = ns_to_sample_u64(ch.start_ns, safe_sr)
+            if start_s + 2u64 > total_samples { continue }
+            let ch_end = std.num.min(total_samples, ns_to_sample_u64(ch.start_ns + ch.duration_ns, safe_sr))
+            let avail = if ch_end > start_s { ch_end - start_s } else { total_samples - start_s }
+            let len = std.num.min(loop_len, avail)
+            if len >= 2u64 {
+                loop_windows.push(SampleWindowSpec { start_sample: start_s, length_samples: len })
+            }
+        }
+    }
+    if loop_windows.is_empty() && total_samples >= 2u64 {
+        loop_windows.push(SampleWindowSpec { start_sample: 0u64, length_samples: loop_len })
+    }
+
+    BeatGridManifest {
+        bpm: safe_bpm,
+        phase_s: safe_phase_s,
+        sample_rate_hz: safe_sr,
+        cues,
+        silence_windows,
+        loop_windows,
+        max_loop_step_delta: opts.max_loop_step_delta,
+        check_whole_file_loop: false,
+        ducking: .Some(duck),
+        speech_windows,
+    }
+}
