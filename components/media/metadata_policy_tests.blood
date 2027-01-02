@@ -209,3 +209,127 @@ test "score_candidate_pool_vlm admits a synthetic 75 MiB PNG plate under 100 MiB
         assert(scores.lookup(pkey) is .Some(sc) && sc.similarity >= 0.78)
     }
 }
+
+test "VLM scoring and selection honor custom HostAllowlist and reject unlisted hosts" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Random.Fixed } {
+        let repo = "ws_vlm_custom_allow"
+        std.sys.Fs.make_dir_all("$repo/assets/plates")?
+        std.sys.Fs.make_dir_all("$repo/.blood-cache")?
+        let allowed_sha = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        let unlisted_sha = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        let allowed_rel = "assets/plates/wikimedia_commons_dddddddddddd.png"
+        let unlisted_rel = "assets/plates/wikimedia_commons_eeeeeeeeeeee.png"
+        let allowed_abs = std.path.join(repo, allowed_rel)
+        let unlisted_abs = std.path.join(repo, unlisted_rel)
+        std.sys.Fs.write(allowed_abs, [137u8, 80u8, 78u8, 71u8])?
+        std.sys.Fs.write(unlisted_abs, [137u8, 80u8, 78u8, 71u8])?
+
+        let custom_list = bs.security.HostAllowlist.from_config(bs.security.DomainAllowlistConfig {
+            schema_version: "1.0.0",
+            require_https: true,
+            allow_redirects_to_unlisted_hosts: false,
+            max_redirects: 3u64,
+            max_megapixels: 64u64,
+            max_bytes: bs.security.DEFAULT_MAX_IMAGE_BYTES,
+            max_plate_bytes: bs.security.DEFAULT_MAX_PLATE_BYTES,
+            allowed_hosts: ["media.custom-archive.example"],
+            denied_hosts: [],
+            denied_cidrs: [],
+        })?
+
+        let plan = ShotPlan {
+            schema_version: "1.0.0",
+            video_slug: "ep_custom_allow",
+            shots: [
+                ShotRequest {
+                    shot_id: "s01_75m",
+                    prompt: "modern datacenter server racks aisle",
+                    required_tags: ["datacenter", "server"],
+                    negative_tags: [],
+                    role: "background_8k",
+                    prefer_8k: true,
+                },
+            ],
+        }
+        let allowed_cand = MediaCandidate {
+            candidate_id: "custom_ok",
+            provider: "wikimedia_commons",
+            role: "background_8k",
+            source_url: "https://media.custom-archive.example/plates/server_room.png",
+            creator: "Author",
+            license: "CC0",
+            width: 3840u64,
+            height: 2160u64,
+            color_space: "ITU-R BT.709",
+            pix_fmt: "yuv420p",
+            color_range: "tv",
+            hdr_enabled: false,
+            sha256: allowed_sha,
+            tags: ["datacenter", "server"],
+            sharpness_score: 0.94,
+            byte_size: 4000000u64,
+            redirect_hops: [],
+            cluster_id: "datacenter_servers",
+        }
+        let unlisted_cand = MediaCandidate {
+            candidate_id: "unlisted_bad",
+            provider: "wikimedia_commons",
+            role: "background_8k",
+            source_url: "https://unlisted.example.org/plates/server_room.png",
+            creator: "Author",
+            license: "CC0",
+            width: 3840u64,
+            height: 2160u64,
+            color_space: "ITU-R BT.709",
+            pix_fmt: "yuv420p",
+            color_range: "tv",
+            hdr_enabled: false,
+            sha256: unlisted_sha,
+            tags: ["datacenter", "server"],
+            sharpness_score: 0.99,
+            byte_size: 4000000u64,
+            redirect_hops: [],
+            cluster_id: "datacenter_servers",
+        }
+
+        // Unlisted host alone must produce 0 VLM batch items and 0 manifest mappings (fail closed)
+        let unlisted_scores = score_candidate_pool_vlm_with_allowlist(plan, [unlisted_cand.clone()], repo, "mock_vlm_scorer", custom_list)?
+        assert unlisted_scores.is_empty()
+        let unlisted_manifest = build_media_manifest_with_vlm_and_allowlist(plan, [unlisted_cand.clone()], unlisted_scores, VLM_RERANK_MIN_SIMILARITY, custom_list)
+        assert unlisted_manifest.mappings.is_empty()
+
+        // Custom allowlisted host passes scoring, selection, and manifest building
+        let scores = provide {
+            MockVlmEchoProcess("$repo/.blood-cache/bs_media_vlm_mock", allowed_abs.clone()),
+        } {
+            score_candidate_pool_vlm_with_allowlist(plan, [allowed_cand.clone(), unlisted_cand.clone()], repo, "mock_vlm_scorer", custom_list)?
+        }
+        let ok_pkey = vlm_pair_key("s01_75m", allowed_rel)
+        let bad_pkey = vlm_pair_key("s01_75m", unlisted_rel)
+        let manual_scores = Map.new<str, VlmCandidateScore>()
+        manual_scores.insert(ok_pkey.clone(), VlmCandidateScore { similarity: 0.91, negative_hit: "" })
+        manual_scores.insert(bad_pkey.clone(), VlmCandidateScore { similarity: 0.99, negative_hit: "" })
+        assert !scores.is_empty()
+        assert scores.lookup(bad_pkey) is .None
+
+        let selected = select_best_candidate_with_opts_and_allowlist(
+            plan.shots[0],
+            [allowed_cand.clone(), unlisted_cand.clone()],
+            Map.new(),
+            manual_scores,
+            CandidateSelectOpts { min_vlm_similarity: VLM_RERANK_MIN_SIMILARITY },
+            .Some(custom_list.clone()),
+        )
+        assert selected is .Some(sm) && sm.source_url == allowed_cand.source_url
+
+        let manifest = build_media_manifest_with_vlm_and_allowlist(
+            plan,
+            [allowed_cand.clone(), unlisted_cand.clone()],
+            manual_scores,
+            VLM_RERANK_MIN_SIMILARITY,
+            custom_list,
+        )
+        assert manifest.mappings.len() == 1u64
+        assert manifest.mappings[0].source_url == allowed_cand.source_url
+    }
+}
