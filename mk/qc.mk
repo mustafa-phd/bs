@@ -5,7 +5,7 @@ qc: qc-bins preflight
 	  ( set -euo pipefail; dig=$$(mktemp); ll=$$(mktemp); ld_rep=$$(mktemp); qa_rep=$$(mktemp); perc_tmp=$$(mktemp); trap 'rm -f "$$dig" "$$ll" "$$ld_rep" "$$qa_rep" "$$perc_tmp"' EXIT; \
 	    IFS=$$'\t' read -r has_mp4 has_stems _ <<< "$$($(PYTHON) scripts/qc_make_helper.py detect-media "$$ep_dir")"; \
 	    lookdev_flags=(); mp4_f=(); std_f=(); audio_f=(); sb=(); \
-	    if [ "$${ALLOW_INCOMPLETE_SANDBOX:-0}" = "1" ]; then echo "NON-RELEASE SANDBOX BYPASS [ALLOW_INCOMPLETE_SANDBOX=1]: qc $$ep_dir" >&2; lookdev_flags+=(--allow-incomplete-sandbox); sb+=(--allow-incomplete-sandbox); else lookdev_flags+=(--require-bloodshot-cli); fi; \
+	    if [ "$${STRICT_MEDIA:-0}" != "1" ] && [ "$${ALLOW_INCOMPLETE_SANDBOX:-0}" = "1" ]; then echo "NON-RELEASE SANDBOX BYPASS [ALLOW_INCOMPLETE_SANDBOX=1]: qc $$ep_dir" >&2; lookdev_flags+=(--allow-incomplete-sandbox); sb+=(--allow-incomplete-sandbox); else lookdev_flags+=(--require-bloodshot-cli); fi; \
 	    if [ "$${STRICT_MEDIA:-0}" != "1" ] && [ "$$has_mp4" = "0" ]; then lookdev_flags+=(--allow-stills-only); mp4_f+=(--allow-empty); std_f+=(--allow-stills-only); fi; \
 	    if [ "$${STRICT_MEDIA:-0}" != "1" ] && [ "$$has_mp4" = "0" ] && [ "$$has_stems" = "0" ]; then audio_f+=(--allow-stills-only); fi; \
 	    ep_e=$$(sed -n 's/^[[:space:]]*entry:[[:space:]]*"\([^"]*\)".*/\1/p' "$$ep_dir/package.blood" 2>/dev/null | head -n1); [ -n "$$ep_e" ] && { "$(QC_BIN_DIR)/ep_$$(printf '%s' "$$ep_e" | tr '.-' '__')" --lint --json >"$$ll" || true; }; \

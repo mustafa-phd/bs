@@ -100,7 +100,7 @@ preflight: standards
 	  $(MAKE) --no-print-directory test BLOOD_TEST_MODE="$(BLOOD_TEST_MODE)" >"$$pf_log_dir/test.log" 2>&1 & p_test=$$!; \
 	  $(MAKE) --no-print-directory geom-qa >"$$pf_log_dir/geom.log" 2>&1 & p_geom=$$!; \
 	  sb=(); ocr_flags=(); \
-	  if [ "$${ALLOW_INCOMPLETE_SANDBOX:-0}" = "1" ]; then echo "NON-RELEASE SANDBOX BYPASS [ALLOW_INCOMPLETE_SANDBOX=1]: preflight bypass" >&2; sb+=(--allow-incomplete-sandbox); ocr_flags+=(--allow-incomplete-sandbox); else ocr_flags+=(--require-ocr); fi; \
+	  if [ "$${STRICT_MEDIA:-0}" != "1" ] && [ "$${ALLOW_INCOMPLETE_SANDBOX:-0}" = "1" ]; then echo "NON-RELEASE SANDBOX BYPASS [ALLOW_INCOMPLETE_SANDBOX=1]: preflight bypass" >&2; sb+=(--allow-incomplete-sandbox); ocr_flags+=(--allow-incomplete-sandbox); else ocr_flags+=(--require-ocr); fi; \
 	  ep_count=0; for ep in videos/*/episode.json; do [ -f "$$ep" ] && ep_count=$$((ep_count + 1)); done; \
 	  ep_lookdev_ran=0; audit_ws_ran=0; \
 	  for ep in videos/*/episode.json; do [ -f "$$ep" ] || continue; ep_dir=$$(dirname "$$ep"); \
