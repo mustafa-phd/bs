@@ -30,6 +30,8 @@ priv fn scan_top_level_boxes_fd(
     file_len: u64,
 ) -> TopStripPlan needs { std.sys.Fs } fails { Mp4StripError } {
     let boxes: Vec<TopLevelBox> = []
+    let rewritten_boxes: Vec<Vec<u8>> = []
+    let buffered_top_bytes: u64 = 0u64
     let removed: Vec<RemovedRange> = []
     let has_moov = false
     let has_mdat = false
@@ -85,7 +87,7 @@ priv fn scan_top_level_boxes_fd(
             off += box_size
             continue
         }
-        if kind == "meta" || kind == "meco" {
+        if kind == "meta" || kind == "meco" || kind == "ilst" {
             meta_removed += 1u64
             bytes_removed += box_size
             removed.push(RemovedRange { end: off + box_size, delta: box_size })
@@ -96,6 +98,41 @@ priv fn scan_top_level_boxes_fd(
             c2pa_removed += 1u64
             bytes_removed += box_size
             removed.push(RemovedRange { end: off + box_size, delta: box_size })
+            off += box_size
+            continue
+        }
+        if kind == "free" || kind == "skip" {
+            let fkind = classify_free_skip_meta_fd(fd, kind, off + hdr_len, box_size - hdr_len, 0u64)?
+            if fkind != .None {
+                if fkind == .Udta { udta_removed += 1u64 } else { meta_removed += 1u64 }
+                bytes_removed += box_size
+                removed.push(RemovedRange { end: off + box_size, delta: box_size })
+                off += box_size
+                continue
+            }
+        }
+        if is_top_rewritable_container(kind) {
+            if box_size > MP4_STRIP_MAX_MOOV_BYTES || buffered_top_bytes + box_size > MP4_STRIP_MAX_MOOV_BYTES {
+                fail Mp4StripError {
+                    code: "MP4_CONTAINER_TOO_LARGE",
+                    message: "MP4 top-level '$kind' box ($box_size B) exceeds ${MP4_STRIP_MAX_MOOV_BYTES}-byte cap",
+                }
+            }
+            let box_bytes = fd_read_exact_strip(fd, off, box_size, kind)?
+            let (rw, c_rep, delta) = rewrite_top_container_box(box_bytes.view_of(), kind)?
+            udta_removed += c_rep.udta_removed
+            meta_removed += c_rep.meta_removed
+            c2pa_removed += c_rep.c2pa_removed
+            if delta > 0u64 {
+                bytes_removed += delta
+                buffered_top_bytes += rw.len()
+                removed.push(RemovedRange { end: off + box_size, delta })
+                let rw_idx = rewritten_boxes.len()
+                rewritten_boxes.push(rw)
+                boxes.push(TopLevelBox { kind, off, size: box_size, rewritten_idx: .Some(rw_idx) })
+            } else {
+                boxes.push(TopLevelBox { kind, off, size: box_size })
+            }
             off += box_size
             continue
         }
@@ -125,6 +162,7 @@ priv fn scan_top_level_boxes_fd(
     }
     TopStripPlan {
         boxes,
+        rewritten_boxes,
         moov_idx,
         moov_before_mdat,
         removed,
@@ -135,10 +173,11 @@ priv fn scan_top_level_boxes_fd(
     }
 }
 
-priv fn stream_rewritten_mp4_to_tmp(
+priv fn stream_rewritten_mp4_with_containers_to_tmp(
     in_fd: std.os.Fd,
     tmp_path: str,
     boxes: [TopLevelBox],
+    rewritten_boxes: [Vec<u8>],
     new_moov: [u8],
 ) -> u64 needs { std.sys.Fs } fails { Mp4StripError } {
     let out_fd = std.sys.Fs.open(tmp_path, std.sys.OpenHow.CreateNew) catch {
@@ -159,6 +198,15 @@ priv fn stream_rewritten_mp4_to_tmp(
                 }
             }
             written += new_moov.len()
+        } else if b.rewritten_idx is .Some(rw_idx) {
+            let rw = rewritten_boxes[rw_idx].view_of()
+            std.sys.Fs.write_all(out_fd, rw) catch {
+                std.sys.IoError { .. } => fail Mp4StripError {
+                    code: "MP4_IO_WRITE",
+                    message: "failed writing rewritten '${b.kind}' to $tmp_path",
+                }
+            }
+            written += rw.len()
         } else {
             let pos = b.off
             let box_end = b.off + b.size
@@ -178,6 +226,16 @@ priv fn stream_rewritten_mp4_to_tmp(
         }
     }
     written
+}
+
+priv fn stream_rewritten_mp4_to_tmp(
+    in_fd: std.os.Fd,
+    tmp_path: str,
+    boxes: [TopLevelBox],
+    new_moov: [u8],
+) -> u64 needs { std.sys.Fs } fails { Mp4StripError } {
+    let empty: Vec<Vec<u8>> = []
+    stream_rewritten_mp4_with_containers_to_tmp(in_fd, tmp_path, boxes, empty.view_of(), new_moov)?
 }
 
 priv fn resolve_strip_target(workspace_root: str, safe_rel: str) -> str {
@@ -250,7 +308,13 @@ pub fn strip_mp4_udta_atomic_in_root(
     }
     let (pid, nonce) = std.sys.Fs.temp_seed(target_path)
     let tmp_path = "${target_path}.${pid}.${nonce}.tmp.mp4"
-    let out_len = stream_rewritten_mp4_to_tmp(in_fd, tmp_path, plan.boxes.view_of(), new_moov.view_of())?
+    let out_len = stream_rewritten_mp4_with_containers_to_tmp(
+        in_fd,
+        tmp_path,
+        plan.boxes.view_of(),
+        plan.rewritten_boxes.view_of(),
+        new_moov.view_of(),
+    )?
     defer { let _ = try std.sys.Fs.remove(tmp_path) }
     std.sys.Fs.rename(tmp_path, target_path) catch {
         std.sys.IoError { .. } => fail Mp4StripError {
