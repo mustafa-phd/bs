@@ -108,3 +108,206 @@ test "materialize_plates_for_repo hydrates from local cache dir, skips verified 
         assert(rep_bad.diagnostics[0].code == "PLATE_CACHE_HYDRATE_FAIL")
     }
 }
+
+priv fn make_real_pillow_srgb_png(
+    out_path: str,
+    w: u64,
+    h: u64,
+    compress_level: u64,
+    r_val: u64,
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, bs.png.PngError, bs.security.GuardedReadError } {
+    let py = std.sys.command("python3")
+    py.args.push("-c")
+    py.args.push("import sys; from PIL import Image; w,h,lvl,rv = int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]); im = Image.new('RGB', (w, h), (rv, 80, 140)); im.putpixel((0, 0), (rv, 81, 141)); im.save(sys.argv[1], format='PNG', compress_level=lvl, optimize=False)")
+    py.args.push(out_path.clone())
+    py.args.push("$w")
+    py.args.push("$h")
+    py.args.push("$compress_level")
+    py.args.push("$r_val")
+    let _ = std.sys.Process.run(py)?
+    let raw = bs.security.read_bytes_guarded_capped(out_path, bs.security.DEFAULT_MAX_PLATE_BYTES)?
+    bs.png.inject_srgb_png_chunks(raw.view_of())?
+}
+
+priv fn make_test_hdr_bytes(w: u64, h: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y ${h} +X ${w}\n")
+    out.push_bytes([1u8, 2u8, 3u8, 128u8])
+    out.into_vec()
+}
+
+test "ShotMapping decodes legacy JSON without source_sha256 or pixel_sha256" {
+    let legacy_json = "{\"shot_id\":\"s01\",\"asset_path\":\"assets/plates/a.png\",\"bloodshot_interface\":\"Tex2D\",\"provider\":\"wikimedia_commons\",\"source_url\":\"https://upload.wikimedia.org/a.jpg\",\"creator\":\"Alice\",\"license\":\"CC0\",\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"width\":3840,\"height\":2160,\"color_space\":\"ITU-R BT.709\",\"is_8k\":false}"
+    let sm = std.json.decode<ShotMapping>(legacy_json)?
+    assert(sm.shot_id == "s01")
+    assert(sm.source_sha256 == "")
+    assert(sm.pixel_sha256 == "")
+}
+
+test "verify_plate_png_bytes_dual_hash accepts differing zlib levels via pixel_sha256 and rejects tampered pixels" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_dual_hash_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let png_lvl1 = make_real_pillow_srgb_png(tmp.join("lvl1.png")?, 64u64, 36u64, 1u64, 42u64)?
+        let png_lvl9 = make_real_pillow_srgb_png(tmp.join("lvl9.png")?, 64u64, 36u64, 9u64, 42u64)?
+        let png_tampered = make_real_pillow_srgb_png(tmp.join("tampered.png")?, 64u64, 36u64, 9u64, 43u64)?
+
+        let sha1 = bs.security.sha256_bytes(png_lvl1.view_of())
+        let sha9 = bs.security.sha256_bytes(png_lvl9.view_of())
+        assert(sha1 != sha9)
+
+        let pix1 = compute_png_rgb24_pixel_sha256(png_lvl1.view_of(), 64u64, 36u64)
+        let pix9 = compute_png_rgb24_pixel_sha256(png_lvl9.view_of(), 64u64, 36u64)
+        let .Ok(pix_sha) = pix1 else { assert(false); return }
+        let .Ok(pix_sha9) = pix9 else { assert(false); return }
+        assert(pix_sha == pix_sha9)
+
+        let target = PlateLockTarget {
+            asset_path: "assets/plates/wikimedia_commons_test.png",
+            sha256: sha1,
+            width: 64u64,
+            height: 36u64,
+            source_url: "https://upload.wikimedia.org/wikipedia/commons/a/a8/Antar_square.jpg",
+            provider: "wikimedia_commons",
+            license: "CC0",
+            creator: "Test",
+            is_8k: false,
+            source_sha256: "",
+            pixel_sha256: pix_sha,
+            is_hdri: false,
+        }
+
+        // Different zlib level -> file sha256 differs, but canonical RGB24 pixel_sha256 matches -> accepted
+        assert(verify_plate_png_bytes_dual_hash(png_lvl9.view_of(), target, bs.security.DEFAULT_MAX_PLATE_BYTES).is_ok())
+
+        // Single-pixel tamper -> rejected with PLATE_PIXEL_SHA256_MISMATCH
+        match verify_plate_png_bytes_dual_hash(png_tampered.view_of(), target, bs.security.DEFAULT_MAX_PLATE_BYTES) {
+            .Ok(_) => assert(false)
+            .Err(err) => assert(err.contains("PLATE_PIXEL_SHA256_MISMATCH"))
+        }
+    }
+}
+
+test "admit_raw_plate_file_for_normalization rejects decompression bombs before normalization" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_bomb_adm_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let bomb_path = tmp.join("bomb.png")?
+        // 10000x8000 = 80 MP > 64 MP untrusted cap
+        let bomb_png = make_test_srgb_png(10000u64, 8000u64)
+        std.sys.Fs.write(bomb_path, bomb_png)?
+
+        let list = load_media_allowlist(DEFAULT_ALLOWLIST_PATH)?
+        let target = PlateLockTarget {
+            asset_path: "assets/plates/wikimedia_commons_bomb.png",
+            sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            width: 3840u64,
+            height: 2160u64,
+            source_url: "https://upload.wikimedia.org/wikipedia/commons/a/a8/Antar_square.jpg",
+            provider: "wikimedia_commons",
+            license: "CC0",
+            creator: "Test",
+            is_8k: false,
+        }
+        match admit_raw_plate_file_for_normalization(bomb_path, bomb_png.len(), target, list) {
+            .Ok(_) => assert(false)
+            .Err(err) => assert(err.contains("IMG_DECOMPRESSION_BOMB") || err.contains("FFPROBE_FAIL"))
+        }
+    }
+}
+
+test "materialize_plates_for_repo enforces mirror URL SSRF allowlist and atomic writes with HDRI hydration" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_mirror_hdri_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let repo_root = tmp.join("repo")?
+        let cache_dir = tmp.join("cache")?
+        let ep_dir = std.path.join(repo_root, "videos/ep-test")
+        std.sys.Fs.make_dir_all(ep_dir)?
+        std.sys.Fs.make_dir_all(cache_dir)?
+
+        let list = load_media_allowlist(DEFAULT_ALLOWLIST_PATH)?
+
+        // 1. SSRF mirror allowlist enforcement
+        assert(validate_mirror_base_url("http://upload.wikimedia.org/mirror", list).is_err())
+        assert(validate_mirror_base_url("https://127.0.0.1/mirror", list).is_err())
+        assert(validate_mirror_base_url("https://evil.example.com/mirror", list).is_err())
+        let .Ok(ok_base) = validate_mirror_base_url("https://objects.githubusercontent.com/plates/", list) else {
+            assert(false)
+            return
+        }
+        assert(ok_base == "https://objects.githubusercontent.com/plates")
+
+        // 2. HDRI target extraction and cache hydration + atomic write check
+        let hdr_bytes = make_test_hdr_bytes(2048u64, 1024u64)
+        let hdr_sha = bs.security.sha256_bytes(hdr_bytes.view_of())
+        let hdr_rel = "assets/hdri/poly_haven_${hdr_sha[0..12]}.hdr"
+        let manifest = MediaManifest {
+            schema_version: "1.0.0",
+            video_slug: "ep-test",
+            mappings: [
+                ShotMapping {
+                    shot_id: "s01_hdr",
+                    asset_path: hdr_rel.clone(),
+                    bloodshot_interface: "Color2D.upload_env_hdr",
+                    provider: "poly_haven",
+                    source_url: "https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/2k/urban_street_01_2k.hdr",
+                    creator: "Poly Haven",
+                    license: "CC0",
+                    sha256: hdr_sha.clone(),
+                    width: 2048u64,
+                    height: 1024u64,
+                    color_space: "Linear-sRGB",
+                    is_8k: false,
+                },
+            ],
+            resolution_compliance_pct: 100.0,
+            provenance_coverage_pct: 100.0,
+        }
+        std.sys.write_text(std.path.join(ep_dir, "media_manifest.json"), "${std.json.encode(manifest)}\n")?
+
+        let (targets, t_diags) = extract_unique_plate_targets([manifest])
+        assert(t_diags.is_empty())
+        assert(targets.len() == 1u64)
+        assert(targets[0].is_hdri)
+
+        // Unlisted mirror URL fails closed before any hydration
+        let rep_ssrf = materialize_plates_for_repo(repo_root, list, MaterializePlatesConfig {
+            cache_dir: cache_dir.clone(),
+            mirror_url: "https://evil.example.com/mirror",
+            offline: false,
+            manifest_override: "",
+        })
+        assert(!rep_ssrf.passed)
+        assert(rep_ssrf.diagnostics[0].code == "MIRROR_URL_ALLOWLIST_FAIL")
+
+        // Hydrate HDRI from local cache atomically (no leftover .tmp files)
+        std.sys.Fs.write(std.path.join(cache_dir, "${hdr_sha}.hdr"), hdr_bytes)?
+        let rep_hdr = materialize_plates_for_repo(repo_root, list, MaterializePlatesConfig {
+            cache_dir: cache_dir.clone(),
+            mirror_url: "",
+            offline: true,
+            manifest_override: "",
+        })
+        assert(rep_hdr.passed)
+        assert(rep_hdr.hydrated_from_cache == 1u64)
+        assert(std.sys.Fs.exists(std.path.join(repo_root, hdr_rel)) ?? false)
+        let hdri_entries = std.sys.Fs.list(std.path.join(repo_root, "assets/hdri"))?
+        for e in hdri_entries {
+            assert(!e.name.ends_with(".tmp"))
+        }
+
+        // Re-run skips verified HDRI
+        let rep_skip = materialize_plates_for_repo(repo_root, list, MaterializePlatesConfig {
+            cache_dir: cache_dir.clone(),
+            mirror_url: "",
+            offline: true,
+            manifest_override: "",
+        })
+        assert(rep_skip.passed)
+        assert(rep_skip.skipped_verified == 1u64)
+    }
+}

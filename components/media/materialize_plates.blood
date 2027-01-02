@@ -1,9 +1,10 @@
-/// External 4K/8K plate materialization from `videos/*/media_manifest.json` SHA-256 lockfiles.
-/// Supports fast-path verification skip, local cache/mirror hydration (offline), and
-/// allowlisted HTTPS download + deterministic normalization via `cache_store.blood`.
+/// External 4K/8K plate and Radiance HDRI materialization from `videos/*/media_manifest.json`.
+/// Supports fast-path verification skip, local cache & allowlisted HTTPS mirror hydration,
+/// pre-normalization image admission, dual-hash (`sha256` / RGB24 `pixel_sha256`) verification,
+/// and guarded atomic writes via `bs.security.write_bytes_guarded_atomic`.
 namespace bs.media
 
-/// Unique photographic plate target extracted from one or more `media_manifest.json` lockfiles.
+/// Unique photographic plate or HDRI target extracted from one or more `media_manifest.json` lockfiles.
 @derive(std.Json)
 pub struct PlateLockTarget {
     pub asset_path: str
@@ -15,11 +16,15 @@ pub struct PlateLockTarget {
     pub license: str
     pub creator: str
     pub is_8k: bool
+    pub source_sha256: str = ""
+    pub pixel_sha256: str = ""
+    pub is_hdri: bool = false
 }
 
 /// Configuration for `materialize_plates_for_repo`.
 pub struct MaterializePlatesConfig {
     pub cache_dir: str = ""
+    pub mirror_url: str = ""
     pub offline: bool = false
     pub manifest_override: str = ""
 }
@@ -32,41 +37,10 @@ pub struct MaterializePlatesReport {
     pub unique_plates: u64
     pub skipped_verified: u64
     pub hydrated_from_cache: u64
+    pub hydrated_from_mirror: u64 = 0u64
     pub hydrated_from_https: u64
     pub failed: u64
     pub diagnostics: Vec<PreflightDiagnostic>
-}
-
-priv fn plate_basename(rel_path: str) -> str {
-    let parts = rel_path.replace("\\", "/").split("/")
-    if parts.is_empty() { rel_path.clone() } else { parts[parts.len() - 1u64].clone() }
-}
-
-priv fn ensure_plate_target_guarded(
-    repo_root: str,
-    rel_path: str,
-) -> str needs { std.sys.Fs } fails { bs.security.SecurityError } {
-    let dest_abs = bs.security.check_contained_path(repo_root, rel_path)?
-    let assets_dir = bs.security.check_contained_path(repo_root, "assets")?
-    if (std.sys.Fs.exists(assets_dir) ?? false) || (try std.sys.Fs.lstat(assets_dir)).is_ok() {
-        bs.security.check_symlink_target(repo_root, assets_dir)?
-    }
-    let plates_dir = bs.security.check_contained_path(repo_root, "assets/plates")?
-    if (std.sys.Fs.exists(plates_dir) ?? false) || (try std.sys.Fs.lstat(plates_dir)).is_ok() {
-        bs.security.check_symlink_target(repo_root, plates_dir)?
-    } else {
-        std.sys.Fs.make_dir_all(plates_dir) catch {
-            std.sys.IoError { .. } => fail bs.security.SecurityError {
-                code: "CACHE_MKDIR_FAIL",
-                message: "cannot create plates directory $plates_dir",
-            }
-        }
-        bs.security.check_symlink_target(repo_root, plates_dir)?
-    }
-    if (std.sys.Fs.exists(dest_abs) ?? false) || (try std.sys.Fs.lstat(dest_abs)).is_ok() {
-        bs.security.check_symlink_target(repo_root, dest_abs)?
-    }
-    dest_abs
 }
 
 /// Discovers all `videos/*/media_manifest.json` lockfiles under `repo_root` in sorted order.
@@ -77,21 +51,17 @@ pub fn discover_media_manifests(repo_root: str) -> Vec<str> needs { std.sys.Fs }
         std.sys.IoError { .. } => return out
     }
     let names: Vec<str> = []
-    for e in entries {
-        names.push(e.name.clone())
-    }
+    for e in entries { names.push(e.name.clone()) }
     names.sort()
     for name in names {
         let ep_dir = std.path.join(videos_dir, name)
         let mm = std.path.join(ep_dir, "media_manifest.json")
-        if std.sys.Fs.exists(mm) ?? false {
-            out.push(mm)
-        }
+        if std.sys.Fs.exists(mm) ?? false { out.push(mm) }
     }
     out
 }
 
-/// Deduplicates plate targets across manifests, failing closed on conflicting SHA-256 or dimensions.
+/// Deduplicates plate and HDRI targets across manifests, failing closed on conflicting digests or dimensions.
 pub fn extract_unique_plate_targets(
     manifests: Vec<MediaManifest>,
 ) -> (Vec<PlateLockTarget>, Vec<PreflightDiagnostic>) {
@@ -99,8 +69,12 @@ pub fn extract_unique_plate_targets(
     let diags: Vec<PreflightDiagnostic> = []
     for m in manifests {
         for sm in m.mappings {
-            if sm.bloodshot_interface == "Color2D.upload_env_hdr" { continue }
-            if !sm.asset_path.starts_with("assets/plates/") { continue }
+            let is_hdri = sm.bloodshot_interface == "Color2D.upload_env_hdr"
+            if is_hdri {
+                if !sm.asset_path.starts_with("assets/hdri/") { continue }
+            } else {
+                if !sm.asset_path.starts_with("assets/plates/") { continue }
+            }
             if !is_valid_sha256_hex(sm.sha256) {
                 diags.push(PreflightDiagnostic {
                     code: "INVALID_SHA256",
@@ -110,15 +84,44 @@ pub fn extract_unique_plate_targets(
                 })
                 continue
             }
+            let src_trim = sm.source_sha256.trim()
+            if !src_trim.is_empty() && !is_valid_sha256_hex(src_trim) {
+                diags.push(PreflightDiagnostic {
+                    code: "INVALID_SHA256",
+                    asset_id: sm.asset_path.clone(),
+                    message: "lockfile entry '${sm.shot_id}' has invalid source_sha256 '$src_trim'",
+                    remediation: "Record a valid 64-char hex source_sha256 or omit it in media_manifest.json",
+                })
+                continue
+            }
+            let pix_trim = sm.pixel_sha256.trim()
+            if !pix_trim.is_empty() && !is_valid_sha256_hex(pix_trim) {
+                diags.push(PreflightDiagnostic {
+                    code: "INVALID_SHA256",
+                    asset_id: sm.asset_path.clone(),
+                    message: "lockfile entry '${sm.shot_id}' has invalid pixel_sha256 '$pix_trim'",
+                    remediation: "Record a valid 64-char hex pixel_sha256 or omit it in media_manifest.json",
+                })
+                continue
+            }
             let norm_sha = std.text.ascii_lower_str(sm.sha256)
+            let norm_src = if src_trim.is_empty() { "" } else { std.text.ascii_lower_str(src_trim) }
+            let norm_pix = if pix_trim.is_empty() { "" } else { std.text.ascii_lower_str(pix_trim) }
             if by_path.lookup(sm.asset_path) is .Some(prev) {
-                if prev.sha256 != norm_sha || prev.width != sm.width || prev.height != sm.height {
+                let src_conflict = !prev.source_sha256.is_empty() && !norm_src.is_empty() && prev.source_sha256 != norm_src
+                let pix_conflict = !prev.pixel_sha256.is_empty() && !norm_pix.is_empty() && prev.pixel_sha256 != norm_pix
+                if prev.sha256 != norm_sha || prev.width != sm.width || prev.height != sm.height || prev.is_hdri != is_hdri || src_conflict || pix_conflict {
                     diags.push(PreflightDiagnostic {
                         code: "LOCKFILE_CONFLICT",
                         asset_id: sm.asset_path.clone(),
                         message: "conflicting lockfile entries for '${sm.asset_path}' (${prev.sha256} ${prev.width}x${prev.height} vs ${norm_sha} ${sm.width}x${sm.height})",
-                        remediation: "Ensure all media_manifest.json mappings for '${sm.asset_path}' agree on sha256 and dimensions",
+                        remediation: "Ensure all media_manifest.json mappings for '${sm.asset_path}' agree on digests and dimensions",
                     })
+                } else if (prev.source_sha256.is_empty() && !norm_src.is_empty()) || (prev.pixel_sha256.is_empty() && !norm_pix.is_empty()) {
+                    let merged = prev
+                    if merged.source_sha256.is_empty() { merged.source_sha256 = norm_src }
+                    if merged.pixel_sha256.is_empty() { merged.pixel_sha256 = norm_pix }
+                    by_path.insert(sm.asset_path.clone(), merged)
                 }
             } else {
                 by_path.insert(sm.asset_path.clone(), PlateLockTarget {
@@ -131,6 +134,9 @@ pub fn extract_unique_plate_targets(
                     license: sm.license.clone(),
                     creator: sm.creator.clone(),
                     is_8k: sm.is_8k,
+                    source_sha256: norm_src,
+                    pixel_sha256: norm_pix,
+                    is_hdri,
                 })
             }
         }
@@ -145,66 +151,18 @@ pub fn extract_unique_plate_targets(
     (targets, diags)
 }
 
-/// Verifies an existing on-disk plate against exact SHA-256 and W3C PNG Third Edition headers.
-priv fn is_plate_verified_on_disk(
-    repo_root: str,
-    t: PlateLockTarget,
-    plate_cap: u64,
-) -> bool needs { std.sys.Fs } {
-    let dest = bs.security.check_contained_path(repo_root, t.asset_path) catch { bs.security.SecurityError { .. } => return false }
-    if !(std.sys.Fs.exists(dest) ?? false) { return false }
-    if verify_asset_file_sha256(repo_root, t.asset_path, t.sha256).is_some() { return false }
-    verify_plate_png_on_disk_capped(repo_root, t.asset_path, t.width, t.height, plate_cap).is_none()
-}
-
-/// Checks `<cache_dir>/<basename>` then `<cache_dir>/<sha256>.png` and writes verified bytes to `dest_abs`.
-priv fn try_hydrate_from_cache(
-    repo_root: str,
-    cache_dir: str,
-    t: PlateLockTarget,
-    plate_cap: u64,
-) -> Result<bool, str> needs { std.sys.Fs } {
-    if cache_dir.trim().is_empty() { return .Ok(false) }
-    if !(std.sys.Fs.exists(cache_dir) ?? false) { return .Ok(false) }
-    let candidates: Vec<str> = [plate_basename(t.asset_path), "${t.sha256}.png"]
-    for rel_cand in candidates {
-        let cand_abs = bs.security.check_contained_path(cache_dir, rel_cand) catch { bs.security.SecurityError { .. } => continue }
-        if !(std.sys.Fs.exists(cand_abs) ?? false) { continue }
-        if (try bs.security.check_symlink_target(cache_dir, cand_abs)) is .Err(e) {
-            return .Err("CACHE_SYMLINK_FAIL: [${e.code}] ${e.message}")
-        }
-        let bytes = bs.security.read_bytes_guarded_capped(cand_abs, plate_cap) catch {
-            bs.security.GuardedReadError { message, .. } => return .Err("CACHE_READ_FAIL: $message")
-        }
-        let actual_sha = bs.security.sha256_bytes(bytes.view_of())
-        if actual_sha != t.sha256 {
-            return .Err("CACHE_SHA256_MISMATCH: cached '$rel_cand' digest $actual_sha != expected ${t.sha256}")
-        }
-        if validate_tagged_plate_png_bytes(bytes.view_of(), t.width, t.height, plate_cap) is .Some(err) {
-            return .Err("CACHE_PNG_INVALID: $err")
-        }
-        let dest_abs = ensure_plate_target_guarded(repo_root, t.asset_path) catch {
-            e => return .Err("[${e.code}] ${e.message}")
-        }
-        std.sys.Fs.write(dest_abs, bytes) catch {
-            std.sys.IoError { .. } => return .Err("CACHE_WRITE_FAIL: cannot write ${t.asset_path}")
-        }
-        if !is_plate_verified_on_disk(repo_root, t, plate_cap) {
-            return .Err("PLATE_POST_WRITE_VERIFY_FAIL: post-write check failed for ${t.asset_path}")
-        }
-        return .Ok(true)
-    }
-    .Ok(false)
-}
-
-/// Downloads from allowlisted HTTPS `source_url`, normalizes deterministically via `cache_store.blood`,
-/// injects W3C sRGB chunks, verifies exact SHA-256 + headers, and writes to `assets/plates/`.
+/// Downloads from allowlisted HTTPS `source_url`, enforces `bs.security.check_image_admission` before
+/// normalization, verifies exact `sha256` OR canonical RGB24 `pixel_sha256` (+ W3C headers), and writes atomically.
 priv fn hydrate_from_https(
     repo_root: str,
     t: PlateLockTarget,
     list: bs.security.HostAllowlist,
     plate_cap: u64,
+    hdri_cap: u64,
 ) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    if t.is_hdri {
+        return hydrate_hdri_from_https(repo_root, t, list, plate_cap, hdri_cap)
+    }
     if is_forbidden_background_text(t.asset_path) || is_forbidden_background_text(t.source_url) {
         return .Err("POLICY_FORBIDDEN_BACKGROUND: '${t.asset_path}' references forbidden Iraq flag or map")
     }
@@ -234,11 +192,18 @@ priv fn hydrate_from_https(
     let raw_bytes = bs.security.read_bytes_guarded_capped(raw_path, plate_cap) catch {
         bs.security.GuardedReadError { message, .. } => return .Err("DOWNLOAD_READ_FAIL: $message")
     }
-    let final_bytes: Vec<u8> = if bs.security.sha256_bytes(raw_bytes.view_of()) == t.sha256
+    let raw_sha = bs.security.sha256_bytes(raw_bytes.view_of())
+    let final_bytes: Vec<u8> = if raw_sha == t.sha256
         && validate_tagged_plate_png_bytes(raw_bytes.view_of(), t.width, t.height, plate_cap).is_none()
     {
         raw_bytes
     } else {
+        if !t.source_sha256.is_empty() && raw_sha != t.source_sha256 {
+            return .Err("PLATE_SOURCE_SHA256_MISMATCH: downloaded '${t.asset_path}' source_sha256=$raw_sha != lockfile ${t.source_sha256}")
+        }
+        if admit_raw_plate_file_for_normalization(raw_path, raw_bytes.len(), t, list) is .Err(err) {
+            return .Err("IMAGE_ADMISSION_FAIL: $err")
+        }
         normalize_plate_to_sdr_png(raw_path, norm_path, t.width, t.height) catch {
             e => return .Err("[${e.code}] ${e.message}")
         }
@@ -249,26 +214,22 @@ priv fn hydrate_from_https(
             bs.png.PngError { code, message } => return .Err("[$code] $message")
         }
     }
-    if validate_tagged_plate_png_bytes(final_bytes.view_of(), t.width, t.height, plate_cap) is .Some(err) {
-        return .Err("PNG_VERIFY_FAIL: $err")
-    }
-    let actual_sha = bs.security.sha256_bytes(final_bytes.view_of())
-    if actual_sha != t.sha256 {
-        return .Err("PLATE_SHA256_MISMATCH: normalized '${t.asset_path}' sha256=$actual_sha != lockfile ${t.sha256} (provide --cache-dir mirror if encoder version differs)")
+    if verify_plate_png_bytes_dual_hash(final_bytes.view_of(), t, plate_cap) is .Err(err) {
+        return .Err(err)
     }
     let dest_abs = ensure_plate_target_guarded(repo_root, t.asset_path) catch {
         e => return .Err("[${e.code}] ${e.message}")
     }
-    std.sys.Fs.write(dest_abs, final_bytes) catch {
-        std.sys.IoError { .. } => return .Err("CACHE_WRITE_FAIL: cannot write ${t.asset_path}")
+    bs.security.write_bytes_guarded_atomic(dest_abs, final_bytes.view_of()) catch {
+        e => return .Err("CACHE_WRITE_FAIL: [${e.code}] ${e.message}")
     }
-    if !is_plate_verified_on_disk(repo_root, t, plate_cap) {
+    if !is_plate_verified_on_disk(repo_root, t, plate_cap, hdri_cap) {
         return .Err("PLATE_POST_WRITE_VERIFY_FAIL: post-write verification failed for ${t.asset_path}")
     }
     .Ok(())
 }
 
-/// Materializes all missing or invalid plates referenced by `videos/*/media_manifest.json` under `repo_root`.
+/// Materializes all missing or invalid plates and HDRIs referenced by `videos/*/media_manifest.json` under `repo_root`.
 pub fn materialize_plates_for_repo(
     repo_root: str,
     list: bs.security.HostAllowlist,
@@ -280,6 +241,22 @@ pub fn materialize_plates_for_repo(
         discover_media_manifests(repo_root)
     }
     let diags: Vec<PreflightDiagnostic> = []
+    let mirror_base = match validate_mirror_base_url(cfg.mirror_url, list) {
+        .Ok(b) => b
+        .Err(err) => {
+            diags.push(PreflightDiagnostic {
+                code: "MIRROR_URL_ALLOWLIST_FAIL",
+                asset_id: cfg.mirror_url.clone(),
+                message: err,
+                remediation: "Use an HTTPS mirror URL whose host is allowlisted in assets/image-source-domains.json",
+            })
+            return MaterializePlatesReport {
+                passed: false, manifests_scanned: 0u64, unique_plates: 0u64,
+                skipped_verified: 0u64, hydrated_from_cache: 0u64, hydrated_from_mirror: 0u64,
+                hydrated_from_https: 0u64, failed: 1u64, diagnostics: diags,
+            }
+        }
+    }
     let manifests: Vec<MediaManifest> = []
     if manifest_paths.is_empty() {
         diags.push(PreflightDiagnostic {
@@ -290,8 +267,8 @@ pub fn materialize_plates_for_repo(
         })
         return MaterializePlatesReport {
             passed: false, manifests_scanned: 0u64, unique_plates: 0u64,
-            skipped_verified: 0u64, hydrated_from_cache: 0u64, hydrated_from_https: 0u64,
-            failed: 1u64, diagnostics: diags,
+            skipped_verified: 0u64, hydrated_from_cache: 0u64, hydrated_from_mirror: 0u64,
+            hydrated_from_https: 0u64, failed: 1u64, diagnostics: diags,
         }
     }
     for mp in manifest_paths {
@@ -312,16 +289,18 @@ pub fn materialize_plates_for_repo(
     let (targets, extract_diags) = extract_unique_plate_targets(manifests)
     for d in extract_diags { diags.push(d.clone()) }
     let plate_cap = if list.max_plate_bytes > 0u64 { list.max_plate_bytes } else { bs.security.DEFAULT_MAX_PLATE_BYTES }
+    let hdri_cap = if list.max_bytes > 0u64 { list.max_bytes } else { bs.security.DEFAULT_MAX_IMAGE_BYTES }
     let skipped: u64 = 0u64
     let from_cache: u64 = 0u64
+    let from_mirror: u64 = 0u64
     let from_https: u64 = 0u64
     let failed: u64 = 0u64
     for t in targets {
-        if is_plate_verified_on_disk(repo_root, t, plate_cap) {
+        if is_plate_verified_on_disk(repo_root, t, plate_cap, hdri_cap) {
             skipped += 1u64
             continue
         }
-        match try_hydrate_from_cache(repo_root, cfg.cache_dir, t, plate_cap) {
+        match try_hydrate_from_cache(repo_root, cfg.cache_dir, t, plate_cap, hdri_cap) {
             .Ok(true) => { from_cache += 1u64; continue }
             .Ok(false) => {}
             .Err(err) => {
@@ -332,14 +311,23 @@ pub fn materialize_plates_for_repo(
         }
         if cfg.offline {
             failed += 1u64
-            diags.push(PreflightDiagnostic { code: "PLATE_OFFLINE_MISSING", asset_id: t.asset_path.clone(), message: "plate '${t.asset_path}' missing locally and not found in cache dir '${cfg.cache_dir}' (--offline)", remediation: "Provide --cache-dir with matching plate or omit --offline to fetch via HTTPS" })
+            diags.push(PreflightDiagnostic { code: "PLATE_OFFLINE_MISSING", asset_id: t.asset_path.clone(), message: "asset '${t.asset_path}' missing locally and not found in cache dir '${cfg.cache_dir}' (--offline)", remediation: "Provide --cache-dir with matching asset or omit --offline to fetch via HTTPS" })
             continue
         }
-        match hydrate_from_https(repo_root, t, list, plate_cap) {
+        match try_hydrate_from_mirror(repo_root, mirror_base, t, list, plate_cap, hdri_cap) {
+            .Ok(true) => { from_mirror += 1u64; continue }
+            .Ok(false) => {}
+            .Err(err) => {
+                failed += 1u64
+                diags.push(PreflightDiagnostic { code: "PLATE_MIRROR_HYDRATE_FAIL", asset_id: t.asset_path.clone(), message: err.clone(), remediation: "Verify allowlisted --mirror-url contents or omit --mirror-url to fetch upstream" })
+                continue
+            }
+        }
+        match hydrate_from_https(repo_root, t, list, plate_cap, hdri_cap) {
             .Ok(_) => { from_https += 1u64 }
             .Err(err) => {
                 failed += 1u64
-                diags.push(PreflightDiagnostic { code: "PLATE_HTTPS_HYDRATE_FAIL", asset_id: t.asset_path.clone(), message: err.clone(), remediation: "Verify allowlisted source_url, network connectivity, or supply --cache-dir mirror" })
+                diags.push(PreflightDiagnostic { code: "PLATE_HTTPS_HYDRATE_FAIL", asset_id: t.asset_path.clone(), message: err.clone(), remediation: "Verify allowlisted source_url, network connectivity, or supply --cache-dir / --mirror-url" })
             }
         }
     }
@@ -349,18 +337,20 @@ pub fn materialize_plates_for_repo(
         unique_plates: targets.len(),
         skipped_verified: skipped,
         hydrated_from_cache: from_cache,
+        hydrated_from_mirror: from_mirror,
         hydrated_from_https: from_https,
         failed,
         diagnostics: diags,
     }
 }
 
-/// CLI handler for `bs.media materialize-plates [repo_root] [--manifest <path>] [--cache-dir <dir>] [--allowlist <path>] [--offline] [--json]`.
+/// CLI handler for `bs.media materialize-plates [repo_root] [--manifest <path>] [--cache-dir <dir>] [--mirror-url <url>] [--allowlist <path>] [--offline] [--json]`.
 pub fn run_materialize_plates_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Process } {
     let repo_root = "."
     let has_root = false
     let manifest_override = ""
     let cache_dir = ""
+    let mirror_url = ""
     let allowlist_override = ""
     let offline = false
     let as_json = false
@@ -377,6 +367,9 @@ pub fn run_materialize_plates_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.
         } else if a == "--cache-dir" && i + 1u64 < args.len() {
             cache_dir = args[i + 1u64].clone()
             i += 1u64
+        } else if a == "--mirror-url" && i + 1u64 < args.len() {
+            mirror_url = args[i + 1u64].clone()
+            i += 1u64
         } else if a == "--allowlist" && i + 1u64 < args.len() {
             allowlist_override = args[i + 1u64].clone()
             i += 1u64
@@ -384,7 +377,7 @@ pub fn run_materialize_plates_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.
             std.sys.Stdio.eprintln("FAIL: unknown or incomplete flag for materialize-plates: $a")
             return 2u8
         } else if has_root {
-            std.sys.Stdio.eprintln("Usage: bs.media materialize-plates [repo_root] [--manifest <path>] [--cache-dir <dir>] [--allowlist <path>] [--offline] [--json]")
+            std.sys.Stdio.eprintln("Usage: bs.media materialize-plates [repo_root] [--manifest <path>] [--cache-dir <dir>] [--mirror-url <url>] [--allowlist <path>] [--offline] [--json]")
             return 2u8
         } else {
             repo_root = a.clone()
@@ -392,9 +385,8 @@ pub fn run_materialize_plates_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.
         }
         i += 1u64
     }
-    if cache_dir.is_empty() {
-        cache_dir = std.sys.Env.var("BS_PLATE_CACHE_DIR") ?? ""
-    }
+    if cache_dir.is_empty() { cache_dir = std.sys.Env.var("BS_PLATE_CACHE_DIR") ?? "" }
+    if mirror_url.is_empty() { mirror_url = std.sys.Env.var("BS_PLATE_MIRROR_URL") ?? "" }
     let allowlist_path = if allowlist_override.is_empty() {
         std.path.join(repo_root, DEFAULT_ALLOWLIST_PATH)
     } else {
@@ -408,6 +400,7 @@ pub fn run_materialize_plates_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.
     }
     let rep = materialize_plates_for_repo(repo_root, list, MaterializePlatesConfig {
         cache_dir,
+        mirror_url,
         offline,
         manifest_override,
     })
@@ -415,7 +408,7 @@ pub fn run_materialize_plates_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.
         bs.cli_runtime.write_line(std.json.encode(rep))
     } else {
         let st = if rep.passed { "CLEAN" } else { "FAIL" }
-        bs.cli_runtime.write_line("Materialize Plates [$st]: manifests=${rep.manifests_scanned} plates=${rep.unique_plates} skipped=${rep.skipped_verified} cache=${rep.hydrated_from_cache} https=${rep.hydrated_from_https} failed=${rep.failed}")
+        bs.cli_runtime.write_line("Materialize Plates [$st]: manifests=${rep.manifests_scanned} assets=${rep.unique_plates} skipped=${rep.skipped_verified} cache=${rep.hydrated_from_cache} mirror=${rep.hydrated_from_mirror} https=${rep.hydrated_from_https} failed=${rep.failed}")
         for d in rep.diagnostics {
             bs.cli_runtime.write_line("  [${d.code}] ${d.asset_id}: ${d.message} -> ${d.remediation}")
         }
