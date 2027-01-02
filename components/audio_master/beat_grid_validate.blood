@@ -13,9 +13,147 @@ priv fn ns_to_sample_at_rate(t_ns: u64, sample_rate_hz: u64) -> u64 {
     }
 }
 
+priv fn quarter_beat_ns(clock: BeatClock, q_idx: u64) -> u64 {
+    let sub_period_s = clock.period_s() / 4.0
+    let s = clock.phase_s + q_idx.to_f64() * sub_period_s
+    if !std.f64.is_finite(s) || s <= 0.0 {
+        0u64
+    } else {
+        let scaled = std.f64.round(s * 1000000000.0)
+        if !std.f64.is_finite(scaled) || scaled <= 0.0 {
+            0u64
+        } else if scaled >= 18446744073709549568.0 {
+            std.u64.MAX
+        } else {
+            scaled.to_u64()
+        }
+    }
+}
+
+priv fn is_on_quarter_beat(clock: BeatClock, actual_ns: u64) -> bool {
+    let sub_period_ns = (clock.period_s() / 4.0) * 1000000000.0
+    if !std.f64.is_finite(sub_period_ns) || sub_period_ns <= 0.0 {
+        return false
+    }
+    let phase_ns = if clock.phase_s > 0.0 && std.f64.is_finite(clock.phase_s) {
+        clock.phase_s * 1000000000.0
+    } else {
+        0.0
+    }
+    let rel_ns = actual_ns.to_f64() - phase_ns
+    let q_idx = if rel_ns <= 0.0 {
+        0u64
+    } else {
+        let q_f = std.f64.round(rel_ns / sub_period_ns)
+        if !std.f64.is_finite(q_f) || q_f <= 0.0 {
+            0u64
+        } else if q_f >= 18446744073709549568.0 {
+            std.u64.MAX
+        } else {
+            q_f.to_u64()
+        }
+    }
+    quarter_beat_ns(clock, q_idx) == actual_ns
+}
+
+priv fn has_quarter_beat_in_gap(clock: BeatClock, gap_start: u64, gap_end: u64) -> bool {
+    if gap_end <= gap_start {
+        return false
+    }
+    let sub_period_ns = (clock.period_s() / 4.0) * 1000000000.0
+    if !std.f64.is_finite(sub_period_ns) || sub_period_ns <= 0.0 {
+        return false
+    }
+    let phase_ns = if clock.phase_s > 0.0 && std.f64.is_finite(clock.phase_s) {
+        clock.phase_s * 1000000000.0
+    } else {
+        0.0
+    }
+    let rel_start = gap_start.to_f64() - phase_ns
+    let rel_end = (gap_end - 1u64).to_f64() - phase_ns
+    if rel_end < 0.0 {
+        return false
+    }
+    let k_min_f = if rel_start <= 0.0 { 0.0 } else { std.f64.ceil(rel_start / sub_period_ns) }
+    let k_max_f = std.f64.floor(rel_end / sub_period_ns)
+    if !std.f64.is_finite(k_min_f) || !std.f64.is_finite(k_max_f) || k_max_f < k_min_f {
+        return false
+    }
+    let k_min = k_min_f.to_u64()
+    let k_max = k_max_f.to_u64()
+    while k_min <= k_max && quarter_beat_ns(clock, k_min) < gap_start {
+        k_min += 1u64
+    }
+    while k_max >= k_min && quarter_beat_ns(clock, k_max) >= gap_end {
+        if k_max == 0u64 {
+            return false
+        }
+        k_max -= 1u64
+    }
+    k_min <= k_max
+}
+
+priv fn validate_pause_aligned_cue(
+    c: bs.audio_beat_grid.BeatGridCueSpec,
+    manifest: bs.audio_beat_grid.BeatGridManifest,
+    clock: BeatClock,
+) fails { AudioError } {
+    let .Some(actual_ns) = c.start_ns else {
+        fail AudioError {
+            code: "BEAT_GRID_DRIFT",
+            message: "pause-aligned cue '${c.name}' requires explicit start_ns",
+        }
+    }
+    let has_left = false
+    let gap_start: u64 = 0u64
+    let has_right = false
+    let gap_end: u64 = std.u64.MAX
+    for w in manifest.speech_windows {
+        if w.end_ns <= w.start_ns {
+            continue
+        }
+        if actual_ns >= w.start_ns && actual_ns < w.end_ns {
+            fail AudioError {
+                code: "BEAT_GRID_DRIFT",
+                message: "pause-aligned cue '${c.name}' start_ns=$actual_ns falls inside speech window [${w.start_ns}..${w.end_ns})",
+            }
+        }
+        if w.end_ns <= actual_ns && (!has_left || w.end_ns > gap_start) {
+            has_left = true
+            gap_start = w.end_ns
+        }
+        if w.start_ns > actual_ns && (!has_right || w.start_ns < gap_end) {
+            has_right = true
+            gap_end = w.start_ns
+        }
+    }
+    let aligned = is_on_quarter_beat(clock, actual_ns)
+        || (has_left
+            && has_right
+            && gap_end > gap_start
+            && !has_quarter_beat_in_gap(clock, gap_start, gap_end)
+            && actual_ns == gap_start + (gap_end - gap_start) / 2u64)
+    if !aligned {
+        fail AudioError {
+            code: "BEAT_GRID_DRIFT",
+            message: "pause-aligned cue '${c.name}' start_ns=$actual_ns is neither on a quarter-beat nor on a narrow enclosing pause midpoint",
+        }
+    }
+    if c.start_sample is .Some(actual_s) {
+        let exp_s = ns_to_sample_at_rate(actual_ns, manifest.sample_rate_hz)
+        if actual_s != exp_s {
+            fail AudioError {
+                code: "BEAT_GRID_DRIFT",
+                message: "pause-aligned cue '${c.name}' start_sample=$actual_s disagrees with expected $exp_s for start_ns=$actual_ns at ${manifest.sample_rate_hz} Hz",
+            }
+        }
+    }
+}
+
 /// Validates every cue's `bus` allowlist (`dialogue`, `music`, `sfx`), finite `gain_db`,
-/// optional `start_ns`/`start_sample` lock against `BeatClock`, optional `ducking`
-/// (`>= 20.0 dB` separation), and `speech_windows` ordering and sample conversion.
+/// optional `start_ns`/`start_sample` lock against `BeatClock` (honoring `pause_aligned`
+/// quarter-beat and narrow-pause midpoint placement), optional `ducking` (`>= 20.0 dB`
+/// separation), and `speech_windows` ordering and sample conversion.
 pub fn validate_beat_grid_cues_and_ducking(
     manifest: bs.audio_beat_grid.BeatGridManifest,
     clock: BeatClock,
@@ -33,21 +171,25 @@ pub fn validate_beat_grid_cues_and_ducking(
                 message: "cue '${c.name}' gain_db must be finite",
             }
         }
-        if c.start_ns is .Some(actual_ns) {
-            let exp_ns = clock.beat_ns(c.beat)
-            if actual_ns != exp_ns {
-                fail AudioError {
-                    code: "BEAT_GRID_DRIFT",
-                    message: "cue '${c.name}' start_ns=$actual_ns disagrees with BeatClock.beat_ns(${c.beat})=$exp_ns",
+        if c.pause_aligned {
+            validate_pause_aligned_cue(c, manifest, clock)?
+        } else {
+            if c.start_ns is .Some(actual_ns) {
+                let exp_ns = clock.beat_ns(c.beat)
+                if actual_ns != exp_ns {
+                    fail AudioError {
+                        code: "BEAT_GRID_DRIFT",
+                        message: "cue '${c.name}' start_ns=$actual_ns disagrees with BeatClock.beat_ns(${c.beat})=$exp_ns",
+                    }
                 }
             }
-        }
-        if c.start_sample is .Some(actual_s) {
-            let exp_s = clock.beat_sample(c.beat)
-            if actual_s != exp_s {
-                fail AudioError {
-                    code: "BEAT_GRID_DRIFT",
-                    message: "cue '${c.name}' start_sample=$actual_s disagrees with BeatClock.beat_sample(${c.beat})=$exp_s",
+            if c.start_sample is .Some(actual_s) {
+                let exp_s = clock.beat_sample(c.beat)
+                if actual_s != exp_s {
+                    fail AudioError {
+                        code: "BEAT_GRID_DRIFT",
+                        message: "cue '${c.name}' start_sample=$actual_s disagrees with BeatClock.beat_sample(${c.beat})=$exp_s",
+                    }
                 }
             }
         }
