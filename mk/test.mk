@@ -13,6 +13,14 @@ lk=(); command -v flock >/dev/null 2>&1 && lk=(flock "$(BLOOD_DB_LOCK)"); \
 "$${lk[@]}" bash -euo pipefail -c "$$cmd" _ "$(1)" "$(BLOOD)" "$(DB_FLAGS)" "$(BLOOD_BUILD_FLAGS)" "$(2)" "$(3)" "$(BLOOD_BUILD_LTO)" "$(BLOOD_BUILD_OPT)"
 endef
 
+define _LOCKED_BLOOD_LINT
+mkdir -p "$(BLOOD_DB)"; \
+lk=(); command -v flock >/dev/null 2>&1 && lk=(flock "$(BLOOD_DB_LOCK)"); \
+set +e; out=$$("$${lk[@]}" $(BLOOD) $(DB_FLAGS) lint 2>&1); lrc=$$?; set -e; \
+[ -z "$$out" ] || printf '%s\n' "$$out"; [ "$$lrc" -eq 0 ] || exit "$$lrc"; \
+printf '%s\n' "$$out" | grep -q 'advice lint\[' && { echo "ERROR: blood lint advisories" >&2; exit 1; } || true
+endef
+
 standards: preflight-bins $(CONTRACT_SCHEMA_STAMP)
 	@mkdir -p "$(BLOOD_DB)"
 	@"$(BPF)" standards-check .
@@ -56,11 +64,7 @@ py-test:
 
 check: py-check
 	@$(call RUN_WITH_DB_LOCK,$(BLOOD) $(DB_FLAGS) check)
-	@mkdir -p "$(BLOOD_DB)"; set +e; \
-	  lk=(); command -v flock >/dev/null 2>&1 && lk=(flock "$(BLOOD_DB_LOCK)"); \
-	  out=$$("$${lk[@]}" $(BLOOD) $(DB_FLAGS) lint 2>&1); rc=$$?; set -e; \
-	  [ -z "$$out" ] || printf '%s\n' "$$out"; [ "$$rc" -eq 0 ] || exit "$$rc"; \
-	  printf '%s\n' "$$out" | grep -q 'advice lint\[' && { echo "ERROR: blood lint advisories" >&2; exit 1; } || true
+	@$(_LOCKED_BLOOD_LINT)
 
 test:
 	@set -euo pipefail; tmp=$$(mktemp -d); p_pc=""; p_pt=""; p_bl=""; \
@@ -69,9 +73,7 @@ test:
 	  $(MAKE) --no-print-directory py-test >"$$tmp/py_test.log" 2>&1 & p_pt=$$!; \
 	  ( set -euo pipefail; mkdir -p "$(BLOOD_DB)"; lk=(); command -v flock >/dev/null 2>&1 && lk=(flock "$(BLOOD_DB_LOCK)"); \
 	    "$${lk[@]}" $(BLOOD) $(DB_FLAGS) check; \
-	    set +e; out=$$("$${lk[@]}" $(BLOOD) $(DB_FLAGS) lint 2>&1); lrc=$$?; set -e; \
-	    [ -z "$$out" ] || printf '%s\n' "$$out"; [ "$$lrc" -eq 0 ] || exit "$$lrc"; \
-	    printf '%s\n' "$$out" | grep -q 'advice lint\[' && { echo "ERROR: blood lint advisories" >&2; exit 1; } || true; \
+	    $(_LOCKED_BLOOD_LINT); \
 	    "$${lk[@]}" $(BLOOD) $(DB_FLAGS) test $(BLOOD_TEST_MODE); ) >"$$tmp/blood.log" 2>&1 & p_bl=$$!; \
 	  rc=0; \
 	  if ! wait "$$p_pc"; then rc=1; echo "=== FAIL: py-check ===" >&2; cat "$$tmp/py_check.log" >&2; fi; \

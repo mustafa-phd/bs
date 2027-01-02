@@ -41,7 +41,7 @@ update-golden: preflight-bins
 	  if [ -n "$${EPISODE:-}" ] && [ "$$ep_dir" != "$$EPISODE" ] && [ "$$(basename "$$ep_dir")" != "$$EPISODE" ]; then continue; fi; \
 	  found=1; "$(SQC)" check-episode-pngs "$$ep_dir"; \
 	  mkdir -p "$$ep_dir/golden"; \
-	  $(PYTHON) -c 'import hashlib,json,pathlib,shutil,sys; ep=pathlib.Path(sys.argv[1]); clips=sorted((ep/"clips").glob("*.png")); assert clips, f"no clips/*.png in {ep}"; gdir=ep/"golden"; gdir.mkdir(parents=True,exist_ok=True); entries=[]; [ (shutil.copy2(c, gdir/c.name), entries.append({"file": c.name, "sha256": hashlib.sha256((gdir/c.name).read_bytes()).hexdigest()})) for c in clips ]; (gdir/"golden_manifest.json").write_text(json.dumps({"episode": ep.name, "files": entries}, indent=2)+"\n", encoding="utf-8")' "$$ep_dir"; \
+	  $(PYTHON) scripts/qc_make_helper.py update-golden "$$ep_dir"; \
 	  echo "UPDATED: $$ep_dir/golden/golden_manifest.json"; done; \
 	  [ "$$found" != "0" ] || { echo "ERROR: no matching videos/*/episode.json for update-golden" >&2; exit 1; }
 
