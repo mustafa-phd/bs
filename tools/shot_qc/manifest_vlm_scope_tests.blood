@@ -1,0 +1,134 @@
+/// Unit tests for active-chapter scoping and non-blocking paused-chapter telemetry
+/// in `verify_episode_media_manifest_with_digests` and `verify_episode_media_manifest_scoped`.
+namespace bs.shot_qc
+
+priv fn make_rich_1280x720_png() -> Vec<u8> {
+    let w = 1280u64
+    let h = 720u64
+    let rgb = Vec.filled(w * h * 3u64, 128u8)
+    // Sample grid in extract_visual_features steps by 20px (x) and 20px (y).
+    // Fill 8 grayscale bands with alternating dark/bright columns so dyn_range, edge energy,
+    // and luminance histogram bins all pass Stage 1 visual prefilter cleanly.
+    let y = 0u64
+    while y < h {
+        let band = (y / 90u64) % 8u64
+        let x = 0u64
+        while x < w {
+            let col_toggle = (x / 20u64) % 2u64
+            let v: u8 = if col_toggle == 0u64 {
+                (16u64 + band * 32u64).to_u8()
+            } else {
+                (240u64 - band * 30u64).to_u8()
+            }
+            let idx = (y * w + x) * 3u64
+            rgb[idx] = v
+            rgb[idx + 1u64] = v
+            rgb[idx + 2u64] = v
+            x += 1u64
+        }
+        y += 1u64
+    }
+    bs.png.encode_rgb_png(w, h, rgb)
+}
+
+priv fn write_mock_vlm_scorer(path: str, json_payload: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let script = "#!/bin/sh\ncat <<'EOF'\n$json_payload\nEOF\n"
+    std.sys.write_text(path, script)?
+    let ch = std.sys.command("chmod")
+    ch.args.push("+x")
+    ch.args.push(path.clone())
+    let _ = std.sys.Process.run(ch)?
+}
+
+priv fn has_warning_containing(warnings: Vec<str>, needle: str) -> bool {
+    for w in warnings {
+        if w.contains(needle) { return true }
+    }
+    false
+}
+
+test "manifest_vlm_gate scopes VLM failures to active_chapters, logs paused telemetry, and enforces --all-chapters" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_manifest_scope_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let root = td.path()
+        let ep_dir = "$root/videos/ep_scope"
+        std.sys.Fs.make_dir_all("$ep_dir/clips")?
+        std.sys.Fs.make_dir_all("$root/assets/plates")?
+        std.sys.Fs.make_dir_all("$root/.blood-cache")?
+
+        let plate_png = make_rich_1280x720_png()
+        let plate_sha = bs.security.sha256_bytes(plate_png.view_of())
+        std.sys.Fs.write("$root/assets/plates/p_active.png", plate_png)?
+        std.sys.Fs.write("$root/assets/plates/p_paused_fail.png", plate_png)?
+        std.sys.Fs.write("$root/assets/plates/p_paused_border.png", plate_png)?
+
+        // On-disk clips + shot_theme_map bind ziggurat_first to ch01 and the others to ch12/ch14.
+        std.sys.write_text("$ep_dir/clips/ch01_s01_hook.png", "stub")?
+        std.sys.write_text("$ep_dir/clips/ch14_s01_law.png", "stub")?
+        std.sys.write_text(
+            "$ep_dir/shot_theme_map.json",
+            "{\"ch01_s01_hook\":\"ziggurat_first\",\"ch12_s01_gov\":\"s92b_data_governance_controls\",\"ch14_s01_law\":\"s112_draft_law_signing\"}",
+        )?
+        std.sys.write_text(
+            "$ep_dir/media_themes.json",
+            "{\"ziggurat_first\":{\"query\":\"Babylonian gate\",\"context_ar\":\"\",\"motif\":\"arch\",\"accent\":\"GOLD\"},\"s112_draft_law_signing\":{\"query\":\"legislation desk\",\"context_ar\":\"\",\"motif\":\"law\",\"accent\":\"GOLD\"},\"s92b_data_governance_controls\":{\"query\":\"governance board\",\"context_ar\":\"\",\"motif\":\"institutional\",\"accent\":\"GOLD\"}}",
+        )?
+        let manifest_json = "{\"schema_version\":\"1.0.0\",\"video_slug\":\"ep_scope\",\"mappings\":[{\"shot_id\":\"ziggurat_first\",\"asset_path\":\"assets/plates/p_active.png\",\"sha256\":\"$plate_sha\",\"width\":1280,\"height\":720},{\"shot_id\":\"s112_draft_law_signing\",\"asset_path\":\"assets/plates/p_paused_fail.png\",\"sha256\":\"$plate_sha\",\"width\":1280,\"height\":720},{\"shot_id\":\"s92b_data_governance_controls\",\"asset_path\":\"assets/plates/p_paused_border.png\",\"sha256\":\"$plate_sha\",\"width\":1280,\"height\":720}]}"
+        std.sys.write_text("$ep_dir/media_manifest.json", manifest_json)?
+        std.sys.write_text("$ep_dir/episode.json", "{\"slug\":\"ep_scope\",\"active_chapters\":[\"ch01\"]}")?
+
+        // 1. Active ch01 plate passes (0.89); paused plate fails (0.7397) and paused borderline (0.7832) -> PASS with telemetry
+        let scorer_paused = "$root/mock_vlm_paused.sh"
+        write_mock_vlm_scorer(
+            scorer_paused,
+            "{\"model_version\":\"bs-vlm-siglip-base-patch16-224-int8-v6\",\"seed\":42,\"results\":[{\"shot_id\":\"ziggurat_first\",\"similarity\":0.8900,\"negative_hit\":\"\"},{\"shot_id\":\"s112_draft_law_signing\",\"similarity\":0.7397,\"negative_hit\":\"\"},{\"shot_id\":\"s92b_data_governance_controls\",\"similarity\":0.7832,\"negative_hit\":\"\"}]}",
+        )?
+        let rep_ch01 = verify_episode_media_manifest_with_digests(ep_dir, root, .Some(scorer_paused.clone()), true, .None)
+        assert rep_ch01.passed
+        assert rep_ch01.errors.is_empty()
+        assert rep_ch01.shot_failures.is_empty()
+        assert rep_ch01.active_chapters == ["ch01"]
+        assert has_warning_containing(rep_ch01.paused_plate_warnings, "s112_draft_law_signing")
+        assert has_warning_containing(rep_ch01.paused_plate_warnings, "s92b_data_governance_controls")
+
+        // 2. --all-chapters bypass fails closed on paused plate s112_draft_law_signing (< 0.78)
+        let rep_all = verify_episode_media_manifest_scoped(ep_dir, root, ManifestVerifyOpts {
+            external_vlm_bin: .Some(scorer_paused.clone()),
+            require_vlm: true,
+            plate_digests_path: .None,
+            all_chapters: true,
+        })
+        assert !rep_all.passed
+        assert rep_all.active_chapters.is_empty()
+        assert rep_all.paused_plate_warnings.is_empty()
+        assert has_warning_containing(rep_all.errors, "s112_draft_law_signing")
+        assert has_warning_containing(rep_all.shot_failures, "s112_draft_law_signing")
+
+        // 3. Active ch01 plate < 0.78 fails closed even under active_chapters=["ch01"]
+        let scorer_active_fail = "$root/mock_vlm_active_fail.sh"
+        write_mock_vlm_scorer(
+            scorer_active_fail,
+            "{\"model_version\":\"bs-vlm-siglip-base-patch16-224-int8-v6\",\"seed\":42,\"results\":[{\"shot_id\":\"ziggurat_first\",\"similarity\":0.7100,\"negative_hit\":\"\"},{\"shot_id\":\"s112_draft_law_signing\",\"similarity\":0.8500,\"negative_hit\":\"\"},{\"shot_id\":\"s92b_data_governance_controls\",\"similarity\":0.8600,\"negative_hit\":\"\"}]}",
+        )?
+        let rep_act_fail = verify_episode_media_manifest_with_digests(ep_dir, root, .Some(scorer_active_fail), true, .None)
+        assert !rep_act_fail.passed
+        assert has_warning_containing(rep_act_fail.errors, "ziggurat_first")
+        assert has_warning_containing(rep_act_fail.shot_failures, "ziggurat_first")
+
+        // 4. Empty active_chapters=[] in episode.json treats all plates as active and fails closed on paused plate
+        std.sys.write_text("$ep_dir/episode.json", "{\"slug\":\"ep_scope\",\"active_chapters\":[]}")?
+        let rep_empty = verify_episode_media_manifest_with_digests(ep_dir, root, .Some(scorer_paused.clone()), true, .None)
+        assert !rep_empty.passed
+        assert rep_empty.active_chapters.is_empty()
+        assert has_warning_containing(rep_empty.errors, "s112_draft_law_signing")
+
+        // 5. Structural integrity (SHA-256 mismatch) on paused plate still fails closed under active_chapters=["ch01"]
+        std.sys.write_text("$ep_dir/episode.json", "{\"slug\":\"ep_scope\",\"active_chapters\":[\"ch01\"]}")?
+        let bad_sha_manifest = "{\"schema_version\":\"1.0.0\",\"video_slug\":\"ep_scope\",\"mappings\":[{\"shot_id\":\"ziggurat_first\",\"asset_path\":\"assets/plates/p_active.png\",\"sha256\":\"$plate_sha\",\"width\":1280,\"height\":720},{\"shot_id\":\"s112_draft_law_signing\",\"asset_path\":\"assets/plates/p_paused_fail.png\",\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"width\":1280,\"height\":720}]}"
+        std.sys.write_text("$ep_dir/media_manifest.json", bad_sha_manifest)?
+        let rep_bad_sha = verify_episode_media_manifest_with_digests(ep_dir, root, .Some(scorer_paused), true, .None)
+        assert !rep_bad_sha.passed
+        assert has_warning_containing(rep_bad_sha.errors, "SHA-256 mismatch")
+    }
+}
