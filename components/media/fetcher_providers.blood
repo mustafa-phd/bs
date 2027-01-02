@@ -85,6 +85,49 @@ pub fn extract_candidate_tags(input: CandidateTagInput) -> Vec<str> {
     tags
 }
 
+/// Named metadata bundle for unified fetch-time candidate admission across all providers.
+pub struct CandidateAdmissionInput {
+    pub source_url: str
+    pub title: str
+    pub description: str = ""
+    pub categories: str = ""
+    pub cluster: MotifQueryCluster
+}
+
+/// Unified fetch-time candidate admission gate shared by all media providers.
+/// Enforces `HostAllowlist.validate_url`, extracts candidate tags, runs a single
+/// `check_candidate_metadata_policy` check (which includes provenance policy), and
+/// enforces both `is_foreign_landmark_mismatch` and URL-level `has_foreign_landmark_exclusion`.
+/// Returns `.Some(tags)` when admitted, or `.None` when rejected.
+pub fn admit_fetched_candidate(
+    input: CandidateAdmissionInput,
+    list: bs.security.HostAllowlist,
+) -> Option<Vec<str>> {
+    if input.source_url.is_empty() || (try list.validate_url(input.source_url)) is .Err(_) {
+        return .None
+    }
+    let cand_tags = extract_candidate_tags(CandidateTagInput {
+        title: input.title.clone(),
+        description: input.description.clone(),
+        categories: input.categories.clone(),
+        cluster_id: input.cluster.cluster_id.clone(),
+    })
+    let combined_desc = if input.categories.is_empty() {
+        input.description.clone()
+    } else {
+        "${input.description} ${input.categories}"
+    }
+    if check_candidate_metadata_policy(input.title, combined_desc, input.source_url, cand_tags) is .Some(_) {
+        return .None
+    }
+    if is_foreign_landmark_mismatch(input.title, input.description, input.categories, input.cluster)
+        || has_foreign_landmark_exclusion(normalize_url_for_landmark_check(input.source_url))
+    {
+        return .None
+    }
+    .Some(cand_tags)
+}
+
 /// Per-provider candidate quotas for balanced multi-provider cluster fetching.
 @derive(Copy)
 pub struct ProviderQuotas {
@@ -183,34 +226,17 @@ pub fn pick_top_k_wiki_candidates_from_body(
         if !lower_url.ends_with(".jpg") && !lower_url.ends_with(".jpeg") && !lower_url.ends_with(".png") {
             continue
         }
-        if (try list.validate_url(clean_url)) is .Err(_) { continue }
         let lic = normalize_license_label(ii.extmetadata.LicenseShortName.value)
         if !is_allowed_open_license(lic) { continue }
         let desc = strip_html_tags(ii.extmetadata.ImageDescription.value)
         let cats = ii.extmetadata.Categories.value
-        let cand_tags = extract_candidate_tags(CandidateTagInput {
-            title: page.title.clone(),
-            description: desc.clone(),
-            categories: cats.clone(),
-            cluster_id: cluster.cluster_id.clone(),
-        })
-        if check_candidate_metadata_policy(page.title, "$desc $cats", clean_url, cand_tags) is .Some(_) {
-            continue
-        }
-        if check_metadata_provenance_policy(MetadataPolicyInput {
-            title: page.title.clone(),
-            description: desc.clone(),
-            categories: cats.clone(),
+        let .Some(cand_tags) = admit_fetched_candidate(CandidateAdmissionInput {
             source_url: clean_url.clone(),
-            tags: cand_tags.clone(),
-        }) is .Some(_) {
-            continue
-        }
-        if is_foreign_landmark_mismatch(page.title, desc, cats, cluster)
-            || has_foreign_landmark_exclusion(normalize_url_for_landmark_check(clean_url))
-        {
-            continue
-        }
+            title: page.title.clone(),
+            description: desc.clone(),
+            categories: cats.clone(),
+            cluster: cluster.clone(),
+        }, list) else { continue }
         let creator = strip_html_tags(ii.extmetadata.Artist.value)
         let rel = score_candidate_relevance(page.title, desc, cats, cluster.tags)
         let bonus_8k = if ii.width >= 7680u64 && ii.height >= 4320u64 {
@@ -222,45 +248,32 @@ pub fn pick_top_k_wiki_candidates_from_body(
         let score = rel * 0.55 + bonus_8k + bonus_4k
         scored.push(ScoredCandidate {
             score,
-            candidate: MediaCandidate {
+            candidate: build_plate_candidate(PlateCandidateSpec {
                 candidate_id: "wiki_${cluster.cluster_id}_${key}",
                 provider: "wikimedia_commons",
-                role: "background_8k",
                 source_url: clean_url,
                 creator,
                 license: lic,
                 width: ii.width,
                 height: ii.height,
-                color_space: "ITU-R BT.709",
-                pix_fmt: "yuv420p",
-                color_range: "tv",
-                hdr_enabled: false,
-                sha256: "0000000000000000000000000000000000000000000000000000000000000000",
                 tags: cand_tags,
                 sharpness_score: std.num.clamp(0.80 + rel * 0.18, 0.80, 0.98),
                 byte_size: ii.size,
-                redirect_hops: [],
                 cluster_id: cluster.cluster_id.clone(),
-            },
+            }),
         })
     }
     sort_and_take_top_k(mut scored, max_k)
 }
 
-priv fn pick_best_wiki_candidate_from_body(
-    body: str,
-    cluster: MotifQueryCluster,
-    list: bs.security.HostAllowlist,
-) -> Option<MediaCandidate> {
-    let top = pick_top_k_wiki_candidates_from_body(body, cluster, list, 1u64)
-    if top.is_empty() { .None } else { .Some(top[0].clone()) }
-}
+priv const WIKI_API_BASE: str = "https://commons.wikimedia.org/w/api.php?action=query"
+priv const WIKI_IMAGEINFO_QUERY_SUFFIX: str = "&prop=imageinfo&iiprop=url%7Csize%7Cextmetadata&iiextmetadatafilter=LicenseShortName%7CArtist%7CImageDescription%7CCategories&format=json"
 
 /// Builds an 8K-targeted Wikimedia Commons search URL with `filewidth:>7679 fileheight:>4319`
 /// and pagination offset so native 8K plates are discovered before falling back to 4K results.
 pub fn build_wikimedia_8k_search_url(query: str, offset: u64) -> str {
     let enc_q = url_encode_query(query)
-    "https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${enc_q}%20filewidth%3A%3E7679%20fileheight%3A%3E4319&gsrlimit=50&gsroffset=${offset}&prop=imageinfo&iiprop=url%7Csize%7Cextmetadata&iiextmetadatafilter=LicenseShortName%7CArtist%7CImageDescription%7CCategories&format=json"
+    "${WIKI_API_BASE}&generator=search&gsrnamespace=6&gsrsearch=${enc_q}%20filewidth%3A%3E7679%20fileheight%3A%3E4319&gsrlimit=50&gsroffset=${offset}${WIKI_IMAGEINFO_QUERY_SUFFIX}"
 }
 
 /// Queries an 8K-targeted Wikimedia Commons search pass when `cluster.prefer_8k` is true,
@@ -288,13 +301,7 @@ pub fn fetch_wikimedia_search_candidates(
             }
             let cands_8k = pick_top_k_wiki_candidates_from_body(fetched.body, cluster, list, target_8k)
             if cands_8k.is_empty() { break }
-            for c in cands_8k {
-                if out.len() >= target_8k { break }
-                if !seen.contains(c.source_url) {
-                    seen.insert(c.source_url.clone())
-                    out.push(c.clone())
-                }
-            }
+            append_unique_candidates(mut out, mut seen, cands_8k, target_8k, target_8k)
         }
     }
     let extra_queries = extra_wiki_queries_for_cluster(cluster.cluster_id)
@@ -302,22 +309,15 @@ pub fn fetch_wikimedia_search_candidates(
     for eq in extra_queries {
         if out.len() >= eq_cap { break }
         let enc_eq = url_encode_query(eq)
-        let url_eq = "https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${enc_eq}%20filewidth%3A%3E2399%20fileheight%3A%3E1349&gsrlimit=30&prop=imageinfo&iiprop=url%7Csize%7Cextmetadata&iiextmetadatafilter=LicenseShortName%7CArtist%7CImageDescription%7CCategories&format=json"
+        let url_eq = "${WIKI_API_BASE}&generator=search&gsrnamespace=6&gsrsearch=${enc_eq}%20filewidth%3A%3E2399%20fileheight%3A%3E1349&gsrlimit=30${WIKI_IMAGEINFO_QUERY_SUFFIX}"
         let fetched_eq = guarded_http_get_text(url_eq, list, []) catch {
             bs.security.SecurityError { code, message } => {
                 std.sys.Stdio.eprintln("WARN: Wikimedia targeted search failed (${cluster.cluster_id}): [$code] $message")
                 continue
             }
         }
-        let added_eq: u64 = 0u64
-        for c in pick_top_k_wiki_candidates_from_body(fetched_eq.body, cluster, list, 2u64) {
-            if out.len() >= eq_cap || added_eq >= 2u64 { break }
-            if !seen.contains(c.source_url) {
-                seen.insert(c.source_url.clone())
-                out.push(c.clone())
-                added_eq += 1u64
-            }
-        }
+        let cands_eq = pick_top_k_wiki_candidates_from_body(fetched_eq.body, cluster, list, 2u64)
+        append_unique_candidates(mut out, mut seen, cands_eq, 2u64, eq_cap)
     }
     let cats = curated_wiki_categories_for_cluster(cluster.cluster_id)
     let cat_cap = max_k
@@ -329,22 +329,15 @@ pub fn fetch_wikimedia_search_candidates(
     }
     for cat in cats {
         if out.len() >= cat_cap { break }
-        let cat_url = "https://commons.wikimedia.org/w/api.php?action=query&generator=categorymembers&gcmtitle=Category:${cat}&gcmtype=file&gcmlimit=30&prop=imageinfo&iiprop=url%7Csize%7Cextmetadata&iiextmetadatafilter=LicenseShortName%7CArtist%7CImageDescription%7CCategories&format=json"
+        let cat_url = "${WIKI_API_BASE}&generator=categorymembers&gcmtitle=Category:${cat}&gcmtype=file&gcmlimit=30${WIKI_IMAGEINFO_QUERY_SUFFIX}"
         let fetched = guarded_http_get_text(cat_url, list, []) catch {
             bs.security.SecurityError { code, message } => {
                 std.sys.Stdio.eprintln("WARN: Wikimedia category fetch failed (${cluster.cluster_id}/$cat): [$code] $message")
                 continue
             }
         }
-        let added_cat: u64 = 0u64
-        for c in pick_top_k_wiki_candidates_from_body(fetched.body, cluster, list, per_cat_cap) {
-            if out.len() >= cat_cap || added_cat >= per_cat_cap { break }
-            if !seen.contains(c.source_url) {
-                seen.insert(c.source_url.clone())
-                out.push(c.clone())
-                added_cat += 1u64
-            }
-        }
+        let cands_cat = pick_top_k_wiki_candidates_from_body(fetched.body, cluster, list, per_cat_cap)
+        append_unique_candidates(mut out, mut seen, cands_cat, per_cat_cap, cat_cap)
     }
     if out.len() < max_k {
         let queries: Vec<str> = [cluster.search_query.clone()]
@@ -358,31 +351,17 @@ pub fn fetch_wikimedia_search_candidates(
         for q in queries {
             if out.len() >= max_k { break }
             let enc_q = url_encode_query(q)
-            let url = "https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${enc_q}&gsrlimit=30&prop=imageinfo&iiprop=url%7Csize%7Cextmetadata&iiextmetadatafilter=LicenseShortName%7CArtist%7CImageDescription%7CCategories&format=json"
+            let url = "${WIKI_API_BASE}&generator=search&gsrnamespace=6&gsrsearch=${enc_q}&gsrlimit=30${WIKI_IMAGEINFO_QUERY_SUFFIX}"
             let fetched = guarded_http_get_text(url, list, []) catch {
                 bs.security.SecurityError { code, message } => {
                     std.sys.Stdio.eprintln("WARN: Wikimedia search failed (${cluster.cluster_id}): [$code] $message")
                     continue
                 }
             }
-            for c in pick_top_k_wiki_candidates_from_body(fetched.body, cluster, list, max_k) {
-                if out.len() >= max_k { break }
-                if !seen.contains(c.source_url) {
-                    seen.insert(c.source_url.clone())
-                    out.push(c.clone())
-                }
-            }
+            let cands_q = pick_top_k_wiki_candidates_from_body(fetched.body, cluster, list, max_k)
+            append_unique_candidates(mut out, mut seen, cands_q, max_k, max_k)
         }
     }
     out
-}
-
-/// Backward-compatible single-candidate wrapper for Wikimedia Commons search.
-pub fn fetch_wikimedia_search_candidate(
-    cluster: MotifQueryCluster,
-    list: bs.security.HostAllowlist,
-) -> Option<MediaCandidate> needs { std.sys.Process, std.sys.Stdio } {
-    let cands = fetch_wikimedia_search_candidates(cluster, list, 1u64)
-    if cands.is_empty() { .None } else { .Some(cands[0].clone()) }
 }
 

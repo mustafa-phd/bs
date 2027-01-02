@@ -26,21 +26,16 @@ priv struct NasaSearchResp {
     pub collection: NasaCollection = NasaCollection {}
 }
 
-/// Keyless NASA Image and Video Library search client (`images-api.nasa.gov` + `images-assets.nasa.gov`).
-pub fn fetch_nasa_search_candidates(
+/// Parses a NASA Image Library `/search` JSON body into admitted `MediaCandidate`s,
+/// enforcing `admit_fetched_candidate` (allowlist, provenance, and landmark exclusions).
+pub fn pick_top_k_nasa_candidates_from_body(
+    body: str,
     cluster: MotifQueryCluster,
     list: bs.security.HostAllowlist,
     max_k: u64,
-) -> Vec<MediaCandidate> needs { std.sys.Process, std.sys.Stdio } {
-    let enc_q = url_encode_query(cluster.search_query)
-    let url = "https://images-api.nasa.gov/search?q=${enc_q}&media_type=image&page_size=12"
-    let fetched = guarded_http_get_text(url, list, []) catch {
-        bs.security.SecurityError { code, message } => {
-            std.sys.Stdio.eprintln("WARN: NASA Image Library search failed (${cluster.cluster_id}): [$code] $message")
-            return []
-        }
-    }
-    let resp = std.json.decode<NasaSearchResp>(fetched.body) catch { std.json.Bad { .. } => return [] }
+) -> Vec<MediaCandidate> {
+    if max_k == 0u64 { return [] }
+    let resp = std.json.decode<NasaSearchResp>(body) catch { std.json.Bad { .. } => return [] }
     let out: Vec<MediaCandidate> = []
     let seen = Set.new<str>()
     for item in resp.collection.items {
@@ -49,49 +44,43 @@ pub fn fetch_nasa_search_candidates(
         let d = item.data[0]
         if d.nasa_id.trim().is_empty() { continue }
         let orig_url = "https://images-assets.nasa.gov/image/${d.nasa_id}/${d.nasa_id}~orig.jpg"
-        if (try list.validate_url(orig_url)) is .Err(_) { continue }
+        if seen.contains(orig_url) { continue }
         let kw_joined = std.text.join(d.keywords, " ")
-        let cand_tags = extract_candidate_tags(CandidateTagInput {
-            title: d.title.clone(),
-            description: d.description.clone(),
-            categories: kw_joined.clone(),
-            cluster_id: cluster.cluster_id.clone(),
-        })
-        if check_candidate_metadata_policy(d.title, d.description, orig_url, cand_tags) is .Some(_) {
-            continue
-        }
-        if check_metadata_provenance_policy(MetadataPolicyInput {
+        let .Some(cand_tags) = admit_fetched_candidate(CandidateAdmissionInput {
+            source_url: orig_url.clone(),
             title: d.title.clone(),
             description: d.description.clone(),
             categories: kw_joined,
-            source_url: orig_url.clone(),
-            tags: cand_tags.clone(),
-        }) is .Some(_) {
-            continue
-        }
-        if !seen.contains(orig_url) {
-            seen.insert(orig_url.clone())
-            out.push(MediaCandidate {
-                candidate_id: "nasa_${cluster.cluster_id}_${d.nasa_id}",
-                provider: "nasa_images",
-                role: "background_8k",
-                source_url: orig_url,
-                creator: if d.center.is_empty() { "NASA" } else { "NASA / ${d.center}" },
-                license: "Public-Domain",
-                width: 3840u64,
-                height: 2160u64,
-                color_space: "ITU-R BT.709",
-                pix_fmt: "yuv420p",
-                color_range: "tv",
-                hdr_enabled: false,
-                sha256: "0000000000000000000000000000000000000000000000000000000000000000",
-                tags: cand_tags,
-                sharpness_score: 0.92,
-                byte_size: 1000000u64,
-                redirect_hops: [],
-                cluster_id: cluster.cluster_id.clone(),
-            })
-        }
+            cluster: cluster.clone(),
+        }, list) else { continue }
+        seen.insert(orig_url.clone())
+        out.push(build_plate_candidate(PlateCandidateSpec {
+            candidate_id: "nasa_${cluster.cluster_id}_${d.nasa_id}",
+            provider: "nasa_images",
+            source_url: orig_url,
+            creator: if d.center.is_empty() { "NASA" } else { "NASA / ${d.center}" },
+            license: "Public-Domain",
+            tags: cand_tags,
+            cluster_id: cluster.cluster_id.clone(),
+        }))
     }
     out
+}
+
+/// Keyless NASA Image and Video Library search client (`images-api.nasa.gov` + `images-assets.nasa.gov`).
+pub fn fetch_nasa_search_candidates(
+    cluster: MotifQueryCluster,
+    list: bs.security.HostAllowlist,
+    max_k: u64,
+) -> Vec<MediaCandidate> needs { std.sys.Process, std.sys.Stdio } {
+    if max_k == 0u64 { return [] }
+    let enc_q = url_encode_query(cluster.search_query)
+    let url = "https://images-api.nasa.gov/search?q=${enc_q}&media_type=image&page_size=12"
+    let fetched = guarded_http_get_text(url, list, []) catch {
+        bs.security.SecurityError { code, message } => {
+            std.sys.Stdio.eprintln("WARN: NASA Image Library search failed (${cluster.cluster_id}): [$code] $message")
+            return []
+        }
+    }
+    pick_top_k_nasa_candidates_from_body(fetched.body, cluster, list, max_k)
 }

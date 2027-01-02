@@ -66,6 +66,82 @@ pub fn build_curl_base_cmd(
     build_curl_cmd(host, pinned_ip, max_bytes, timeout_s, "-")
 }
 
+/// Prepared per-hop curl command and stdin config after redirect-chain validation and DNS IP pinning.
+pub struct PreparedHttpHop {
+    pub host: str
+    pub pinned_ip: str
+    pub cmd: std.sys.Command
+    pub stdin_bytes: Vec<u8>
+}
+
+/// Outcome of evaluating HTTP response headers for a single guarded hop.
+pub enum HttpHopDecision {
+    Redirect { next_url: str }
+    Success { status: u64 }
+}
+
+/// Returns true when `status` is an HTTP redirect code (301, 302, 303, 307, 308).
+pub fn is_http_redirect_status(status: u64) -> bool {
+    status == 301u64 || status == 302u64 || status == 303u64 || status == 307u64 || status == 308u64
+}
+
+/// Validates `hops`, extracts the HTTPS host, resolves and pins a public DNS IP,
+/// filters cross-host `Authorization` headers, and builds the pinned `curl -K -` command.
+pub fn prepare_guarded_http_hop(
+    cur_url: str,
+    hops: Vec<str>,
+    list: bs.security.HostAllowlist,
+    initial_host: str,
+    extra_headers: Vec<str>,
+    max_bytes: u64,
+    timeout_s: str,
+    header_out: str,
+) -> PreparedHttpHop needs { std.sys.Process } fails { bs.security.SecurityError } {
+    list.validate_redirect_chain(hops)?
+    let host = bs.security.extract_https_host(cur_url)?
+    let pinned_ip = resolve_and_pin_hop_ip(host, list)?
+    let hop_headers = filter_redirect_headers(extra_headers, initial_host, host)
+    let cmd = if header_out == "-" {
+        build_curl_base_cmd(host, pinned_ip, max_bytes, timeout_s)
+    } else {
+        build_curl_cmd(host, pinned_ip, max_bytes, timeout_s, header_out)
+    }
+    let cfg = format_pinned_curl_stdin_config(cur_url, host, hop_headers)?
+    PreparedHttpHop {
+        host,
+        pinned_ip,
+        cmd,
+        stdin_bytes: std.bytes.of_str(cfg),
+    }
+}
+
+/// Evaluates parsed HTTP status and `Location:` header for a single guarded hop.
+/// Returns `.Redirect { next_url }` on 301/302/303/307/308 with a valid Location,
+/// `.Success { status }` on 2xx, or fails closed with `REDIRECT_NO_LOCATION` / `HTTP_STATUS_FAIL`.
+pub fn evaluate_http_hop_headers(
+    headers: str,
+    cur_url: str,
+    action_verb: str,
+) -> HttpHopDecision fails { bs.security.SecurityError } {
+    let (status, loc_opt) = parse_http_status_and_location(headers)
+    if is_http_redirect_status(status) {
+        let .Some(next_url) = loc_opt else {
+            fail bs.security.SecurityError {
+                code: "REDIRECT_NO_LOCATION",
+                message: "redirect without Location header",
+            }
+        }
+        return .Redirect { next_url }
+    }
+    if status < 200u64 || status >= 300u64 {
+        fail bs.security.SecurityError {
+            code: "HTTP_STATUS_FAIL",
+            message: "HTTP status $status $action_verb ${redact_url_for_log(cur_url)}",
+        }
+    }
+    .Success { status }
+}
+
 /// Executes a guarded HTTPS GET returning text, validating every redirect hop via `HostAllowlist`,
 /// stripping `Authorization` headers on cross-host redirects, passing URLs/headers via `curl -K -`,
 /// pinning resolved public DNS IPs via `curl --resolve`, and enforcing streaming `max_bytes`.
@@ -80,14 +156,8 @@ pub fn guarded_http_get_text(
     let max_iters = list.max_redirects + 2u64
     let stream_cap = if list.max_bytes > 0u64 { list.max_bytes + MAX_HTTP_HEADER_BYTES } else { 0u64 }
     for _ in 0..max_iters {
-        list.validate_redirect_chain(hops)?
-        let host = bs.security.extract_https_host(cur_url)?
-        let pinned_ip = resolve_and_pin_hop_ip(host, list)?
-        let hop_headers = filter_redirect_headers(extra_headers, initial_host, host)
-        let cmd = build_curl_base_cmd(host, pinned_ip, list.max_bytes, "45")
-        let cfg = format_pinned_curl_stdin_config(cur_url, host, hop_headers)?
-        let cfg_bytes = std.bytes.of_str(cfg)
-        let raw_bytes = stream_command_stdout_capped(cmd, cfg_bytes.view_of(), stream_cap)?
+        let hop = prepare_guarded_http_hop(cur_url, hops, list, initial_host, extra_headers, list.max_bytes, "45", "-")?
+        let raw_bytes = stream_command_stdout_capped(hop.cmd, hop.stdin_bytes.view_of(), stream_cap)?
         let stdout_str = raw_bytes.to_str() catch {
             std.Malformed { .. } => fail bs.security.SecurityError {
                 code: "HTTP_UTF8_FAIL",
@@ -107,22 +177,14 @@ pub fn guarded_http_get_text(
                 message: "response body size ${body.len()} exceeds max_bytes (${list.max_bytes})",
             }
         }
-        let (status, loc_opt) = parse_http_status_and_location(hdrs)
-        if (status == 301u64 || status == 302u64 || status == 303u64 || status == 307u64 || status == 308u64) {
-            let .Some(next_url) = loc_opt else {
-                fail bs.security.SecurityError { code: "REDIRECT_NO_LOCATION", message: "redirect without Location header" }
+        match evaluate_http_hop_headers(hdrs, cur_url, "for")? {
+            .Redirect { next_url } => {
+                hops.push(next_url.clone())
+                cur_url = next_url
+                continue
             }
-            hops.push(next_url.clone())
-            cur_url = next_url
-            continue
+            .Success { .. } => return GuardedFetchResult { final_url: cur_url, hops, body }
         }
-        if status < 200u64 || status >= 300u64 {
-            fail bs.security.SecurityError {
-                code: "HTTP_STATUS_FAIL",
-                message: "HTTP status $status for ${redact_url_for_log(cur_url)}",
-            }
-        }
-        return GuardedFetchResult { final_url: cur_url, hops, body }
     }
     fail bs.security.SecurityError { code: "REDIRECT_LIMIT", message: "redirect limit exceeded for ${redact_url_for_log(raw_url)}" }
 }
@@ -139,41 +201,34 @@ pub fn guarded_download_file_capped(
     let eff_max = if max_bytes > 0u64 { max_bytes } else if list.max_bytes > 0u64 { list.max_bytes } else { bs.security.DEFAULT_MAX_IMAGE_BYTES }
     let hops: Vec<str> = [raw_url.clone()]
     let cur_url = raw_url.clone()
+    let initial_host = bs.security.extract_https_host(raw_url)?
     let max_iters = list.max_redirects + 2u64
     let hdr_path = "${dest_path}.hdr"
     defer { let _ = best_effort_remove_file(hdr_path) }
     for _ in 0..max_iters {
-        list.validate_redirect_chain(hops)?
-        let host = bs.security.extract_https_host(cur_url)?
-        let pinned_ip = resolve_and_pin_hop_ip(host, list)?
-        let cmd = build_curl_cmd(host, pinned_ip, eff_max, "120", hdr_path)
-        let cfg = format_pinned_curl_stdin_config(cur_url, host, [])?
-        let cfg_bytes = std.bytes.of_str(cfg)
-        let _ = stream_command_to_file_capped(cmd, cfg_bytes.view_of(), dest_path, eff_max)?
+        let hop = prepare_guarded_http_hop(cur_url, hops, list, initial_host, [], eff_max, "120", hdr_path)?
+        let _ = stream_command_to_file_capped(hop.cmd, hop.stdin_bytes.view_of(), dest_path, eff_max)?
         let hdr_text = read_capped_http_headers(hdr_path, MAX_HTTP_HEADER_BYTES) catch {
             e => {
                 let _ = best_effort_remove_file(dest_path)
                 fail e
             }
         }
-        let (status, loc_opt) = parse_http_status_and_location(hdr_text)
-        if (status == 301u64 || status == 302u64 || status == 303u64 || status == 307u64 || status == 308u64) {
-            let _ = best_effort_remove_file(dest_path)
-            let .Some(next_url) = loc_opt else {
-                fail bs.security.SecurityError { code: "REDIRECT_NO_LOCATION", message: "redirect without Location header" }
-            }
-            hops.push(next_url.clone())
-            cur_url = next_url
-            continue
-        }
-        if status < 200u64 || status >= 300u64 {
-            let _ = best_effort_remove_file(dest_path)
-            fail bs.security.SecurityError {
-                code: "HTTP_STATUS_FAIL",
-                message: "HTTP status $status downloading ${redact_url_for_log(cur_url)}",
+        let decision = evaluate_http_hop_headers(hdr_text, cur_url, "downloading") catch {
+            e => {
+                let _ = best_effort_remove_file(dest_path)
+                fail e
             }
         }
-        return hops
+        match decision {
+            .Redirect { next_url } => {
+                let _ = best_effort_remove_file(dest_path)
+                hops.push(next_url.clone())
+                cur_url = next_url
+                continue
+            }
+            .Success { .. } => return hops
+        }
     }
     fail bs.security.SecurityError { code: "REDIRECT_LIMIT", message: "redirect limit exceeded downloading ${redact_url_for_log(raw_url)}" }
 }

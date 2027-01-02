@@ -65,6 +65,24 @@ priv struct UnsplashSearchResp {
     pub results: Vec<UnsplashPhoto> = []
 }
 
+priv struct KeyedProviderConfig {
+    pub provider_id: str
+    pub display_name: str
+    pub default_creator: str
+    pub sharpness_score: f64
+}
+
+priv struct KeyedProviderRawItem {
+    pub item_id: str
+    pub source_url: str
+    pub width: u64
+    pub height: u64
+    pub title: str
+    pub description: str
+    pub creator: str
+    pub byte_size: u64
+}
+
 priv fn find_keyed_adapter(name: str) -> Option<ProviderAdapter> {
     for a in builtin_provider_adapters() {
         if a.id == name {
@@ -74,73 +92,179 @@ priv fn find_keyed_adapter(name: str) -> Option<ProviderAdapter> {
     .None
 }
 
+priv fn keyed_provider_config(provider_id: str) -> Option<KeyedProviderConfig> {
+    match provider_id {
+        "pexels" => .Some(KeyedProviderConfig {
+            provider_id: "pexels",
+            display_name: "Pexels",
+            default_creator: "Pexels Photographer",
+            sharpness_score: 0.92,
+        })
+        "pixabay" => .Some(KeyedProviderConfig {
+            provider_id: "pixabay",
+            display_name: "Pixabay",
+            default_creator: "Pixabay Contributor",
+            sharpness_score: 0.90,
+        })
+        "unsplash" => .Some(KeyedProviderConfig {
+            provider_id: "unsplash",
+            display_name: "Unsplash",
+            default_creator: "Unsplash Photographer",
+            sharpness_score: 0.92,
+        })
+        _ => .None
+    }
+}
+
+priv fn build_keyed_provider_request(
+    adapter: ProviderAdapter,
+    api_key: str,
+    query: str,
+) -> (str, Vec<str>) {
+    let enc_q = url_encode_query(query)
+    match adapter.id {
+        "pexels" => (
+            "${adapter.base_url}?query=${enc_q}&orientation=landscape&per_page=15",
+            ["Authorization: ${api_key}"],
+        )
+        "pixabay" => (
+            "${adapter.base_url}?key=${api_key}&q=${enc_q}&orientation=horizontal&image_type=photo&per_page=15",
+            [],
+        )
+        "unsplash" => (
+            "${adapter.base_url}?query=${enc_q}&orientation=landscape&per_page=15",
+            ["Authorization: Client-ID ${api_key}"],
+        )
+        _ => ("", [])
+    }
+}
+
+priv fn parse_keyed_provider_items(provider_id: str, body: str) -> Vec<KeyedProviderRawItem> {
+    let items: Vec<KeyedProviderRawItem> = []
+    match provider_id {
+        "pexels" => {
+            let resp = std.json.decode<PexelsSearchResp>(body) catch { std.json.Bad { .. } => return [] }
+            for ph in resp.photos {
+                items.push(KeyedProviderRawItem {
+                    item_id: "${ph.id}",
+                    source_url: ph.src.original.clone(),
+                    width: ph.width,
+                    height: ph.height,
+                    title: ph.alt.clone(),
+                    description: ph.photographer.clone(),
+                    creator: ph.photographer.clone(),
+                    byte_size: 1000000u64,
+                })
+            }
+        }
+        "pixabay" => {
+            let resp = std.json.decode<PixabaySearchResp>(body) catch { std.json.Bad { .. } => return [] }
+            for hit in resp.hits {
+                let img_url = if !hit.imageURL.is_empty() { hit.imageURL.clone() } else { hit.largeImageURL.clone() }
+                items.push(KeyedProviderRawItem {
+                    item_id: "${hit.id}",
+                    source_url: img_url,
+                    width: hit.imageWidth,
+                    height: hit.imageHeight,
+                    title: hit.tags.clone(),
+                    description: hit.user.clone(),
+                    creator: hit.user.clone(),
+                    byte_size: if hit.imageSize > 0u64 { hit.imageSize } else { 1000000u64 },
+                })
+            }
+        }
+        "unsplash" => {
+            let resp = std.json.decode<UnsplashSearchResp>(body) catch { std.json.Bad { .. } => return [] }
+            for ph in resp.results {
+                let img_url = if !ph.urls.full.is_empty() { ph.urls.full.clone() } else { ph.urls.raw.clone() }
+                items.push(KeyedProviderRawItem {
+                    item_id: ph.id.clone(),
+                    source_url: img_url,
+                    width: ph.width,
+                    height: ph.height,
+                    title: ph.alt_description.clone(),
+                    description: ph.description.clone(),
+                    creator: ph.user.name.clone(),
+                    byte_size: 1000000u64,
+                })
+            }
+        }
+        _ => {}
+    }
+    items
+}
+
+/// Parses a keyed provider (Pexels, Pixabay, Unsplash) JSON search body into admitted `MediaCandidate`s,
+/// enforcing 3200x1800 landscape gating, URL deduplication, and `admit_fetched_candidate`.
+pub fn pick_top_k_keyed_candidates_from_body(
+    provider_id: str,
+    body: str,
+    cluster: MotifQueryCluster,
+    list: bs.security.HostAllowlist,
+    max_k: u64,
+) -> Vec<MediaCandidate> {
+    if max_k == 0u64 { return [] }
+    let .Some(cfg) = keyed_provider_config(provider_id) else { return [] }
+    let .Some(adapter) = find_keyed_adapter(provider_id) else { return [] }
+    let out: Vec<MediaCandidate> = []
+    let seen = Set.new<str>()
+    for item in parse_keyed_provider_items(provider_id, body) {
+        if out.len() >= max_k { break }
+        if item.width < 3200u64 || item.height < 1800u64 || item.width <= item.height { continue }
+        if item.source_url.is_empty() || seen.contains(item.source_url) { continue }
+        let .Some(cand_tags) = admit_fetched_candidate(CandidateAdmissionInput {
+            source_url: item.source_url.clone(),
+            title: item.title.clone(),
+            description: item.description.clone(),
+            cluster: cluster.clone(),
+        }, list) else { continue }
+        seen.insert(item.source_url.clone())
+        out.push(build_plate_candidate(PlateCandidateSpec {
+            candidate_id: "${cfg.provider_id}_${cluster.cluster_id}_${item.item_id}",
+            provider: cfg.provider_id.clone(),
+            source_url: item.source_url.clone(),
+            creator: if item.creator.is_empty() { cfg.default_creator.clone() } else { item.creator.clone() },
+            license: adapter.default_license.clone(),
+            width: item.width,
+            height: item.height,
+            tags: cand_tags,
+            sharpness_score: cfg.sharpness_score,
+            byte_size: item.byte_size,
+            cluster_id: cluster.cluster_id.clone(),
+        }))
+    }
+    out
+}
+
+priv fn fetch_keyed_provider_candidates(
+    provider_id: str,
+    cluster: MotifQueryCluster,
+    list: bs.security.HostAllowlist,
+    max_k: u64,
+) -> Vec<MediaCandidate> needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if max_k == 0u64 { return [] }
+    let .Some(cfg) = keyed_provider_config(provider_id) else { return [] }
+    let .Some(adapter) = find_keyed_adapter(provider_id) else { return [] }
+    let .Some(raw_key) = std.sys.Env.var(adapter.api_key_env) else { return [] }
+    let api_key = raw_key.trim()
+    if api_key.is_empty() { return [] }
+    let (url, headers) = build_keyed_provider_request(adapter, api_key, cluster.search_query)
+    let fetched = guarded_http_get_text(url, list, headers) catch {
+        bs.security.SecurityError { code, .. } => {
+            std.sys.Stdio.eprintln("WARN: ${cfg.display_name} search skipped (${cluster.cluster_id}): [$code]")
+            return []
+        }
+    }
+    pick_top_k_keyed_candidates_from_body(provider_id, fetched.body, cluster, list, max_k)
+}
+
 /// Guarded HTTPS search client for Pexels (`PEXELS_API_KEY` from env; skips cleanly when unset).
 pub fn fetch_pexels_search_candidates(
     cluster: MotifQueryCluster,
     list: bs.security.HostAllowlist,
     max_k: u64,
 ) -> Vec<MediaCandidate> needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
-    let .Some(adapter) = find_keyed_adapter("pexels") else { return [] }
-    let .Some(api_key) = std.sys.Env.var(adapter.api_key_env) else { return [] }
-    if api_key.trim().is_empty() || max_k == 0u64 { return [] }
-    let url = "${adapter.base_url}?query=${url_encode_query(cluster.search_query)}&orientation=landscape&per_page=15"
-    let fetched = guarded_http_get_text(url, list, ["Authorization: ${api_key.trim()}"]) catch {
-        bs.security.SecurityError { code, .. } => {
-            std.sys.Stdio.eprintln("WARN: Pexels search skipped (${cluster.cluster_id}): [$code]")
-            return []
-        }
-    }
-    let resp = std.json.decode<PexelsSearchResp>(fetched.body) catch { std.json.Bad { .. } => return [] }
-    let out: Vec<MediaCandidate> = []
-    let seen = Set.new<str>()
-    for ph in resp.photos {
-        if out.len() >= max_k { break }
-        if ph.width < 3200u64 || ph.height < 1800u64 || ph.width <= ph.height { continue }
-        if ph.src.original.is_empty() || seen.contains(ph.src.original) { continue }
-        if (try list.validate_url(ph.src.original)) is .Err(_) { continue }
-        let cand_tags = extract_candidate_tags(CandidateTagInput {
-            title: ph.alt.clone(),
-            description: ph.photographer.clone(),
-            cluster_id: cluster.cluster_id.clone(),
-        })
-        if check_candidate_metadata_policy(ph.alt, ph.photographer, ph.src.original, cand_tags) is .Some(_) {
-            continue
-        }
-        if is_foreign_landmark_mismatch(ph.alt, ph.photographer, "", cluster) {
-            continue
-        }
-        seen.insert(ph.src.original.clone())
-        out.push(MediaCandidate {
-            candidate_id: "pexels_${cluster.cluster_id}_${ph.id}",
-            provider: "pexels",
-            role: "background_8k",
-            source_url: ph.src.original.clone(),
-            creator: if ph.photographer.is_empty() { "Pexels Photographer" } else { ph.photographer.clone() },
-            license: adapter.default_license.clone(),
-            width: ph.width,
-            height: ph.height,
-            color_space: "ITU-R BT.709",
-            pix_fmt: "yuv420p",
-            color_range: "tv",
-            hdr_enabled: false,
-            sha256: "0000000000000000000000000000000000000000000000000000000000000000",
-            tags: cand_tags,
-            sharpness_score: 0.92,
-            byte_size: 1000000u64,
-            redirect_hops: [],
-            cluster_id: cluster.cluster_id.clone(),
-        })
-    }
-    out
-}
-
-/// Backward-compatible single-candidate wrapper for Pexels search.
-pub fn fetch_pexels_search_candidate(
-    cluster: MotifQueryCluster,
-    list: bs.security.HostAllowlist,
-) -> Option<MediaCandidate> needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
-    let cands = fetch_pexels_search_candidates(cluster, list, 1u64)
-    if cands.is_empty() { .None } else { .Some(cands[0].clone()) }
+    fetch_keyed_provider_candidates("pexels", cluster, list, max_k)
 }
 
 /// Guarded HTTPS search client for Pixabay (`PIXABAY_API_KEY` from env; skips cleanly when unset).
@@ -149,68 +273,7 @@ pub fn fetch_pixabay_search_candidates(
     list: bs.security.HostAllowlist,
     max_k: u64,
 ) -> Vec<MediaCandidate> needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
-    let .Some(adapter) = find_keyed_adapter("pixabay") else { return [] }
-    let .Some(api_key) = std.sys.Env.var(adapter.api_key_env) else { return [] }
-    if api_key.trim().is_empty() || max_k == 0u64 { return [] }
-    let url = "${adapter.base_url}?key=${api_key.trim()}&q=${url_encode_query(cluster.search_query)}&orientation=horizontal&image_type=photo&per_page=15"
-    let fetched = guarded_http_get_text(url, list, []) catch {
-        bs.security.SecurityError { code, .. } => {
-            std.sys.Stdio.eprintln("WARN: Pixabay search skipped (${cluster.cluster_id}): [$code]")
-            return []
-        }
-    }
-    let resp = std.json.decode<PixabaySearchResp>(fetched.body) catch { std.json.Bad { .. } => return [] }
-    let out: Vec<MediaCandidate> = []
-    let seen = Set.new<str>()
-    for hit in resp.hits {
-        if out.len() >= max_k { break }
-        let img_url = if !hit.imageURL.is_empty() { hit.imageURL.clone() } else { hit.largeImageURL.clone() }
-        if hit.imageWidth < 3200u64 || hit.imageHeight < 1800u64 || hit.imageWidth <= hit.imageHeight { continue }
-        if img_url.is_empty() || seen.contains(img_url) { continue }
-        if (try list.validate_url(img_url)) is .Err(_) { continue }
-        let cand_tags = extract_candidate_tags(CandidateTagInput {
-            title: hit.tags.clone(),
-            description: hit.user.clone(),
-            cluster_id: cluster.cluster_id.clone(),
-        })
-        if check_candidate_metadata_policy(hit.tags, hit.user, img_url, cand_tags) is .Some(_) {
-            continue
-        }
-        if is_foreign_landmark_mismatch(hit.tags, hit.user, "", cluster) {
-            continue
-        }
-        seen.insert(img_url.clone())
-        out.push(MediaCandidate {
-            candidate_id: "pixabay_${cluster.cluster_id}_${hit.id}",
-            provider: "pixabay",
-            role: "background_8k",
-            source_url: img_url,
-            creator: if hit.user.is_empty() { "Pixabay Contributor" } else { hit.user.clone() },
-            license: adapter.default_license.clone(),
-            width: hit.imageWidth,
-            height: hit.imageHeight,
-            color_space: "ITU-R BT.709",
-            pix_fmt: "yuv420p",
-            color_range: "tv",
-            hdr_enabled: false,
-            sha256: "0000000000000000000000000000000000000000000000000000000000000000",
-            tags: cand_tags,
-            sharpness_score: 0.90,
-            byte_size: if hit.imageSize > 0u64 { hit.imageSize } else { 1000000u64 },
-            redirect_hops: [],
-            cluster_id: cluster.cluster_id.clone(),
-        })
-    }
-    out
-}
-
-/// Backward-compatible single-candidate wrapper for Pixabay search.
-pub fn fetch_pixabay_search_candidate(
-    cluster: MotifQueryCluster,
-    list: bs.security.HostAllowlist,
-) -> Option<MediaCandidate> needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
-    let cands = fetch_pixabay_search_candidates(cluster, list, 1u64)
-    if cands.is_empty() { .None } else { .Some(cands[0].clone()) }
+    fetch_keyed_provider_candidates("pixabay", cluster, list, max_k)
 }
 
 /// Guarded HTTPS search client for Unsplash (`UNSPLASH_ACCESS_KEY` from env; skips cleanly when unset).
@@ -219,66 +282,5 @@ pub fn fetch_unsplash_search_candidates(
     list: bs.security.HostAllowlist,
     max_k: u64,
 ) -> Vec<MediaCandidate> needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
-    let .Some(adapter) = find_keyed_adapter("unsplash") else { return [] }
-    let .Some(api_key) = std.sys.Env.var(adapter.api_key_env) else { return [] }
-    if api_key.trim().is_empty() || max_k == 0u64 { return [] }
-    let url = "${adapter.base_url}?query=${url_encode_query(cluster.search_query)}&orientation=landscape&per_page=15"
-    let fetched = guarded_http_get_text(url, list, ["Authorization: Client-ID ${api_key.trim()}"]) catch {
-        bs.security.SecurityError { code, .. } => {
-            std.sys.Stdio.eprintln("WARN: Unsplash search skipped (${cluster.cluster_id}): [$code]")
-            return []
-        }
-    }
-    let resp = std.json.decode<UnsplashSearchResp>(fetched.body) catch { std.json.Bad { .. } => return [] }
-    let out: Vec<MediaCandidate> = []
-    let seen = Set.new<str>()
-    for ph in resp.results {
-        if out.len() >= max_k { break }
-        let img_url = if !ph.urls.full.is_empty() { ph.urls.full.clone() } else { ph.urls.raw.clone() }
-        if ph.width < 3200u64 || ph.height < 1800u64 || ph.width <= ph.height { continue }
-        if img_url.is_empty() || seen.contains(img_url) { continue }
-        if (try list.validate_url(img_url)) is .Err(_) { continue }
-        let cand_tags = extract_candidate_tags(CandidateTagInput {
-            title: ph.alt_description.clone(),
-            description: ph.description.clone(),
-            cluster_id: cluster.cluster_id.clone(),
-        })
-        if check_candidate_metadata_policy(ph.alt_description, ph.description, img_url, cand_tags) is .Some(_) {
-            continue
-        }
-        if is_foreign_landmark_mismatch(ph.alt_description, ph.description, "", cluster) {
-            continue
-        }
-        seen.insert(img_url.clone())
-        out.push(MediaCandidate {
-            candidate_id: "unsplash_${cluster.cluster_id}_${ph.id}",
-            provider: "unsplash",
-            role: "background_8k",
-            source_url: img_url,
-            creator: if ph.user.name.is_empty() { "Unsplash Photographer" } else { ph.user.name.clone() },
-            license: adapter.default_license.clone(),
-            width: ph.width,
-            height: ph.height,
-            color_space: "ITU-R BT.709",
-            pix_fmt: "yuv420p",
-            color_range: "tv",
-            hdr_enabled: false,
-            sha256: "0000000000000000000000000000000000000000000000000000000000000000",
-            tags: cand_tags,
-            sharpness_score: 0.92,
-            byte_size: 1000000u64,
-            redirect_hops: [],
-            cluster_id: cluster.cluster_id.clone(),
-        })
-    }
-    out
-}
-
-/// Backward-compatible single-candidate wrapper for Unsplash search.
-pub fn fetch_unsplash_search_candidate(
-    cluster: MotifQueryCluster,
-    list: bs.security.HostAllowlist,
-) -> Option<MediaCandidate> needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
-    let cands = fetch_unsplash_search_candidates(cluster, list, 1u64)
-    if cands.is_empty() { .None } else { .Some(cands[0].clone()) }
+    fetch_keyed_provider_candidates("unsplash", cluster, list, max_k)
 }
