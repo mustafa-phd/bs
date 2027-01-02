@@ -1,0 +1,107 @@
+/// Wave 2B unit tests for `bs.standards_qc`: episode perceptual gate integration
+/// (`PERCEPTUAL`, `PERCEPTUAL_VIDEO`, `PERCEPTUAL_STILLS`) and strict Q10 stage telemetry validation.
+namespace bs.standards_qc
+
+test "wave2b: run_episode_standards_gate evaluates PERCEPTUAL, PERCEPTUAL_VIDEO, and PERCEPTUAL_STILLS fail-closed" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_std_w2b_perc_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let p = td.path()
+        std.sys.Fs.make_dir_all("$p/clips")?
+        std.sys.Fs.make_dir_all("$p/exports")?
+
+        let perc_ok = "$p/perc_ok.json"
+        std.sys.write_text(perc_ok, "{\"vmaf_score\":96.5,\"xpsnr_db\":45.2,\"ssimulacra2_score\":86.0,\"ocr_legibility_pct\":98.5}")?
+        let perc_bad = "$p/perc_bad.json"
+        std.sys.write_text(perc_bad, "{\"vmaf_score\":88.0,\"xpsnr_db\":40.0,\"ssimulacra2_score\":70.0,\"ocr_legibility_pct\":90.0}")?
+
+        let r_full_ok = run_episode_standards_gate(EpisodeStandardsGateArgs {
+            ep_dir: p.clone(),
+            repo_root: ".",
+            gate_filter: "PERCEPTUAL",
+            contract_version: "1.0.0",
+            perceptual_json: perc_ok.clone(),
+        })
+        assert(r_full_ok.report.passed && r_full_ok.report.gates.len() == 1u64 && r_full_ok.report.gates[0].gate_id == "PERCEPTUAL")
+
+        let r_vid_ok = run_episode_standards_gate(EpisodeStandardsGateArgs {
+            ep_dir: p.clone(),
+            repo_root: ".",
+            gate_filter: "PERCEPTUAL_VIDEO",
+            contract_version: "1.0.0",
+            perceptual_json: perc_ok.clone(),
+        })
+        assert(r_vid_ok.report.passed && r_vid_ok.report.gates[0].gate_id == "PERCEPTUAL_VIDEO")
+
+        let r_stills_ok = run_episode_standards_gate(EpisodeStandardsGateArgs {
+            ep_dir: p.clone(),
+            repo_root: ".",
+            gate_filter: "PERCEPTUAL_STILLS",
+            contract_version: "1.0.0",
+            perceptual_json: perc_ok.clone(),
+        })
+        assert(r_stills_ok.report.passed && r_stills_ok.report.gates[0].gate_id == "PERCEPTUAL_STILLS")
+
+        let r_bad = run_episode_standards_gate(EpisodeStandardsGateArgs {
+            ep_dir: p.clone(),
+            repo_root: ".",
+            gate_filter: "PERCEPTUAL",
+            contract_version: "1.0.0",
+            perceptual_json: perc_bad,
+        })
+        assert(!r_bad.report.passed)
+
+        // When an MP4 exists on disk with no perceptual report, default gate run includes PERCEPTUAL and fails closed
+        std.sys.Fs.write("$p/exports/final.mp4", [0u8, 0u8, 0u8, 8u8])?
+        let r_mp4_no_perc = run_episode_standards_gate(EpisodeStandardsGateArgs {
+            ep_dir: p.clone(),
+            repo_root: ".",
+            gate_filter: "",
+            contract_version: "1.0.0",
+        })
+        let found_perc_fail = false
+        for g in r_mp4_no_perc.report.gates {
+            if g.gate_id == "PERCEPTUAL" && !g.passed {
+                found_perc_fail = true
+            }
+        }
+        assert(found_perc_fail)
+    }
+}
+
+test "wave2b: load_real_preflight_flags rejects unexecuted stages, sandbox_bypass, legacy 4-field JSON, and stills_only with MP4s" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_std_w2b_q10_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let p = td.path()
+
+        // Legacy 4-field JSON (missing verify_ran/measure_ran/qa_ran) fails closed
+        std.sys.write_text("$p/preflight_report.json", "{\"verify_clean\":true,\"lint_defects\":0,\"qa_clean\":true,\"measure_ok\":true}")?
+        let (v0, _, q0, m0) = load_real_preflight_flags(p, true, false)
+        assert(!v0 && !q0 && !m0)
+
+        // verify_ran=false fails closed even when verify_clean=true
+        std.sys.write_text("$p/preflight_report.json", "{\"verify_ran\":false,\"verify_clean\":true,\"sandbox_bypass\":false,\"lint_defects\":0,\"measure_ran\":true,\"measure_ok\":true,\"qa_ran\":true,\"qa_clean\":true,\"qa_mode\":\"media\"}")?
+        let (v1, _, q1, m1) = load_real_preflight_flags(p, false, true)
+        assert(!v1 && q1 && m1)
+
+        // measure_ran=false fails closed even when measure_ok=true
+        std.sys.write_text("$p/preflight_report.json", "{\"verify_ran\":true,\"verify_clean\":true,\"sandbox_bypass\":false,\"lint_defects\":0,\"measure_ran\":false,\"measure_ok\":true,\"qa_ran\":true,\"qa_clean\":true,\"qa_mode\":\"media\"}")?
+        let (v2, _, q2, m2) = load_real_preflight_flags(p, false, true)
+        assert(v2 && q2 && !m2)
+
+        // sandbox_bypass=true fails all three stages closed
+        std.sys.write_text("$p/preflight_report.json", "{\"verify_ran\":true,\"verify_clean\":true,\"sandbox_bypass\":true,\"lint_defects\":0,\"measure_ran\":true,\"measure_ok\":true,\"qa_ran\":true,\"qa_clean\":true,\"qa_mode\":\"media\"}")?
+        let (v3, _, q3, m3) = load_real_preflight_flags(p, false, true)
+        assert(!v3 && !q3 && !m3)
+
+        // qa_mode=stills_only passes ONLY when allow_stills_only=true and has_mp4s=false
+        std.sys.write_text("$p/preflight_report.json", "{\"verify_ran\":true,\"verify_clean\":true,\"sandbox_bypass\":false,\"lint_defects\":0,\"measure_ran\":true,\"measure_ok\":true,\"qa_ran\":true,\"qa_clean\":true,\"qa_mode\":\"stills_only\"}")?
+        let (v4, _, q4_ok, m4) = load_real_preflight_flags(p, true, false)
+        assert(v4 && q4_ok && m4)
+        let (_, _, q4_strict, _) = load_real_preflight_flags(p, false, false)
+        assert(!q4_strict)
+        let (_, _, q4_mp4, _) = load_real_preflight_flags(p, true, true)
+        assert(!q4_mp4)
+    }
+}

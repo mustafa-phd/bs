@@ -102,8 +102,100 @@ pub fn verify_png_idat_cached(data: [u8], use_cache: bool) -> bool needs { std.s
     }
 }
 
-/// Evaluates layout text-box contrast for a clip PNG, reusing cached `(sha256, byte_len, boxes_key)`
-/// metrics under `.blood-cache/png-qc/` when `use_cache` is true.
+/// Rendered text payload decoded from `--dump-all-layouts --json` alongside `DumpLayoutElement`.
+@derive(std.Json)
+pub struct DumpLayoutElementText {
+    pub id: str = ""
+    pub role: str = ""
+    pub text: str = ""
+}
+
+/// Frame-level rendered text payload decoded from `--dump-all-layouts --json`.
+@derive(std.Json)
+pub struct DumpLayoutFrameText {
+    pub shot_id: str = ""
+    pub elements: Vec<DumpLayoutElementText> = []
+}
+
+/// Runs `<entry> --dump-all-layouts <frame> --json`, returning both geometry frames and rendered text payloads.
+pub fn dump_episode_all_layouts_raw_with_bin(
+    target: EpBinTarget,
+    entry: str,
+    at_frame: str,
+) -> (Vec<bs.rtl_qc.DumpLayoutFrame>, Vec<DumpLayoutFrameText>) needs { std.sys.Fs, std.sys.Process } fails { SubprocessError } {
+    let (cmd, used_bin) = build_ep_command(target.repo_root, target.qc_bin_dir, entry, ["--dump-all-layouts", at_frame.clone(), "--json"])
+    let prog = if used_bin { entry.clone() } else { "blood" }
+    let res = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail SubprocessError { program: prog, message: "failed to spawn $entry --dump-all-layouts $at_frame --json", missing_binary: true }
+        std.sys.Nonzero { .. } => fail SubprocessError { program: entry.clone(), message: "$entry --dump-all-layouts $at_frame --json exited non-zero", missing_binary: false }
+    }
+    let out = std.bytes.to_str(res.stdout) catch {
+        std.Malformed { .. } => fail SubprocessError { program: entry.clone(), message: "non-UTF8 stdout from $entry --dump-all-layouts", missing_binary: false }
+    }
+    let frames = std.json.decode<Vec<bs.rtl_qc.DumpLayoutFrame>>(out) catch {
+        std.json.Bad { .. } => fail SubprocessError { program: entry.clone(), message: "invalid --dump-all-layouts JSON from $entry", missing_binary: false }
+    }
+    let texts = std.json.decode<Vec<DumpLayoutFrameText>>(out) catch {
+        std.json.Bad { .. } => []
+    }
+    (frames, texts)
+}
+
+/// Joins rendered overlay text from the matched `DumpLayoutFrameText` and returns `(joined_text, text_box_count)`.
+pub fn extract_frame_rendered_ocr_text(
+    frame_texts: Vec<DumpLayoutFrameText>,
+    shot_id: str,
+    idx: u64,
+) -> (str, u64) {
+    let matched: Option<DumpLayoutFrameText> = .None
+    for ft in frame_texts {
+        if !ft.shot_id.is_empty() && ft.shot_id == shot_id {
+            matched = .Some(ft.clone())
+            break
+        }
+    }
+    if matched is .None && idx < frame_texts.len() {
+        matched = .Some(frame_texts[idx].clone())
+    }
+    let .Some(fr) = matched else { return ("", 0u64) }
+    let parts: Vec<str> = []
+    let text_boxes = 0u64
+    for el in fr.elements {
+        if is_text_role(el.role) {
+            text_boxes += 1u64
+            let t = el.text.trim()
+            if !t.is_empty() {
+                parts.push(t)
+            }
+        }
+    }
+    (std.text.join(parts, " "), text_boxes)
+}
+
+priv fn parse_detail_u64(detail: str, key: str, default_val: u64) -> u64 {
+    let prefix = "$key="
+    for tok in detail.split(" ") {
+        if tok.starts_with(prefix) {
+            let val_str = tok[prefix.len()..]
+            return std.num.parse_u64(val_str) catch { std.Malformed { .. } | std.Overflow { .. } => default_val }
+        }
+    }
+    default_val
+}
+
+priv fn parse_detail_f64(detail: str, key: str, default_val: f64) -> f64 {
+    let prefix = "$key="
+    for tok in detail.split(" ") {
+        if tok.starts_with(prefix) {
+            let val_str = tok[prefix.len()..]
+            return std.num.parse_f64(val_str) catch { std.Malformed { .. } => default_val }
+        }
+    }
+    default_val
+}
+
+/// Evaluates layout text-box contrast, edge clipping, title APCA, and SC 1.4.11 non-text contrast
+/// for a clip PNG, reusing cached `(sha256, byte_len, boxes_key)` metrics under `.blood-cache/png-qc/`.
 pub fn evaluate_clip_layout_contrast_cached(
     data: [u8],
     lfr_opt: Option<bs.rtl_qc.DumpLayoutFrame>,
@@ -112,19 +204,25 @@ pub fn evaluate_clip_layout_contrast_cached(
     let sha = bs.security.sha256_bytes(data)
     let blen = data.len()
     let boxes_key = match lfr_opt {
-        .Some(lfr) => bs.security.sha256_str(std.json.encode(lfr))
-        .None => "missing_layout"
+        .Some(lfr) => bs.security.sha256_str("v2:${std.json.encode(lfr)}")
+        .None => "missing_layout_v2"
     }
     if use_cache {
         if bs.security.load_png_qc_cache(sha, blen) is .Some(ce) && ce.idat_decoded {
             for c in ce.shot_qc_contrasts {
                 if c.boxes_key == boxes_key {
+                    let clipped = parse_detail_u64(c.detail, "clipped_boxes", 0u64)
+                    let title_lc = parse_detail_f64(c.detail, "title_apca_lc", 108.0)
+                    let nt_ok = !c.detail.contains("nontext_passed=false")
                     return .Ok(LocalTextContrastResult {
                         worst_wcag: c.worst_wcag,
                         worst_apca: c.worst_apca,
+                        worst_title_apca: title_lc,
                         boxes_checked: c.boxes_checked,
                         out_of_bounds: c.out_of_bounds,
-                        passed: c.passed,
+                        clipped_boxes: clipped,
+                        nontext_passed: nt_ok,
+                        passed: c.passed && nt_ok && clipped == 0u64 && !c.out_of_bounds,
                         detail: c.detail.clone(),
                     })
                 }
@@ -135,13 +233,28 @@ pub fn evaluate_clip_layout_contrast_cached(
         err => return .Err(err.message)
     }
     let lc = if lfr_opt is .Some(lfr) {
-        evaluate_layout_text_box_contrast(img, lfr, bs.rtl_qc.WCAG_AA_NORMAL, bs.rtl_qc.APCA_LARGE_LC)
+        let txt = evaluate_layout_text_box_contrast(img, lfr, bs.rtl_qc.WCAG_AA_NORMAL, bs.rtl_qc.APCA_LARGE_LC)
+        let ntc = evaluate_layout_nontext_box_contrast(img, lfr, WCAG_NON_TEXT_CONTRAST)
+        LocalTextContrastResult {
+            worst_wcag: txt.worst_wcag,
+            worst_apca: txt.worst_apca,
+            worst_title_apca: txt.worst_title_apca,
+            boxes_checked: txt.boxes_checked,
+            out_of_bounds: txt.out_of_bounds || ntc.out_of_bounds,
+            clipped_boxes: txt.clipped_boxes,
+            worst_edge_ink_ratio: txt.worst_edge_ink_ratio,
+            nontext_passed: ntc.passed,
+            passed: txt.passed && ntc.passed,
+            detail: "${txt.detail} nontext_passed=${ntc.passed} ${ntc.detail}",
+        }
     } else {
         LocalTextContrastResult {
             worst_wcag: 1.0,
             worst_apca: 0.0,
+            worst_title_apca: 0.0,
             boxes_checked: 0u64,
             out_of_bounds: false,
+            nontext_passed: false,
             passed: false,
             detail: "missing layout",
         }

@@ -1,6 +1,50 @@
 /// Live episode-level 100/100 `ShotQcInput` bundle assembler and CLI runner for `bs.shot_qc episode-gate`.
 namespace bs.shot_qc
 
+priv fn srgb_u8_to_linear(c: u8) -> f64 {
+    let v = c.to_f64() / 255.0
+    if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) }
+}
+
+priv fn lab_f(t: f64) -> f64 {
+    if t > 0.008856 { std.f64.pow(t, 1.0 / 3.0) } else { 7.787 * t + 16.0 / 116.0 }
+}
+
+/// Computes perceptual CIE Lab Delta-E (CIE76, sRGB -> linear RGB -> XYZ D65 -> CIE Lab)
+/// between two 8-bit sRGB pixel triplets.
+pub fn cie_lab_delta_e_rgb(r1: u8, g1: u8, b1: u8, r2: u8, g2: u8, b2: u8) -> f64 {
+    let rl1 = srgb_u8_to_linear(r1)
+    let gl1 = srgb_u8_to_linear(g1)
+    let bl1 = srgb_u8_to_linear(b1)
+    let x1 = (0.4124564 * rl1 + 0.3575761 * gl1 + 0.1804375 * bl1) / 0.95047
+    let y1 = 0.2126729 * rl1 + 0.7151522 * gl1 + 0.0721750 * bl1
+    let z1 = (0.0193339 * rl1 + 0.1191920 * gl1 + 0.9503041 * bl1) / 1.08883
+    let fx1 = lab_f(x1)
+    let fy1 = lab_f(y1)
+    let fz1 = lab_f(z1)
+    let l1 = 116.0 * fy1 - 16.0
+    let a1 = 500.0 * (fx1 - fy1)
+    let lb1 = 200.0 * (fy1 - fz1)
+
+    let rl2 = srgb_u8_to_linear(r2)
+    let gl2 = srgb_u8_to_linear(g2)
+    let bl2 = srgb_u8_to_linear(b2)
+    let x2 = (0.4124564 * rl2 + 0.3575761 * gl2 + 0.1804375 * bl2) / 0.95047
+    let y2 = 0.2126729 * rl2 + 0.7151522 * gl2 + 0.0721750 * bl2
+    let z2 = (0.0193339 * rl2 + 0.1191920 * gl2 + 0.9503041 * bl2) / 1.08883
+    let fx2 = lab_f(x2)
+    let fy2 = lab_f(y2)
+    let fz2 = lab_f(z2)
+    let l2 = 116.0 * fy2 - 16.0
+    let a2 = 500.0 * (fx2 - fy2)
+    let lb2 = 200.0 * (fy2 - fz2)
+
+    let dl = l1 - l2
+    let da = a1 - a2
+    let db = lb1 - lb2
+    std.f64.sqrt(dl * dl + da * da + db * db)
+}
+
 priv fn measure_decoded_pngs(
     ref_img: bs.visuals.DecodedPng,
     cand_img: bs.visuals.DecodedPng,
@@ -42,10 +86,10 @@ priv fn measure_decoded_pngs(
         sum_x2 += l1 * l1
         sum_y2 += l2 * l2
         sum_xy += l1 * l2
-        let dr = (r1 - r2) / 2.55
-        let dg = (g1 - g2) / 2.55
-        let db = (b1 - b2) / 2.55
-        let de = std.f64.sqrt(0.30 * dr * dr + 0.59 * dg * dg + 0.11 * db * db)
+        let de = cie_lab_delta_e_rgb(
+            ref_img.rgb[i], ref_img.rgb[i + 1u64], ref_img.rgb[i + 2u64],
+            cand_img.rgb[i], cand_img.rgb[i + 1u64], cand_img.rgb[i + 2u64],
+        )
         sum_de += de
         if de > max_de { max_de = de }
         count += 1u64
@@ -67,11 +111,40 @@ priv fn measure_decoded_pngs(
     }
 }
 
-@derive(Copy, std.Json)
+@derive(std.Json)
 priv struct EpisodeAudioQaDoc {
     pub integrated_lufs: f64 = 0.0
     pub true_peak_dbtp: f64 = 0.0
     pub speech_separation_db: f64 = 0.0
+    pub aac_headroom_dbtp: f64 = 0.0
+    pub pre_aac_headroom_measured: bool = false
+    pub source_media_path: str = ""
+    pub source_sha256: str = ""
+    pub measured_at: str = ""
+    pub measurement_tool: str = ""
+}
+
+priv fn verify_episode_audio_disk_hash(episode_dir: str, doc: EpisodeAudioQaDoc) -> bool needs { std.sys.Fs } {
+    let prov_errs = bs.audio_qc_core.validate_audio_provenance(bs.audio_qc_core.AudioProvenance {
+        source_media_path: doc.source_media_path.clone(),
+        source_sha256: doc.source_sha256.clone(),
+        measured_at: doc.measured_at.clone(),
+        measurement_tool: doc.measurement_tool.clone(),
+    })
+    if !prov_errs.is_empty() { return false }
+    let root = episode_dir.trim()
+    if root.is_empty() { return false }
+    let candidate = bs.security.check_contained_path(root, doc.source_media_path.trim()) catch {
+        bs.security.SecurityError { .. } => return false
+    }
+    if !(std.sys.Fs.exists(candidate) ?? false) { return false }
+    bs.security.check_symlink_target(root, candidate) catch {
+        bs.security.SecurityError { .. } => return false
+    }
+    let actual = bs.security.sha256_file(candidate) catch {
+        bs.security.SecurityError { .. } => return false
+    }
+    std.text.ascii_lower_str(actual) == std.text.ascii_lower_str(doc.source_sha256.trim())
 }
 
 priv fn load_episode_qa_report(
@@ -130,6 +203,13 @@ priv fn load_episode_qa_report(
             }
         }
     }
+    let prov_ok = bs.audio_qc_core.validate_audio_provenance(bs.audio_qc_core.AudioProvenance {
+        source_media_path: doc.source_media_path.clone(),
+        source_sha256: doc.source_sha256.clone(),
+        measured_at: doc.measured_at.clone(),
+        measurement_tool: doc.measurement_tool.clone(),
+    }).is_empty()
+    let disk_hash_ok = prov_ok && verify_episode_audio_disk_hash(episode_dir, doc)
     (QaReport {
         video_ok,
         audio_lufs: doc.integrated_lufs,
@@ -137,6 +217,10 @@ priv fn load_episode_qa_report(
         flashes_per_sec: flashes,
         saturated_red_flashes: red_flashes,
         speech_bg_separation_db: doc.speech_separation_db,
+        audio_provenance_verified: prov_ok,
+        pre_aac_headroom_measured: doc.pre_aac_headroom_measured,
+        aac_headroom_dbtp: doc.aac_headroom_dbtp,
+        audio_disk_hash_verified: disk_hash_ok,
     }, incomplete_bypass)
 }
 
@@ -174,6 +258,7 @@ pub fn assemble_episode_shot_qc_inputs(
     repo_root: str,
     qc_bin_dir: str,
     allow_incomplete_sandbox: bool,
+    golden_dir: str = "",
 ) -> (Vec<ShotQcInput>, bool) needs { std.sys.Fs, std.sys.Process } {
     let inputs: Vec<ShotQcInput> = []
     let lint_rep = bs.cli_guard.LintReport { status: "MISSING", defects: [] }
@@ -231,7 +316,12 @@ pub fn assemble_episode_shot_qc_inputs(
         if (try bs.security.read_bytes_guarded_capped(cp, bs.security.DEFAULT_MAX_IMAGE_BYTES)) is .Ok(raw) {
             if (try bs.visuals.decode_png_rgb(raw.view_of())) is .Ok(img) {
                 picks = build_contrast_picks_for_clip(shot_id, img, lfr_opt)
-                let golden_path = std.path.join(std.path.join(episode_dir, "golden"), cname)
+                let resolved_golden_dir = if golden_dir.trim().is_empty() {
+                    std.path.join(episode_dir, "golden")
+                } else {
+                    golden_dir.trim()
+                }
+                let golden_path = std.path.join(resolved_golden_dir, cname)
                 if (try bs.security.read_bytes_guarded_capped(golden_path, bs.security.DEFAULT_MAX_IMAGE_BYTES)) is .Ok(g_raw) {
                     if (try bs.visuals.decode_png_rgb(g_raw.view_of())) is .Ok(g_img) {
                         let m = measure_decoded_pngs(g_img, img)
@@ -268,7 +358,7 @@ pub fn assemble_episode_shot_qc_inputs(
 /// - Live episode mode: `episode-gate --episode <ep_dir> [--repo-root <dir>] [--qc-bin-dir <dir>] [--allow-incomplete-sandbox]`
 pub fn run_episode_gate_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
     if args.len() < 3u64 {
-        std.sys.Stdio.eprintln("Usage: bs.shot_qc episode-gate <episode_id> <shots_array.json> | --episode <ep_dir> [--repo-root <dir>] [--qc-bin-dir <dir>] [--allow-incomplete-sandbox]")
+        std.sys.Stdio.eprintln("Usage: bs.shot_qc episode-gate <episode_id> <shots_array.json> | --episode <ep_dir> [--repo-root <dir>] [--qc-bin-dir <dir>] [--golden-dir <dir>] [--allow-incomplete-sandbox]")
         return 2u8
     }
     if !args.contains("--episode") {
@@ -291,6 +381,7 @@ pub fn run_episode_gate_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.En
     let ep_dir = ""
     let repo_root = "."
     let qc_bin_dir = ""
+    let golden_dir = ""
     let allow_sandbox = (std.sys.Env.var("ALLOW_INCOMPLETE_SANDBOX") ?? "0") == "1"
     let i = 1u64
     while i < args.len() {
@@ -304,6 +395,9 @@ pub fn run_episode_gate_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.En
         } else if a == "--qc-bin-dir" && i + 1u64 < args.len() {
             qc_bin_dir = args[i + 1u64].clone()
             i += 2u64
+        } else if a == "--golden-dir" && i + 1u64 < args.len() {
+            golden_dir = args[i + 1u64].clone()
+            i += 2u64
         } else if a == "--allow-incomplete-sandbox" {
             allow_sandbox = true
             i += 1u64
@@ -316,7 +410,7 @@ pub fn run_episode_gate_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.En
         std.sys.Stdio.eprintln("episode-gate: --episode requires a directory path")
         return 2u8
     }
-    let (shots, bypassed) = assemble_episode_shot_qc_inputs(ep_dir, repo_root, qc_bin_dir, allow_sandbox)
+    let (shots, bypassed) = assemble_episode_shot_qc_inputs(ep_dir, repo_root, qc_bin_dir, allow_sandbox, golden_dir)
     if bypassed {
         std.sys.Stdio.eprintln("NON-RELEASE SANDBOX BYPASS [ALLOW_INCOMPLETE_SANDBOX=1]: bloodshot missing; episode-gate flash QA bypassed for $ep_dir (NOT valid for release)")
     }

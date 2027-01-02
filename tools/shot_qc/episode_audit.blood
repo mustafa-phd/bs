@@ -201,18 +201,8 @@ priv fn dump_episode_all_layouts_with_bin(
     entry: str,
     at_frame: str,
 ) -> Vec<bs.rtl_qc.DumpLayoutFrame> needs { std.sys.Fs, std.sys.Process } fails { SubprocessError } {
-    let (cmd, used_bin) = build_ep_command(target.repo_root, target.qc_bin_dir, entry, ["--dump-all-layouts", at_frame.clone(), "--json"])
-    let prog = if used_bin { entry.clone() } else { "blood" }
-    let res = std.sys.Process.run(cmd) catch {
-        std.sys.IoError { .. } => fail SubprocessError { program: prog, message: "failed to spawn $entry --dump-all-layouts $at_frame --json", missing_binary: true }
-        std.sys.Nonzero { .. } => fail SubprocessError { program: entry.clone(), message: "$entry --dump-all-layouts $at_frame --json exited non-zero", missing_binary: false }
-    }
-    let out = std.bytes.to_str(res.stdout) catch {
-        std.Malformed { .. } => fail SubprocessError { program: entry.clone(), message: "non-UTF8 stdout from $entry --dump-all-layouts", missing_binary: false }
-    }
-    std.json.decode<Vec<bs.rtl_qc.DumpLayoutFrame>>(out) catch {
-        std.json.Bad { .. } => fail SubprocessError { program: entry.clone(), message: "invalid --dump-all-layouts JSON from $entry", missing_binary: false }
-    }
+    let (frames, _) = dump_episode_all_layouts_raw_with_bin(target, entry, at_frame)?
+    frames
 }
 
 /// Runs `<entry> --dump-all-layouts <frame> --json` in a single batched `--frozen` subprocess.
@@ -312,13 +302,14 @@ priv fn run_audit_workspace_with_bin_opts(
                 std.sys.Stdio.eprintln("FAIL [shot_qc] $entry lint status=${lint_rep.status} (${lint_rep.defects.len()} defects)")
             }
             let expected_shots = parse_expected_episode_shots(lint_out)
-            let frames = dump_episode_all_layouts_with_bin(EpBinTarget { repo_root: repo_root.clone(), qc_bin_dir: qc_bin_dir.clone() }, entry, "f30") catch {
-                SubprocessError { message, .. } => {
-                    all_ok = false
-                    std.sys.Stdio.eprintln("FAIL [shot_qc] $message")
-                    []
+            let (frames, frame_texts): (Vec<bs.rtl_qc.DumpLayoutFrame>, Vec<DumpLayoutFrameText>) =
+                dump_episode_all_layouts_raw_with_bin(EpBinTarget { repo_root: repo_root.clone(), qc_bin_dir: qc_bin_dir.clone() }, entry, "f30") catch {
+                    SubprocessError { message, .. } => {
+                        all_ok = false
+                        std.sys.Stdio.eprintln("FAIL [shot_qc] $message")
+                        ([], [])
+                    }
                 }
-            }
             if frames.is_empty() {
                 all_ok = false
                 std.sys.Stdio.eprintln("FAIL [shot_qc] $entry --dump-all-layouts f30 --json returned 0 frames")
@@ -329,8 +320,6 @@ priv fn run_audit_workspace_with_bin_opts(
                 all_ok = false
                 std.sys.Stdio.eprintln("FAIL [shot_qc] $entry --dump-all-layouts f30 --json returned ${frames.len()} frames (expected >= 43 for iraq-digital-govt)")
             }
-            let themes = load_episode_media_themes(ep_dir)
-            let theme_map = load_shot_theme_map(ep_dir)
             let clips_dir = std.path.join(ep_dir, "clips")
             let clip_files = std.sys.Fs.list(clips_dir) catch {
                 std.sys.IoError { .. } => {
@@ -362,6 +351,10 @@ priv fn run_audit_workspace_with_bin_opts(
                     .Ok(lc) => {
                         if lc.worst_apca < min_clip_apca { min_clip_apca = lc.worst_apca }
                         if lc.worst_wcag < min_clip_wcag { min_clip_wcag = lc.worst_wcag }
+                        if !lc.passed || lc.out_of_bounds || lc.clipped_boxes > 0u64 || !lc.nontext_passed {
+                            all_ok = false
+                            std.sys.Stdio.eprintln("FAIL [shot_qc contrast] $cp: ${lc.detail}")
+                        }
                         decoded_clips += 1u64
                     }
                     .Err(msg) => {
@@ -376,9 +369,13 @@ priv fn run_audit_workspace_with_bin_opts(
                             OcrSubprocessResult { image_path: cp.clone(), lang: "ara+eng", recognized_text: "", accuracy_pct: 0.0, passed: false }
                         }
                     }
-                    let (th_opt, _) = resolve_theme_for_shot(shot_id, themes, theme_map)
-                    let expected_ar = if th_opt is .Some(th) { th.context_ar } else { "" }
-                    let ocr_eval = if !expected_ar.trim().is_empty() {
+                    let (expected_ar, text_box_count) = extract_frame_rendered_ocr_text(frame_texts, shot_id, ci)
+                    let ocr_eval = if text_box_count > 0u64 && expected_ar.trim().is_empty() {
+                        OcrSubprocessResult {
+                            image_path: ocr_raw.image_path, lang: ocr_raw.lang, recognized_text: ocr_raw.recognized_text,
+                            accuracy_pct: 0.0, passed: false,
+                        }
+                    } else if !expected_ar.trim().is_empty() {
                         evaluate_ocr_against_expected(ocr_raw, expected_ar)
                     } else {
                         OcrSubprocessResult {
@@ -437,9 +434,4 @@ pub fn run_audit_workspace_with_sandbox(repo_root: str, opts: SandboxAuditOpts) 
 /// Runs the full `audit-workspace` gate across all episodes under `<repo_root>/videos`.
 pub fn run_audit_workspace_with_opts(repo_root: str, require_ocr: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     run_audit_workspace_with_sandbox(repo_root, SandboxAuditOpts { require_ocr, allow_incomplete_sandbox: false })
-}
-
-/// Runs the full `audit-workspace` gate across all episodes under `<repo_root>/videos`.
-pub fn run_audit_workspace(repo_root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
-    run_audit_workspace_with_opts(repo_root, false)
 }
