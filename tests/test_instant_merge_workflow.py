@@ -198,3 +198,68 @@ def test_invalid_max_sweep_prs_warns_and_falls_back_to_default_ten(
     assert len(merged_calls) == 1
     assert "remaining=0" in proc.stdout
 
+
+def test_triage_uses_github_token_only_and_merge_keeps_auto_merge_token() -> None:
+    _, workflow = _load_workflow()
+    jobs = workflow["jobs"]
+
+    triage_steps = jobs["triage"]["steps"]
+    assert len(triage_steps) == 1
+    triage_env = triage_steps[0]["env"]
+    assert triage_env["GH_TOKEN"] == "${{ secrets.GITHUB_TOKEN }}"  # noqa: S105
+    for val in triage_env.values():
+        assert "AUTO_MERGE_TOKEN" not in str(val)
+    assert "AUTO_MERGE_TOKEN" not in triage_steps[0]["run"]
+
+    merge_steps = jobs["merge"]["steps"]
+    assert len(merge_steps) == 1
+    merge_env = merge_steps[0]["env"]
+    assert (
+        merge_env["GH_TOKEN"]
+        == "${{ secrets.AUTO_MERGE_TOKEN || secrets.GITHUB_TOKEN }}"  # noqa: S105
+    )
+
+
+def _extract_shared_helper_block(script: str, job_name: str) -> str:
+    begin_marker = "# BEGIN SHARED INSTANT-MERGE HELPERS"
+    end_marker = "# END SHARED INSTANT-MERGE HELPERS"
+    assert script.count(begin_marker) == 1, (
+        f"Expected exactly 1 {begin_marker!r} in {job_name}"
+    )
+    assert script.count(end_marker) == 1, (
+        f"Expected exactly 1 {end_marker!r} in {job_name}"
+    )
+    start = script.index(begin_marker)
+    end = script.index(end_marker) + len(end_marker)
+    assert start < end
+    return script[start:end]
+
+
+def test_shared_helper_blocks_match_byte_for_byte_and_zero_checkout() -> None:
+    raw, workflow = _load_workflow()
+    assert "actions/checkout" not in raw
+    for job_cfg in workflow["jobs"].values():
+        for step in job_cfg["steps"]:
+            assert "uses" not in step or "checkout" not in str(step["uses"]).lower()
+
+    triage_block = _extract_shared_helper_block(get_job_script("triage"), "triage")
+    merge_block = _extract_shared_helper_block(get_job_script("merge"), "merge")
+
+    assert triage_block == merge_block
+    for fn_name in (
+        "flatten_msg()",
+        "is_transient_error()",
+        "is_auth_error()",
+        "fail_auth_error()",
+        "run_gh_with_retry()",
+        "set_commit_status()",
+        "ensure_success_status()",
+        "upsert_conflict_comment()",
+        "clear_conflict_comment()",
+        "fetch_pr_state()",
+        "check_terminal_or_benign_state()",
+        "poll_mergeability()",
+    ):
+        assert fn_name in triage_block
+
+
