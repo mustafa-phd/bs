@@ -31,15 +31,28 @@ py-test:
 	  if $(PYTHON) -m pytest --version >/dev/null 2>&1; then pt_cmd=($(PYTHON) -m pytest); \
 	  else pt=$$(command -v $(PYTEST) || echo /opt/pipx/bin/pytest); [ -x "$$pt" ] || { echo "ERROR: pytest not found"; exit 1; }; \
 	    export PYTHONPATH="$$($(PYTHON) -c 'import site; print(":".join(site.getsitepackages()))')$${PYTHONPATH:+:$$PYTHONPATH}"; pt_cmd=("$$pt"); fi; \
-	  if "$${pt_cmd[@]}" --help 2>/dev/null | grep -q -- ' -n '; then "$${pt_cmd[@]}" -n auto -q tests/; \
-	  else tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; max_j="$(PYTEST_JOBS)"; [ "$$max_j" -ge 1 ] 2>/dev/null || max_j=4; \
-	    pids=(); mods=(); rc=0; \
-	    for f in tests/test_*.py; do [ -f "$$f" ] || continue; \
-	      while [ "$$(jobs -pr | wc -l)" -ge "$$max_j" ]; do sleep 0.05; done; \
-	      log="$$tmp/$$(basename "$$f").log"; "$${pt_cmd[@]}" -q "$$f" >"$$log" 2>&1 & pids+=($$!); mods+=("$$f"); done; \
-	    for i in "$${!pids[@]}"; do \
-	      if ! wait "$${pids[$$i]}"; then rc=1; echo "=== FAIL: $${mods[$$i]} ===" >&2; cat "$$tmp/$$(basename "$${mods[$$i]}").log" >&2; fi; done; \
-	    [ "$$rc" -eq 0 ] || exit "$$rc"; echo "py-test PASS ($${#mods[@]} modules, $${max_j} workers)"; fi
+	  tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; max_j="$(PYTEST_JOBS)"; [ "$$max_j" -ge 1 ] 2>/dev/null || max_j=4; \
+	  vlm_mods=(); other_mods=(); \
+	  for f in tests/test_*.py; do [ -f "$$f" ] || continue; \
+	    case "$$f" in tests/test_vlm_*.py) vlm_mods+=("$$f") ;; *) other_mods+=("$$f") ;; esac; done; \
+	  pids=(); labels=(); logs=(); rc=0; \
+	  if [ "$${#vlm_mods[@]}" -gt 0 ]; then \
+	    vlog="$$tmp/vlm_group.log"; "$${pt_cmd[@]}" -q "$${vlm_mods[@]}" >"$$vlog" 2>&1 & \
+	    pids+=($$!); labels+=("tests/test_vlm_*.py ($${#vlm_mods[@]} modules)"); logs+=("$$vlog"); fi; \
+	  if [ "$${#other_mods[@]}" -gt 0 ]; then \
+	    if "$${pt_cmd[@]}" --help 2>/dev/null | grep -q -- ' -n '; then \
+	      rem_j=$$((max_j > 1 ? max_j - ($${#vlm_mods[@]} > 0 ? 1 : 0) : 1)); \
+	      olog="$$tmp/other_xdist.log"; "$${pt_cmd[@]}" -n "$$rem_j" -q "$${other_mods[@]}" >"$$olog" 2>&1 & \
+	      pids+=($$!); labels+=("non-VLM modules"); logs+=("$$olog"); \
+	    else \
+	      for f in "$${other_mods[@]}"; do \
+	        while [ "$$(jobs -pr | wc -l)" -ge "$$max_j" ]; do sleep 0.05; done; \
+	        log="$$tmp/$$(basename "$$f").log"; "$${pt_cmd[@]}" -q "$$f" >"$$log" 2>&1 & \
+	        pids+=($$!); labels+=("$$f"); logs+=("$$log"); done; fi; fi; \
+	  for i in "$${!pids[@]}"; do \
+	    if ! wait "$${pids[$$i]}"; then rc=1; echo "=== FAIL: $${labels[$$i]} ===" >&2; cat "$${logs[$$i]}" >&2; fi; done; \
+	  total_mods=$$(( $${#vlm_mods[@]} + $${#other_mods[@]} )); \
+	  [ "$$rc" -eq 0 ] || exit "$$rc"; echo "py-test PASS ($${total_mods} modules, $${max_j} workers, $${#vlm_mods[@]} vlm grouped)"
 
 check: py-check
 	@$(call RUN_WITH_DB_LOCK,$(BLOOD) $(DB_FLAGS) check)
