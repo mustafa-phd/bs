@@ -104,6 +104,10 @@ priv fn resolve_semantic_material_id(mname: str) -> u64 {
     0u64
 }
 
+priv fn is_default_white_factor(r: f64, g: f64, b: f64) -> bool {
+    r >= 0.98 && g >= 0.98 && b >= 0.98
+}
+
 priv fn extract_gltf_pbr_material(
     name: str,
     mi: u64,
@@ -134,29 +138,58 @@ priv fn extract_gltf_pbr_material(
         let tex = doc.textures[tinfo.index]
         if tex.source is .Some(img_idx) && img_idx < doc.images.len() {
             let img = doc.images[img_idx]
-            let is_png = img.mimeType.is_empty() || img.mimeType == "image/png"
-            if is_png && img.bufferView is .Some(bv_idx) {
+            if img.bufferView is .Some(bv_idx) {
                 let span_res = try validate_image_buffer_view(name, bv_idx, doc, bin_start, bin_len, raw.len())
                 if span_res is .Ok((abs_base, byte_len)) {
-                    let dec_res = try decode_png_rgb(raw[abs_base..(abs_base + byte_len)])
-                    if dec_res is .Ok(dec) && dec.width > 0u64 && dec.height > 0u64 {
-                        out.has_base_color_tex = true
-                        out.base_color_tex_w = dec.width
-                        out.base_color_tex_h = dec.height
-                        out.base_color_tex_rgb = dec.rgb
+                    let img_bytes = raw[abs_base..(abs_base + byte_len)]
+                    let mime = std.text.ascii_lower_str(img.mimeType.trim())
+                    let has_jpeg_magic = img_bytes.len() >= 2u64 && img_bytes[0] == 255u8 && img_bytes[1] == 216u8
+                    let is_jpeg = mime == "image/jpeg" || mime == "image/jpg" || (mime.is_empty() && has_jpeg_magic)
+                    let is_png = mime == "image/png" || (mime.is_empty() && !has_jpeg_magic)
+                    if is_jpeg {
+                        let jdec_res = try bs.png.decode_jpeg_mcu_rgb(img_bytes)
+                        if jdec_res is .Ok(jdec) && jdec.width > 0u64 && jdec.height > 0u64 {
+                            out.has_base_color_tex = true
+                            out.base_color_tex_w = jdec.width
+                            out.base_color_tex_h = jdec.height
+                            out.base_color_tex_rgb = jdec.rgb
+                        }
+                    } else if is_png {
+                        let dec_res = try decode_png_rgb(img_bytes)
+                        if dec_res is .Ok(dec) && dec.width > 0u64 && dec.height > 0u64 {
+                            out.has_base_color_tex = true
+                            out.base_color_tex_w = dec.width
+                            out.base_color_tex_h = dec.height
+                            out.base_color_tex_rgb = dec.rgb
+                        }
                     }
                 }
             }
         }
+    }
+    // Untextured default-white [1,1,1,1] glTF materials lack real surface color;
+    // clear has_pbr_factors so callers fall back to architectural/semantic PBR shading.
+    if !out.has_base_color_tex && is_default_white_factor(out.base_color_r, out.base_color_g, out.base_color_b) {
+        out.has_pbr_factors = false
     }
     out
 }
 
 /// Samples a retained `GlbPbrMaterial`'s linear base color at wrapped UV `(u, v)`,
 /// multiplying `baseColorFactor` with decoded `baseColorTexture` when present.
+/// For untextured default-white `[1,1,1,1]` materials, falls back to the semantic
+/// architectural material albedo (or calibrated neutral stone) instead of blown-out white.
 pub fn sample_glb_pbr_base_color(mat: GlbPbrMaterial, u: f64, v: f64) -> V3 {
     let base = v3(mat.base_color_r, mat.base_color_g, mat.base_color_b)
     if !mat.has_base_color_tex || mat.base_color_tex_w == 0u64 || mat.base_color_tex_h == 0u64 {
+        if is_default_white_factor(base.x, base.y, base.z) {
+            if mat.resolved_mat_id > 0u64 {
+                let desc = arch_material_descriptor(arch_material_key_from_id(mat.resolved_mat_id))
+                let lin = color.Rgb.from_srgb_u8(desc.base_color.r, desc.base_color.g, desc.base_color.b)
+                return v3(lin.r.to_f64(), lin.g.to_f64(), lin.b.to_f64())
+            }
+            return v3(0.42, 0.44, 0.47)
+        }
         return base
     }
     let need = mat.base_color_tex_w * mat.base_color_tex_h * 3u64
