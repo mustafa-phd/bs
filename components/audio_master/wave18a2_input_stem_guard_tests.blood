@@ -1,0 +1,103 @@
+/// Wave 18A-2 fail-closed regression tests for active input stem WAV symlink validation
+/// in `run_audio_master_live_exec` prior to spawning FFmpeg.
+namespace bs.audio_master
+
+priv fn w18a2_make_live_req(
+    bins: AudioToolchainBins,
+    ep: str,
+    use_me_stem: bool,
+) -> LiveAudioExecRequest fails { AudioError } {
+    let stems = StemSet.for_episode(ep)?
+    let mix_wav = "videos/$ep/stems/mix_unmastered_48khz.wav"
+    let mix_paths = if use_me_stem {
+        DuckMixPaths {
+            dialogue_wav: stems.dialogue_wav.clone(),
+            music_wav: stems.me_stem_wav.clone(),
+            sfx_wav: "",
+            out_mix_wav: mix_wav,
+            music_is_pre_attenuated: true,
+        }
+    } else {
+        DuckMixPaths {
+            dialogue_wav: stems.dialogue_wav.clone(),
+            music_wav: stems.music_bed_wav.clone(),
+            sfx_wav: stems.sfx_bus_wav.clone(),
+            out_mix_wav: mix_wav,
+        }
+    }
+    LiveAudioExecRequest {
+        bins: bins.clone(),
+        ep: ep.clone(),
+        stems,
+        mix_paths,
+        duck: DuckingConfig.wcag_default(),
+        spec: AudioMasterSpec.canonical(),
+        use_me_stem,
+        platform: "youtube",
+        mux_video_arg: "",
+        mux_out_arg: "",
+    }
+}
+
+test "wave18a2 run_audio_master_live_exec rejects symlinked active input stem WAV leaves before FFmpeg" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_am_w18a2_in_sym_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let ff_path = "${td.path()}/fake_ffmpeg.sh"
+        let fp_path = "${td.path()}/fake_ffprobe.sh"
+        let bs_path = "${td.path()}/fake_bloodshot.sh"
+        let marker_path = "${td.path()}/ffmpeg_invoked.log"
+        std.sys.write_text(ff_path, "#!/bin/sh\nprintf '%s\\n' \"$$*\" >> '$marker_path'\nexit 0\n")?
+        std.sys.write_text(fp_path, "#!/bin/sh\nexit 0\n")?
+        std.sys.write_text(bs_path, "#!/bin/sh\nexit 0\n")?
+        let ch = std.sys.command("chmod")
+        ch.args = ["+x", ff_path.clone(), fp_path.clone(), bs_path.clone()]
+        let _ = std.sys.Process.run(ch)?
+
+        let fake_bins = AudioToolchainBins {
+            ffmpeg_bin: ff_path,
+            ffprobe_bin: fp_path,
+            bloodshot_bin: bs_path,
+        }
+
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("outside")?
+            std.sys.write_text("outside/secret.wav", "SECRET_AUDIO")?
+            std.sys.Fs.make_dir_all("assets/brand")?
+            std.sys.write_text("assets/brand/logo.svg", "<svg/>")?
+
+            // 1. Symlinked dialogue_ar_iq.wav escaping workspace fails closed (use_me_stem=false)
+            std.sys.Fs.make_dir_all("videos/ep_in_dlg/stems")?
+            std.sys.Fs.symlink("outside/secret.wav", "videos/ep_in_dlg/stems/dialogue_ar_iq.wav")?
+            let rc_dlg = run_audio_master_live_exec(w18a2_make_live_req(fake_bins, "ep_in_dlg", false)?)
+            assert(rc_dlg == 1u8)
+
+            // 2. Symlinked dialogue_ar_iq.wav targeting protected path fails closed (use_me_stem=true)
+            std.sys.Fs.make_dir_all("videos/ep_in_dlg_prot/stems")?
+            std.sys.Fs.symlink("assets/brand/logo.svg", "videos/ep_in_dlg_prot/stems/dialogue_ar_iq.wav")?
+            let rc_dlg_prot = run_audio_master_live_exec(w18a2_make_live_req(fake_bins, "ep_in_dlg_prot", true)?)
+            assert(rc_dlg_prot == 1u8)
+
+            // 3. Symlinked me_stem_48khz.wav fails closed when use_me_stem=true
+            std.sys.Fs.make_dir_all("videos/ep_in_me/stems")?
+            std.sys.Fs.symlink("outside/secret.wav", "videos/ep_in_me/stems/me_stem_48khz.wav")?
+            let rc_me = run_audio_master_live_exec(w18a2_make_live_req(fake_bins, "ep_in_me", true)?)
+            assert(rc_me == 1u8)
+
+            // 4. Symlinked music_bed_48khz.wav fails closed when use_me_stem=false
+            std.sys.Fs.make_dir_all("videos/ep_in_mus/stems")?
+            std.sys.Fs.symlink("outside/secret.wav", "videos/ep_in_mus/stems/music_bed_48khz.wav")?
+            let rc_mus = run_audio_master_live_exec(w18a2_make_live_req(fake_bins, "ep_in_mus", false)?)
+            assert(rc_mus == 1u8)
+
+            // 5. Symlinked sfx_bus_48khz.wav fails closed when use_me_stem=false
+            std.sys.Fs.make_dir_all("videos/ep_in_sfx/stems")?
+            std.sys.Fs.symlink("outside/secret.wav", "videos/ep_in_sfx/stems/sfx_bus_48khz.wav")?
+            let rc_sfx = run_audio_master_live_exec(w18a2_make_live_req(fake_bins, "ep_in_sfx", false)?)
+            assert(rc_sfx == 1u8)
+        }
+
+        // FFmpeg must never have been invoked for any rejected input stem
+        assert(!(std.sys.Fs.exists(marker_path) ?? false))
+    }
+}

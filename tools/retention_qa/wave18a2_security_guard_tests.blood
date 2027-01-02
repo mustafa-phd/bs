@@ -1,0 +1,98 @@
+/// Wave 18A-2 fail-closed regression tests for `bs.retention_qa`:
+/// - Guarded atomic `--out` report writing via `write_retention_report_out`
+/// - Strict `.Some(true)` enforcement for `pre_aac_headroom_measured` and `ebu_r128_compliant`
+namespace bs.retention_qa
+
+test "wave18a2 write_retention_report_out writes atomically and rejects symlinks, escapes, and protected paths" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_rqa_out_guard_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let root = td.path()
+
+        let outside = std.path.join(root, "outside")
+        std.sys.Fs.make_dir_all(outside)?
+        let victim = std.path.join(outside, "victim.json")
+        std.sys.write_text(victim, "{\"keep\":true}")?
+
+        // 1. Valid output path writes and overwrites atomically with no leftover .tmp files
+        let ok_dir = std.path.join(root, "reports")
+        let ok_out = std.path.join(ok_dir, "retention_cadence.json")
+        assert(write_retention_report_out(ok_out, "{\"v\":1}") == 0u8)
+        assert(write_retention_report_out(ok_out, "{\"v\":2}") == 0u8)
+        assert(bs.security.read_text_guarded(ok_out)? == "{\"v\":2}")
+        let entries = std.sys.Fs.list(ok_dir)?
+        assert(entries.len() == 1u64 && entries[0].name == "retention_cadence.json")
+
+        // 2. Symlinked leaf target fails closed without clobbering victim
+        let sym_leaf = std.path.join(ok_dir, "sym_report.json")
+        std.sys.Fs.symlink(victim, sym_leaf)?
+        assert(write_retention_report_out(sym_leaf, "{\"clobber\":1}") == 1u8)
+        assert(bs.security.read_text_guarded(victim)? == "{\"keep\":true}")
+
+        // 3. Symlinked parent directory fails closed without writing into outside dir
+        let sym_parent = std.path.join(root, "sym_dir")
+        std.sys.Fs.symlink(outside, sym_parent)?
+        assert(write_retention_report_out("$sym_parent/escaped.json", "{\"clobber\":2}") == 1u8)
+        assert(!(std.sys.Fs.exists("$outside/escaped.json") ?? false))
+
+        // 4. Parent-traversal escape and protected paths fail closed
+        assert(write_retention_report_out("../escaped_report.json", "{\"bad\":1}") == 1u8)
+        assert(write_retention_report_out("assets/brand/clobber.json", "{\"bad\":2}") == 1u8)
+    }
+}
+
+test "wave18a2 audio_qa_provenance_errors and is_audio_qa_compliant reject None and Some(false) flags" {
+    let base = AudioQaMetrics {
+        integrated_lufs: -14.0,
+        true_peak_dbtp: -1.5,
+        sample_rate_hz: 48000u64,
+        codec: "AAC-LC",
+        speech_separation_db: 22.0,
+        source_media_path: "stems/master_48k.wav",
+        source_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        measured_at: "2026-12-31T00:00:00Z",
+        measurement_tool: "bs.audio_master",
+        pre_aac_headroom_measured: .Some(true),
+        ebu_r128_compliant: .Some(true),
+    }
+    assert(is_audio_qa_compliant(base))
+    assert(audio_qa_provenance_errors(base).is_empty())
+
+    // 1. Both flags omitted (.None) -> fails closed with both error codes
+    let both_none = base.clone()
+    both_none.pre_aac_headroom_measured = .None
+    both_none.ebu_r128_compliant = .None
+    assert(!is_audio_qa_compliant(both_none))
+    let errs_both = audio_qa_provenance_errors(both_none)
+    assert(has_error_containing(errs_both, "AUDIO_PRE_AAC_HEADROOM_UNMEASURED"))
+    assert(has_error_containing(errs_both, "AUDIO_EBU_R128_NOT_COMPLIANT"))
+
+    // 2. pre_aac_headroom_measured omitted (.None) with ebu_r128_compliant=.Some(true)
+    let headroom_none = base.clone()
+    headroom_none.pre_aac_headroom_measured = .None
+    assert(!is_audio_qa_compliant(headroom_none))
+    let errs_hr = audio_qa_provenance_errors(headroom_none)
+    assert(has_error_containing(errs_hr, "AUDIO_PRE_AAC_HEADROOM_UNMEASURED"))
+    assert(has_error_containing(errs_hr, "AUDIO_EBU_R128_UNMEASURED_CLAIM"))
+
+    // 3. ebu_r128_compliant omitted (.None) with pre_aac_headroom_measured=.Some(true)
+    let ebu_none = base.clone()
+    ebu_none.ebu_r128_compliant = .None
+    assert(!is_audio_qa_compliant(ebu_none))
+    let errs_ebu = audio_qa_provenance_errors(ebu_none)
+    assert(has_error_containing(errs_ebu, "AUDIO_EBU_R128_NOT_COMPLIANT"))
+    assert(!has_error_containing(errs_ebu, "AUDIO_PRE_AAC_HEADROOM_UNMEASURED"))
+
+    // 4. Decoded JSON omitting both flags fails is_audio_qa_compliant and run_retention_qa_gate
+    let raw_missing = "{\"integrated_lufs\":-14.0,\"true_peak_dbtp\":-1.5,\"sample_rate_hz\":48000,\"codec\":\"AAC-LC\",\"speech_separation_db\":22.0,\"source_media_path\":\"stems/master_48k.wav\",\"source_sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"measured_at\":\"2026-12-31T00:00:00Z\",\"measurement_tool\":\"bs.audio_master\"}"
+    let decoded = std.json.decode<AudioQaMetrics>(raw_missing)?
+    assert(decoded.pre_aac_headroom_measured.is_none())
+    assert(decoded.ebu_r128_compliant.is_none())
+    assert(!is_audio_qa_compliant(decoded))
+    let b = make_compliant_bundle()
+    b.audio = decoded
+    let rep = run_retention_qa_gate(b)
+    assert(!rep.passed && !rep.audio_compliant)
+    assert(has_error_containing(rep.safety_errors, "AUDIO_PRE_AAC_HEADROOM_UNMEASURED"))
+    assert(has_error_containing(rep.safety_errors, "AUDIO_EBU_R128_NOT_COMPLIANT"))
+}
