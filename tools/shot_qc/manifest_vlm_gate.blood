@@ -18,6 +18,7 @@ pub fn verify_episode_media_manifest_with_opts(
 
 /// Two-stage manifest verifier with optional ephemeral pre-verified plate digests
 /// forwarded from `bs.media verify-episode-bundle --write-plate-digests <path>`.
+/// Respects `active_chapters` from `<episode_dir>/episode.json` (empty = full episode).
 pub fn verify_episode_media_manifest_with_digests(
     episode_dir: str,
     repo_root: str,
@@ -25,52 +26,55 @@ pub fn verify_episode_media_manifest_with_digests(
     require_vlm: bool,
     plate_digests_path: Option<str>,
 ) -> ManifestVerificationReport needs { std.sys.Fs, std.sys.Process } {
+    verify_episode_media_manifest_scoped(episode_dir, repo_root, ManifestVerifyOpts {
+        external_vlm_bin: external_vlm_bin.clone(),
+        require_vlm,
+        plate_digests_path: plate_digests_path.clone(),
+        all_chapters: false,
+    })
+}
+
+/// Two-stage manifest verifier with explicit options including `--all-chapters` bypass.
+pub fn verify_episode_media_manifest_scoped(
+    episode_dir: str,
+    repo_root: str,
+    opts: ManifestVerifyOpts,
+) -> ManifestVerificationReport needs { std.sys.Fs, std.sys.Process } {
     let errors: Vec<str> = []
     let shot_failures: Vec<str> = []
+    let paused_plate_warnings: Vec<str> = []
+    let active_chapters: Vec<str> = if opts.all_chapters {
+        []
+    } else {
+        load_episode_active_chapters(episode_dir)
+    }
     let manifest_path = std.path.join(episode_dir, "media_manifest.json")
     let raw = bs.security.read_text_guarded(manifest_path) catch {
         bs.security.GuardedReadError { message, .. } => {
             errors.push("missing or unreadable media_manifest.json at $manifest_path: $message")
-            return ManifestVerificationReport {
-                episode_dir: episode_dir.clone(),
-                mappings_checked: 0u64,
-                themes_matched: 0u64,
-                plates_verified: 0u64,
-                model_version: LOCAL_SEMANTIC_MODEL_VERSION,
-                plates_semantically_verified: 0u64,
-                shot_failures,
-                passed: false,
-                errors,
-            }
+            return make_manifest_error_report(episode_dir, active_chapters, shot_failures, errors)
         }
     }
     let doc = std.json.decode<VlmMediaManifestDoc>(raw) catch {
         std.json.Bad { .. } => {
             errors.push("invalid JSON in $manifest_path")
-            return ManifestVerificationReport {
-                episode_dir: episode_dir.clone(),
-                mappings_checked: 0u64,
-                themes_matched: 0u64,
-                plates_verified: 0u64,
-                model_version: LOCAL_SEMANTIC_MODEL_VERSION,
-                plates_semantically_verified: 0u64,
-                shot_failures,
-                passed: false,
-                errors,
-            }
+            return make_manifest_error_report(episode_dir, active_chapters, shot_failures, errors)
         }
     }
     if doc.mappings.is_empty() {
         errors.push("media_manifest.json has 0 mappings in $manifest_path")
     }
 
-    let preverified_plates = load_preverified_plates(plate_digests_path, repo_root, mut errors)
+    let preverified_plates = load_preverified_plates(opts.plate_digests_path, repo_root, mut errors)
 
     let themes = load_episode_media_themes(episode_dir)
     let theme_ids: Map<str, LocalThemeRecord> = Map.new()
     for t in themes {
         theme_ids.insert(t.theme_id.clone(), t.clone())
     }
+    let disk_clip_ids = collect_episode_disk_clip_ids(episode_dir)
+    let theme_map = load_shot_theme_map(episode_dir)
+    let active_plates = active_plate_ids_for_chapters(active_chapters, disk_clip_ids, themes, theme_map)
 
     let plan_path = std.path.join(episode_dir, "shot_plan.json")
     let plan_ids: Map<str, bool> = Map.new()
@@ -93,7 +97,7 @@ pub fn verify_episode_media_manifest_with_digests(
         }
     }
 
-    let vlm_bin_str = match external_vlm_bin {
+    let vlm_bin_str = match opts.external_vlm_bin {
         .Some(b) => b.trim().clone()
         .None => ""
     }
@@ -277,12 +281,17 @@ pub fn verify_episode_media_manifest_with_digests(
         }
 
         if theme_opt is .Some(th) {
+            let in_active_scope = is_manifest_plate_in_active_scope(m.shot_id, active_chapters, active_plates)
             if plate_vis_cache.lookup(m.asset_path) is .Some(vis) {
                 let (vis_score, vis_neg) = evaluate_features_for_theme(vis.width, vis.height, vis.dyn_range, vis.feat, th)
                 if !vis_neg.is_empty() && (vis_neg == "flat_frame" || vis_neg == "empty_frame" || vis_neg == "neon_pink" || vis_neg == "low_detail_blank" || vis_neg == "uniform_palette" || vis_neg == "low_res") {
-                    let msg = "shot '${m.shot_id}' failed Stage 1 visual prefilter: $vis_neg (score=$vis_score)"
-                    errors.push(msg.clone())
-                    shot_failures.push(msg)
+                    if in_active_scope {
+                        let msg = "shot '${m.shot_id}' failed Stage 1 visual prefilter: $vis_neg (score=$vis_score)"
+                        errors.push(msg.clone())
+                        shot_failures.push(msg)
+                    } else {
+                        paused_plate_warnings.push("paused shot '${m.shot_id}' failed Stage 1 visual prefilter: $vis_neg (score=$vis_score)")
+                    }
                 } else {
                     stage1_passed += 1u64
                 }
@@ -300,7 +309,7 @@ pub fn verify_episode_media_manifest_with_digests(
     let model_version = LOCAL_SEMANTIC_MODEL_VERSION
     let plates_semantically_verified = 0u64
 
-    if require_vlm && vlm_bin_str.is_empty() {
+    if opts.require_vlm && vlm_bin_str.is_empty() {
         let msg = "vlm_unavailable: --require-vlm set but BS_VLM_SCORER_BIN is unset (fail-closed)"
         errors.push(msg.clone())
         shot_failures.push(msg)
@@ -326,12 +335,23 @@ pub fn verify_episode_media_manifest_with_digests(
                         plates_semantically_verified = hdri_verified
                         for bi in batch_items {
                             if by_id.lookup(bi.shot_id) is .Some(item) {
-                                if !item.negative_hit.is_empty() || item.similarity < LOCAL_SEMANTIC_THRESHOLD {
-                                    let msg = "shot '${item.shot_id}' failed VLM gate: similarity=${item.similarity} (< ${LOCAL_SEMANTIC_THRESHOLD}) negative_hit='${item.negative_hit}'"
-                                    errors.push(msg.clone())
-                                    shot_failures.push(msg)
+                                let in_active_scope = is_manifest_plate_in_active_scope(bi.shot_id, active_chapters, active_plates)
+                                let is_vlm_fail = !item.negative_hit.is_empty() || item.similarity < LOCAL_SEMANTIC_THRESHOLD
+                                if in_active_scope {
+                                    if is_vlm_fail {
+                                        let msg = "shot '${item.shot_id}' failed VLM gate: similarity=${item.similarity} (< ${LOCAL_SEMANTIC_THRESHOLD}) negative_hit='${item.negative_hit}'"
+                                        errors.push(msg.clone())
+                                        shot_failures.push(msg)
+                                    } else {
+                                        plates_semantically_verified += 1u64
+                                    }
+                                } else if is_vlm_fail {
+                                    paused_plate_warnings.push("paused shot '${item.shot_id}' below VLM gate: similarity=${item.similarity} (< ${LOCAL_SEMANTIC_THRESHOLD}) negative_hit='${item.negative_hit}'")
                                 } else {
                                     plates_semantically_verified += 1u64
+                                    if item.similarity < LOCAL_SEMANTIC_BORDERLINE_THRESHOLD {
+                                        paused_plate_warnings.push("paused shot '${item.shot_id}' borderline VLM score: similarity=${item.similarity} (< ${LOCAL_SEMANTIC_BORDERLINE_THRESHOLD})")
+                                    }
                                 }
                             }
                         }
@@ -344,7 +364,7 @@ pub fn verify_episode_media_manifest_with_digests(
                 shot_failures.push(msg)
             }
         }
-    } else if !require_vlm {
+    } else if !opts.require_vlm {
         plates_semantically_verified = stage1_passed + hdri_verified
     }
 
@@ -355,6 +375,8 @@ pub fn verify_episode_media_manifest_with_digests(
         plates_verified,
         model_version,
         plates_semantically_verified,
+        active_chapters,
+        paused_plate_warnings,
         shot_failures,
         passed: !doc.mappings.is_empty() && errors.is_empty(),
         errors,
