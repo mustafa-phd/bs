@@ -104,6 +104,9 @@ pub fn validate_bundle_cues(bundle: RetentionQaBundle) -> Vec<str> {
     for serr in validate_srt_cue_alignment(bundle.timeline) {
         errors.push(serr.clone())
     }
+    for cerr in validate_mid_caption_collisions(bundle.timeline) {
+        errors.push(cerr.clone())
+    }
 
     errors
 }
@@ -169,11 +172,68 @@ pub fn validate_srt_cue_alignment(tl: DumpLayoutTimeline) -> Vec<str> {
     validate_srt_cue_alignment_against(tl.script_cues, tl.duration_ns, tl.chapters)
 }
 
+/// Tolerance (50 ms) around caption boundaries when detecting strictly mid-caption cue collisions.
+pub const MID_CAPTION_TOLERANCE_NS: u64 = 50000000u64
+
+/// Fail-closed validator checking that `interrupt_4_8s` and `focus_burst_25_35s` events do not fire
+/// strictly mid-caption against parsed `captions/ar.srt` spans at `tolerance_ns` (default 50 ms).
+pub fn validate_mid_caption_collisions_against(
+    events: Vec<DumpLayoutEvent>,
+    srt_spans: Vec<bs.retention.DialogueSpan>,
+    tolerance_ns: u64,
+) -> Vec<str> {
+    let errors: Vec<str> = []
+    if srt_spans.is_empty() {
+        return errors
+    }
+    for ev in events {
+        if ev.kind != "interrupt_4_8s" && ev.kind != "focus_burst_25_35s" {
+            continue
+        }
+        for sp in srt_spans {
+            if sp.end_ns > sp.start_ns + 2u64 * tolerance_ns {
+                let lo = sp.start_ns + tolerance_ns
+                let hi = sp.end_ns - tolerance_ns
+                if ev.t_ns > lo && ev.t_ns < hi {
+                    errors.push("MID_CAPTION_COLLISION (t=${ev.t_ns / 1000000u64}ms): event '${ev.id}' (${ev.kind}) fires strictly mid-caption inside [${sp.start_ns / 1000000u64}ms..${sp.end_ns / 1000000u64}ms] (tolerance=${tolerance_ns / 1000000u64}ms)")
+                    break
+                }
+            }
+        }
+    }
+    errors
+}
+
+/// Validates mid-caption cue collisions for a `DumpLayoutTimeline` at 50 ms tolerance.
+pub fn validate_mid_caption_collisions(tl: DumpLayoutTimeline) -> Vec<str> {
+    validate_mid_caption_collisions_against(tl.events, tl.srt_spans, MID_CAPTION_TOLERANCE_NS)
+}
+
 /// Maximum allowed beat-grid drift (16.7 ms = 1 frame at 60 fps).
 pub const BEAT_LOCK_MAX_DRIFT_NS: u64 = 16700000u64
 
+priv fn snap_ns_to_sub_grid(bpm: f64, subdivision: u64, t_ns: u64) -> u64 {
+    let sub_grid = bs.timing.BeatGrid.new(bpm * subdivision.to_f64())
+    sub_grid.snap_ns(t_ns)
+}
+
+priv fn has_quarter_beat_in_window(bpm: f64, w_start: u64, w_end: u64) -> bool {
+    if w_end <= w_start {
+        return false
+    }
+    let q_grid = bs.timing.BeatGrid.new(bpm * 4.0)
+    let period_ns = q_grid.period_s() * 1000000000.0
+    if !std.f64.is_finite(period_ns) || period_ns <= 0.0 {
+        return false
+    }
+    let k_min = std.f64.ceil(w_start.to_f64() / period_ns).to_u64()
+    let t = q_grid.beat_ns(k_min)
+    t >= w_start && t < w_end
+}
+
 /// Validates that every event in `tl.events` lands within `<= 16.7 ms` (1 frame at 60 fps)
-/// of the nearest beat on `BeatGrid { bpm: tl.beat_grid_bpm, phase_s: 0.0 }`.
+/// of the active grid: whole beats on `BeatGrid { bpm: tl.beat_grid_bpm, phase_s: 0.0 }`,
+/// or quarter-beat sub-grid (`125ms` at 120 BPM) / narrow-pause midpoint for `pause_aligned` cues.
 pub fn validate_timeline_beat_lock(tl: DumpLayoutTimeline) -> Vec<str> {
     let errors: Vec<str> = []
     if !std.f64.is_finite(tl.beat_grid_bpm) || tl.beat_grid_bpm <= 0.0 {
@@ -182,8 +242,27 @@ pub fn validate_timeline_beat_lock(tl: DumpLayoutTimeline) -> Vec<str> {
     }
     let grid = bs.timing.BeatGrid.new(tl.beat_grid_bpm)
     for ev in tl.events {
-        let snapped = grid.snap_ns(ev.t_ns)
-        let drift_ns = if ev.t_ns >= snapped { ev.t_ns - snapped } else { snapped - ev.t_ns }
+        let target_ns = if ev.pause_aligned || ev.beat_subdivision == 4u64 {
+            let use_midpoint = if ev.pause_window_start_ns is .Some(ws) {
+                if ev.pause_window_end_ns is .Some(we) {
+                    we > ws && !has_quarter_beat_in_window(tl.beat_grid_bpm, ws, we)
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+            if use_midpoint {
+                let ws = ev.pause_window_start_ns ?? 0u64
+                let we = ev.pause_window_end_ns ?? ws
+                ws + (we - ws) / 2u64
+            } else {
+                snap_ns_to_sub_grid(tl.beat_grid_bpm, 4u64, ev.t_ns)
+            }
+        } else {
+            grid.snap_ns(ev.t_ns)
+        }
+        let drift_ns = if ev.t_ns >= target_ns { ev.t_ns - target_ns } else { target_ns - ev.t_ns }
         if drift_ns > BEAT_LOCK_MAX_DRIFT_NS {
             let drift_ms = drift_ns.to_f64() / 1000000.0
             errors.push("BEAT_LOCK_DRIFT (t=${ev.t_ns / 1000000u64}ms): event '${ev.id}' (${ev.kind}) drifts ${drift_ms}ms from ${tl.beat_grid_bpm} BPM beat grid (max 16.7ms)")
@@ -192,17 +271,29 @@ pub fn validate_timeline_beat_lock(tl: DumpLayoutTimeline) -> Vec<str> {
     errors
 }
 
-/// Validates measured render provenance and WCAG 2.2 SC 1.4.7 ducking separation (`>= 20.0 dB`)
-/// on `AudioQaMetrics`, returning concrete field-level failure diagnostics via `bs.audio_qc_core`.
+/// Validates measured render provenance, pre-AAC headroom measurement, EBU R128 compliance claims,
+/// and WCAG 2.2 SC 1.4.7 ducking separation (`>= 20.0 dB`) on `AudioQaMetrics`.
 pub fn audio_qa_provenance_errors(a: AudioQaMetrics) -> Vec<str> {
-    let errors = bs.audio_qc_core.validate_audio_provenance(bs.audio_qc_core.AudioProvenance {
+    let prov_errs = bs.audio_qc_core.validate_audio_provenance(bs.audio_qc_core.AudioProvenance {
         source_media_path: a.source_media_path.clone(),
         source_sha256: a.source_sha256.clone(),
         measured_at: a.measured_at.clone(),
         measurement_tool: a.measurement_tool.clone(),
     })
+    let errors = prov_errs.clone()
     if !std.f64.is_finite(a.speech_separation_db) || a.speech_separation_db < 20.0 {
         errors.push("AUDIO_WCAG_147_DUCKING: audio_qa.json requires WCAG 2.2 SC 1.4.7 speech_separation_db >= 20.0 dB (got ${a.speech_separation_db} dB)")
+    }
+    if a.pre_aac_headroom_measured is .Some(false) {
+        errors.push("AUDIO_PRE_AAC_HEADROOM_UNMEASURED: audio_qa.json reports pre_aac_headroom_measured=false; measure pre-AAC headroom on real mastered stems")
+    }
+    if a.ebu_r128_compliant is .Some(false) {
+        errors.push("AUDIO_EBU_R128_NOT_COMPLIANT: audio_qa.json reports ebu_r128_compliant=false (unmeasured or non-compliant audio stems)")
+    }
+    if a.ebu_r128_compliant is .Some(true) {
+        if (a.pre_aac_headroom_measured is .Some(false)) || !prov_errs.is_empty() {
+            errors.push("AUDIO_EBU_R128_UNMEASURED_CLAIM: audio_qa.json claims ebu_r128_compliant=true with pre_aac_headroom_measured=false or missing provenance")
+        }
     }
     errors
 }
