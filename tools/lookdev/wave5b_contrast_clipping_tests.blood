@@ -1,0 +1,138 @@
+/// Wave 5B parity tests for `bs.lookdev`:
+/// - Canonical WCAG AAA (>= 7.0) and APCA body (>= 75.0) text contrast enforcement
+/// - Cache-safe re-evaluation of cached `lookdev_boxes` entries in `episode_gate.blood`
+/// - Zero highlight clipping (`clipped_pixels == 0`) in `measure_frames` and `evaluate_episode_pillar2_measure`
+namespace bs.lookdev
+
+priv fn make_w5b_solid_png(w: u64, h: u64, r: u8, g: u8, b: u8) -> Vec<u8> {
+    let rgb = Vec.filled(w * h * 3u64, 0u8)
+    for i in 0u64..(w * h) {
+        rgb[i * 3u64] = r
+        rgb[i * 3u64 + 1u64] = g
+        rgb[i * 3u64 + 2u64] = b
+    }
+    bs.png.encode_rgb_png(w, h, rgb)
+}
+
+test "wave5b: evaluate_text_box_contrast rejects borderline 5.5/65 contrast and passes WCAG>=7.0 + APCA>=75" {
+    let w = 64u64
+    let h = 64u64
+    let border_rgb = Vec.filled(w * h * 3u64, 0u8)
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let idx = (y * w + x) * 3u64
+            let is_fg = x >= 24u64 && x < 40u64 && y >= 24u64 && y < 40u64
+            border_rgb[idx] = if is_fg { 175u8 } else { 45u8 }
+            border_rgb[idx + 1u64] = if is_fg { 175u8 } else { 50u8 }
+            border_rgb[idx + 2u64] = if is_fg { 175u8 } else { 62u8 }
+        }
+    }
+    let bx = TextContrastBox { label: "body", x: 10u64, y: 10u64, w: 44u64, h: 44u64 }
+    let r_border = evaluate_text_box_contrast(RgbFrame { width: w, height: h, pixels: border_rgb }, bx)
+    assert(r_border.wcag_ratio > 4.5 && r_border.wcag_ratio < 7.0)
+    assert(!r_border.passed)
+
+    let pass_rgb = Vec.filled(w * h * 3u64, 0u8)
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let idx = (y * w + x) * 3u64
+            let is_fg = x >= 24u64 && x < 40u64 && y >= 24u64 && y < 40u64
+            pass_rgb[idx] = if is_fg { 240u8 } else { 15u8 }
+            pass_rgb[idx + 1u64] = if is_fg { 244u8 } else { 23u8 }
+            pass_rgb[idx + 2u64] = if is_fg { 248u8 } else { 42u8 }
+        }
+    }
+    let r_pass = evaluate_text_box_contrast(RgbFrame { width: w, height: h, pixels: pass_rgb }, bx)
+    assert(r_pass.wcag_ratio >= 7.0 && r_pass.apca_abs_lc >= 75.0 && r_pass.passed)
+}
+
+test "wave5b: measure_frames and evaluate_episode_pillar2_measure fail closed on single clipped 255u8 pixel" {
+    provide { std.sys.Host } {
+        let w = 16u64
+        let h = 16u64
+        let clean = Vec.filled(w * h * 3u64, 120u8)
+        let clipped = clean.clone()
+        clipped[0u64] = 255u8
+
+        let f_clean = RgbFrame { width: w, height: h, pixels: clean.clone() }
+        let f_clipped = RgbFrame { width: w, height: h, pixels: clipped.clone() }
+
+        let m_ok = measure_frames(f_clean, f_clean)
+        assert(m_ok.clipped_pixels == 0u64 && m_ok.pass)
+
+        let m_clip = measure_frames(f_clipped, f_clipped)
+        assert(m_clip.clipped_pixels == 1u64 && !m_clip.pass)
+
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_ld_clip_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let ep = td.path()
+        std.sys.Fs.make_dir_all("$ep/clips")?
+        std.sys.Fs.make_dir_all("$ep/golden")?
+        let clip_png = bs.png.encode_rgb_png(w, h, clipped)
+        std.sys.Fs.write("$ep/clips/ch01_s01.png", clip_png)?
+        std.sys.Fs.write("$ep/golden/ch01_s01.png", clip_png)?
+        let clip_sha = bs.security.sha256_bytes(clip_png.view_of())
+        std.sys.write_text("$ep/golden/golden_manifest.json", "{\"episode\":\"ep\",\"files\":[{\"file\":\"ch01_s01.png\",\"sha256\":\"$clip_sha\"}]}")?
+
+        let (p2_score, p2_meas, p2_defects) = evaluate_episode_pillar2_measure(ep, "$ep/golden")
+        assert(!p2_score.passed && p2_meas.clipped_pixels == 1u64 && !p2_meas.pass)
+        assert(std.text.join(p2_defects, "\n").contains("clipped_pixels=1"))
+
+        let clean_png = make_w5b_solid_png(w, h, 120u8, 120u8, 120u8)
+        std.sys.Fs.write("$ep/clips/ch01_s01.png", clean_png)?
+        std.sys.Fs.write("$ep/golden/ch01_s01.png", clean_png)?
+        let clean_sha = bs.security.sha256_bytes(clean_png.view_of())
+        std.sys.write_text("$ep/golden/golden_manifest.json", "{\"episode\":\"ep\",\"files\":[{\"file\":\"ch01_s01.png\",\"sha256\":\"$clean_sha\"}]}")?
+        let (p2_ok_score, p2_ok_meas, _) = evaluate_episode_pillar2_measure(ep, "$ep/golden")
+        assert(p2_ok_score.passed && p2_ok_meas.clipped_pixels == 0u64 && p2_ok_meas.pass)
+    }
+}
+
+test "wave5b: audit_episode_clips_for_lookdev_with_mode re-evaluates stale warm-cache contrast entries against 7.0/75" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_ld_cache_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let ep = td.path()
+        std.sys.Fs.make_dir_all("$ep/clips")?
+
+        let png = make_w5b_solid_png(64u64, 64u64, 15u8, 23u8, 42u8)
+        let png_path = "$ep/clips/ch01_s01.png"
+        std.sys.Fs.write(png_path, png)?
+        let layout_raw = "{\"frame_w\":64,\"frame_h\":64,\"clip_text_boxes\":[{\"clip_name\":\"ch01_s01.png\",\"text_boxes\":[{\"label\":\"body\",\"x\":8,\"y\":8,\"w\":48,\"h\":48}]}]}"
+        std.sys.write_text("$ep/layout.json", layout_raw)?
+
+        let sha = bs.security.sha256_bytes(png.view_of())
+        let tboxes: Vec<TextContrastBox> = [TextContrastBox { label: "body", x: 8u64, y: 8u64, w: 48u64, h: 48u64 }]
+        let boxes_key = bs.security.sha256_str(std.json.encode(tboxes))
+        let entry = bs.security.PngQcCacheEntry {
+            sha256: sha,
+            byte_len: png.len(),
+            width: 64u64,
+            height: 64u64,
+            idat_decoded: true,
+            pixel_sha256: "stale_pixel_sha",
+            lookdev_boxes: [
+                bs.security.CachedLookdevBoxes {
+                    boxes_key,
+                    results: [
+                        bs.security.CachedLookdevBoxResult {
+                            label: "body",
+                            wcag_ratio: 5.5,
+                            apca_abs_lc: 65.0,
+                            passed: true,
+                        },
+                    ],
+                },
+            ],
+        }
+        bs.security.save_png_qc_cache(entry)
+
+        let audit = audit_episode_clips_for_lookdev_with_mode(ep, EpisodeGateOptions {
+            require_bloodshot_cli: false,
+            allow_stills_only: true,
+            use_cache: true,
+        })
+        assert(!audit.passed)
+        assert(std.text.join(audit.defects, "\n").contains("wcag=5.5"))
+    }
+}

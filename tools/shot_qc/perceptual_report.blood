@@ -1,0 +1,402 @@
+/// Unified fail-closed perceptual report generator (`bs.shot_qc generate-perceptual-report`)
+/// executing VMAF, XPSNR, SSIMULACRA2, and OCR (or assembling pre-existing raw metric logs)
+/// and emitting `PerceptualQcInput` / `PerceptualVideoInput` / `PerceptualStillsInput` JSON.
+namespace bs.shot_qc
+
+pub const CONTRACT_OCR_MIN_PCT: f64 = 95.0
+
+/// Full `PerceptualQcInput` JSON payload consumed by `bs_standards_qc gate --episode`.
+@derive(Copy, std.Json)
+pub struct PerceptualQcReport {
+    pub vmaf_score: f64
+    pub xpsnr_db: f64
+    pub ssimulacra2_score: f64
+    pub ocr_legibility_pct: f64
+}
+
+/// Video-only `PerceptualVideoInput` JSON payload (`--video-only`).
+@derive(Copy, std.Json)
+pub struct PerceptualVideoReport {
+    pub vmaf_score: f64
+    pub xpsnr_db: f64
+}
+
+/// Stills-only `PerceptualStillsInput` JSON payload (`--stills-only`).
+@derive(Copy, std.Json)
+pub struct PerceptualStillsReport {
+    pub ssimulacra2_score: f64
+    pub ocr_legibility_pct: f64
+}
+
+/// Parsed CLI options for `bs.shot_qc generate-perceptual-report`.
+@derive(Eq, std.Json)
+pub struct GeneratePerceptualReportArgs {
+    pub episode_dir: str = ""
+    pub out_path: str = ""
+    pub video_only: bool = false
+    pub stills_only: bool = false
+    pub vmaf_json: str = ""
+    pub xpsnr_log: str = ""
+    pub ssimulacra2_out: str = ""
+    pub ocr_legibility: str = ""
+    pub ref_video: str = ""
+    pub cand_video: str = ""
+    pub ref_still: str = ""
+    pub cand_still: str = ""
+    pub ocr_image: str = ""
+    pub ocr_expected: str = ""
+    pub ocr_lang: str = "ara+eng"
+    pub vmaf_model: bs.standards.VmafModel = bs.standards.VmafModel.Hd1080p
+    pub pix_fmt: bs.standards.PerceptualPixFmt = bs.standards.PerceptualPixFmt.Yuv420p
+}
+
+/// Binary paths used by `generate-perceptual-report` in live execution mode.
+pub struct PerceptualToolBins {
+    pub ffmpeg_bin: str = "ffmpeg"
+    pub ssimulacra2_bin: str = "ssimulacra2"
+    pub tesseract_bin: str = "tesseract"
+}
+
+priv fn validate_cli_file_path(label: str, path: str, forbid_readonly_assets: bool) -> str fails { CliArgError } {
+    let trimmed = path.trim()
+    if trimmed.is_empty() {
+        fail CliArgError { message: "generate-perceptual-report: $label path cannot be empty" }
+    }
+    if trimmed.contains("\0") {
+        fail CliArgError { message: "generate-perceptual-report: $label contains NUL byte" }
+    }
+    if trimmed.starts_with("-") {
+        fail CliArgError { message: "generate-perceptual-report: $label cannot start with '-'" }
+    }
+    let norm = trimmed.replace("\\", "/")
+    if norm.contains("..") {
+        fail CliArgError { message: "generate-perceptual-report: $label cannot contain '..' traversal" }
+    }
+    if norm.contains("://") {
+        fail CliArgError { message: "generate-perceptual-report: $label cannot use protocol URL" }
+    }
+    if forbid_readonly_assets {
+        let low = std.text.ascii_lower_str(norm)
+        if low.starts_with("assets/brand/") || low.contains("/assets/brand/")
+            || low.starts_with("assets/icons/") || low.contains("/assets/icons/")
+        {
+            fail CliArgError { message: "generate-perceptual-report: $label cannot write into read-only assets/brand or assets/icons" }
+        }
+    }
+    trimmed.clone()
+}
+
+/// Parses CLI arguments for `bs.shot_qc generate-perceptual-report`.
+pub fn parse_generate_perceptual_report_args(args: Vec<str>) -> GeneratePerceptualReportArgs fails { CliArgError } {
+    let usage = "Usage: bs.shot_qc generate-perceptual-report [--episode <dir>] [--out <path>] [--video-only|--stills-only] (--vmaf-json <f> --xpsnr-log <f> --ssimulacra2-out <f> --ocr-legibility <pct> | --ref-video <f> --cand-video <f> --ref-still <f> --cand-still <f> [--ocr-image <f>] [--ocr-expected <txt>] [--ocr-lang <lang>] [--model <m>|--profile <p>] [--pix-fmt <fmt>])"
+    let cfg = GeneratePerceptualReportArgs {}
+    let model_arg = ""
+    let profile_arg = ""
+    let pix_fmt_arg = ""
+    let i = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--video-only" {
+            cfg.video_only = true
+            i += 1u64
+            continue
+        } else if a == "--stills-only" {
+            cfg.stills_only = true
+            i += 1u64
+            continue
+        } else if a == "--episode" || a == "--out" || a == "--vmaf-json" || a == "--xpsnr-log"
+            || a == "--ssimulacra2-out" || a == "--ocr-legibility" || a == "--ocr-pct"
+            || a == "--ref-video" || a == "--cand-video" || a == "--ref-still" || a == "--cand-still"
+            || a == "--ocr-image" || a == "--ocr-expected" || a == "--ocr-lang"
+            || a == "--model" || a == "--profile" || a == "--pix-fmt"
+        {
+            if i + 1u64 >= args.len() || (a != "--ocr-expected" && bs.cli_runtime.is_flag_token(args[i + 1u64])) {
+                fail CliArgError { message: "generate-perceptual-report: $a requires a value\n$usage" }
+            }
+            let val = args[i + 1u64].clone()
+            match a {
+                "--episode" => cfg.episode_dir = val
+                "--out" => cfg.out_path = val
+                "--vmaf-json" => cfg.vmaf_json = val
+                "--xpsnr-log" => cfg.xpsnr_log = val
+                "--ssimulacra2-out" => cfg.ssimulacra2_out = val
+                "--ocr-legibility" | "--ocr-pct" => cfg.ocr_legibility = val
+                "--ref-video" => cfg.ref_video = val
+                "--cand-video" => cfg.cand_video = val
+                "--ref-still" => cfg.ref_still = val
+                "--cand-still" => cfg.cand_still = val
+                "--ocr-image" => cfg.ocr_image = val
+                "--ocr-expected" => cfg.ocr_expected = val
+                "--ocr-lang" => cfg.ocr_lang = val
+                "--model" => model_arg = val
+                "--profile" => profile_arg = val
+                _ => pix_fmt_arg = val
+            }
+            i += 2u64
+            continue
+        } else if bs.cli_runtime.is_flag_token(a) {
+            fail CliArgError { message: "generate-perceptual-report: unknown flag '$a'\n$usage" }
+        } else if cfg.episode_dir.is_empty() {
+            cfg.episode_dir = a.clone()
+            i += 1u64
+            continue
+        } else {
+            fail CliArgError { message: "generate-perceptual-report: unexpected positional argument '$a'\n$usage" }
+        }
+    }
+    if cfg.video_only && cfg.stills_only {
+        fail CliArgError { message: "generate-perceptual-report: --video-only and --stills-only cannot be combined\n$usage" }
+    }
+    if !model_arg.is_empty() && !profile_arg.is_empty() {
+        fail CliArgError { message: "generate-perceptual-report: cannot specify both --model and --profile\n$usage" }
+    }
+    let (vmaf_model, resolved_pf) = if !model_arg.is_empty() {
+        let m = bs.standards.parse_vmaf_model(model_arg) catch { e => fail CliArgError { message: "generate-perceptual-report: ${e.message}\n$usage" } }
+        (m, bs.standards.perceptual_pix_fmt_for_vmaf_model(m))
+    } else if !profile_arg.is_empty() {
+        let m = bs.standards.vmaf_model_for_profile(profile_arg) catch { e => fail CliArgError { message: "generate-perceptual-report: ${e.message}\n$usage" } }
+        let pf = bs.standards.perceptual_pix_fmt_for_profile(profile_arg) catch { e => fail CliArgError { message: "generate-perceptual-report: ${e.message}\n$usage" } }
+        (m, pf)
+    } else {
+        (bs.standards.VmafModel.Hd1080p, bs.standards.PerceptualPixFmt.Yuv420p)
+    }
+    cfg.vmaf_model = vmaf_model
+    cfg.pix_fmt = if !pix_fmt_arg.is_empty() {
+        bs.standards.parse_perceptual_pix_fmt(pix_fmt_arg) catch { e => fail CliArgError { message: "generate-perceptual-report: ${e.message}\n$usage" } }
+    } else { resolved_pf }
+
+    if cfg.out_path.is_empty() {
+        if cfg.episode_dir.is_empty() {
+            fail CliArgError { message: "generate-perceptual-report: provide --episode <dir> or --out <path>\n$usage" }
+        }
+        let safe_ep = validate_cli_file_path("--episode", cfg.episode_dir, false)?
+        cfg.episode_dir = safe_ep.clone()
+        cfg.out_path = std.path.join(safe_ep, "perceptual_report.json")
+    }
+    cfg.out_path = validate_cli_file_path("--out", cfg.out_path, true)?
+
+    let has_raw = !cfg.vmaf_json.is_empty() || !cfg.xpsnr_log.is_empty() || !cfg.ssimulacra2_out.is_empty() || !cfg.ocr_legibility.is_empty()
+    let has_live = !cfg.ref_video.is_empty() || !cfg.cand_video.is_empty() || !cfg.ref_still.is_empty() || !cfg.cand_still.is_empty() || !cfg.ocr_image.is_empty()
+    if !has_raw && !has_live {
+        fail CliArgError { message: "generate-perceptual-report: provide either raw log flags or live media inputs\n$usage" }
+    }
+    if has_raw && has_live {
+        fail CliArgError { message: "generate-perceptual-report: cannot mix raw log flags with live media inputs\n$usage" }
+    }
+    if has_raw {
+        let need_video = !cfg.stills_only
+        let need_stills = !cfg.video_only
+        if cfg.video_only && (!cfg.ssimulacra2_out.is_empty() || !cfg.ocr_legibility.is_empty()) {
+            fail CliArgError { message: "generate-perceptual-report: --video-only cannot be combined with --ssimulacra2-out or --ocr-legibility" }
+        }
+        if cfg.stills_only && (!cfg.vmaf_json.is_empty() || !cfg.xpsnr_log.is_empty()) {
+            fail CliArgError { message: "generate-perceptual-report: --stills-only cannot be combined with --vmaf-json or --xpsnr-log" }
+        }
+        if need_video && (cfg.vmaf_json.is_empty() || cfg.xpsnr_log.is_empty()) {
+            fail CliArgError { message: "generate-perceptual-report: missing --vmaf-json or --xpsnr-log" }
+        }
+        if need_stills && (cfg.ssimulacra2_out.is_empty() || cfg.ocr_legibility.is_empty()) {
+            fail CliArgError { message: "generate-perceptual-report: missing --ssimulacra2-out or --ocr-legibility" }
+        }
+        if need_video {
+            cfg.vmaf_json = validate_cli_file_path("--vmaf-json", cfg.vmaf_json, false)?
+            cfg.xpsnr_log = validate_cli_file_path("--xpsnr-log", cfg.xpsnr_log, false)?
+        }
+        if need_stills {
+            cfg.ssimulacra2_out = validate_cli_file_path("--ssimulacra2-out", cfg.ssimulacra2_out, false)?
+        }
+    } else {
+        let need_video = !cfg.stills_only
+        let need_stills = !cfg.video_only
+        if cfg.video_only && (!cfg.ref_still.is_empty() || !cfg.cand_still.is_empty() || !cfg.ocr_image.is_empty()) {
+            fail CliArgError { message: "generate-perceptual-report: --video-only cannot be combined with still/OCR inputs" }
+        }
+        if cfg.stills_only && (!cfg.ref_video.is_empty() || !cfg.cand_video.is_empty()) {
+            fail CliArgError { message: "generate-perceptual-report: --stills-only cannot be combined with video inputs" }
+        }
+        if need_video && (cfg.ref_video.is_empty() || cfg.cand_video.is_empty()) {
+            fail CliArgError { message: "generate-perceptual-report: missing --ref-video or --cand-video" }
+        }
+        if need_stills && (cfg.ref_still.is_empty() || cfg.cand_still.is_empty()) {
+            fail CliArgError { message: "generate-perceptual-report: missing --ref-still or --cand-still" }
+        }
+        if need_video {
+            cfg.ref_video = validate_cli_file_path("--ref-video", cfg.ref_video, false)?
+            cfg.cand_video = validate_cli_file_path("--cand-video", cfg.cand_video, false)?
+        }
+        if need_stills {
+            cfg.ref_still = validate_cli_file_path("--ref-still", cfg.ref_still, false)?
+            cfg.cand_still = validate_cli_file_path("--cand-still", cfg.cand_still, false)?
+            if cfg.ocr_image.is_empty() {
+                cfg.ocr_image = cfg.cand_still.clone()
+            } else {
+                cfg.ocr_image = validate_cli_file_path("--ocr-image", cfg.ocr_image, false)?
+            }
+        }
+    }
+    cfg
+}
+
+priv fn check_vmaf_bounds(v: f64) -> Result<(), str> {
+    if !std.f64.is_finite(v) || v < CONTRACT_VMAF_MIN || v > 100.0 {
+        return .Err("VMAF score $v violates required bounds [$CONTRACT_VMAF_MIN, 100.0]")
+    }
+    .Ok(())
+}
+
+priv fn check_xpsnr_bounds(x: f64) -> Result<(), str> {
+    if !std.f64.is_finite(x) || x < CONTRACT_XPSNR_MIN_DB || x > 150.0 {
+        return .Err("XPSNR score ${x}dB violates required bounds [${CONTRACT_XPSNR_MIN_DB}, 150.0] dB")
+    }
+    .Ok(())
+}
+
+priv fn check_ssim2_bounds(s: f64) -> Result<(), str> {
+    if !std.f64.is_finite(s) || s < CONTRACT_SSIMULACRA2_MIN || s > 100.0 {
+        return .Err("SSIMULACRA2 score $s violates required bounds [$CONTRACT_SSIMULACRA2_MIN, 100.0]")
+    }
+    .Ok(())
+}
+
+priv fn check_ocr_bounds(o: f64) -> Result<(), str> {
+    if !std.f64.is_finite(o) || o < CONTRACT_OCR_MIN_PCT || o > 100.0 {
+        return .Err("OCR legibility ${o}% violates required bounds [$CONTRACT_OCR_MIN_PCT, 100.0]%")
+    }
+    .Ok(())
+}
+
+/// Executes perceptual evaluation (raw-log assembly or live subprocesses), validates all
+/// contract thresholds fail-closed, and returns encoded JSON only when all metrics pass.
+/// Never writes `cfg.out_path` if any binary is missing, log is malformed, or threshold fails.
+pub fn execute_generate_perceptual_report(
+    cfg: GeneratePerceptualReportArgs,
+    bins: PerceptualToolBins,
+) -> Result<str, (u8, str)> needs { std.sys.Fs, std.sys.Process } {
+    let is_raw = !cfg.vmaf_json.is_empty() || !cfg.xpsnr_log.is_empty()
+        || !cfg.ssimulacra2_out.is_empty() || !cfg.ocr_legibility.is_empty()
+    let v_score: f64 = 0.0
+    let x_score: f64 = 0.0
+    let s_score: f64 = 0.0
+    let o_score: f64 = 0.0
+
+    if is_raw {
+        if !cfg.stills_only {
+            let v_txt = bs.security.read_text_guarded(cfg.vmaf_json) catch {
+                bs.security.GuardedReadError { message, .. } => return .Err((1u8, "cannot read --vmaf-json '${cfg.vmaf_json}': $message"))
+            }
+            let x_txt = bs.security.read_text_guarded(cfg.xpsnr_log) catch {
+                bs.security.GuardedReadError { message, .. } => return .Err((1u8, "cannot read --xpsnr-log '${cfg.xpsnr_log}': $message"))
+            }
+            v_score = bs.standards.parse_vmaf_json(v_txt) catch {
+                _ => bs.standards.parse_vmaf_stderr(v_txt) catch {
+                    e => return .Err((1u8, "VMAF parse failed [${e.code}]: ${e.message}"))
+                }
+            }
+            x_score = bs.standards.parse_xpsnr_stderr(x_txt) catch {
+                e => return .Err((1u8, "XPSNR parse failed [${e.code}]: ${e.message}"))
+            }
+        }
+        if !cfg.video_only {
+            let s_txt = bs.security.read_text_guarded(cfg.ssimulacra2_out) catch {
+                bs.security.GuardedReadError { message, .. } => return .Err((1u8, "cannot read --ssimulacra2-out '${cfg.ssimulacra2_out}': $message"))
+            }
+            s_score = bs.standards.parse_ssimulacra2_stdout(s_txt) catch {
+                e => return .Err((1u8, "SSIMULACRA2 parse failed [${e.code}]: ${e.message}"))
+            }
+            o_score = std.num.parse_f64(cfg.ocr_legibility.trim()) catch {
+                std.Malformed { .. } => return .Err((2u8, "invalid --ocr-legibility value '${cfg.ocr_legibility}'"))
+            }
+        }
+    } else {
+        if !cfg.stills_only {
+            let vr = run_vmaf_metric_with_model(bins.ffmpeg_bin, cfg.cand_video, cfg.ref_video, cfg.vmaf_model, cfg.pix_fmt) catch {
+                e => return .Err((1u8, "VMAF subprocess failed [${e.program}]: ${e.message}"))
+            }
+            let xr = run_xpsnr_metric(bins.ffmpeg_bin, cfg.cand_video, cfg.ref_video, cfg.pix_fmt) catch {
+                e => return .Err((1u8, "XPSNR subprocess failed [${e.program}]: ${e.message}"))
+            }
+            v_score = vr.score
+            x_score = xr.score
+        }
+        if !cfg.video_only {
+            let sr = run_ssimulacra2_metric(bins.ssimulacra2_bin, cfg.ref_still, cfg.cand_still) catch {
+                e => return .Err((1u8, "SSIMULACRA2 subprocess failed [${e.program}]: ${e.message}"))
+            }
+            let ocr_raw = run_tesseract_ocr(bins.tesseract_bin, cfg.ocr_image, cfg.ocr_lang) catch {
+                e => return .Err((1u8, "OCR subprocess failed [${e.program}]: ${e.message}"))
+            }
+            let ocr_eval = if !cfg.ocr_expected.trim().is_empty() {
+                evaluate_ocr_against_expected(ocr_raw, cfg.ocr_expected)
+            } else {
+                OcrSubprocessResult {
+                    image_path: ocr_raw.image_path,
+                    lang: ocr_raw.lang,
+                    recognized_text: ocr_raw.recognized_text,
+                    accuracy_pct: if ocr_raw.passed { 100.0 } else { 0.0 },
+                    passed: ocr_raw.passed,
+                }
+            }
+            s_score = sr.score
+            o_score = ocr_eval.accuracy_pct
+        }
+    }
+
+    if !cfg.stills_only {
+        if check_vmaf_bounds(v_score) is .Err(m) { return .Err((1u8, m)) }
+        if check_xpsnr_bounds(x_score) is .Err(m) { return .Err((1u8, m)) }
+    }
+    if !cfg.video_only {
+        if check_ssim2_bounds(s_score) is .Err(m) { return .Err((1u8, m)) }
+        if check_ocr_bounds(o_score) is .Err(m) { return .Err((1u8, m)) }
+    }
+
+    let raw_json = if cfg.video_only {
+        std.json.encode(PerceptualVideoReport { vmaf_score: v_score, xpsnr_db: x_score })
+    } else if cfg.stills_only {
+        std.json.encode(PerceptualStillsReport { ssimulacra2_score: s_score, ocr_legibility_pct: o_score })
+    } else {
+        std.json.encode(PerceptualQcReport {
+            vmaf_score: v_score,
+            xpsnr_db: x_score,
+            ssimulacra2_score: s_score,
+            ocr_legibility_pct: o_score,
+        })
+    }
+    let pretty = std.json.format_pretty(raw_json) catch { std.json.Bad { .. } => raw_json.clone() }
+    if (try std.path.parent(cfg.out_path)) is .Ok(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent) catch {
+                std.sys.IoError { .. } => return .Err((1u8, "unable to create output directory '$parent'"))
+            }
+        }
+    }
+    std.sys.write_text(cfg.out_path, "$pretty\n") catch {
+        std.sys.IoError { .. } => return .Err((1u8, "unable to write perceptual report '${cfg.out_path}'"))
+    }
+    .Ok(pretty)
+}
+
+/// CLI entrypoint for `bs.shot_qc generate-perceptual-report`.
+pub fn run_generate_perceptual_report_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let cfg = parse_generate_perceptual_report_args(args) catch {
+        CliArgError { message } => {
+            std.sys.Stdio.eprintln(message)
+            return 2u8
+        }
+    }
+    let bins = PerceptualToolBins {
+        ffmpeg_bin: std.sys.Env.var_non_empty("FFMPEG_BIN") ?? "ffmpeg",
+        ssimulacra2_bin: std.sys.Env.var_non_empty("SSIMULACRA2_BIN") ?? "ssimulacra2",
+        tesseract_bin: std.sys.Env.var_non_empty("TESSERACT_BIN") ?? "tesseract",
+    }
+    match execute_generate_perceptual_report(cfg, bins) {
+        .Ok(pretty) => {
+            bs.cli_runtime.write_line(pretty)
+            0u8
+        }
+        .Err((code, msg)) => {
+            std.sys.Stdio.eprintln("generate-perceptual-report FAIL: $msg")
+            code
+        }
+    }
+}
