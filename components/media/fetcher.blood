@@ -150,9 +150,10 @@ pub fn seed_verified_existing_plates(
     manifest_path: str,
     plan: ShotPlan,
     list: bs.security.HostAllowlist,
+    vlm_bin: str,
     mut plate_pool: Vec<MediaCandidate>,
     mut seen_urls: Set<str>,
-) needs { std.sys.Fs } {
+) needs { std.sys.Fs, std.sys.Process } fails { bs.security.SecurityError } {
     if manifest_path.is_empty() || !(std.sys.Fs.exists(manifest_path) ?? false) {
         return
     }
@@ -164,11 +165,15 @@ pub fn seed_verified_existing_plates(
     for req in plan.shots {
         shot_by_id.insert(req.shot_id.clone(), req.clone())
     }
+    let local_seen = Set.new<str>()
+    let legacy_shots: Vec<ShotRequest> = []
+    let legacy_cands: Vec<MediaCandidate> = []
+    let legacy_shot_ids: Vec<str> = []
     for sm in existing.mappings {
         if sm.bloodshot_interface == "Color2D.upload_env_hdr" { continue }
         let .Some(req) = shot_by_id.lookup(sm.shot_id) else { continue }
         let (cid, _) = classify_shot_motif(req)
-        if seen_urls.contains(sm.source_url) { continue }
+        if seen_urls.contains(sm.source_url) || local_seen.contains(sm.source_url) { continue }
         if (try list.validate_url(sm.source_url)) is .Err(_) { continue }
         if !is_direct_media_url(sm.source_url, false) { continue }
         if has_foreign_landmark_exclusion(normalize_url_for_landmark_check(sm.source_url)) { continue }
@@ -189,16 +194,24 @@ pub fn seed_verified_existing_plates(
             height: sm.height,
             color_space: sm.color_space.clone(),
             sha256: sm.sha256.clone(),
-            tags: req.required_tags.clone(),
-            sharpness_score: 0.85,
+            tags: [],
+            sharpness_score: 0.0,
             byte_size: st.len,
             redirect_hops: [sm.source_url.clone()],
             cluster_id: cid,
         })
         if !is_cached_plate_policy_compliant(cand) { continue }
-        seen_urls.insert(sm.source_url.clone())
-        plate_pool.push(cand)
+        local_seen.insert(sm.source_url.clone())
+        legacy_shots.push(req.clone())
+        legacy_cands.push(cand)
+        legacy_shot_ids.push(sm.shot_id.clone())
     }
+    let legacy_plan = ShotPlan {
+        schema_version: plan.schema_version.clone(),
+        video_slug: plan.video_slug.clone(),
+        shots: legacy_shots,
+    }
+    admit_legacy_plates_with_vlm(repo_root, legacy_plan, legacy_cands, legacy_shot_ids, vlm_bin, mut plate_pool, mut seen_urls)?
 }
 
 /// CLI handler for `bs.media fetch-media <shot_plan.json> [--out <media_manifest.json>] [--repo-root <dir>] [--allowlist <path>]`.
@@ -217,6 +230,12 @@ pub fn run_fetch_media_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env
         std.json.Bad { .. } => {
             std.sys.Stdio.eprintln("FAIL: invalid ShotPlan JSON at ${args[1]}")
             return 2u8
+        }
+    }
+    let vlm_bin = resolve_required_vlm_scorer_bin() catch {
+        bs.security.SecurityError { code, message } => {
+            std.sys.Stdio.eprintln("FAIL: [$code] $message")
+            return 1u8
         }
     }
     let repo_root_flag = bs.cli_runtime.flag_value(args, "--repo-root")
@@ -258,10 +277,6 @@ pub fn run_fetch_media_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env
         std.sys.Stdio.eprintln("INFO: optional keyed providers enabled via env: ${std.text.join(keyed_providers, ", ")}")
     }
 
-    let vlm_bin_env = std.sys.Env.var("BS_VLM_SCORER_BIN") ?? ""
-    let vlm_bin = vlm_bin_env.trim()
-    let require_vlm = args.contains("--require-vlm") || !vlm_bin.is_empty()
-
     let clusters = cluster_shot_plan_queries(plan)
     let plate_pool: Vec<MediaCandidate> = []
     let cached_by_url = load_fetch_url_cache(repo_root)
@@ -273,7 +288,7 @@ pub fn run_fetch_media_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env
             continue
         }
         let target_k = target_candidates_for_cluster(cluster.shot_count)
-        let fetch_k = if require_vlm { target_k + 6u64 } else { target_k }
+        let fetch_k = target_k + 6u64
         let cache_cap = fetch_k * 2u64
         let candidates = fetch_cluster_candidates(cluster, list, fetch_k)
         let cached_for_cluster: u64 = 0u64
@@ -337,7 +352,12 @@ pub fn run_fetch_media_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env
         }
     }
     save_fetch_url_cache(repo_root, cached_by_url)
-    seed_verified_existing_plates(repo_root, validated_out, plan, list, mut plate_pool, mut seen_source_urls)
+    seed_verified_existing_plates(repo_root, validated_out, plan, list, vlm_bin, mut plate_pool, mut seen_source_urls) catch {
+        bs.security.SecurityError { code, message } => {
+            std.sys.Stdio.eprintln("FAIL: [$code] $message")
+            return 1u8
+        }
+    }
 
     // Fetch and cache thematic CC0 Poly Haven HDRIs under assets/hdri/ and push into plate_pool
     let hdri_idx: u64 = 0u64
@@ -372,27 +392,22 @@ pub fn run_fetch_media_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env
         return 1u8
     }
 
-    let manifest = if require_vlm {
-        let vlm_scores = score_candidate_pool_vlm(plan, plate_pool, repo_root, vlm_bin) catch {
-            bs.security.SecurityError { code, message } => {
-                std.sys.Stdio.eprintln("FAIL: [$code] $message")
-                return 1u8
-            }
-        }
-        let m = build_media_manifest_with_vlm(plan, plate_pool, vlm_scores, VLM_RERANK_MIN_SIMILARITY)
-        if m.mappings.len() < plan.shots.len() {
-            let mapped = Set.new<str>()
-            for sm in m.mappings { mapped.insert(sm.shot_id.clone()) }
-            let missing: Vec<str> = []
-            for req in plan.shots {
-                if !mapped.contains(req.shot_id) { missing.push(req.shot_id.clone()) }
-            }
-            std.sys.Stdio.eprintln("FAIL: [VLM_BELOW_THRESHOLD] only ${m.mappings.len()}/${plan.shots.len()} shots met VLM similarity >= $VLM_RERANK_MIN_SIMILARITY; missing: ${std.text.join(missing, ", ")}")
+    let vlm_scores = score_candidate_pool_vlm(plan, plate_pool, repo_root, vlm_bin) catch {
+        bs.security.SecurityError { code, message } => {
+            std.sys.Stdio.eprintln("FAIL: [$code] $message")
             return 1u8
         }
-        m
-    } else {
-        build_media_manifest(plan, plate_pool)
+    }
+    let manifest = build_media_manifest_with_vlm(plan, plate_pool, vlm_scores, VLM_RERANK_MIN_SIMILARITY)
+    if manifest.mappings.len() < plan.shots.len() {
+        let mapped = Set.new<str>()
+        for sm in manifest.mappings { mapped.insert(sm.shot_id.clone()) }
+        let missing: Vec<str> = []
+        for req in plan.shots {
+            if !mapped.contains(req.shot_id) { missing.push(req.shot_id.clone()) }
+        }
+        std.sys.Stdio.eprintln("FAIL: [VLM_BELOW_THRESHOLD] only ${manifest.mappings.len()}/${plan.shots.len()} shots met VLM similarity >= $VLM_RERANK_MIN_SIMILARITY; missing: ${std.text.join(missing, ", ")}")
+        return 1u8
     }
     let encoded = std.json.encode(manifest)
     let prune_orphans = (!validated_out.is_empty() || args.contains("--prune-orphans")) && !args.contains("--keep-orphans")
