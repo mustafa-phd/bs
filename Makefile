@@ -155,7 +155,7 @@ preflight: standards
 	              ld=$$($(PYTHON) -c 'import json,sys; d=json.load(open(sys.argv[1])); ds=d.get("defects",[]); print(len(ds) if d.get("status")=="CLEAN" else max(1,len(ds)))' "$$ll"); \
 	              printf '{"verify_ran":false,"verify_clean":false,"sandbox_bypass":false,"lint_defects":%s}\n' "$$ld" >"$$pf_stage"; \
 	            fi; \
-	            $(PYTHON) -c 'import json,sys; p=json.load(open(sys.argv[1])); B=lambda k:bool(p.get(k,False)); out={"verify_ran":B("verify_ran"),"verify_clean":B("verify_clean"),"sandbox_bypass":B("sandbox_bypass"),"lint_defects":int(p.get("lint_defects",1)),"measure_ran":False,"measure_ok":False,"qa_ran":False,"qa_clean":False,"qa_mode":""}; open(sys.argv[2],"w").write(json.dumps(out)+"\n")' "$$pf_stage" "$$pf_tmp"; \
+	            $(PYTHON) -c 'import json,sys; p=json.load(open(sys.argv[1])); B=lambda k:bool(p.get(k,False)); out={"verify_ran":B("verify_ran"),"verify_clean":B("verify_clean"),"sandbox_bypass":B("sandbox_bypass"),"lint_defects":int(p.get("lint_defects",1)),"measure_ran":False,"measure_ok":False,"qa_ran":False,"qa_clean":False,"stills_verified":False,"qa_mode":""}; open(sys.argv[2],"w").write(json.dumps(out)+"\n")' "$$pf_stage" "$$pf_tmp"; \
 	            mv -f "$$pf_tmp" "$$ep_dir/preflight_report.json"; ) & ep_pids+=($$!); \
 	          "$(QC_BIN_DIR)/bs_lookdev" preflight --at "$(PREVIEW_STILLS)" --episode "$$ep_dir" & ep_pids+=($$!); \
 	          "$(SQC)" check-episode-pngs "$$ep_dir" & ep_pids+=($$!); \
@@ -198,9 +198,9 @@ qc: qc-bins preflight
 	    elif [ "$${STRICT_MEDIA:-0}" != "1" ]; then \
 	      "$(BPF)" qa --allow-stills-only --episode "$$ep_dir" --report-out "$$qa_rep"; \
 	    else \
-	      printf '{"qa_ran":false,"qa_clean":false,"qa_mode":"media","sandbox_bypass":false}\n' >"$$qa_rep"; \
+	      printf '{"qa_ran":false,"qa_clean":false,"stills_verified":false,"qa_mode":"media","sandbox_bypass":false}\n' >"$$qa_rep"; \
 	    fi; \
-	    $(PYTHON) -c 'import json,pathlib as P,sys; L=lambda s:json.loads(P.Path(s).read_text()) if P.Path(s).is_file() and P.Path(s).stat().st_size else {}; B=lambda d,k:bool(d.get(k,False)); pf,ld,qa=[L(a) for a in sys.argv[1:4]]; m={"verify_ran":B(pf,"verify_ran"),"verify_clean":B(pf,"verify_clean"),"sandbox_bypass":B(pf,"sandbox_bypass") or B(qa,"sandbox_bypass"),"lint_defects":int(pf.get("lint_defects",1)),"measure_ran":B(ld,"measure_ran"),"measure_ok":B(ld,"measure_ok"),"qa_ran":B(qa,"qa_ran"),"qa_clean":B(qa,"qa_clean"),"qa_mode":str(qa.get("qa_mode",""))}; P.Path(sys.argv[4]).write_text(json.dumps(m)+"\n")' "$$ep_dir/preflight_report.json" "$$ld_rep" "$$qa_rep" "$$pf_tmp"; \
+	    $(PYTHON) -c 'import json,pathlib as P,sys; L=lambda s:json.loads(P.Path(s).read_text()) if P.Path(s).is_file() and P.Path(s).stat().st_size else {}; B=lambda d,k:bool(d.get(k,False)); pf,ld,qa=[L(a) for a in sys.argv[1:4]]; m={"verify_ran":B(pf,"verify_ran"),"verify_clean":B(pf,"verify_clean"),"sandbox_bypass":B(pf,"sandbox_bypass") or B(qa,"sandbox_bypass"),"lint_defects":int(pf.get("lint_defects",1)),"measure_ran":B(ld,"measure_ran"),"measure_ok":B(ld,"measure_ok"),"qa_ran":B(qa,"qa_ran"),"qa_clean":B(qa,"qa_clean"),"stills_verified":B(qa,"stills_verified"),"qa_mode":str(qa.get("qa_mode",""))}; P.Path(sys.argv[4]).write_text(json.dumps(m)+"\n")' "$$ep_dir/preflight_report.json" "$$ld_rep" "$$qa_rep" "$$pf_tmp"; \
 	    mv -f "$$pf_tmp" "$$ep_dir/preflight_report.json"; \
 	    "$(QC_BIN_DIR)/bs_shot_qc" episode-gate --episode "$$ep_dir" --repo-root . --qc-bin-dir "$(QC_BIN_DIR)" $${GOLDEN_DIR:+--golden-dir "$$GOLDEN_DIR"} $${sb[@]+"$${sb[@]}"} $${audio_f[@]+"$${audio_f[@]}"}; \
 	    eff_perc_json="$${PERCEPTUAL_JSON:-}"; perc_mode_f=(); \

@@ -1,0 +1,159 @@
+/// Dynamic workspace package dependency audit and fail-closed 9-capability CLI probe verification
+/// for `bs.engine_bridge`. Uses pure `std.sys.Fs` only (never requires `std.sys.Process`).
+namespace bs.engine_bridge
+
+/// Dynamic count of workspace members declaring a `bloodshot` package dependency.
+@derive(Copy, Eq, std.Json)
+pub struct WorkspaceBloodshotDepCount {
+    pub present: u64 = 0u64
+    pub total: u64 = 0u64
+}
+
+priv fn strip_line_comment(line: str) -> str {
+    let idx = line.find("//") catch { NotFound => return line.clone() }
+    line[0u64..idx].clone()
+}
+
+priv fn extract_quoted_strings(line: str, mut out: Vec<str>) {
+    let n = line.len()
+    let i: u64 = 0u64
+    while i < n {
+        if line.byte(i) == 34u8 {
+            let start = i + 1u64
+            let j = start
+            while j < n && line.byte(j) != 34u8 {
+                if line.byte(j) == 92u8 && j + 1u64 < n {
+                    j += 2u64
+                } else {
+                    j += 1u64
+                }
+            }
+            if j < n {
+                out.push(line[start..j].clone())
+                i = j + 1u64
+            } else {
+                break
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Parses `members: [ "...", ... ]` paths from a `workspace.blood` manifest.
+pub fn parse_workspace_member_paths(ws_src: str) -> Vec<str> {
+    let members: Vec<str> = []
+    let in_members = false
+    for raw_line in ws_src.lines() {
+        let code = strip_line_comment(raw_line)
+        let segment = code.clone()
+        if !in_members {
+            let m_idx = code.find("members") catch { NotFound => continue }
+            let rest = code[m_idx..code.len()].clone()
+            let br_idx = rest.find("[") catch { NotFound => continue }
+            in_members = true
+            segment = rest[(br_idx + 1u64)..rest.len()].clone()
+        }
+        let close_idx = segment.find("]") catch { NotFound => segment.len() }
+        let slice = segment[0u64..close_idx].clone()
+        extract_quoted_strings(slice, mut members)
+        if close_idx < segment.len() {
+            break
+        }
+    }
+    members
+}
+
+/// Returns `true` if `package.blood` declares `Dep { name: "bloodshot", ... }`.
+pub fn package_declares_bloodshot_dep(pkg_src: str) -> bool {
+    let in_deps = false
+    for raw_line in pkg_src.lines() {
+        let code = strip_line_comment(raw_line)
+        let segment = code.clone()
+        if !in_deps {
+            let d_idx = code.find("deps") catch { NotFound => continue }
+            let rest = code[d_idx..code.len()].clone()
+            let br_idx = rest.find("[") catch { NotFound => continue }
+            in_deps = true
+            segment = rest[(br_idx + 1u64)..rest.len()].clone()
+        }
+        let close_idx = segment.find("]") catch { NotFound => segment.len() }
+        let slice = segment[0u64..close_idx].clone()
+        if slice.contains("Dep") && slice.contains("\"bloodshot\"") {
+            return true
+        }
+        if close_idx < segment.len() {
+            break
+        }
+    }
+    false
+}
+
+/// Dynamically counts workspace members in `<repo_root>/workspace.blood` and how many
+/// of those members declare a `bloodshot` dependency in their `package.blood`.
+pub fn count_workspace_bloodshot_pkg_deps(repo_root: str) -> WorkspaceBloodshotDepCount needs { std.sys.Fs } {
+    let ws_path = std.path.join(repo_root, "workspace.blood")
+    let ws_src = bs.security.read_text_guarded(ws_path) catch {
+        bs.security.GuardedReadError { .. } => return WorkspaceBloodshotDepCount {}
+    }
+    let members = parse_workspace_member_paths(ws_src)
+    let present: u64 = 0u64
+    for m in members {
+        let pkg_path = std.path.join(std.path.join(repo_root, m), "package.blood")
+        if (try bs.security.read_text_guarded(pkg_path)) is .Ok(pkg_src) {
+            if package_declares_bloodshot_dep(pkg_src) {
+                present += 1u64
+            }
+        }
+    }
+    WorkspaceBloodshotDepCount { present, total: members.len() }
+}
+
+/// Live runtime + workspace package dependency audit reading `<repo_root>/workspace.blood`
+/// and each member's `package.blood` via pure `std.sys.Fs`.
+pub fn audit_bloodshot_capabilities_in_workspace(
+    desc: NativeFilmDescriptor,
+    repo_root: str,
+) -> BloodshotCapabilityAudit needs { std.sys.Fs } {
+    let rep = audit_bloodshot_capabilities(desc)
+    let deps = count_workspace_bloodshot_pkg_deps(repo_root)
+    rep.bloodshot_pkg_deps_present = deps.present
+    rep.bloodshot_pkg_deps_total = deps.total
+    rep
+}
+
+/// Fail-closed check ensuring all 9 live `bloodshot` CLI capabilities were verified:
+/// `catalog`, `probe`, `verify`, `measure`, `qa`, `sheet`, `flash-limit`, `--set`, `--pick`.
+pub fn verify_required_cli_probe(audit: BloodshotCapabilityAudit) fails { EngineProbeError } {
+    let missing: Vec<str> = []
+    if !audit.catalog { missing.push("catalog") }
+    if !audit.probe { missing.push("probe") }
+    if !audit.verify_lint { missing.push("verify") }
+    if !audit.measure_pick { missing.push("measure") }
+    if !audit.qa { missing.push("qa") }
+    if !audit.sheet { missing.push("sheet") }
+    if !audit.flash_limit { missing.push("flash-limit") }
+    if !audit.set_flag { missing.push("--set") }
+    if !audit.pick_flag { missing.push("--pick") }
+    if !audit.cli_probed
+        || !audit.cli_binary_available
+        || audit.cli_covered_count < audit.cli_total_count
+        || !missing.is_empty()
+    {
+        let miss_str = std.text.join(missing, ",")
+        fail EngineProbeError {
+            code: "ENGINE_CLI_UNAVAILABLE",
+            message: "bloodshot CLI probe incomplete (${audit.cli_covered_count}/${audit.cli_total_count}, available=${audit.cli_binary_available}, missing=[$miss_str])",
+        }
+    }
+}
+
+/// Verifies that a referenced on-disk studio asset (e.g. `assets/fonts/Kufam[wght].ttf`) exists.
+pub fn verify_studio_asset_on_disk(path: str) needs { std.sys.Fs } fails { EngineProbeError } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        fail EngineProbeError {
+            code: "ENGINE_ASSET_MISSING",
+            message: "required studio asset not found on disk: $path",
+        }
+    }
+}
