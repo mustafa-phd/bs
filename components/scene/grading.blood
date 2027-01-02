@@ -100,22 +100,28 @@ pub fn LinearFrame16.has_active_buffer(buf: LinearFrame16) -> bool {
     buf.width > 0u64 && buf.height > 0u64 && buf.samples_u16.len() == buf.width * buf.height * 3u64
 }
 
-priv fn build_agx_bt709_lut_u16(size: u64, peak_linear: f64) -> Vec<u16> {
+priv fn build_agx_bt709_lut_u16(size: u64) -> Vec<u16> {
     let n = if size < 16u64 { 16u64 } else { size }
     let lut: Vec<u16> = Vec.with_capacity(n)
     let denom = (n - 1u64).to_f64()
+    let ev_span = AGX_MAX_EV - AGX_MIN_EV
     for i in 0u64..n {
-        let lin = (i.to_f64() / denom) * peak_linear
+        let u = i.to_f64() / denom
+        let lin = std.f64.pow(2.0, AGX_MIN_EV + u * ev_span)
         let display = agx_curve_eval(lin)
         lut.push(std.f64.round(std.num.clamp(display * 65535.0, 0.0, 65535.0)).to_u16())
     }
     lut
 }
 
-priv fn sample_lut_u16(lut: Vec<u16>, x: f64, peak_linear: f64) -> f64 {
+priv fn sample_lut_u16(lut: Vec<u16>, x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
     let n = lut.len()
-    if n < 2u64 || x <= 0.0 || x > peak_linear { return agx_curve_eval(x) }
-    let t = std.num.clamp(x / peak_linear, 0.0, 1.0) * (n - 1u64).to_f64()
+    if n < 2u64 { return agx_curve_eval(x) }
+    let v = std.num.max(x, 1e-10)
+    let log2_v = std.f64.ln(v) / LN_2
+    let u = std.num.clamp((log2_v - AGX_MIN_EV) / (AGX_MAX_EV - AGX_MIN_EV), 0.0, 1.0)
+    let t = u * (n - 1u64).to_f64()
     let i0 = std.num.min(std.f64.floor(t).to_u64(), n - 2u64)
     let frac = std.num.clamp(t - i0.to_f64(), 0.0, 1.0)
     let v0 = lut[i0].to_f64() / 65535.0
@@ -128,20 +134,24 @@ priv fn grade_pixel_ocio_agx(
     lr: f64,
     lg: f64,
     lb: f64,
-    lut_peak: f64,
     use_lut: bool,
+    apply_bloom: bool,
 ) -> Vec3 {
-    let luma = 0.2126 * lr + 0.7152 * lg + 0.0722 * lb
-    let bloom = if luma > g.bloom_threshold { (luma - g.bloom_threshold) * g.bloom_intensity } else { 0.0 }
+    let bloom = if apply_bloom {
+        let luma = 0.2126 * lr + 0.7152 * lg + 0.0722 * lb
+        if luma > g.bloom_threshold { (luma - g.bloom_threshold) * g.bloom_intensity } else { 0.0 }
+    } else {
+        0.0
+    }
     let inset = agx_inset_rgb(lr + bloom, lg + bloom, lb + bloom)
-    let sr = if use_lut { sample_lut_u16(g.tone_lut_u16, inset.x, lut_peak) } else { agx_curve_eval(inset.x) }
-    let sg = if use_lut { sample_lut_u16(g.tone_lut_u16, inset.y, lut_peak) } else { agx_curve_eval(inset.y) }
-    let sb = if use_lut { sample_lut_u16(g.tone_lut_u16, inset.z, lut_peak) } else { agx_curve_eval(inset.z) }
+    let sr = if use_lut { sample_lut_u16(g.tone_lut_u16, inset.x) } else { agx_curve_eval(inset.x) }
+    let sg = if use_lut { sample_lut_u16(g.tone_lut_u16, inset.y) } else { agx_curve_eval(inset.y) }
+    let sb = if use_lut { sample_lut_u16(g.tone_lut_u16, inset.z) } else { agx_curve_eval(inset.z) }
     agx_outset_rgb(sr, sg, sb)
 }
 
 /// Post-render AgX / OCIO grading mirroring `bloodshot.gpu.CinemaGrade`,
-/// backed by an executable 16-bit linear tone-mapping LUT.
+/// backed by an executable 16-bit log2-EV tone-mapping LUT.
 @derive(std.Json)
 pub struct CinemaGrade {
     pub preset: str
@@ -159,10 +169,10 @@ pub struct CinemaGrade {
 }
 
 /// Studio neutral AgX + OCIO Base Rec.1886 grade for SDR ITU-R BT.709 delivery
-/// with an allocated 65-entry 16-bit linear tone-mapping LUT.
+/// with an allocated 256-entry 16-bit log2-EV tone-mapping LUT.
 pub fn CinemaGrade.studio_neutral_bt709(exposure_ev: f64) -> CinemaGrade {
-    let sz = 65u64
-    let peak = 4.0
+    let sz = 256u64
+    let peak = std.f64.pow(2.0, AGX_MAX_EV)
     CinemaGrade {
         preset: "studio_neutral",
         exposure_ev,
@@ -175,13 +185,43 @@ pub fn CinemaGrade.studio_neutral_bt709(exposure_ev: f64) -> CinemaGrade {
         halation_intensity: 0.0,
         lut_size: sz,
         lut_peak_linear: peak,
-        tone_lut_u16: build_agx_bt709_lut_u16(sz, peak),
+        tone_lut_u16: build_agx_bt709_lut_u16(sz),
     }
 }
 
-/// Verifies that `g` carries a real allocated 16-bit linear grading LUT.
+/// Verifies that `g` carries a real allocated 16-bit grading LUT.
 pub fn CinemaGrade.has_active_lut(g: CinemaGrade) -> bool {
     g.lut_size >= 16u64 && g.tone_lut_u16.len() == g.lut_size
+}
+
+/// Grades an unclamped linear `Vec<f64>` RGB buffer (`width * height * 3`) through OCIO AgX Base
+/// Rec.1886 directly into a 16-bit RGB48 buffer (`0..65535`) without re-applying `exposure_ev`.
+pub fn CinemaGrade.grade_linear_f64_u16(
+    g: CinemaGrade,
+    lin_rgb: Vec<f64>,
+    width: u64,
+    height: u64,
+    apply_bloom: bool,
+) -> Vec<u16> {
+    let n_pix = width * height
+    let out = Vec.filled(n_pix * 3u64, 0u16)
+    let use_lut = g.has_active_lut()
+    let count = std.num.min(n_pix, lin_rgb.len() / 3u64)
+    for p in 0u64..count {
+        let idx = p * 3u64
+        let graded = grade_pixel_ocio_agx(
+            g,
+            lin_rgb[idx],
+            lin_rgb[idx + 1u64],
+            lin_rgb[idx + 2u64],
+            use_lut,
+            apply_bloom,
+        )
+        out[idx] = std.f64.round(std.num.clamp(graded.x * 65535.0, 0.0, 65535.0)).to_u16()
+        out[idx + 1u64] = std.f64.round(std.num.clamp(graded.y * 65535.0, 0.0, 65535.0)).to_u16()
+        out[idx + 2u64] = std.f64.round(std.num.clamp(graded.z * 65535.0, 0.0, 65535.0)).to_u16()
+    }
+    out
 }
 
 /// Grades a 16-bit linear `LinearFrame16` through exposure EV, bloom lift, and OCIO AgX Base
@@ -191,14 +231,13 @@ pub fn CinemaGrade.grade_linear_buffer_u16(g: CinemaGrade, buf: LinearFrame16) -
     let out = Vec.filled(n_pix * 3u64, 0u16)
     let ev_gain = std.f64.pow(2.0, g.exposure_ev)
     let scale = buf.peak_linear / 65535.0
-    let lut_peak = if g.lut_peak_linear > 0.0 { g.lut_peak_linear } else { 4.0 }
     let use_lut = g.has_active_lut()
     for p in 0u64..n_pix {
         let idx = p * 3u64
         let lr = buf.samples_u16[idx].to_f64() * scale * ev_gain
         let lg = buf.samples_u16[idx + 1u64].to_f64() * scale * ev_gain
         let lb = buf.samples_u16[idx + 2u64].to_f64() * scale * ev_gain
-        let graded = grade_pixel_ocio_agx(g, lr, lg, lb, lut_peak, use_lut)
+        let graded = grade_pixel_ocio_agx(g, lr, lg, lb, use_lut, true)
         out[idx] = std.f64.round(std.num.clamp(graded.x * 65535.0, 0.0, 65535.0)).to_u16()
         out[idx + 1u64] = std.f64.round(std.num.clamp(graded.y * 65535.0, 0.0, 65535.0)).to_u16()
         out[idx + 2u64] = std.f64.round(std.num.clamp(graded.z * 65535.0, 0.0, 65535.0)).to_u16()
@@ -213,14 +252,13 @@ pub fn CinemaGrade.grade_linear_buffer(g: CinemaGrade, buf: LinearFrame16) -> Ve
     let out = Vec.filled(n_pix * 3u64, 0u8)
     let ev_gain = std.f64.pow(2.0, g.exposure_ev)
     let scale = buf.peak_linear / 65535.0
-    let lut_peak = if g.lut_peak_linear > 0.0 { g.lut_peak_linear } else { 4.0 }
     let use_lut = g.has_active_lut()
     for p in 0u64..n_pix {
         let idx = p * 3u64
         let lr = buf.samples_u16[idx].to_f64() * scale * ev_gain
         let lg = buf.samples_u16[idx + 1u64].to_f64() * scale * ev_gain
         let lb = buf.samples_u16[idx + 2u64].to_f64() * scale * ev_gain
-        let graded = grade_pixel_ocio_agx(g, lr, lg, lb, lut_peak, use_lut)
+        let graded = grade_pixel_ocio_agx(g, lr, lg, lb, use_lut, true)
         out[idx] = std.f64.round(std.num.clamp(graded.x * 255.0, 0.0, 255.0)).to_u8()
         out[idx + 1u64] = std.f64.round(std.num.clamp(graded.y * 255.0, 0.0, 255.0)).to_u8()
         out[idx + 2u64] = std.f64.round(std.num.clamp(graded.z * 255.0, 0.0, 255.0)).to_u8()
