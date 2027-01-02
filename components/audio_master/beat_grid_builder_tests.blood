@@ -90,3 +90,105 @@ test "build_beat_grid_manifest derives non-empty silence_windows and loop_window
     let bad_sil = try verify_beat_grid_manifest(manifest, .Some(noisy_wav))
     assert(bad_sil is .Err(e) && e.code == "BEAT_GRID_SILENCE")
 }
+
+test "wave5c build_beat_grid_manifest_from_pacing keeps identical loop lengths for phase_s 0.0 vs 0.25 and verifies phase drift" {
+    let ns_s = bs.retention.NS_PER_SEC
+    let spec = bs.retention.PacingSpec {
+        video_slug: "ep_wave5c_phase",
+        duration_ns: 4u64 * ns_s,
+        fps: 60u64,
+        dialogue_spans: [
+            bs.retention.DialogueSpan { start_ns: 500000000u64, end_ns: 1500000000u64 },
+            bs.retention.DialogueSpan { start_ns: 2500000000u64, end_ns: 3500000000u64 },
+        ],
+        early_ending_cue_ns: .None,
+        chapters: [
+            bs.retention.ChapterSpan { id: "ch01", start_ns: 0u64, duration_ns: 2u64 * ns_s },
+            bs.retention.ChapterSpan { id: "ch02", start_ns: 2u64 * ns_s, duration_ns: 2u64 * ns_s },
+        ],
+    }
+    let plan_zero = bs.retention.compile_pacing_plan(spec, bs.retention.PacingParams { bpm: 120.0 })
+    let plan_phased = plan_zero.clone()
+    plan_phased.grid.phase_s = 0.25
+
+    let opts = BeatGridBuildOptions { loop_beats: 2u64 }
+    let m0 = build_beat_grid_manifest_from_pacing(plan_zero, opts)
+    let m25 = build_beat_grid_manifest_from_pacing(plan_phased, opts)
+
+    assert(m0.phase_s == 0.0)
+    assert(m25.phase_s == 0.25)
+    assert(m0.loop_windows.len() == m25.loop_windows.len())
+    assert(!m0.loop_windows.is_empty())
+    // 2 beats at 120 BPM (0.5s/beat) = 1.0s = 48,000 samples regardless of phase_s
+    for i in 0u64..m0.loop_windows.len() {
+        assert(m0.loop_windows[i].length_samples == 48000u64)
+        assert(m25.loop_windows[i].length_samples == m0.loop_windows[i].length_samples)
+    }
+
+    // Phased manifest round-trips through JSON and verifies with matching clock
+    let m25_cues_only = m25.clone()
+    m25_cues_only.silence_windows = []
+    m25_cues_only.loop_windows = []
+    let encoded = std.json.encode(m25_cues_only)
+    let decoded = parse_beat_grid_manifest_json(encoded)?
+    assert(decoded.phase_s == 0.25)
+    let rep = verify_beat_grid_manifest(decoded, .None)?
+    assert(rep.graph.clock.phase_s == 0.25)
+
+    // Mismatched cues (phased cues checked against phase_s = 0.0) must fail with BEAT_GRID_DRIFT
+    let mismatched = m25_cues_only.clone()
+    mismatched.phase_s = 0.0
+    let r_drift = try verify_beat_grid_manifest(mismatched, .None)
+    assert(r_drift is .Err(e) && e.code == "BEAT_GRID_DRIFT")
+
+    // Invalid phase_s (negative or NaN) fails closed with BEAT_GRID_PHASE
+    let neg_phase = m25_cues_only.clone()
+    neg_phase.phase_s = -0.1
+    assert((try verify_beat_grid_manifest(neg_phase, .None)) is .Err(AudioError { code: "BEAT_GRID_PHASE", .. }))
+    let nan_phase = m25_cues_only.clone()
+    nan_phase.phase_s = 0.0 / 0.0
+    assert((try verify_beat_grid_manifest(nan_phase, .None)) is .Err(AudioError { code: "BEAT_GRID_PHASE", .. }))
+
+    // Backward compatibility: JSON omitting phase_s defaults to 0.0
+    let legacy_json = "{\"bpm\":120.0,\"sample_rate_hz\":48000,\"cues\":[{\"name\":\"hit\",\"bus\":\"sfx\",\"beat\":2,\"start_ns\":1000000000,\"start_sample\":48000,\"gain_db\":-6.0}],\"ducking\":{\"speech_bus_db\":0.0,\"music_ducked_db\":-22.0,\"speech_separation_db\":22.0}}"
+    let legacy = parse_beat_grid_manifest_json(legacy_json)?
+    assert(legacy.phase_s == 0.0)
+    let legacy_rep = verify_beat_grid_manifest(legacy, .None)?
+    assert(legacy_rep.graph.clock.phase_s == 0.0)
+}
+
+test "wave5c run_beat_grid_cli enforces fail-closed default and supports --allow-stills-only" {
+    let ns_s = bs.retention.NS_PER_SEC
+    let manifest = build_beat_grid_manifest(
+        "ep_wave5c_cli",
+        120.0,
+        4u64 * ns_s,
+        [bs.retention.DialogueSpan { start_ns: 500000000u64, end_ns: 1500000000u64 }],
+        [bs.retention.ChapterSpan { id: "ch01", start_ns: 0u64, duration_ns: 4u64 * ns_s }],
+        BeatGridBuildOptions { loop_beats: 2u64 },
+    )
+    assert(!manifest.silence_windows.is_empty())
+    assert(!manifest.loop_windows.is_empty())
+    let manifest_json = std.json.encode(manifest)
+
+    let drifted = manifest.clone()
+    drifted.cues[0].start_ns = .Some(999999u64)
+    let drifted_json = std.json.encode(drifted)
+
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/tmp/bg_w5c")?
+            std.sys.write_text("/tmp/bg_w5c/cues.json", manifest_json)?
+            std.sys.write_text("/tmp/bg_w5c/drifted.json", drifted_json)?
+            // Default without --wav fails closed (BEAT_GRID_WAV_REQUIRED -> exit 1)
+            let rc_default = run_beat_grid_cli(["beat-grid", "--manifest", "/tmp/bg_w5c/cues.json"])
+            assert(rc_default == 1u8)
+            // With --allow-stills-only and no --wav succeeds (exit 0)
+            let rc_stills = run_beat_grid_cli(["beat-grid", "--manifest", "/tmp/bg_w5c/cues.json", "--allow-stills-only"])
+            assert(rc_stills == 0u8)
+            // --allow-stills-only still fails closed on BEAT_GRID_DRIFT (exit 1)
+            let rc_drift = run_beat_grid_cli(["beat-grid", "--manifest", "/tmp/bg_w5c/drifted.json", "--allow-stills-only"])
+            assert(rc_drift == 1u8)
+        }
+    }
+}

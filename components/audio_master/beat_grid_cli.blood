@@ -24,6 +24,7 @@ pub struct SampleWindowSpec {
 @derive(std.Json)
 pub struct BeatGridManifest {
     pub bpm: f64 = 120.0
+    pub phase_s: f64 = 0.0
     pub sample_rate_hz: u64 = 48000u64
     pub cues: Vec<BeatGridCueSpec> = []
     pub silence_windows: Vec<SampleWindowSpec> = []
@@ -41,102 +42,6 @@ pub struct BeatGridVerificationReport {
     pub wav_checked: bool
     pub silence_windows_checked: u64
     pub loop_windows_checked: u64
-}
-
-/// Decoded PCM audio channels alongside the WAV header sample rate.
-pub struct DecodedWavPcm {
-    pub sample_rate_hz: u64
-    pub channels: Vec<Vec<f64>>
-}
-
-/// Decodes PCM samples (`16-bit`, `24-bit`, or `24-in-32-bit` `WAVE_FORMAT_EXTENSIBLE`) from a
-/// RIFF/WAVE buffer into per-channel normalized `f64` arrays in `[-1.0, 1.0]` with `sample_rate_hz`.
-pub fn decode_wav_pcm_channels(data: [u8]) -> DecodedWavPcm fails { AudioError } {
-    let info = inspect_wav_bytes(data)?
-    if info.channels == 0u64 {
-        fail AudioError { code: "WAV_PCM", message: "WAV has zero channels" }
-    }
-    let is_pcm = info.audio_format == 1u64 || info.is_extensible_pcm
-    let container_bits = if info.container_bits_per_sample > 0u64 {
-        info.container_bits_per_sample
-    } else {
-        info.bits_per_sample
-    }
-    let format_ok = is_pcm && (
-        (info.bits_per_sample == 16u64 && container_bits == 16u64)
-            || (info.bits_per_sample == 24u64 && (container_bits == 24u64 || container_bits == 32u64))
-    )
-    if !format_ok {
-        fail AudioError {
-            code: "WAV_PCM",
-            message: "unsupported WAV PCM format (expected 16-bit, 24-bit, or 24-in-32-bit PCM, got fmt=${info.audio_format}, bits=${info.bits_per_sample}, container=${container_bits})",
-        }
-    }
-    let data_off = info.data_offset
-    let data_len = info.data_bytes
-    if data_off == 0u64 || data_len > data.len() || data_off > data.len() - data_len {
-        fail AudioError { code: "WAV_DATA", message: "validated WAV data chunk offset/length out of bounds" }
-    }
-    let container_bytes = container_bits / 8u64
-    let expected_frame_bytes = container_bytes * info.channels
-    let frame_bytes = if info.block_align > 0u64 { info.block_align } else { expected_frame_bytes }
-    if frame_bytes == 0u64
-        || frame_bytes != expected_frame_bytes
-        || data_len < frame_bytes
-        || data_len % frame_bytes != 0u64
-    {
-        fail AudioError {
-            code: "WAV_PCM",
-            message: "WAV data chunk length $data_len is invalid for block_align=$frame_bytes (expected $expected_frame_bytes)",
-        }
-    }
-    let num_frames = data_len / frame_bytes
-    let out: Vec<Vec<f64>> = []
-    for _ch in 0u64..info.channels {
-        out.push(Vec.with_capacity(num_frames))
-    }
-    for f in 0u64..num_frames {
-        let f_off = data_off + f * frame_bytes
-        for ch in 0u64..info.channels {
-            let s_off = f_off + ch * container_bytes
-            let sample = if container_bytes == 4u64 {
-                // 24-in-32-bit WAVE_FORMAT_EXTENSIBLE: valid 24 bits are MSB-aligned in bytes 1..=3.
-                let b0 = data[s_off + 1u64].to_u64()
-                let b1 = data[s_off + 2u64].to_u64()
-                let b2 = data[s_off + 3u64].to_u64()
-                let raw24 = b0 | (b1 << 8u64) | (b2 << 16u64)
-                let signed = if (raw24 & 0x800000u64) != 0u64 {
-                    (raw24.to_i64()) - 16777216i64
-                } else {
-                    raw24.to_i64()
-                }
-                signed.to_f64() / 8388608.0
-            } else if container_bytes == 3u64 {
-                let b0 = data[s_off].to_u64()
-                let b1 = data[s_off + 1u64].to_u64()
-                let b2 = data[s_off + 2u64].to_u64()
-                let raw24 = b0 | (b1 << 8u64) | (b2 << 16u64)
-                let signed = if (raw24 & 0x800000u64) != 0u64 {
-                    (raw24.to_i64()) - 16777216i64
-                } else {
-                    raw24.to_i64()
-                }
-                signed.to_f64() / 8388608.0
-            } else {
-                let b0 = data[s_off].to_u64()
-                let b1 = data[s_off + 1u64].to_u64()
-                let raw16 = b0 | (b1 << 8u64)
-                let signed = if (raw16 & 0x8000u64) != 0u64 {
-                    (raw16.to_i64()) - 65536i64
-                } else {
-                    raw16.to_i64()
-                }
-                signed.to_f64() / 32768.0
-            }
-            out[ch].push(sample)
-        }
-    }
-    DecodedWavPcm { sample_rate_hz: info.sample_rate_hz, channels: out }
 }
 
 @derive(std.Json)
@@ -179,6 +84,9 @@ pub fn parse_beat_grid_manifest_json_with_bpm(
             }
             if !std.f64.is_finite(m.bpm) || m.bpm <= 0.0 {
                 fail AudioError { code: "BPM", message: "beat-grid manifest bpm must be finite and > 0" }
+            }
+            if !std.f64.is_finite(m.phase_s) || m.phase_s < 0.0 {
+                fail AudioError { code: "BEAT_GRID_PHASE", message: "beat-grid manifest phase_s must be finite and >= 0" }
             }
             return m
         }
@@ -281,8 +189,19 @@ pub fn verify_beat_grid_manifest(
     manifest: BeatGridManifest,
     wav_bytes: Option<Vec<u8>>,
 ) -> BeatGridVerificationReport fails { AudioError } {
+    verify_beat_grid_manifest_inner(manifest, wav_bytes, false)?
+}
+
+priv fn verify_beat_grid_manifest_inner(
+    manifest: BeatGridManifest,
+    wav_bytes: Option<Vec<u8>>,
+    allow_stills_only: bool,
+) -> BeatGridVerificationReport fails { AudioError } {
     if !std.f64.is_finite(manifest.bpm) || manifest.bpm <= 0.0 {
         fail AudioError { code: "BPM", message: "beat-grid BPM must be finite and > 0" }
+    }
+    if !std.f64.is_finite(manifest.phase_s) || manifest.phase_s < 0.0 {
+        fail AudioError { code: "BEAT_GRID_PHASE", message: "beat-grid phase_s must be finite and >= 0" }
     }
     if !std.f64.is_finite(manifest.max_loop_step_delta) || manifest.max_loop_step_delta < 0.0 {
         fail AudioError {
@@ -297,6 +216,7 @@ pub fn verify_beat_grid_manifest(
         }
     }
     let clock = BeatClock.new(manifest.bpm)
+    clock.phase_s = manifest.phase_s
     clock.sample_rate_hz = manifest.sample_rate_hz
     validate_beat_grid_cues_and_ducking(manifest, clock)?
     let g = BeatSyncGraph.on(clock)
@@ -353,7 +273,7 @@ pub fn verify_beat_grid_manifest(
                 loop_checked += 1u64
             }
         }
-    } else if !manifest.silence_windows.is_empty() || !manifest.loop_windows.is_empty() {
+    } else if !allow_stills_only && (!manifest.silence_windows.is_empty() || !manifest.loop_windows.is_empty()) {
         fail AudioError {
             code: "BEAT_GRID_WAV_REQUIRED",
             message: "beat-grid manifest declares ${manifest.silence_windows.len()} silence window(s) and ${manifest.loop_windows.len()} loop window(s) but no --wav file was provided",
@@ -373,6 +293,7 @@ pub fn run_beat_grid_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio
     let wav_path = ""
     let bpm_override: Option<f64> = .None
     let tol_override: Option<f64> = .None
+    let allow_stills_only = false
     let i: u64 = 1u64
     while i < args.len() {
         if args[i] == "--manifest" && i + 1u64 < args.len() {
@@ -389,6 +310,8 @@ pub fn run_beat_grid_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio
                 std.Malformed { .. } => { std.sys.Stdio.eprintln("FAIL [TOL]: invalid --loop-tolerance '${args[i + 1u64]}'"); return 2u8 }
             }
             tol_override = .Some(t); i += 1u64
+        } else if args[i] == "--allow-stills-only" {
+            allow_stills_only = true
         } else if !args[i].starts_with("--") && manifest_path.is_empty() {
             manifest_path = args[i].clone()
         } else if !args[i].starts_with("--") && wav_path.is_empty() {
@@ -400,7 +323,7 @@ pub fn run_beat_grid_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio
         i += 1u64
     }
     if manifest_path.is_empty() {
-        std.sys.Stdio.eprintln("Usage: bs.audio_master beat-grid --manifest <cues.json> [--wav <stem.wav>] [--bpm <bpm>] [--loop-tolerance <f64>]")
+        std.sys.Stdio.eprintln("Usage: bs.audio_master beat-grid --manifest <cues.json> [--wav <stem.wav>] [--bpm <bpm>] [--loop-tolerance <f64>] [--allow-stills-only]")
         return 2u8
     }
     let raw_json = bs.security.read_text_guarded(manifest_path) catch {
@@ -434,8 +357,14 @@ pub fn run_beat_grid_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio
         }
         .Some(bytes)
     }
-    let rep = verify_beat_grid_manifest(manifest, wav_opt) catch {
-        e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
+    let rep = if allow_stills_only {
+        verify_beat_grid_manifest_inner(manifest, wav_opt, true) catch {
+            e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
+        }
+    } else {
+        verify_beat_grid_manifest(manifest, wav_opt) catch {
+            e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
+        }
     }
     let out = "${std.json.encode(rep)}\n"
     std.sys.Stdio.write_out(std.bytes.of_str(out)) catch {
