@@ -126,12 +126,12 @@ endef
 
 # Frozen Chapter 1 legacy size/line waivers ONLY
 CH01_DIR := videos/iraq-digital-govt/chapters
-CH01_PINNED_WAIVER_FLAGS := $(addprefix --allow-waived $(CH01_DIR)/,ch01_ishtar_reliefs_tex.blood:file_size_25kb ch01_ishtar_reliefs_tex.blood:line_count_450 ch01_overlays.blood:file_size_25kb ch01_props3d.blood:file_size_25kb ch01_render.blood:line_count_450 ch01_scene3d.blood:line_count_450 ch01_tests.blood:file_size_25kb ch01_tests.blood:line_count_450)
+CH01_PINNED_WAIVER_FLAGS := $(addprefix --allow-waived $(CH01_DIR)/,ch01_ishtar_reliefs_tex.blood:file_size_25kb ch01_ishtar_reliefs_tex.blood:line_count_450 ch01_props3d.blood:file_size_25kb ch01_render.blood:line_count_450 ch01_scene3d.blood:line_count_450 ch01_tests.blood:file_size_25kb ch01_tests.blood:line_count_450)
 # Genuinely active temporary non-Ch01 waivers (outside this disjoint slice)
 TEMP_PINNED_WAIVER_FLAGS := $(addprefix --allow-waived ,tools/seo_qc/thumbnail_checks.blood:line_count_450 tools/standards_qc/svg_validator.blood:line_count_450 tests/test_vlm_scorer_core.py:line_count_450 tests/test_vlm_scorer_security.py:line_count_450)
 
-PREFLIGHT_BIN_FILES := $(addprefix $(QC_BIN_DIR)/,bs_preflight bs_standards_qc bs_lookdev bs_shot_qc bs_export bs_audio_master bs_retention_qa)
-QC_BIN_FILES := $(addprefix $(QC_BIN_DIR)/,bs_media bs_seo_qc bs_brand_qc)
+PREFLIGHT_BIN_FILES := $(addprefix $(QC_BIN_DIR)/,bs_preflight bs_standards_qc bs_lookdev bs_shot_qc bs_export bs_audio_master bs_retention_qa bs_media)
+QC_BIN_FILES := $(addprefix $(QC_BIN_DIR)/,bs_seo_qc bs_brand_qc)
 EPISODE_BIN_FILES := $(QC_BIN_DIR)/ep_bs_iraq_digital_govt_main
 
 $(sort $(BLOOD_DB) $(QC_BIN_DIR) target):
@@ -160,7 +160,7 @@ $(CONTRACT_SCHEMA_STAMP): standards/contract.schema.json standards/contract.v1.j
 standards: preflight-bins $(CONTRACT_SCHEMA_STAMP)
 	@mkdir -p "$(BLOOD_DB)"
 	@"$(BPF)" standards-check .
-	@for ep in videos/*/episode.json; do if [ -f "$$ep" ]; then "$(BPF)" standards-check . "$$(dirname "$$ep")" || exit 1; fi; done
+	@for ep in videos/*/episode.json; do if [ -f "$$ep" ]; then ep_dir="$$(dirname "$$ep")"; "$(BPF)" standards-check . "$$ep_dir" || exit 1; "$(BMD)" verify-provenance . "$$ep_dir/asset_manifest.json" || exit 1; fi; done
 	@"$(SQC)" check-contract .
 	@for p in youtube_8k60 facebook_1080p60 mobile_preview_720p preview_360p15; do "$(QC_BIN_DIR)/bs_export" validate-profile "$$p"; done
 	@"$(QC_BIN_DIR)/bs_audio_master" validate-spec
