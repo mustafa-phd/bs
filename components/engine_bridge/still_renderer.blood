@@ -42,9 +42,7 @@ priv fn accent_v3_for_kind(kind: str) -> bs.visuals.V3 {
     }
 }
 
-/// Shades a `SceneHit` using `eval_native_material` (which evaluates pinned OpenPBR catalog
-/// recipes AND `bs.visuals.eval_procedural_material_masks` weathering/roughness/AO masks),
-/// 3-point direct Cook-Torrance PBR, studio HDRI IBL, and distance fog.
+/// Shades a `SceneHit` using the unified `eval_native_material` OpenPBR + procedural mask path.
 pub fn shade_scene_hit(
     h: SceneHit,
     rd: bs.visuals.V3,
@@ -56,24 +54,55 @@ pub fn shade_scene_hit(
     seed: u32,
 ) -> bs.visuals.V3 {
     let cached_lights = cache_scene_lights(lights, scene_exposure)
-    shade_scene_hit_cached(h, rd, mats, cached_lights, studio_hdri, has_hdri, seed)
+    let (surf, ao) = eval_unified_hit_surface(
+        h, mats, [], bs.visuals.DiegeticMountTextures {
+            emblem: bs.visuals.empty_texture_2d(),
+            screen: bs.visuals.empty_texture_2d(),
+            plaque: bs.visuals.empty_texture_2d(),
+            brand: bs.visuals.empty_texture_2d(),
+            paper: bs.visuals.empty_texture_2d(),
+        },
+        bs.visuals.v3(0.96, 0.77, 0.32), 1.0, seed, 1.5, 720u64,
+    )
+    shade_direct_lights_surface(h, rd, surf, ao, cached_lights, studio_hdri, has_hdri)
 }
 
-priv fn shade_scene_hit_cached(
+/// Evaluates ANY `SceneHit` (scene mesh, SDF, architectural facility, or diegetic mount)
+/// through one unified `eval_native_material` path with zero modulo material indexing.
+priv fn eval_unified_hit_surface(
     h: SceneHit,
-    rd: bs.visuals.V3,
     mats: Vec<bs.scene.Material3D>,
-    lights: Vec<CachedLight>,
-    studio_hdri: bs.visuals.HdriEnvMap,
-    has_hdri: bool,
+    diegetic_mounts: Vec<bs.visuals.DiegeticMount>,
+    dieg_tex: bs.visuals.DiegeticMountTextures,
+    acc: bs.visuals.V3,
+    accent_emissive_gain: f64,
     seed: u32,
-) -> bs.visuals.V3 {
-    let mat = if !mats.is_empty() {
-        let m_idx = if h.mat_idx < mats.len() { h.mat_idx } else { 0u64 }
-        mats[m_idx].clone()
+    focal: f64,
+    img_h: u64,
+) -> (bs.visuals.PbrSurface, f64) {
+    if h.is_diegetic {
+        let ds = bs.visuals.eval_diegetic_mount_pbr_filtered(
+            h.mat_idx, diegetic_mounts, h.p, dieg_tex, acc, h.t, focal, img_h,
+        )
+        return (bs.visuals.PbrSurface {
+            albedo: ds.albedo,
+            metallic: ds.metallic,
+            roughness: ds.roughness,
+            emissive: bs.visuals.v3_scale(ds.emissive, accent_emissive_gain),
+            coat: ds.coat,
+        }, 1.0)
+    }
+
+    let mat = if h.is_arch_mat {
+        bs.visuals.arch_material_descriptor(bs.visuals.arch_material_key_from_id(h.mat_idx))
+    } else if h.mat_idx < mats.len() {
+        mats[h.mat_idx].clone()
+    } else if !mats.is_empty() {
+        mats[0u64].clone()
     } else {
         bs.scene.Material3D.brushed_copper()
     }
+
     let ev = eval_native_material(mat, h.p.x * 0.5, h.p.z * 0.5 + h.p.y * 0.5, seed)
     let albedo_r = ev.linear_r
     let albedo_g = ev.linear_g
@@ -91,15 +120,39 @@ priv fn shade_scene_hit_cached(
         albedo_b = albedo_b * 0.44 * grout
         rough = std.num.clamp(rough * 0.65, 0.14, 0.65)
     }
-    let surf = bs.visuals.PbrSurface {
+
+    let emissive = if h.is_arch_mat {
+        let arch_s = bs.visuals.eval_arch_material_surface(
+            bs.visuals.arch_material_key_from_id(h.mat_idx), h.p, acc, seed,
+        )
+        bs.visuals.v3_scale(arch_s.emissive, accent_emissive_gain)
+    } else {
+        bs.visuals.v3(0.0, 0.0, 0.0)
+    }
+
+    (bs.visuals.PbrSurface {
         albedo: bs.visuals.v3(albedo_r, albedo_g, albedo_b),
         roughness: rough,
         metallic: metal,
-        coat: if h.is_floor { 0.45 } else { 0.18 },
-        emissive: bs.visuals.v3(0.0, 0.0, 0.0),
-    }
+        coat: if h.is_floor { 0.45 } else { mat.coat_weight },
+        emissive,
+    }, ao)
+}
+
+priv fn shade_direct_lights_surface(
+    h: SceneHit,
+    rd: bs.visuals.V3,
+    surf: bs.visuals.PbrSurface,
+    ao: f64,
+    lights: Vec<CachedLight>,
+    studio_hdri: bs.visuals.HdriEnvMap,
+    has_hdri: bool,
+) -> bs.visuals.V3 {
     let v = bs.visuals.v3_scale(rd, -1.0)
-    let accum = bs.visuals.v3(albedo_r * 0.10 * ao, albedo_g * 0.11 * ao, albedo_b * 0.15 * ao)
+    let accum = bs.visuals.v3_add(
+        surf.emissive,
+        bs.visuals.v3(surf.albedo.x * 0.10 * ao, surf.albedo.y * 0.11 * ao, surf.albedo.z * 0.15 * ao),
+    )
     for l in lights {
         let to_l = bs.visuals.v3_sub(l.pos, h.p)
         let d2 = bs.visuals.v3_dot(to_l, to_l)
@@ -125,62 +178,6 @@ priv fn shade_scene_hit_cached(
     }
     let fog_t = std.num.clamp(1.0 - std.f64.exp(-h.t * h.t * 0.0014), 0.0, 0.85)
     bs.visuals.v3_mix(accum, bs.visuals.v3(0.025, 0.035, 0.070), fog_t)
-}
-
-priv fn shade_facility_hit(
-    h: SceneHit,
-    rd: bs.visuals.V3,
-    desc: NativeFilmDescriptor,
-    dieg_tex: bs.visuals.DiegeticMountTextures,
-    fac: bs.visuals.FacilitySpec,
-    glb_scene: bs.visuals.GlbScene,
-    rig: FacilityLightingRig,
-    env_mode: u64,
-    acc: bs.visuals.V3,
-    ev_gain: f64,
-    accent_emissive_gain: f64,
-    seed: u32,
-    focal: f64,
-    img_h: u64,
-) -> bs.visuals.V3 {
-    let base_surf = if h.is_diegetic {
-        bs.visuals.eval_diegetic_mount_pbr_filtered(h.mat_idx, desc.diegetic_mounts, h.p, dieg_tex, acc, h.t, focal, img_h)
-    } else {
-        bs.visuals.eval_arch_pbr(h.mat_idx, h.p, acc)
-    }
-    let weather_mat = if !desc.materials.is_empty() {
-        desc.materials[h.mat_idx % desc.materials.len()].clone()
-    } else {
-        bs.scene.Material3D.anodized_slate()
-    }
-    let mask = bs.visuals.eval_procedural_material_masks(weather_mat, h.p.x * 0.5, h.p.z * 0.5 + h.p.y * 0.5, seed.to_f64() * 0.01)
-    let scaled_emissive = bs.visuals.v3_scale(base_surf.emissive, accent_emissive_gain)
-    let surf = if h.is_diegetic {
-        bs.visuals.PbrSurface {
-            albedo: base_surf.albedo,
-            metallic: base_surf.metallic,
-            roughness: base_surf.roughness,
-            emissive: scaled_emissive,
-            coat: base_surf.coat,
-        }
-    } else {
-        bs.visuals.PbrSurface {
-            albedo: bs.visuals.v3(
-                std.num.clamp(base_surf.albedo.x * mask.mottle_factor, 0.0, 1.0),
-                std.num.clamp(base_surf.albedo.y * mask.mottle_factor, 0.0, 1.0),
-                std.num.clamp(base_surf.albedo.z * mask.mottle_factor, 0.0, 1.0),
-            ),
-            metallic: std.num.clamp(base_surf.metallic + mask.metallic_delta * 0.25, 0.0, 1.0),
-            roughness: std.num.clamp(base_surf.roughness + mask.roughness_delta * 0.5, 0.04, 0.96),
-            emissive: scaled_emissive,
-            coat: base_surf.coat,
-        }
-    }
-    shade_facility_pbr_surface(
-        h.p, h.n, h.t, rd, surf, h.is_diegetic, mask.ao_factor,
-        rig, fac, desc.diegetic_mounts, glb_scene, env_mode, acc,
-        desc.studio_hdri, ev_gain,
-    )
 }
 
 priv fn add_linear_dust_motes(
@@ -228,7 +225,8 @@ pub fn render_native_still_png_with_pacing(
     let dieg_tex = ensure_cold_cache_diegetic_textures(desc)
     let anim_fac = frame.anim_fac
     let acc = frame.acc
-    let fac_rig = frame.fac_rig
+    let lighting_rig = frame.lighting_rig
+    let env_preset = frame.env_preset
 
     let bounds: Vec<MeshBounds> = []
     for m in desc.scene.meshes { bounds.push(compute_mesh_bounds(m)) }
@@ -244,10 +242,6 @@ pub fn render_native_still_png_with_pacing(
         && desc.plate_height > 0u64
         && desc.bg_plate_rgb.len() == desc.plate_width * desc.plate_height * 3u64
     let plate_w: Vec<f64> = if has_plate { Vec.filled(w * h, 0.0) } else { [] }
-    let env_mode = match anim_fac {
-        .Some(f) => bs.visuals.arch_kit_env_mode(bs.visuals.facility_kit_id(f.kit))
-        .None => 2u64
-    }
     let use_ssaa = w >= 1280u64 && h >= 720u64
     let ss_ox: Vec<f64> = if use_ssaa { [0.25, 0.75, 0.125, 0.625] } else { [0.5] }
     let ss_oy: Vec<f64> = if use_ssaa { [0.125, 0.375, 0.625, 0.875] } else { [0.5] }
@@ -275,24 +269,29 @@ pub fn render_native_still_png_with_pacing(
                 }
                 let sub_pw: f64 = 0.0
                 let lin_col = if hit.hit {
+                    if has_plate && hit.is_arch_mat && hit.mat_idx == bs.visuals.arch_material_id(.CurtainWallGlass) {
+                        sub_pw = 0.35
+                    }
+                    let (surf, ao_factor) = eval_unified_hit_surface(
+                        hit, desc.materials, desc.diegetic_mounts, dieg_tex, acc,
+                        frame.accent_emissive_gain, seed_u32, focal, h,
+                    )
                     if hit.is_arch_mat {
-                        if has_plate && hit.mat_idx == 105u64 {
-                            sub_pw = 0.35
-                        }
                         match anim_fac {
-                            .Some(fac) => shade_facility_hit(
-                                hit, rd, desc, dieg_tex, fac, active_glb, fac_rig, env_mode,
-                                acc, ev_sky, frame.accent_emissive_gain, seed_u32, focal, h,
+                            .Some(fac) => shade_facility_pbr_surface(
+                                hit.p, hit.n, hit.t, rd, surf, hit.is_diegetic, ao_factor,
+                                lighting_rig, fac, desc.diegetic_mounts, active_glb, env_preset,
+                                acc, desc.studio_hdri, ev_sky,
                             )
-                            .None => shade_scene_hit_cached(hit, rd, desc.materials, cached_lights, desc.studio_hdri, has_hdri, seed_u32)
+                            .None => shade_direct_lights_surface(hit, rd, surf, ao_factor, cached_lights, desc.studio_hdri, has_hdri)
                         }
                     } else {
-                        shade_scene_hit_cached(hit, rd, desc.materials, cached_lights, desc.studio_hdri, has_hdri, seed_u32)
+                        shade_direct_lights_surface(hit, rd, surf, ao_factor, cached_lights, desc.studio_hdri, has_hdri)
                     }
                 } else if has_plate {
                     sub_pw = if desc.facility.is_some() { 0.80 } else { 1.0 }
                     if desc.facility.is_some() {
-                        let env_sky = bs.visuals.eval_arch_env(rd, env_mode, acc)
+                        let env_sky = bs.visuals.eval_arch_env(rd, env_preset, acc)
                         if has_hdri { bs.visuals.v3_scale(bs.visuals.v3_mix(env_sky, bs.visuals.sample_hdri_equirect(desc.studio_hdri, rd), 0.55), 0.65 * ev_sky) } else { bs.visuals.v3_scale(env_sky, 0.72 * ev_sky) }
                     } else { bs.visuals.v3(0.0, 0.0, 0.0) }
                 } else if has_hdri {
