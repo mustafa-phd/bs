@@ -97,8 +97,247 @@ pub fn check_standards_inventory_text(text: str) -> Vec<str> {
     errors
 }
 
+/// Returns true if `p` is a tracked root file in `STANDARDS_AND_ARCHITECTURE.md`.
+priv fn is_inventory_repo_root_file(p: str) -> bool {
+    match p {
+        "Makefile"
+        | "README.md"
+        | "STANDARDS_AND_ARCHITECTURE.md"
+        | "workspace.blood"
+        | "package.lock"
+        | "ruff.toml" => true
+        _ => false
+    }
+}
+
+/// Returns true if `p` starts with a tracked top-level repository directory prefix.
+priv fn has_inventory_repo_dir_prefix(p: str) -> bool {
+    p.starts_with("standards/")
+        || p.starts_with("components/")
+        || p.starts_with("pipeline/")
+        || p.starts_with("tools/")
+        || p.starts_with("scripts/")
+        || p.starts_with("tests/")
+        || p.starts_with("mk/")
+        || p.starts_with("assets/")
+        || p.starts_with("videos/")
+        || p.starts_with(".github/")
+        || p.starts_with(".githooks/")
+}
+
+/// Returns true if `p` is an external reference-kit path documented in `STANDARDS_AND_ARCHITECTURE.md`.
+priv fn is_external_reference_kit_path(p: str) -> bool {
+    p == "scripts/motion.awk" || p == "scripts/draw.sh" || p == "scripts/build.sh"
+}
+
+/// Expands a single-level `{a,b}` brace shorthand like `dir/{a,b}.blood`.
+priv fn expand_brace_path(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let open_idx = raw.find("{") catch {
+        NotFound => {
+            out.push(raw.clone())
+            return out
+        }
+    }
+    let close_idx = raw.find_from("}", open_idx + 1u64) catch {
+        NotFound => {
+            out.push(raw.clone())
+            return out
+        }
+    }
+    let inner = raw[(open_idx + 1u64)..close_idx].clone()
+    if inner.contains("{") || inner.is_empty() {
+        out.push(raw.clone())
+        return out
+    }
+    let prefix = raw[0u64..open_idx]
+    let suffix = raw[(close_idx + 1u64)..raw.len()]
+    for part in inner.split(",") {
+        let trimmed = part.trim()
+        if !trimmed.is_empty() {
+            out.push("${prefix}${trimmed}${suffix}")
+        }
+    }
+    out
+}
+
+/// Extracts unique, normalized repository paths referenced in inline backticks in Markdown.
+/// Skips fenced code blocks, globs (`*`), angle-bracket placeholders (`<...>`),
+/// optional `#fragment` suffixes, and documented external reference-kit paths.
+priv fn extract_inventory_repo_paths(text: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let in_fence = false
+
+    for line in text.lines() {
+        let trimmed_line = line.trim()
+        if trimmed_line.starts_with("```") {
+            in_fence = !in_fence
+            continue
+        }
+        if in_fence {
+            continue
+        }
+        let pos: u64 = 0u64
+        while pos < line.len() {
+            let start = line.find_from("`", pos) catch { NotFound => break }
+            let end = line.find_from("`", start + 1u64) catch { NotFound => break }
+            pos = end + 1u64
+            let cleaned = line[(start + 1u64)..end].trim().clone()
+            if cleaned.is_empty() || cleaned.contains(" ") || cleaned.contains("\t") {
+                continue
+            }
+            let hash_idx = cleaned.find("#") catch { NotFound => cleaned.len() }
+            if hash_idx < cleaned.len() {
+                cleaned = cleaned[0u64..hash_idx].clone()
+            }
+            while cleaned.starts_with("/") {
+                cleaned = cleaned[1u64..cleaned.len()].clone()
+            }
+            if cleaned.is_empty()
+                || cleaned.contains("<")
+                || cleaned.contains(">")
+                || cleaned.contains("*")
+            {
+                continue
+            }
+            if is_external_reference_kit_path(cleaned) {
+                continue
+            }
+            if !is_inventory_repo_root_file(cleaned) && !has_inventory_repo_dir_prefix(cleaned) {
+                continue
+            }
+            for expanded in expand_brace_path(cleaned) {
+                let norm = expanded.clone()
+                while norm.len() > 1u64 && norm.ends_with("/") {
+                    norm = norm[0u64..(norm.len() - 1u64)].clone()
+                }
+                if !norm.is_empty() && !seen.contains(norm) {
+                    seen.insert(norm.clone())
+                    found.push(norm.clone())
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Splits an ASCII string into non-empty whitespace-delimited tokens.
+priv fn split_ascii_ws(s: str) -> Vec<str> {
+    let toks: Vec<str> = []
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        while i < n && (s.byte(i) == 32u8 || s.byte(i) == 9u8) {
+            i += 1u64
+        }
+        let start = i
+        while i < n && s.byte(i) != 32u8 && s.byte(i) != 9u8 {
+            i += 1u64
+        }
+        if i > start {
+            toks.push(s[start..i].clone())
+        }
+    }
+    toks
+}
+
+/// Parses the number of pinned temporary waivers in `Makefile`'s `TEMP_PINNED_WAIVER_FLAGS := ...`.
+priv fn parse_makefile_temp_waiver_count(makefile_text: str) -> u64 {
+    for line in makefile_text.lines() {
+        let trimmed = line.trim()
+        if !trimmed.starts_with("TEMP_PINNED_WAIVER_FLAGS") {
+            continue
+        }
+        let rest = trimmed[24u64..trimmed.len()].trim()
+        if !rest.starts_with(":=") {
+            continue
+        }
+        let rhs = rest[2u64..rest.len()].trim()
+        if rhs.is_empty() {
+            return 0u64
+        }
+        let add_idx = rhs.find("$$(addprefix") catch { NotFound => rhs.len() }
+        if add_idx < rhs.len() {
+            let comma_idx = rhs.find_from(",", add_idx + 11u64) catch { NotFound => rhs.len() }
+            let close_idx = rhs.find_from(")", comma_idx) catch { NotFound => rhs.len() }
+            if comma_idx < close_idx && close_idx < rhs.len() {
+                let prefix_arg = rhs[(add_idx + 11u64)..comma_idx]
+                if prefix_arg.contains("--allow-waived") {
+                    let list_str = rhs[(comma_idx + 1u64)..close_idx]
+                    return split_ascii_ws(list_str).len()
+                }
+            }
+        }
+        let toks = split_ascii_ws(rhs)
+        let count: u64 = 0u64
+        let idx: u64 = 0u64
+        while idx < toks.len() {
+            if toks[idx] == "--allow-waived" && (idx + 1u64) < toks.len() {
+                count += 1u64
+                idx += 2u64
+            } else {
+                idx += 1u64
+            }
+        }
+        return count
+    }
+    0u64
+}
+
+/// Parses the documented `with <N> temporary non-Ch01 line-count waiver(s)` count from Markdown.
+priv fn parse_documented_temp_waiver_count(text: str) -> Option<u64> {
+    let needle = "temporary non-ch01 line-count waiver"
+    for line in text.lines() {
+        let lower = std.text.ascii_lower_str(line)
+        let pos: u64 = 0u64
+        while pos < lower.len() {
+            let idx = lower.find_from(needle, pos) catch { NotFound => break }
+            pos = idx + needle.len()
+            let end = idx
+            while end > 0u64 && (lower.byte(end - 1u64) == 32u8 || lower.byte(end - 1u64) == 9u8) {
+                end -= 1u64
+            }
+            let num_start = end
+            while num_start > 0u64
+                && lower.byte(num_start - 1u64) >= 48u8
+                && lower.byte(num_start - 1u64) <= 57u8
+            {
+                num_start -= 1u64
+            }
+            if num_start == end {
+                continue
+            }
+            let pre_end = num_start
+            while pre_end > 0u64
+                && (lower.byte(pre_end - 1u64) == 32u8 || lower.byte(pre_end - 1u64) == 9u8)
+            {
+                pre_end -= 1u64
+            }
+            if pre_end >= 4u64 && lower[(pre_end - 4u64)..pre_end] == "with" {
+                let valid_boundary = if pre_end == 4u64 {
+                    true
+                } else {
+                    let b = lower.byte(pre_end - 5u64)
+                    !(b >= 97u8 && b <= 122u8) && !(b >= 48u8 && b <= 57u8) && b != 95u8
+                }
+                if valid_boundary {
+                    let parsed = std.num.parse_u64(lower[num_start..end]) catch {
+                        std.Malformed { .. } => continue
+                        std.Overflow => continue
+                    }
+                    return .Some(parsed)
+                }
+            }
+        }
+    }
+    .None
+}
+
 /// Verifies that when `workspace.blood` exists in `repo_root`, root `STANDARDS_AND_ARCHITECTURE.md`
-/// exists, is readable via `bs.security.read_text_guarded_capped`, and passes inventory structure checks.
+/// exists, is readable via `bs.security.read_text_guarded_capped`, passes inventory structure checks,
+/// references only existing repository paths, and matches `Makefile` `TEMP_PINNED_WAIVER_FLAGS`
+/// count when `Makefile` is present.
 pub fn verify_standards_inventory(repo_root: str, mut report: GuardrailReport) needs { std.sys.Fs } {
     let ws_path = std.path.join(repo_root, "workspace.blood")
     if !(std.sys.Fs.exists(ws_path) ?? false) {
@@ -118,5 +357,35 @@ pub fn verify_standards_inventory(repo_root: str, mut report: GuardrailReport) n
     let errs = check_standards_inventory_text(text)
     for e in errs {
         report.errors.push(e.clone())
+    }
+
+    let ref_paths = extract_inventory_repo_paths(text)
+    for rel in ref_paths {
+        let full = std.path.join(repo_root, rel)
+        if !(std.sys.Fs.exists(full) ?? false) {
+            report.errors.push("STANDARDS_AND_ARCHITECTURE.md references missing repository path: $rel")
+        }
+    }
+
+    let mk_path = std.path.join(repo_root, "Makefile")
+    if !(std.sys.Fs.exists(mk_path) ?? false) {
+        return
+    }
+    let mk_text = bs.security.read_text_guarded_capped(mk_path, bs.security.DEFAULT_MAX_TEXT_READ_BYTES) catch {
+        bs.security.GuardedReadError { message, .. } => {
+            report.errors.push("unable to read $mk_path: $message")
+            return
+        }
+    }
+    let mk_waiver_count = parse_makefile_temp_waiver_count(mk_text)
+    match parse_documented_temp_waiver_count(text) {
+        .None => {
+            report.errors.push("STANDARDS_AND_ARCHITECTURE.md is missing documented temporary non-Ch01 line-count waiver count (Makefile pins $mk_waiver_count)")
+        }
+        .Some(doc_count) => {
+            if doc_count != mk_waiver_count {
+                report.errors.push("STANDARDS_AND_ARCHITECTURE.md documents $doc_count temporary non-Ch01 line-count waivers, but Makefile TEMP_PINNED_WAIVER_FLAGS pins $mk_waiver_count")
+            }
+        }
     }
 }
