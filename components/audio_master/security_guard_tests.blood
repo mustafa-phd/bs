@@ -125,3 +125,171 @@ test "write_sidecar_json_atomic writes and overwrites atomically with no leftove
     }
 }
 
+test "validate_media_output_leaf_fs rejects symlinked parents, symlinked leaves, and non-regular targets" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_am_leaf_guard_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let root = td.path()
+
+        let outside = std.path.join(root, "outside")
+        std.sys.Fs.make_dir_all(outside)?
+        let victim_wav = std.path.join(outside, "victim.wav")
+        let victim_m4a = std.path.join(outside, "victim.m4a")
+        std.sys.write_text(victim_wav, "KEEP_WAV")?
+        std.sys.write_text(victim_m4a, "KEEP_M4A")?
+
+        let stems_dir = std.path.join(root, "videos/ep01/stems")
+        std.sys.Fs.make_dir_all(stems_dir)?
+        let ok_new = std.path.join(stems_dir, "new_master.wav")
+        let ok_reg = std.path.join(stems_dir, "existing.m4a")
+        std.sys.write_text(ok_reg, "m4a")?
+        assert(validate_media_output_leaf_fs(ok_new)? == ok_new)
+        assert(validate_media_output_leaf_fs(ok_reg)? == ok_reg)
+
+        let sym_parent = std.path.join(root, "videos_link")
+        std.sys.Fs.symlink(outside, sym_parent)?
+        assert((try validate_media_output_leaf_fs("$sym_parent/out.wav")) is .Err(AudioError { code: "SYMLINK_FORBIDDEN", .. }))
+
+        let sym_wav = std.path.join(stems_dir, "master_bs1770_6.wav")
+        let sym_m4a = std.path.join(stems_dir, "audio_youtube_384k.m4a")
+        std.sys.Fs.symlink(victim_wav, sym_wav)?
+        std.sys.Fs.symlink(victim_m4a, sym_m4a)?
+        assert((try validate_media_output_leaf_fs(sym_wav)) is .Err(AudioError { code: "SYMLINK_FORBIDDEN", .. }))
+        assert((try validate_media_output_leaf_fs(sym_m4a)) is .Err(AudioError { code: "SYMLINK_FORBIDDEN", .. }))
+
+        let dir_leaf = std.path.join(stems_dir, "not_a_file.wav")
+        std.sys.Fs.make_dir_all(dir_leaf)?
+        assert((try validate_media_output_leaf_fs(dir_leaf)) is .Err(AudioError { code: "OUTPUT_NON_REGULAR", .. }))
+    }
+}
+
+test "run_audio_master_live_exec and mux --execute fail closed on symlinked leaf .wav, .m4a, and .mp4 targets" {
+    let valid_wav = w1a_make_valid_wav_48k()
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_am_live_sym_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let ff_path = "${td.path()}/fake_ffmpeg.sh"
+        let fp_path = "${td.path()}/fake_ffprobe.sh"
+        let bs_path = "${td.path()}/fake_bloodshot.sh"
+        let marker_path = "${td.path()}/ffmpeg_invoked.log"
+        let ff_script = "#!/bin/sh\nprintf '%s\\n' \"$$*\" >> '$marker_path'\nfor a in \"$$@\"; do\n  case \"$$a\" in\n    *ebur128*)\n      case \"$$*\" in\n        *dialogue_ar_iq.wav*) printf '[Parsed_ebur128_0 @ 0x1] t: 0.4 M: -14.0 S: -14.0 I: -14.0 LUFS\\n' >&2 ;;\n        *) printf '[Parsed_ebur128_0 @ 0x1] t: 0.4 M: -38.0 S: -38.0 I: -38.0 LUFS\\n' >&2 ;;\n      esac\n      exit 0 ;;\n    *linear=true*)\n      printf '{\"input_i\":\"-18.0\",\"input_tp\":\"-3.0\",\"input_lra\":\"6.0\",\"input_thresh\":\"-28.0\",\"target_offset\":\"0.0\",\"output_i\":\"-14.0\",\"output_tp\":\"-1.6\",\"normalization_type\":\"linear\"}\\n' >&2\n      exit 0 ;;\n    *loudnorm=*)\n      printf '{\"input_i\":\"-14.1\",\"input_tp\":\"-1.5\",\"input_lra\":\"6.0\",\"input_thresh\":\"-24.0\",\"target_offset\":\"0.0\"}\\n' >&2\n      exit 0 ;;\n  esac\ndone\nexit 0\n"
+        let fp_script = "#!/bin/sh\nprintf '{\"streams\":[{\"codec_type\":\"audio\",\"codec_name\":\"aac\",\"profile\":\"LC\",\"sample_rate\":\"48000\",\"channels\":2,\"tags\":{\"language\":\"ara\"}}],\"format\":{\"bit_rate\":\"384000\"}}\\n'\nexit 0\n"
+        let bs_script = "#!/bin/sh\nexit 0\n"
+        std.sys.write_text(ff_path, ff_script)?
+        std.sys.write_text(fp_path, fp_script)?
+        std.sys.write_text(bs_path, bs_script)?
+        let ch = std.sys.command("chmod")
+        ch.args = ["+x", ff_path.clone(), fp_path.clone(), bs_path.clone()]
+        let _ = std.sys.Process.run(ch)?
+
+        let fake_bins = AudioToolchainBins {
+            ffmpeg_bin: ff_path,
+            ffprobe_bin: fp_path,
+            bloodshot_bin: bs_path,
+        }
+        let spec = AudioMasterSpec.canonical()
+        let duck = DuckingConfig.wcag_default()
+
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("outside")?
+            std.sys.write_text("outside/victim.wav", "KEEP_WAV")?
+            std.sys.write_text("outside/victim.m4a", "KEEP_M4A")?
+            std.sys.write_text("outside/victim.mp4", "KEEP_MP4")?
+
+            // 1. Symlinked me_stem_48khz.wav rejected when !use_me_stem
+            std.sys.Fs.make_dir_all("videos/ep_sym_me/stems")?
+            std.sys.Fs.symlink("outside/victim.wav", "videos/ep_sym_me/stems/me_stem_48khz.wav")?
+            let stems_me = StemSet.for_episode("ep_sym_me")?
+            let rc_me = run_audio_master_live_exec(LiveAudioExecRequest {
+                bins: fake_bins.clone(),
+                ep: "ep_sym_me",
+                stems: stems_me.clone(),
+                mix_paths: DuckMixPaths {
+                    dialogue_wav: stems_me.dialogue_wav.clone(),
+                    music_wav: stems_me.music_bed_wav.clone(),
+                    sfx_wav: stems_me.sfx_bus_wav.clone(),
+                    out_mix_wav: "videos/ep_sym_me/stems/mix_unmastered_48khz.wav",
+                },
+                duck,
+                spec: spec.clone(),
+                use_me_stem: false,
+                platform: "youtube",
+                mux_video_arg: "",
+                mux_out_arg: "",
+            })
+            assert(rc_me == 1u8)
+
+            // 2. Symlinked mix_unmastered_48khz.wav rejected
+            std.sys.Fs.make_dir_all("videos/ep_sym_mix/stems")?
+            std.sys.Fs.write("videos/ep_sym_mix/stems/me_stem_48khz.wav", valid_wav)?
+            std.sys.Fs.symlink("outside/victim.wav", "videos/ep_sym_mix/stems/mix_unmastered_48khz.wav")?
+            let rc_mix = run_audio_master_cli(
+                ["execute", "ep_sym_mix", "--execute", "--use-me-stem", "--platform", "youtube"],
+                fake_bins,
+            )
+            assert(rc_mix == 1u8)
+
+            // 3. Symlinked master_bs1770_6.wav rejected
+            std.sys.Fs.make_dir_all("videos/ep_sym_master/stems")?
+            std.sys.Fs.write("videos/ep_sym_master/stems/me_stem_48khz.wav", valid_wav)?
+            std.sys.Fs.symlink("outside/victim.wav", "videos/ep_sym_master/stems/master_bs1770_6.wav")?
+            let rc_master = run_audio_master_cli(
+                ["execute", "ep_sym_master", "--execute", "--use-me-stem", "--platform", "youtube"],
+                fake_bins,
+            )
+            assert(rc_master == 1u8)
+
+            // 4. Symlinked audio_youtube_384k.m4a rejected
+            std.sys.Fs.make_dir_all("videos/ep_sym_m4a/stems")?
+            std.sys.Fs.write("videos/ep_sym_m4a/stems/me_stem_48khz.wav", valid_wav)?
+            std.sys.Fs.write("videos/ep_sym_m4a/stems/master_bs1770_6.wav", valid_wav)?
+            std.sys.Fs.symlink("outside/victim.m4a", "videos/ep_sym_m4a/stems/audio_youtube_384k.m4a")?
+            let rc_m4a = run_audio_master_cli(
+                ["execute", "ep_sym_m4a", "--execute", "--use-me-stem", "--platform", "youtube"],
+                fake_bins,
+            )
+            assert(rc_m4a == 1u8)
+
+            // 5. Symlinked mux output .mp4 rejected when --execute is set
+            std.sys.write_text("videos/ep_sym_m4a/in_video.mp4", "vid")?
+            std.sys.write_text("videos/ep_sym_m4a/in_audio.m4a", "aud")?
+            std.sys.Fs.symlink("outside/victim.mp4", "videos/ep_sym_m4a/out_mux_sym.mp4")?
+            let rc_mux = run_audio_master_cli(
+                ["mux", "videos/ep_sym_m4a/in_video.mp4", "videos/ep_sym_m4a/in_audio.m4a", "videos/ep_sym_m4a/out_mux_sym.mp4", "--execute"],
+                fake_bins,
+            )
+            assert(rc_mux == 1u8)
+
+            // 6. Symlinked req.mux_out_arg rejected in run_audio_master_live_exec
+            std.sys.Fs.make_dir_all("videos/ep_sym_lmux/stems")?
+            std.sys.Fs.write("videos/ep_sym_lmux/stems/me_stem_48khz.wav", valid_wav)?
+            std.sys.Fs.write("videos/ep_sym_lmux/stems/master_bs1770_6.wav", valid_wav)?
+            let min_m4a = std.bytes.Bytes.new()
+            min_m4a.push_u32_be(12u32); min_m4a.push_str("ftyp"); min_m4a.push_str("M4A ")
+            min_m4a.push_u32_be(8u32); min_m4a.push_str("moov")
+            min_m4a.push_u32_be(8u32); min_m4a.push_str("mdat")
+            std.sys.Fs.write("videos/ep_sym_lmux/stems/audio_youtube_384k.m4a", std.bytes.Bytes.into_vec(move min_m4a))?
+            std.sys.write_text("videos/ep_sym_lmux/in_video.mp4", "vid")?
+            std.sys.Fs.symlink("outside/victim.mp4", "videos/ep_sym_lmux/live_mux_sym.mp4")?
+            let rc_lmux = run_audio_master_cli(
+                ["execute", "ep_sym_lmux", "--execute", "--use-me-stem", "--platform", "youtube", "--mux-video", "videos/ep_sym_lmux/in_video.mp4", "--mux-out", "videos/ep_sym_lmux/live_mux_sym.mp4"],
+                fake_bins,
+            )
+            assert(rc_lmux == 1u8)
+
+            assert(bs.security.read_text_guarded("outside/victim.wav")? == "KEEP_WAV")
+            assert(bs.security.read_text_guarded("outside/victim.m4a")? == "KEEP_M4A")
+            assert(bs.security.read_text_guarded("outside/victim.mp4")? == "KEEP_MP4")
+        }
+
+        let invoked = std.sys.Fs.read_text(marker_path) ?? ""
+        assert(!invoked.contains("ep_sym_me/stems/me_stem_48khz.wav"))
+        assert(!invoked.contains("ep_sym_mix/stems/mix_unmastered_48khz.wav"))
+        assert(!invoked.contains("ep_sym_master/stems/master_bs1770_6.wav"))
+        assert(!invoked.contains("ep_sym_m4a/stems/audio_youtube_384k.m4a"))
+        assert(!invoked.contains("out_mux_sym.mp4"))
+        assert(!invoked.contains("live_mux_sym.mp4"))
+    }
+}
+
+
