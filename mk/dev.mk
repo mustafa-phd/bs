@@ -26,7 +26,7 @@ setup:
 	  tar -xzf "$$tmp/$$arc" -C "$(HOME)/.blood/bin"; fi
 	@$(BLOOD) --version
 	@[ ! -f package.lock ] || $(BLOOD) pkg fetch
-	@$(PYTHON) -c "import onnxruntime, numpy, tokenizers" >/dev/null 2>&1 || $(PYTHON) -m pip install --quiet onnxruntime numpy tokenizers
+	@$(PYTHON) -c "import onnxruntime, numpy, tokenizers, PIL" >/dev/null 2>&1 || $(PYTHON) -m pip install --quiet onnxruntime numpy tokenizers Pillow
 	@$(PYTHON) scripts/vlm_onnx_backend.py --setup
 	@for t in $(BLOODSHOT) glslc ffmpeg ffprobe check-jsonschema; do command -v $$t >/dev/null 2>&1 && echo "  [OK] $$t" || echo "  [MISSING] $$t"; done
 

@@ -64,7 +64,7 @@ endif
 
 define BUILD_QC_BIN
 $(QC_BIN_DIR)/$(1): $(BLOOD_MANIFEST_SRCS) $(call pkg_blood_srcs,$($(3))) | $(BLOOD_DB) $(QC_BIN_DIR)
-	@set -euo pipefail; tmp="$$@.tmp.$$$$"; trap 'rm -f "$$tmp"' EXIT; $$(call _LOCKED_BLOOD_BUILD,$(BLOOD_BIN_JOBS),$(2),$$tmp); mv -f "$$tmp" "$$@"; touch "$$@"
+	@set -euo pipefail; tmp="$$@.tmp.$$$$$$$$"; trap 'rm -f "$$$$tmp"' EXIT; $$(call _LOCKED_BLOOD_BUILD,$(BLOOD_BIN_JOBS),$(2),$$$$tmp); mv -f "$$$$tmp" "$$@"; touch "$$@"
 endef
 
 # Temporary non-Ch01 waivers
@@ -104,8 +104,9 @@ geom-qa: preflight-bins
 	@found=0; for ep in videos/*/episode.json; do [ -f "$$ep" ] || continue; found=1; "$(BPF)" geom-qa "$$(basename "$$(dirname "$$ep")")" --chapter all; done; [ "$$found" != "0" ] || { echo "ERROR: no videos/*/episode.json for geom-qa" >&2; exit 1; }
 
 preflight: standards
-	@set -euo pipefail; pf_log_dir=$$(mktemp -d); p_test=""; p_geom=""; \
+	@set -euo pipefail; pf_log_dir=$$(mktemp -d); p_test=""; p_geom=""; pf_rc=0; \
 	  trap 'kill $$p_test $$p_geom 2>/dev/null || true; rm -rf "$$pf_log_dir"' EXIT; \
+	  trap 'exit 130' INT; trap 'exit 143' TERM; \
 	  $(MAKE) --no-print-directory test BLOOD_TEST_MODE="$(BLOOD_TEST_MODE)" >"$$pf_log_dir/test.log" 2>&1 & p_test=$$!; \
 	  $(MAKE) --no-print-directory geom-qa >"$$pf_log_dir/geom.log" 2>&1 & p_geom=$$!; \
 	  sb=(); ocr_flags=(); \
@@ -116,6 +117,7 @@ preflight: standards
 	    if [ -f "$$ep_dir/package.blood" ]; then \
 	      ep_entry=$$(sed -n 's/^[[:space:]]*entry:[[:space:]]*"\([^"]*\)".*/\1/p' "$$ep_dir/package.blood" | head -n1); \
 	      if [ -n "$$ep_entry" ]; then ep_bin="$(QC_BIN_DIR)/ep_$$(printf '%s' "$$ep_entry" | tr '.-' '__')"; ep_lookdev_ran=1; \
+	        set +e; \
 	        ( set -euo pipefail; ll=$$(mktemp); ly=$$(mktemp); ly30=$$(mktemp); lt=$$(mktemp); pf_tmp=$$(mktemp); pf_stage=$$(mktemp); live_beat_grid=$$(mktemp); \
 	          trap 'rm -f "$$ll" "$$ly" "$$ly30" "$$lt" "$$pf_tmp" "$$pf_stage" "$$live_beat_grid"' EXIT; \
 	          "$$ep_bin" --lint --json >"$$ll" & d1=$$!; \
@@ -164,17 +166,17 @@ preflight: standards
 	            OMP_THREAD_LIMIT=1 "$(BSQ)" audit-workspace . --qc-bin-dir "$(QC_BIN_DIR)" --lint "$$ll" --dump-all-layouts "$$ly30" "$${ocr_flags[@]}" & ep_pids+=($$!); \
 	          fi; \
 	          ep_rc=0; for cp in "$${ep_pids[@]}"; do wait "$$cp" || ep_rc=1; done; exit "$$ep_rc"; ); \
-	        [ "$$ep_count" -eq 1 ] && audit_ws_ran=1; \
+	        ep_sub_rc=$$?; set -e; [ "$$ep_sub_rc" -eq 0 ] || pf_rc=1; \
+	        if [ "$$ep_count" -eq 1 ]; then audit_ws_ran=1; fi; \
 	      else \
-	        "$(SQC)" check-episode-pngs "$$ep_dir"; "$(BSQ)" episode-live "$$ep_dir" --strict-cicp; \
+	        "$(SQC)" check-episode-pngs "$$ep_dir" || pf_rc=1; "$(BSQ)" episode-live "$$ep_dir" --strict-cicp || pf_rc=1; \
 	      fi; \
 	    else \
-	      "$(SQC)" check-episode-pngs "$$ep_dir"; "$(BSQ)" episode-live "$$ep_dir" --strict-cicp; \
+	      "$(SQC)" check-episode-pngs "$$ep_dir" || pf_rc=1; "$(BSQ)" episode-live "$$ep_dir" --strict-cicp || pf_rc=1; \
 	    fi; done; \
-	  [ "$$ep_lookdev_ran" -eq 1 ] || "$(QC_BIN_DIR)/bs_lookdev" preflight --at "$(PREVIEW_STILLS)"; \
-	  [ "$$audit_ws_ran" -eq 1 ] || OMP_THREAD_LIMIT=1 "$(BSQ)" audit-workspace . --qc-bin-dir "$(QC_BIN_DIR)" "$${ocr_flags[@]}"; \
-	  [ -z "$${FILM:-}" ] || "$(BPF)" preflight "$$FILM" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)" $${sb[@]+"$${sb[@]}"}; \
-	  pf_rc=0; \
+	  [ "$$ep_lookdev_ran" -eq 1 ] || "$(QC_BIN_DIR)/bs_lookdev" preflight --at "$(PREVIEW_STILLS)" || pf_rc=1; \
+	  [ "$$audit_ws_ran" -eq 1 ] || OMP_THREAD_LIMIT=1 "$(BSQ)" audit-workspace . --qc-bin-dir "$(QC_BIN_DIR)" "$${ocr_flags[@]}" || pf_rc=1; \
+	  [ -z "$${FILM:-}" ] || "$(BPF)" preflight "$$FILM" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)" $${sb[@]+"$${sb[@]}"} || pf_rc=1; \
 	  if ! wait "$$p_geom"; then pf_rc=1; echo "=== FAIL: geom-qa ===" >&2; cat "$$pf_log_dir/geom.log" >&2; else cat "$$pf_log_dir/geom.log"; fi; \
 	  if ! wait "$$p_test"; then pf_rc=1; echo "=== FAIL: test ===" >&2; cat "$$pf_log_dir/test.log" >&2; else cat "$$pf_log_dir/test.log"; fi; \
 	  exit "$$pf_rc"
