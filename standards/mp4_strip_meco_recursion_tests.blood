@@ -1,0 +1,282 @@
+/// Parity and offset-invariant tests for `meco` stripping and expanded nested container
+/// recursion (`minf`, `stbl`, `edts`, `iprp`, `ipco`) across in-memory and streaming MP4
+/// strippers (`standards/mp4_strip.blood` and `standards/mp4_strip_file.blood`).
+namespace bs.standards
+
+priv fn mk_meco_with_meta(tag: str) -> Vec<u8> {
+    let meta = mk_direct_meta(tag)
+    mk_box32("meco", meta.view_of())
+}
+
+priv fn assert_mp4_clean_both_scanners(stripped: [u8], root: str, rel: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mem_scan = inspect_mp4_bytes(stripped)
+    assert(!mem_scan.scan_error)
+    assert(mem_scan.udta_count == 0u64 && mem_scan.meta_count == 0u64 && mem_scan.ilst_count == 0u64)
+    assert(!mem_scan.has_c2pa_jumbf)
+    let (file_scan, file_len) = inspect_mp4_file("$root/$rel")?
+    assert(file_len == stripped.len())
+    assert(!file_scan.scan_error)
+    assert(file_scan.udta_count == 0u64 && file_scan.meta_count == 0u64 && file_scan.ilst_count == 0u64)
+    assert(!file_scan.has_c2pa_jumbf)
+}
+
+test "strips top-level and nested moov/trak meco with multi-mdat stco/co64 parity" {
+    let ftyp = mk_box32("ftyp", std.bytes.of_str("isom").view_of())
+    let top_meco_pre = mk_meco_with_meta("top_pre")
+    let top_meco_post = mk_meco_with_meta("top_post")
+    let moov_meco = mk_meco_with_meta("moov_meco")
+    let trak_meco = mk_meco_with_meta("trak_meco")
+    let mdat1 = mk_box32("mdat", [0x11u8, 0x22u8, 0x33u8, 0x44u8])
+    let mdat2 = mk_box32("mdat", [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8])
+
+    let mdat1_off: u32 = (ftyp.len() + top_meco_pre.len() + 8u64).to_u32()
+    let stco_dummy = mk_stco_box([mdat1_off, 0u32])
+    let co64_dummy = mk_co64_box([mdat1_off.to_u64(), 5000000000u64])
+    let stbl_d = std.bytes.Bytes.new()
+    stbl_d.push_bytes(stco_dummy.view_of())
+    stbl_d.push_bytes(co64_dummy.view_of())
+    let mdia_d = mk_box32("mdia", mk_box32("minf", mk_box32("stbl", stbl_d.view_of()).view_of()).view_of())
+    let trak_d = std.bytes.Bytes.new()
+    trak_d.push_bytes(mdia_d.view_of())
+    trak_d.push_bytes(trak_meco.view_of())
+    let moov_d = std.bytes.Bytes.new()
+    moov_d.push_bytes(mk_box32("trak", trak_d.view_of()).view_of())
+    moov_d.push_bytes(moov_meco.view_of())
+    let moov_sz = 8u64 + moov_d.len()
+    let mdat2_off: u32 = (ftyp.len() + top_meco_pre.len() + mdat1.len() + moov_sz + 8u64).to_u32()
+
+    let stco = mk_stco_box([mdat1_off, mdat2_off])
+    let co64 = mk_co64_box([mdat1_off.to_u64(), 5000000000u64])
+    let stbl_b = std.bytes.Bytes.new()
+    stbl_b.push_bytes(stco.view_of())
+    stbl_b.push_bytes(co64.view_of())
+    let mdia = mk_box32("mdia", mk_box32("minf", mk_box32("stbl", stbl_b.view_of()).view_of()).view_of())
+    let trak_b = std.bytes.Bytes.new()
+    trak_b.push_bytes(mdia.view_of())
+    trak_b.push_bytes(trak_meco.view_of())
+    let moov_b = std.bytes.Bytes.new()
+    moov_b.push_bytes(mk_box32("trak", trak_b.view_of()).view_of())
+    moov_b.push_bytes(moov_meco.view_of())
+    let moov = mk_box32("moov", moov_b.view_of())
+
+    // Layout: ftyp | top_meco_pre | mdat1 | moov(trak/meco + moov/meco) | mdat2 | top_meco_post
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes(ftyp.view_of())
+    raw.push_bytes(top_meco_pre.view_of())
+    raw.push_bytes(mdat1.view_of())
+    raw.push_bytes(moov.view_of())
+    raw.push_bytes(mdat2.view_of())
+    raw.push_bytes(top_meco_post.view_of())
+    let raw_vec = std.bytes.Bytes.into_vec(move raw)
+
+    let before = inspect_mp4_bytes(raw_vec.view_of())
+    assert(!before.scan_error && before.meta_count == 4u64 && before.ilst_count == 4u64)
+
+    let (stripped, rep) = strip_mp4_udta_bytes(raw_vec.view_of())?
+    let expected_removed = top_meco_pre.len() + top_meco_post.len() + moov_meco.len() + trak_meco.len()
+    assert(rep.udta_removed == 0u64 && rep.meta_removed == 4u64 && rep.c2pa_removed == 0u64)
+    assert(rep.bytes_removed == expected_removed)
+    assert(rep.stco_entries_updated == 2u64 && rep.co64_entries_updated == 2u64)
+
+    let .Some(stco_loc) = find_box_in(stripped.view_of(), "stco") else { assert(false); return }
+    let stco_entries = stco_loc.0 + stco_loc.1 + 8u64
+    let new_m1 = mp4_be_u32(stripped.view_of(), stco_entries)
+    let new_m2 = mp4_be_u32(stripped.view_of(), stco_entries + 4u64)
+    assert(new_m1 == mdat1_off.to_u64() - top_meco_pre.len())
+    assert(new_m2 == mdat2_off.to_u64() - top_meco_pre.len() - moov_meco.len() - trak_meco.len())
+    assert(stripped[new_m1] == 0x11u8 && stripped[new_m2] == 0xAAu8)
+
+    let .Some(co64_loc) = find_box_in(stripped.view_of(), "co64") else { assert(false); return }
+    let co64_entries = co64_loc.0 + co64_loc.1 + 8u64
+    assert(mp4_be_u64(stripped.view_of(), co64_entries) == mdat1_off.to_u64() - top_meco_pre.len())
+    assert(mp4_be_u64(stripped.view_of(), co64_entries + 8u64) == 5000000000u64 - expected_removed)
+
+    provide { std.sys.MemFs } {
+        let root = "ws_meco_multi"
+        std.sys.Fs.make_dir_all("$root/videos/ep01")?
+        let rel = "videos/ep01/meco_multi.mp4"
+        std.sys.Fs.write("$root/$rel", raw_vec)?
+        let frep = strip_mp4_udta_atomic_in_root(root, rel)?
+        assert(frep == rep)
+        let on_disk = std.sys.Fs.read("$root/$rel")?
+        assert(on_disk == stripped)
+        assert_mp4_clean_both_scanners(stripped.view_of(), root, rel)?
+    }
+}
+
+test "top-level-only meco does not early-return in streaming stripper and shifts stco" {
+    let ftyp = mk_box32("ftyp", std.bytes.of_str("isom").view_of())
+    let top_meco = mk_meco_with_meta("solo_top")
+    let mdat = mk_box32("mdat", [0x5Au8, 0xA5u8, 0x12u8, 0x34u8])
+
+    let stco_dummy = mk_stco_box([0u32])
+    let moov_d = mk_box32("moov", mk_box32("trak", mk_box32("mdia", mk_box32("minf", mk_box32("stbl", stco_dummy.view_of()).view_of()).view_of()).view_of()).view_of())
+    let mdat_off: u32 = (ftyp.len() + top_meco.len() + moov_d.len() + 8u64).to_u32()
+    let stco = mk_stco_box([mdat_off])
+    let moov = mk_box32("moov", mk_box32("trak", mk_box32("mdia", mk_box32("minf", mk_box32("stbl", stco.view_of()).view_of()).view_of()).view_of()).view_of())
+
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes(ftyp.view_of())
+    raw.push_bytes(top_meco.view_of())
+    raw.push_bytes(moov.view_of())
+    raw.push_bytes(mdat.view_of())
+    let raw_vec = std.bytes.Bytes.into_vec(move raw)
+
+    let (stripped, rep) = strip_mp4_udta_bytes(raw_vec.view_of())?
+    assert(rep.udta_removed == 0u64 && rep.meta_removed == 1u64 && rep.bytes_removed == top_meco.len())
+    assert(rep.stco_entries_updated == 1u64)
+
+    let .Some(stco_loc) = find_box_in(stripped.view_of(), "stco") else { assert(false); return }
+    let new_off = mp4_be_u32(stripped.view_of(), stco_loc.0 + stco_loc.1 + 8u64)
+    assert(new_off == mdat_off.to_u64() - top_meco.len())
+    assert(stripped[new_off] == 0x5Au8)
+
+    provide { std.sys.MemFs } {
+        let root = "ws_meco_solo"
+        std.sys.Fs.make_dir_all("$root/videos/ep01")?
+        let rel = "videos/ep01/solo.mp4"
+        std.sys.Fs.write("$root/$rel", raw_vec)?
+        let frep = strip_mp4_udta_atomic_in_root(root, rel)?
+        assert(frep == rep)
+        assert(std.sys.Fs.read("$root/$rel")? == stripped)
+        assert_mp4_clean_both_scanners(stripped.view_of(), root, rel)?
+    }
+}
+
+test "recurses into minf, stbl, edts, iprp, and ipco stripping udta/meta/meco/C2PA with intact stco/co64" {
+    let ftyp = mk_box32("ftyp", std.bytes.of_str("isom").view_of())
+    let mdat1 = mk_box32("mdat", [0x21u8, 0x43u8, 0x65u8, 0x87u8])
+    let mdat2 = mk_box32("mdat", [0xF0u8, 0x0Du8, 0xBEu8, 0xEFu8])
+    let colr = mk_colr_bt709()
+    let mdhd = mk_mdhd_ara()
+
+    let stbl_udta = mk_ffmpeg_empty_udta()
+    let stbl_c2pa = mk_c2pa_uuid_box()
+    let minf_meta = mk_direct_meta("minf_tag")
+    let edts_udta = mk_box32("udta", mk_box32("free", [0u8, 0u8, 0u8, 0u8]).view_of())
+    let ipco_meta = mk_direct_meta("ipco_tag")
+    let ipco_jumb = mk_box32("jumb", [0x09u8, 0x08u8, 0x07u8, 0x06u8])
+    let iprp_meco = mk_meco_with_meta("iprp_meco")
+
+    let expected_removed = stbl_udta.len() + stbl_c2pa.len() + minf_meta.len()
+        + edts_udta.len() + ipco_meta.len() + ipco_jumb.len() + iprp_meco.len()
+
+    let mdat1_off: u32 = (ftyp.len() + 8u64).to_u32()
+
+    // Build iprp (64-bit header) -> ipco(meta + jumb + benign colr) + meco
+    let ipco_b = std.bytes.Bytes.new()
+    ipco_b.push_bytes(ipco_meta.view_of())
+    ipco_b.push_bytes(ipco_jumb.view_of())
+    ipco_b.push_bytes(colr.view_of())
+    let ipco = mk_box32("ipco", ipco_b.view_of())
+    let iprp_b = std.bytes.Bytes.new()
+    iprp_b.push_bytes(ipco.view_of())
+    iprp_b.push_bytes(iprp_meco.view_of())
+    let iprp = mk_box64("iprp", iprp_b.view_of())
+    let edts = mk_box32("edts", edts_udta.view_of())
+
+    // Pass 1: measure moov size
+    let stbl_d = std.bytes.Bytes.new()
+    stbl_d.push_bytes(mk_stco_box([mdat1_off, 0u32]).view_of())
+    stbl_d.push_bytes(mk_co64_box([mdat1_off.to_u64(), 6000000000u64]).view_of())
+    stbl_d.push_bytes(stbl_udta.view_of())
+    stbl_d.push_bytes(stbl_c2pa.view_of())
+    let minf_d = std.bytes.Bytes.new()
+    minf_d.push_bytes(mk_box32("stbl", stbl_d.view_of()).view_of())
+    minf_d.push_bytes(minf_meta.view_of())
+    let mdia_d = std.bytes.Bytes.new()
+    mdia_d.push_bytes(mdhd.view_of())
+    mdia_d.push_bytes(mk_box32("minf", minf_d.view_of()).view_of())
+    let trak_d = std.bytes.Bytes.new()
+    trak_d.push_bytes(edts.view_of())
+    trak_d.push_bytes(mk_box32("mdia", mdia_d.view_of()).view_of())
+    let moov_d = std.bytes.Bytes.new()
+    moov_d.push_bytes(mk_box32("trak", trak_d.view_of()).view_of())
+    moov_d.push_bytes(iprp.view_of())
+    let moov_sz = 8u64 + moov_d.len()
+    let mdat2_off: u32 = (ftyp.len() + mdat1.len() + moov_sz + 8u64).to_u32()
+
+    // Pass 2: build moov with exact mdat2_off
+    let stbl_b = std.bytes.Bytes.new()
+    stbl_b.push_bytes(mk_stco_box([mdat1_off, mdat2_off]).view_of())
+    stbl_b.push_bytes(mk_co64_box([mdat1_off.to_u64(), 6000000000u64]).view_of())
+    stbl_b.push_bytes(stbl_udta.view_of())
+    stbl_b.push_bytes(stbl_c2pa.view_of())
+    let minf_b = std.bytes.Bytes.new()
+    minf_b.push_bytes(mk_box32("stbl", stbl_b.view_of()).view_of())
+    minf_b.push_bytes(minf_meta.view_of())
+    let mdia_b = std.bytes.Bytes.new()
+    mdia_b.push_bytes(mdhd.view_of())
+    mdia_b.push_bytes(mk_box32("minf", minf_b.view_of()).view_of())
+    let trak_b = std.bytes.Bytes.new()
+    trak_b.push_bytes(edts.view_of())
+    trak_b.push_bytes(mk_box32("mdia", mdia_b.view_of()).view_of())
+    let moov_b = std.bytes.Bytes.new()
+    moov_b.push_bytes(mk_box32("trak", trak_b.view_of()).view_of())
+    moov_b.push_bytes(iprp.view_of())
+    let moov = mk_box32("moov", moov_b.view_of())
+
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes(ftyp.view_of())
+    raw.push_bytes(mdat1.view_of())
+    raw.push_bytes(moov.view_of())
+    raw.push_bytes(mdat2.view_of())
+    let raw_vec = std.bytes.Bytes.into_vec(move raw)
+
+    let before = inspect_mp4_bytes(raw_vec.view_of())
+    assert(!before.scan_error)
+    assert(before.udta_count == 2u64 && before.meta_count >= 3u64 && before.has_c2pa_jumbf)
+
+    let (stripped, rep) = strip_mp4_udta_bytes(raw_vec.view_of())?
+    assert(rep.udta_removed == 2u64 && rep.meta_removed == 3u64 && rep.c2pa_removed == 2u64)
+    assert(rep.bytes_removed == expected_removed)
+    assert(rep.stco_entries_updated == 1u64 && rep.co64_entries_updated == 1u64)
+
+    let .Some(stco_loc) = find_box_in(stripped.view_of(), "stco") else { assert(false); return }
+    let stco_entries = stco_loc.0 + stco_loc.1 + 8u64
+    let new_m1 = mp4_be_u32(stripped.view_of(), stco_entries)
+    let new_m2 = mp4_be_u32(stripped.view_of(), stco_entries + 4u64)
+    assert(new_m1 == mdat1_off.to_u64())
+    assert(new_m2 == mdat2_off.to_u64() - expected_removed)
+    assert(stripped[new_m1] == 0x21u8 && stripped[new_m2] == 0xF0u8)
+
+    let .Some(co64_loc) = find_box_in(stripped.view_of(), "co64") else { assert(false); return }
+    let co64_entries = co64_loc.0 + co64_loc.1 + 8u64
+    assert(mp4_be_u64(stripped.view_of(), co64_entries) == mdat1_off.to_u64())
+    assert(mp4_be_u64(stripped.view_of(), co64_entries + 8u64) == 6000000000u64 - expected_removed)
+
+    provide { std.sys.MemFs } {
+        let root = "ws_deep_recurse"
+        std.sys.Fs.make_dir_all("$root/videos/ep01")?
+        let rel = "videos/ep01/deep.mp4"
+        std.sys.Fs.write("$root/$rel", raw_vec)?
+        let frep = strip_mp4_udta_atomic_in_root(root, rel)?
+        assert(frep == rep)
+        assert(std.sys.Fs.read("$root/$rel")? == stripped)
+        assert_mp4_clean_both_scanners(stripped.view_of(), root, rel)?
+    }
+}
+
+test "preserves MP4_MAX_DEPTH (10) limit across expanded recursive containers" {
+    let ftyp = mk_box32("ftyp", std.bytes.of_str("isom").view_of())
+    let cur = mk_box32("udta", [1u8, 2u8, 3u8, 4u8])
+    for _ in 0u64..11u64 {
+        cur = mk_box32("edts", cur.view_of())
+    }
+    let moov = mk_box32("moov", cur.view_of())
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes(ftyp.view_of())
+    raw.push_bytes(moov.view_of())
+    let raw_vec = std.bytes.Bytes.into_vec(move raw)
+
+    assert (try strip_mp4_udta_bytes(raw_vec.view_of()))
+        is .Err(Mp4StripError { code: "MP4_MAX_DEPTH", .. })
+
+    provide { std.sys.MemFs } {
+        let root = "ws_max_depth"
+        std.sys.Fs.make_dir_all("$root/videos")?
+        std.sys.Fs.write("$root/videos/deep.mp4", raw_vec)?
+        assert (try strip_mp4_udta_atomic_in_root(root, "videos/deep.mp4"))
+            is .Err(Mp4StripError { code: "MP4_MAX_DEPTH", .. })
+    }
+}
