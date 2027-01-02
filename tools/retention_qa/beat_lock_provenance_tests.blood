@@ -118,3 +118,78 @@ test "provenance-complete audio_qa.json with >= 20 dB ducking separation passes 
         }
     }
 }
+
+test "wave10b mid-caption collisions fail QA, quarter-beat pause cues pass beat-lock, and unmeasured EBU R128 stub fails closed" {
+    let sec = bs.timing.NS_PER_SEC
+    // 1. Mid-caption collision validator rejects interrupt_4_8s and focus_burst_25_35s strictly inside caption span (50ms tol)
+    let b_mid = make_compliant_bundle()
+    b_mid.timeline.srt_spans = [
+        bs.retention.DialogueSpan { start_ns: 4000000000u64, end_ns: 8000000000u64 },
+        bs.retention.DialogueSpan { start_ns: 28000000000u64, end_ns: 32000000000u64 },
+    ]
+    let mid_errs = validate_mid_caption_collisions(b_mid.timeline)
+    assert(mid_errs.len() == 3u64)
+    assert(has_error_containing(mid_errs, "MID_CAPTION_COLLISION"))
+    let rep_mid = run_retention_qa_gate(b_mid)
+    assert(!rep_mid.passed && has_error_containing(rep_mid.safety_errors, "MID_CAPTION_COLLISION"))
+
+    // 2. Quarter-beat (125ms at 120 BPM) pause-aligned cue and narrow-pause midpoint cue pass validate_timeline_beat_lock,
+    //    while > 16.7ms drift off the quarter-beat grid still fails closed
+    let b_qb = make_compliant_bundle()
+    for i in 0u64..b_qb.timeline.events.len() {
+        if b_qb.timeline.events[i].kind == "interrupt_4_8s" {
+            b_qb.timeline.events[i].t_ns = 6125000000u64
+            b_qb.timeline.events[i].pause_aligned = true
+            b_qb.timeline.events[i].beat_subdivision = 4u64
+            b_qb.timeline.events[i].pause_window_start_ns = .Some(6100000000u64)
+            b_qb.timeline.events[i].pause_window_end_ns = .Some(6200000000u64)
+            break
+        }
+    }
+    assert(validate_timeline_beat_lock(b_qb.timeline).is_empty())
+
+    let b_qb_drift = b_qb.clone()
+    for i in 0u64..b_qb_drift.timeline.events.len() {
+        if b_qb_drift.timeline.events[i].pause_aligned {
+            b_qb_drift.timeline.events[i].t_ns += 25000000u64
+            break
+        }
+    }
+    assert(has_error_containing(validate_timeline_beat_lock(b_qb_drift.timeline), "BEAT_LOCK_DRIFT"))
+
+    // 3. audio_qa.json claiming ebu_r128_compliant=true with pre_aac_headroom_measured=false or empty provenance fails closed
+    let bad_stub = AudioQaMetrics {
+        integrated_lufs: -14.0,
+        true_peak_dbtp: -1.5,
+        sample_rate_hz: 48000u64,
+        codec: "AAC-LC",
+        speech_separation_db: 22.0,
+        source_media_path: "stems/master_48k.wav",
+        source_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        measured_at: "2026-12-31T00:00:00Z",
+        measurement_tool: "bs.audio_master",
+        pre_aac_headroom_measured: .Some(false),
+        ebu_r128_compliant: .Some(true),
+    }
+    assert(!is_audio_qa_compliant(bad_stub))
+    let stub_errs = audio_qa_provenance_errors(bad_stub)
+    assert(has_error_containing(stub_errs, "AUDIO_PRE_AAC_HEADROOM_UNMEASURED"))
+    assert(has_error_containing(stub_errs, "AUDIO_EBU_R128_UNMEASURED_CLAIM"))
+
+    // 4. Real videos/iraq-digital-govt Chapter 1 (0..120s) has 0 mid-caption collisions and audio_qa.json has ebu_r128_compliant=false
+    provide { std.sys.Host } {
+        let ep = load_episode_bundle("videos/iraq-digital-govt")?
+        assert(ep.audio.ebu_r128_compliant is .Some(false))
+        assert(ep.audio.pre_aac_headroom_measured is .Some(false))
+        assert(!is_audio_qa_compliant(ep.audio))
+        let ch1_events: Vec<DumpLayoutEvent> = []
+        for ev in ep.timeline.events {
+            if ev.t_ns < 120u64 * sec {
+                ch1_events.push(ev.clone())
+            }
+        }
+        let ch1_colls = validate_mid_caption_collisions_against(ch1_events, ep.timeline.srt_spans, MID_CAPTION_TOLERANCE_NS)
+        assert(ch1_colls.is_empty())
+        assert(validate_timeline_beat_lock(ep.timeline).is_empty())
+    }
+}

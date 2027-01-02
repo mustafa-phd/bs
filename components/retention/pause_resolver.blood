@@ -1,0 +1,182 @@
+/// Pure inter-dialogue pause-window derivation and quarter-beat/midpoint cue placement
+/// helpers for `bs.retention.compile_pacing_plan` (zero capabilities).
+namespace bs.retention
+
+/// Placement result returned by `resolve_pause_aligned_cue`.
+@derive(Copy)
+pub struct PauseCuePlacement {
+    pub t_ns: u64
+    pub pause_aligned: bool
+    pub pause_window_start_ns: Option<u64>
+    pub pause_window_end_ns: Option<u64>
+    pub beat_subdivision: u64
+}
+
+/// Derives sorted inter-dialogue silence intervals `[start_ns, end_ns)` from normalized,
+/// non-overlapping `dialogue_spans` within `[0, duration_ns)`.
+pub fn derive_pause_windows(dialogue_spans: Vec<DialogueSpan>, duration_ns: u64) -> Vec<PauseWindow> {
+    let pauses: Vec<PauseWindow> = []
+    if dialogue_spans.is_empty() || duration_ns == 0u64 {
+        return pauses
+    }
+    if dialogue_spans[0].start_ns > 0u64 {
+        pauses.push(PauseWindow {
+            start_ns: 0u64,
+            end_ns: dialogue_spans[0].start_ns,
+        })
+    }
+    for i in 1u64..dialogue_spans.len() {
+        let prev_end = dialogue_spans[i - 1u64].end_ns
+        let next_start = dialogue_spans[i].start_ns
+        if next_start > prev_end {
+            pauses.push(PauseWindow {
+                start_ns: prev_end,
+                end_ns: next_start,
+            })
+        }
+    }
+    let last_end = dialogue_spans[dialogue_spans.len() - 1u64].end_ns
+    if duration_ns > last_end {
+        pauses.push(PauseWindow {
+            start_ns: last_end,
+            end_ns: duration_ns,
+        })
+    }
+    pauses
+}
+
+priv fn sub_beat_ns(grid: bs.timing.BeatGrid, sub_idx: u64, subdivision: u64) -> u64 {
+    let sub_period_s = grid.period_s() / subdivision.to_f64()
+    let s = grid.phase_s + sub_idx.to_f64() * sub_period_s
+    if !std.f64.is_finite(s) || s <= 0.0 {
+        0u64
+    } else {
+        std.f64.round(s * NS_PER_SEC.to_f64()).to_u64()
+    }
+}
+
+priv fn abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+/// Aligns a cue inside `[w_start, w_end)` to a deterministic quarter-beat subdivision (`4` per beat,
+/// `125ms` at 120 BPM) when at least one sub-beat fits strictly inside `[w_start, w_end)`,
+/// or to the exact pause midpoint (`beat_subdivision = 0`) when the pause is narrower than one sub-beat.
+pub fn align_timestamp_in_pause(
+    grid: bs.timing.BeatGrid,
+    w_start: u64,
+    w_end: u64,
+    target_ns: u64,
+) -> (u64, u64) {
+    if w_end <= w_start {
+        return (w_start, 0u64)
+    }
+    let sub_period_ns = (grid.period_s() / 4.0) * NS_PER_SEC.to_f64()
+    if !std.f64.is_finite(sub_period_ns) || sub_period_ns <= 0.0 {
+        return (w_start + (w_end - w_start) / 2u64, 0u64)
+    }
+    let phase_ns = if grid.phase_s > 0.0 && std.f64.is_finite(grid.phase_s) {
+        grid.phase_s * NS_PER_SEC.to_f64()
+    } else {
+        0.0
+    }
+    let rel_start = w_start.to_f64() - phase_ns
+    let rel_end = (w_end - 1u64).to_f64() - phase_ns
+    if rel_end < 0.0 {
+        return (w_start + (w_end - w_start) / 2u64, 0u64)
+    }
+    let k_min_f = if rel_start <= 0.0 { 0.0 } else { std.f64.ceil(rel_start / sub_period_ns) }
+    let k_max_f = std.f64.floor(rel_end / sub_period_ns)
+    if !std.f64.is_finite(k_min_f) || !std.f64.is_finite(k_max_f) || k_max_f < k_min_f {
+        return (w_start + (w_end - w_start) / 2u64, 0u64)
+    }
+    let k_min = k_min_f.to_u64()
+    let k_max = k_max_f.to_u64()
+    // Verify boundary rounding stays strictly inside [w_start, w_end)
+    while k_min <= k_max && sub_beat_ns(grid, k_min, 4u64) < w_start {
+        k_min += 1u64
+    }
+    while k_max >= k_min && sub_beat_ns(grid, k_max, 4u64) >= w_end {
+        if k_max == 0u64 {
+            return (w_start + (w_end - w_start) / 2u64, 0u64)
+        }
+        k_max -= 1u64
+    }
+    if k_min > k_max {
+        return (w_start + (w_end - w_start) / 2u64, 0u64)
+    }
+    let rel_target = target_ns.to_f64() - phase_ns
+    let k_target = if rel_target <= 0.0 {
+        0u64
+    } else {
+        std.f64.round(rel_target / sub_period_ns).to_u64()
+    }
+    let k_best = if k_target < k_min {
+        k_min
+    } else if k_target > k_max {
+        k_max
+    } else {
+        k_target
+    }
+    (sub_beat_ns(grid, k_best, 4u64), 4u64)
+}
+
+/// Resolves the nearest pause-aligned timestamp inside `[lo_ns, hi_ns]` targeting `target_ns`.
+/// Falls back to whole-beat `BeatGrid` snapping clamped to `[lo_ns, hi_ns]` if no pause window intersects.
+pub fn resolve_pause_aligned_cue(
+    grid: bs.timing.BeatGrid,
+    pauses: Vec<PauseWindow>,
+    lo_ns: u64,
+    hi_ns: u64,
+    target_ns: u64,
+) -> PauseCuePlacement {
+    let has_best = false
+    let best_t = target_ns
+    let best_dist = std.u64.MAX
+    let best_subdiv = 1u64
+    let best_ws = 0u64
+    let best_we = 0u64
+
+    for w in pauses {
+        if w.end_ns <= lo_ns {
+            continue
+        }
+        if w.start_ns >= hi_ns {
+            break
+        }
+        let c_start = std.num.max(w.start_ns, lo_ns)
+        let c_end = std.num.min(w.end_ns, hi_ns)
+        if c_end <= c_start {
+            continue
+        }
+        let (cand_t, subdiv) = align_timestamp_in_pause(grid, c_start, c_end, target_ns)
+        let dist = abs_diff_u64(cand_t, target_ns)
+        if !has_best || dist < best_dist || (dist == best_dist && subdiv > best_subdiv) {
+            has_best = true
+            best_t = cand_t
+            best_dist = dist
+            best_subdiv = subdiv
+            best_ws = w.start_ns
+            best_we = w.end_ns
+        }
+    }
+
+    if has_best {
+        PauseCuePlacement {
+            t_ns: best_t,
+            pause_aligned: true,
+            pause_window_start_ns: .Some(best_ws),
+            pause_window_end_ns: .Some(best_we),
+            beat_subdivision: best_subdiv,
+        }
+    } else {
+        let snapped = std.num.clamp(grid.snap_ns(target_ns), lo_ns, hi_ns)
+        PauseCuePlacement {
+            t_ns: snapped,
+            pause_aligned: false,
+            pause_window_start_ns: .None,
+            pause_window_end_ns: .None,
+            beat_subdivision: 1u64,
+        }
+    }
+}
