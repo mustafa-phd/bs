@@ -1,0 +1,124 @@
+/// Per-platform `audio_qa.json` on-disk SHA-256, path-containment/symlink verification,
+/// and `stems/audio_*.m4a` deliverable discovery for `bs.standards_qc`.
+namespace bs.standards_qc
+
+/// Input bundle for single-file on-disk containment, symlink, and SHA-256 verification.
+pub struct MediaHashCheck {
+    pub base_dir: str
+    pub rel_path: str
+    pub expected_sha: str
+}
+
+/// Verifies on-disk existence, strict directory containment (`check_contained_path`),
+/// symlink target containment (`check_symlink_target`), and streaming SHA-256 match for
+/// `chk.rel_path` inside `chk.base_dir`. Fails closed (`false`) on any violation.
+pub fn verify_media_hash_check(chk: MediaHashCheck) -> bool needs { std.sys.Fs } {
+    if !bs.audio_qc_core.is_allowed_audio_media_path(chk.rel_path) {
+        return false
+    }
+    if !bs.audio_qc_core.is_hex_sha256(chk.expected_sha) {
+        return false
+    }
+    let root = chk.base_dir.trim()
+    if root.is_empty() {
+        return false
+    }
+    let src = chk.rel_path.trim()
+    let expected = chk.expected_sha.trim()
+    let candidate = bs.security.check_contained_path(root, src) catch {
+        bs.security.SecurityError { .. } => return false
+    }
+    if !(std.sys.Fs.exists(candidate) ?? false) {
+        return false
+    }
+    bs.security.check_symlink_target(root, candidate) catch {
+        bs.security.SecurityError { .. } => return false
+    }
+    let actual = bs.security.sha256_file(candidate) catch {
+        bs.security.SecurityError { .. } => return false
+    }
+    std.text.ascii_lower_str(actual) == std.text.ascii_lower_str(expected)
+}
+
+priv fn normalize_rel_audio_path(raw: str) -> str {
+    let s = raw.trim().replace("\\", "/")
+    while s.starts_with("./") {
+        s = s[2u64..s.len()].clone()
+    }
+    std.path.normalize(s)
+}
+
+/// Discovers all `stems/audio_*.m4a` deliverables inside `base_dir` in deterministic sorted order.
+pub fn discover_episode_stems_m4as(base_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let root = base_dir.trim()
+    if root.is_empty() {
+        return out
+    }
+    let stems_dir = "$root/stems"
+    let entries = std.sys.Fs.list(stems_dir) catch { std.sys.IoError { .. } => [] }
+    let names: Vec<str> = []
+    for e in entries {
+        names.push(e.name.clone())
+    }
+    names.sort()
+    for name in names {
+        let lower = std.text.ascii_lower_str(name)
+        if lower.starts_with("audio_") && lower.ends_with(".m4a") {
+            out.push("stems/$name")
+        }
+    }
+    out
+}
+
+/// Returns any on-disk `stems/audio_*.m4a` deliverable that lacks a matching recorded entry
+/// in `a.platform_tracks` (or top-level `a.source_media_path`).
+pub fn find_unrecorded_stems_m4as(base_dir: str, a: AudioQcInput) -> Vec<str> needs { std.sys.Fs } {
+    let discovered = discover_episode_stems_m4as(base_dir)
+    if discovered.is_empty() {
+        return []
+    }
+    let recorded: Vec<str> = []
+    if bs.audio_qc_core.is_allowed_audio_media_path(a.source_media_path) {
+        recorded.push(normalize_rel_audio_path(a.source_media_path))
+    }
+    for t in a.platform_tracks {
+        if bs.audio_qc_core.is_allowed_audio_media_path(t.source_media_path) {
+            let norm_p = normalize_rel_audio_path(t.source_media_path)
+            if !recorded.contains(norm_p) {
+                recorded.push(norm_p)
+            }
+        }
+    }
+    let unrecorded: Vec<str> = []
+    for rel in discovered {
+        let norm_rel = normalize_rel_audio_path(rel)
+        if !recorded.contains(norm_rel) {
+            unrecorded.push(rel.clone())
+        }
+    }
+    unrecorded
+}
+
+/// Verifies top-level and per-platform on-disk SHA-256 hashes (with strict path containment
+/// and symlink checks) and populates `a.unrecorded_m4a_paths` from `stems/audio_*.m4a`.
+pub fn verify_episode_audio_disk_state(base_dir: str, mut a: AudioQcInput) needs { std.sys.Fs } {
+    let top_prov_ok = audio_input_provenance_errors(a).is_empty()
+    a.disk_hash_verified = top_prov_ok && verify_media_hash_check(MediaHashCheck {
+        base_dir: base_dir.clone(),
+        rel_path: a.source_media_path.clone(),
+        expected_sha: a.source_sha256.clone(),
+    })
+    let verified_tracks: Vec<bs.audio_qc_core.PlatformAudioTrackQa> = []
+    for t in a.platform_tracks {
+        let next_t = t.clone()
+        next_t.disk_hash_verified = verify_media_hash_check(MediaHashCheck {
+            base_dir: base_dir.clone(),
+            rel_path: t.source_media_path.clone(),
+            expected_sha: t.source_sha256.clone(),
+        })
+        verified_tracks.push(next_t)
+    }
+    a.platform_tracks = verified_tracks
+    a.unrecorded_m4a_paths = find_unrecorded_stems_m4as(base_dir, a)
+}

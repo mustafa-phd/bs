@@ -1,0 +1,146 @@
+/// Wave 8A regression tests for `bs.audio_master` multi-platform `--platform all`
+/// stream probing, SHA-256 hashing, fail-closed stream validation, `platform_tracks`
+/// emission in `audio_qa.json`, and probed telemetry in `audio_telemetry.json`.
+namespace bs.audio_master
+
+priv fn w8a_make_valid_wav_48k() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le(42u32)
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    b.push_u32_le(16u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(2u16)
+    b.push_u32_le(48000u32)
+    b.push_u32_le(288000u32)
+    b.push_u16_le(6u16)
+    b.push_u16_le(24u16)
+    b.push_str("data")
+    b.push_u32_le(6u32)
+    b.push_bytes([0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn w8a_make_min_m4a(tag: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(12u32)
+    b.push_str("ftyp")
+    b.push_str("M4A ")
+    b.push_u32_be(8u32)
+    b.push_str("moov")
+    b.push_u32_be(8u32 + tag.len().to_u32())
+    b.push_str("mdat")
+    b.push_str(tag)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn w8a_write_exec_script(path: str, body: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.write_text(path, body)?
+    let ch = std.sys.command("chmod")
+    ch.args = ["+x", path.clone()]
+    let _ = std.sys.Process.run(ch)?
+}
+
+test "Wave 8A audio_master: default --platform all emits all 5 platform_tracks, telemetry probed fields, and fails closed on bad facebook stream" {
+    let valid_wav = w8a_make_valid_wav_48k()
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_audio_w8a_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let ff_path = "${td.path()}/fake_ffmpeg.sh"
+        let fp_ok_path = "${td.path()}/fake_ffprobe_ok.sh"
+        let fp_bad_br_path = "${td.path()}/fake_ffprobe_bad_fb_br.sh"
+        let fp_bad_prof_path = "${td.path()}/fake_ffprobe_bad_fb_prof.sh"
+        let fp_bad_lang_path = "${td.path()}/fake_ffprobe_bad_fb_lang.sh"
+        let bs_path = "${td.path()}/fake_bloodshot.sh"
+
+        let ff_script = "#!/bin/sh\nfor a in \"$$@\"; do\n  case \"$$a\" in\n    *ebur128*)\n      case \"$$*\" in\n        *dialogue_ar_iq.wav*) printf '[Parsed_ebur128_0 @ 0x1] t: 0.4 M: -14.0 S: -14.0 I: -14.0 LUFS\\n' >&2 ;;\n        *) printf '[Parsed_ebur128_0 @ 0x1] t: 0.4 M: -38.0 S: -38.0 I: -38.0 LUFS\\n' >&2 ;;\n      esac\n      exit 0 ;;\n    *linear=true*)\n      printf '{\"input_i\":\"-18.0\",\"input_tp\":\"-3.0\",\"input_lra\":\"6.0\",\"input_thresh\":\"-28.0\",\"target_offset\":\"0.0\",\"output_i\":\"-14.0\",\"output_tp\":\"-1.6\",\"normalization_type\":\"linear\"}\\n' >&2\n      exit 0 ;;\n    *loudnorm=*)\n      case \"$$*\" in\n        *audio_facebook_256k.m4a*) printf '{\"input_i\":\"-14.2\",\"input_tp\":\"-1.3\",\"input_lra\":\"5.8\",\"input_thresh\":\"-24.2\",\"target_offset\":\"0.0\"}\\n' >&2 ;;\n        *audio_mla_256k.m4a*) printf '{\"input_i\":\"-14.3\",\"input_tp\":\"-1.2\",\"input_lra\":\"5.8\",\"input_thresh\":\"-24.3\",\"target_offset\":\"0.0\"}\\n' >&2 ;;\n        *audio_mobile_192k.m4a*) printf '{\"input_i\":\"-14.4\",\"input_tp\":\"-1.1\",\"input_lra\":\"5.8\",\"input_thresh\":\"-24.4\",\"target_offset\":\"0.0\"}\\n' >&2 ;;\n        *audio_preview_128k.m4a*) printf '{\"input_i\":\"-14.5\",\"input_tp\":\"-1.4\",\"input_lra\":\"5.8\",\"input_thresh\":\"-24.5\",\"target_offset\":\"0.0\"}\\n' >&2 ;;\n        *) printf '{\"input_i\":\"-14.1\",\"input_tp\":\"-1.5\",\"input_lra\":\"6.0\",\"input_thresh\":\"-24.0\",\"target_offset\":\"0.0\"}\\n' >&2 ;;\n      esac\n      exit 0 ;;\n  esac\ndone\nexit 0\n"
+        let fp_ok = "#!/bin/sh\ncase \"$$*\" in\n  *audio_facebook_256k.m4a*) br=254000 ;;\n  *audio_mla_256k.m4a*) br=253000 ;;\n  *audio_mobile_192k.m4a*) br=191000 ;;\n  *audio_preview_128k.m4a*) br=127000 ;;\n  *) br=382000 ;;\nesac\nprintf '{\"streams\":[{\"codec_type\":\"audio\",\"codec_name\":\"aac\",\"profile\":\"LC\",\"sample_rate\":\"48000\",\"channels\":2,\"bit_rate\":\"%s\",\"tags\":{\"language\":\"ara\"}}]}\\n' \"$$br\"\nexit 0\n"
+        let fp_bad_br = "#!/bin/sh\ncase \"$$*\" in\n  *audio_facebook_256k.m4a*) br=64000 ;;\n  *audio_mla_256k.m4a*) br=253000 ;;\n  *audio_mobile_192k.m4a*) br=191000 ;;\n  *audio_preview_128k.m4a*) br=127000 ;;\n  *) br=382000 ;;\nesac\nprintf '{\"streams\":[{\"codec_type\":\"audio\",\"codec_name\":\"aac\",\"profile\":\"LC\",\"sample_rate\":\"48000\",\"channels\":2,\"bit_rate\":\"%s\",\"tags\":{\"language\":\"ara\"}}]}\\n' \"$$br\"\nexit 0\n"
+        let fp_bad_prof = "#!/bin/sh\nprof=LC\ncase \"$$*\" in\n  *audio_facebook_256k.m4a*) prof=HE-AAC; br=254000 ;;\n  *audio_mla_256k.m4a*) br=253000 ;;\n  *audio_mobile_192k.m4a*) br=191000 ;;\n  *audio_preview_128k.m4a*) br=127000 ;;\n  *) br=382000 ;;\nesac\nprintf '{\"streams\":[{\"codec_type\":\"audio\",\"codec_name\":\"aac\",\"profile\":\"%s\",\"sample_rate\":\"48000\",\"channels\":2,\"bit_rate\":\"%s\",\"tags\":{\"language\":\"ara\"}}]}\\n' \"$$prof\" \"$$br\"\nexit 0\n"
+        let fp_bad_lang = "#!/bin/sh\nlang=ara\ncase \"$$*\" in\n  *audio_facebook_256k.m4a*) lang=und; br=254000 ;;\n  *audio_mla_256k.m4a*) br=253000 ;;\n  *audio_mobile_192k.m4a*) br=191000 ;;\n  *audio_preview_128k.m4a*) br=127000 ;;\n  *) br=382000 ;;\nesac\nprintf '{\"streams\":[{\"codec_type\":\"audio\",\"codec_name\":\"aac\",\"profile\":\"LC\",\"sample_rate\":\"48000\",\"channels\":2,\"bit_rate\":\"%s\",\"tags\":{\"language\":\"%s\"}}]}\\n' \"$$br\" \"$$lang\"\nexit 0\n"
+        let bs_script = "#!/bin/sh\nexit 0\n"
+
+        w8a_write_exec_script(ff_path, ff_script)?
+        w8a_write_exec_script(fp_ok_path, fp_ok)?
+        w8a_write_exec_script(fp_bad_br_path, fp_bad_br)?
+        w8a_write_exec_script(fp_bad_prof_path, fp_bad_prof)?
+        w8a_write_exec_script(fp_bad_lang_path, fp_bad_lang)?
+        w8a_write_exec_script(bs_path, bs_script)?
+
+        let bins_ok = AudioToolchainBins { ffmpeg_bin: ff_path.clone(), ffprobe_bin: fp_ok_path, bloodshot_bin: bs_path.clone() }
+        let yt_bytes = w8a_make_min_m4a("yt")
+        let fb_bytes = w8a_make_min_m4a("fb")
+        let mla_bytes = w8a_make_min_m4a("mla")
+        let mob_bytes = w8a_make_min_m4a("mob")
+        let prev_bytes = w8a_make_min_m4a("prev")
+        let expected_fb_sha = bs.security.sha256_bytes(fb_bytes.view_of())
+
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("videos/ep_w8a/stems")?
+            std.sys.Fs.write("videos/ep_w8a/stems/me_stem_48khz.wav", valid_wav)?
+            std.sys.Fs.write("videos/ep_w8a/stems/master_bs1770_6.wav", valid_wav)?
+            std.sys.Fs.write("videos/ep_w8a/stems/audio_youtube_384k.m4a", yt_bytes)?
+            std.sys.Fs.write("videos/ep_w8a/stems/audio_facebook_256k.m4a", fb_bytes)?
+            std.sys.Fs.write("videos/ep_w8a/stems/audio_mla_256k.m4a", mla_bytes)?
+            std.sys.Fs.write("videos/ep_w8a/stems/audio_mobile_192k.m4a", mob_bytes)?
+            std.sys.Fs.write("videos/ep_w8a/stems/audio_preview_128k.m4a", prev_bytes)?
+
+            // 1. Default --platform all emits all 5 platform_tracks + youtube top-level + probed telemetry
+            let rc_all = run_audio_master_cli(["execute", "ep_w8a", "--execute", "--use-me-stem"], bins_ok)
+            assert(rc_all == 0u8)
+
+            let qa_raw = bs.security.read_text_guarded("videos/ep_w8a/audio_qa.json") catch {
+                bs.security.GuardedReadError { message, .. } => "ERR:$message"
+            }
+            let sidecar = std.json.decode<EmittedAudioQaSidecar>(qa_raw)?
+            assert(sidecar.target_platform == "youtube")
+            assert(sidecar.source_media_path == "stems/audio_youtube_384k.m4a")
+            assert(sidecar.bitrate_kbps == 382u64)
+            assert(sidecar.platform_tracks.len() == 5u64)
+            assert(sidecar.platform_tracks[0].target_platform == "youtube")
+            assert(sidecar.platform_tracks[1].target_platform == "facebook")
+            assert(sidecar.platform_tracks[1].bitrate_kbps == 254u64)
+            assert(sidecar.platform_tracks[1].source_media_path == "stems/audio_facebook_256k.m4a")
+            assert(sidecar.platform_tracks[1].source_sha256 == expected_fb_sha)
+            assert(sidecar.platform_tracks[2].target_platform == "mla")
+            assert(sidecar.platform_tracks[3].target_platform == "mobile")
+            assert(sidecar.platform_tracks[4].target_platform == "preview")
+            assert(bs.audio_qc_core.validate_platform_tracks_list(sidecar.platform_tracks, true).is_empty())
+
+            let telem_raw = bs.security.read_text_guarded("videos/ep_w8a/stems/audio_telemetry.json") catch {
+                bs.security.GuardedReadError { message, .. } => "ERR:$message"
+            }
+            let telem = std.json.decode<AudioMasterRunTelemetry>(telem_raw)?
+            validate_run_telemetry(AudioMasterSpec.canonical(), telem, "all")?
+            assert(telem.facebook_post_aac is .Some(fb_m)
+                && fb_m.codec == .Some("aac")
+                && fb_m.profile == .Some("LC")
+                && fb_m.sample_rate_hz == .Some(48000u64)
+                && fb_m.channels == .Some(2u64)
+                && fb_m.bitrate_kbps == .Some(254u64)
+                && fb_m.language == .Some("ara"))
+
+            // 2. Single-platform --platform facebook populates top-level and 1-entry platform_tracks
+            let rc_fb = run_audio_master_cli(["execute", "ep_w8a", "--execute", "--use-me-stem", "--platform", "facebook"], bins_ok)
+            assert(rc_fb == 0u8)
+            let fb_qa_raw = bs.security.read_text_guarded("videos/ep_w8a/audio_qa.json") catch {
+                bs.security.GuardedReadError { message, .. } => "ERR:$message"
+            }
+            let fb_sidecar = std.json.decode<EmittedAudioQaSidecar>(fb_qa_raw)?
+            assert(fb_sidecar.target_platform == "facebook")
+            assert(fb_sidecar.platform_tracks.len() == 1u64)
+            assert(fb_sidecar.platform_tracks[0].target_platform == "facebook")
+
+            // 3. Fail closed during --platform all when facebook violates bitrate, profile, or language
+            let bins_bad_br = AudioToolchainBins { ffmpeg_bin: ff_path.clone(), ffprobe_bin: fp_bad_br_path, bloodshot_bin: bs_path.clone() }
+            assert(run_audio_master_cli(["execute", "ep_w8a", "--execute", "--use-me-stem"], bins_bad_br) == 1u8)
+
+            let bins_bad_prof = AudioToolchainBins { ffmpeg_bin: ff_path.clone(), ffprobe_bin: fp_bad_prof_path, bloodshot_bin: bs_path.clone() }
+            assert(run_audio_master_cli(["execute", "ep_w8a", "--execute", "--use-me-stem"], bins_bad_prof) == 1u8)
+
+            let bins_bad_lang = AudioToolchainBins { ffmpeg_bin: ff_path, ffprobe_bin: fp_bad_lang_path, bloodshot_bin: bs_path }
+            assert(run_audio_master_cli(["execute", "ep_w8a", "--execute", "--use-me-stem"], bins_bad_lang) == 1u8)
+        }
+    }
+}
