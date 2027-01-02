@@ -1,0 +1,210 @@
+/// Per-platform post-AAC probing, hashing, fail-closed Q7 stream validation, and
+/// `audio_qa.json` sidecar assembly for `bs.audio_master`.
+namespace bs.audio_master
+
+/// Verified `audio_qa.json` sidecar emitted by `bs.audio_master execute --execute`.
+/// Keeps all existing top-level fields populated from `youtube` (on `--platform all`) or the
+/// requested platform (on single-platform runs), and records all encoded tracks in `platform_tracks`.
+@derive(std.Json)
+pub struct EmittedAudioQaSidecar {
+    pub standard: str
+    pub ebu_r128_compliant: bool
+    pub resampler: str
+    pub resampler_precision: u64
+    pub target_platform: str
+    pub integrated_lufs: f64
+    pub true_peak_dbtp: f64
+    pub aac_headroom_dbtp: f64
+    pub pre_aac_headroom_measured: bool
+    pub codec: str
+    pub profile: str
+    pub sample_rate_hz: u64
+    pub channels: u64
+    pub bitrate_kbps: u64
+    pub target_bitrate_kbps: u64
+    pub language: str
+    pub speech_separation_db: f64
+    pub stem_codec: str
+    pub stem_sample_rate_hz: u64
+    pub stem_bit_depth: u64
+    pub stem_channels: u64
+    pub has_adm_metadata: bool
+    pub source_media_path: str
+    pub source_sha256: str
+    pub measured_at: str
+    pub measurement_tool: str
+    pub platform_tracks: Vec<bs.audio_qc_core.PlatformAudioTrackQa> = []
+}
+
+/// Validates optional probed stream fields on `PlatformPostAacMetrics` when present.
+pub fn validate_post_aac_probed_fields(
+    label: str,
+    pm: PlatformPostAacMetrics,
+) fails { AudioError } {
+    if pm.codec is .Some(codec) {
+        let norm_codec = if codec == "AAC-LC" || codec == "aac_lc" { "aac" } else { codec.clone() }
+        if norm_codec != "aac" {
+            fail AudioError {
+                code: "Q7_CODEC_FORMAT",
+                message: "$label post-AAC codec '$codec' must be 'aac'",
+            }
+        }
+    }
+    if pm.profile is .Some(prof) {
+        if prof != "aac_low" && prof != "LC" {
+            fail AudioError {
+                code: "Q7_CODEC_FORMAT",
+                message: "$label post-AAC profile '$prof' must be 'aac_low' or 'LC'",
+            }
+        }
+    }
+    if pm.sample_rate_hz is .Some(sr) {
+        if sr != 48000u64 {
+            fail AudioError {
+                code: "Q7_CODEC_FORMAT",
+                message: "$label post-AAC sample_rate_hz ${sr} must be 48000",
+            }
+        }
+    }
+    if pm.channels is .Some(ch) {
+        if ch != 2u64 {
+            fail AudioError {
+                code: "Q7_CODEC_FORMAT",
+                message: "$label post-AAC channels ${ch} must be 2",
+            }
+        }
+    }
+    if pm.language is .Some(lang) {
+        if lang != "ara" && lang != "eng" {
+            fail AudioError {
+                code: "Q7_LANGUAGE",
+                message: "$label post-AAC language '$lang' must be ISO 639-2 'ara' or 'eng'",
+            }
+        }
+    }
+    if pm.bitrate_kbps is .Some(br) {
+        let expected_kbps = bs.audio_qc_core.audio_nominal_bitrate_kbps(label) ?? 0u64
+        let min_kbps = bs.audio_qc_core.audio_min_bitrate_kbps(label) ?? 0u64
+        let active_min = match pm.target_bitrate_kbps {
+            .Some(_) => min_kbps
+            .None => (expected_kbps * 95u64) / 100u64
+        }
+        if br < active_min {
+            fail AudioError {
+                code: "Q7_BITRATE",
+                message: "$label post-AAC bitrate ${br}k is below floor ${active_min}k",
+            }
+        }
+    }
+}
+
+/// Input bundle for probing, validating, and hashing one encoded platform `.m4a` track.
+pub struct PlatformTrackProbeInput {
+    pub ffprobe_bin: str
+    pub platform: str
+    pub out_m4a: str
+    pub rel_m4a: str
+    pub measured: bs.audio_qc_core.LoudnessMetrics
+}
+
+/// Probes an encoded `.m4a` stream, enforces fail-closed Q7 stream compliance (AAC-LC, 48000 Hz
+/// stereo, platform bitrate floor, ISO 639-2 `ara`/`eng`), and computes its SHA-256 digest.
+pub fn probe_hash_and_validate_platform_track(
+    inp: PlatformTrackProbeInput,
+) -> (PlatformPostAacMetrics, bs.audio_qc_core.PlatformAudioTrackQa) needs { std.sys.Fs, std.sys.Process } fails { AudioError } {
+    let target_kbps = bs.audio_qc_core.audio_nominal_bitrate_kbps(inp.platform)
+    let probed = probe_encoded_m4a_stream(inp.ffprobe_bin, inp.out_m4a)?
+    bs.audio_qc_core.validate_probed_audio_stream(inp.platform, probed, target_kbps) catch {
+        e => fail AudioError { code: e.code, message: e.message }
+    }
+    let m4a_sha = bs.security.sha256_file(inp.out_m4a) catch {
+        bs.security.SecurityError { message, .. } => fail AudioError {
+            code: "AUDIO_QA_SHA256",
+            message: "unable to hash ${inp.out_m4a} for platform '${inp.platform}': $message",
+        }
+    }
+    let pm = PlatformPostAacMetrics {
+        integrated_lufs: inp.measured.integrated_lufs,
+        true_peak_dbtp: inp.measured.true_peak_dbtp,
+        target_bitrate_kbps: target_kbps,
+        codec: .Some(probed.codec.clone()),
+        profile: .Some(probed.profile.clone()),
+        sample_rate_hz: .Some(probed.sample_rate_hz),
+        channels: .Some(probed.channels),
+        bitrate_kbps: .Some(probed.bitrate_kbps),
+        language: .Some(probed.language.clone()),
+    }
+    let track = bs.audio_qc_core.PlatformAudioTrackQa {
+        target_platform: inp.platform.clone(),
+        integrated_lufs: inp.measured.integrated_lufs,
+        true_peak_dbtp: inp.measured.true_peak_dbtp,
+        codec: probed.codec,
+        profile: probed.profile,
+        sample_rate_hz: probed.sample_rate_hz,
+        channels: probed.channels,
+        bitrate_kbps: probed.bitrate_kbps,
+        target_bitrate_kbps: target_kbps,
+        language: probed.language,
+        source_media_path: inp.rel_m4a.clone(),
+        source_sha256: m4a_sha,
+        disk_hash_verified: true,
+    }
+    (pm, track)
+}
+
+/// Builds `EmittedAudioQaSidecar` with backward-compatible top-level fields populated from
+/// `primary_platform` (`youtube` on `--platform all`, or the requested platform on single-platform
+/// runs) and all verified tracks stored in `platform_tracks`.
+pub fn build_emitted_audio_qa_sidecar(
+    spec: AudioMasterSpec,
+    primary_platform: str,
+    master_true_peak_dbtp: f64,
+    speech_separation_db: f64,
+    measured_at: str,
+    platform_tracks: Vec<bs.audio_qc_core.PlatformAudioTrackQa>,
+) -> EmittedAudioQaSidecar fails { AudioError } {
+    let primary_opt: Option<bs.audio_qc_core.PlatformAudioTrackQa> = .None
+    for t in platform_tracks {
+        if t.target_platform == primary_platform {
+            primary_opt = .Some(t.clone())
+            break
+        }
+    }
+    let .Some(primary) = primary_opt else {
+        fail AudioError {
+            code: "POST_AAC_METRICS_MISSING",
+            message: "missing probed platform track for primary platform '$primary_platform'",
+        }
+    }
+    let qa_target_kbps = primary.target_bitrate_kbps
+        ?? (bs.audio_qc_core.audio_nominal_bitrate_kbps(primary_platform) ?? 384u64)
+    EmittedAudioQaSidecar {
+        standard: spec.standard.clone(),
+        ebu_r128_compliant: spec.ebu_r128_compliant,
+        resampler: spec.resampler.clone(),
+        resampler_precision: spec.resampler_precision,
+        target_platform: primary_platform.clone(),
+        integrated_lufs: primary.integrated_lufs,
+        true_peak_dbtp: primary.true_peak_dbtp,
+        aac_headroom_dbtp: master_true_peak_dbtp,
+        pre_aac_headroom_measured: true,
+        codec: primary.codec,
+        profile: primary.profile,
+        sample_rate_hz: primary.sample_rate_hz,
+        channels: primary.channels,
+        bitrate_kbps: primary.bitrate_kbps,
+        target_bitrate_kbps: qa_target_kbps,
+        language: primary.language,
+        speech_separation_db,
+        stem_codec: "pcm_s24le",
+        stem_sample_rate_hz: 48000u64,
+        stem_bit_depth: 24u64,
+        stem_channels: 2u64,
+        has_adm_metadata: false,
+        source_media_path: primary.source_media_path,
+        source_sha256: primary.source_sha256,
+        measured_at: measured_at.clone(),
+        measurement_tool: "bs.audio_master",
+        platform_tracks: platform_tracks.clone(),
+    }
+}

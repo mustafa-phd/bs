@@ -17,37 +17,6 @@ pub struct LiveAudioExecRequest {
     pub mux_out_arg: str
 }
 
-/// Verified `audio_qa.json` sidecar emitted by `bs.audio_master execute --execute`.
-@derive(std.Json)
-pub struct EmittedAudioQaSidecar {
-    pub standard: str
-    pub ebu_r128_compliant: bool
-    pub resampler: str
-    pub resampler_precision: u64
-    pub target_platform: str
-    pub integrated_lufs: f64
-    pub true_peak_dbtp: f64
-    pub aac_headroom_dbtp: f64
-    pub pre_aac_headroom_measured: bool
-    pub codec: str
-    pub profile: str
-    pub sample_rate_hz: u64
-    pub channels: u64
-    pub bitrate_kbps: u64
-    pub target_bitrate_kbps: u64
-    pub language: str
-    pub speech_separation_db: f64
-    pub stem_codec: str
-    pub stem_sample_rate_hz: u64
-    pub stem_bit_depth: u64
-    pub stem_channels: u64
-    pub has_adm_metadata: bool
-    pub source_media_path: str
-    pub source_sha256: str
-    pub measured_at: str
-    pub measurement_tool: str
-}
-
 /// Verifies that an episode output directory (and optional existing child) is not a symlink
 /// and resolves inside `videos/<ep>`.
 pub fn verify_episode_output_dir_safe(ep_dir: str, target_dir: str) needs { std.sys.Fs } fails { AudioError } {
@@ -149,11 +118,11 @@ priv fn select_platform_post_aac(
     prev_post: Option<PlatformPostAacMetrics>,
 ) -> PlatformPostAacMetrics fails { AudioError } {
     let chosen: Option<PlatformPostAacMetrics> = match qa_plat {
-        "youtube" => yt_post
-        "facebook" => fb_post
-        "mla" => mla_post
-        "mobile" => mob_post
-        "preview" => prev_post
+        "youtube" => yt_post.clone()
+        "facebook" => fb_post.clone()
+        "mla" => mla_post.clone()
+        "mobile" => mob_post.clone()
+        "preview" => prev_post.clone()
         _ => .None
     }
     let .Some(pm) = chosen else {
@@ -291,6 +260,7 @@ pub fn run_audio_master_live_exec(
     let mla_post: Option<PlatformPostAacMetrics> = .None
     let mob_post: Option<PlatformPostAacMetrics> = .None
     let prev_post: Option<PlatformPostAacMetrics> = .None
+    let platform_tracks: Vec<bs.audio_qc_core.PlatformAudioTrackQa> = []
     let m4a_jobs: Vec<(str, str, str)> = []
     if want_yt { m4a_jobs.push(("youtube", yt_m4a.clone(), spec.youtube_bitrate.clone())) }
     if want_fb { m4a_jobs.push(("facebook", fb_m4a.clone(), spec.facebook_bitrate.clone())) }
@@ -317,16 +287,24 @@ pub fn run_audio_master_live_exec(
         let m_post = verify_post_aac_stderr(r_aud.stderr, spec) catch {
             e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
         }
-        let pm = PlatformPostAacMetrics {
-            integrated_lufs: m_post.integrated_lufs,
-            true_peak_dbtp: m_post.true_peak_dbtp,
-            target_bitrate_kbps: bs.audio_qc_core.audio_nominal_bitrate_kbps(plat_name),
+        let (_, rel_m4a) = platform_m4a_paths(ep, plat_name) catch {
+            e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
+        }
+        let (pm, track) = probe_hash_and_validate_platform_track(PlatformTrackProbeInput {
+            ffprobe_bin: bins.ffprobe_bin.clone(),
+            platform: plat_name.clone(),
+            out_m4a: out_m4a.clone(),
+            rel_m4a,
+            measured: m_post,
+        }) catch {
+            e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
         }
         if plat_name == "youtube" { yt_post = .Some(pm) }
         else if plat_name == "facebook" { fb_post = .Some(pm) }
         else if plat_name == "mla" { mla_post = .Some(pm) }
         else if plat_name == "mobile" { mob_post = .Some(pm) }
         else { prev_post = .Some(pm) }
+        platform_tracks.push(track)
         results.push(r_aud)
     }
     if !req.mux_video_arg.is_empty() {
@@ -377,22 +355,6 @@ pub fn run_audio_master_live_exec(
         std.sys.IoError { .. } => { std.sys.Stdio.eprintln("FAIL [TELEMETRY_WRITE]: unable to write $telem_path"); return 1u8 }
     }
     let qa_plat = if norm_plat == "all" { "youtube" } else { norm_plat.clone() }
-    let qa_target_kbps = bs.audio_qc_core.audio_nominal_bitrate_kbps(qa_plat) ?? 384u64
-    let qa_post = select_platform_post_aac(qa_plat, yt_post, fb_post, mla_post, mob_post, prev_post) catch {
-        e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
-    }
-    let (qa_m4a, qa_m4a_rel) = platform_m4a_paths(ep, qa_plat) catch {
-        e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
-    }
-    let probed = probe_encoded_m4a_stream(bins.ffprobe_bin, qa_m4a) catch {
-        e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
-    }
-    let m4a_sha = bs.security.sha256_file(qa_m4a) catch {
-        bs.security.SecurityError { message, .. } => {
-            std.sys.Stdio.eprintln("FAIL [AUDIO_QA_SHA256]: unable to hash $qa_m4a: $message")
-            return 1u8
-        }
-    }
     let measured_at = capture_utc_timestamp_rfc3339("date") catch {
         e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
     }
@@ -400,33 +362,15 @@ pub fn run_audio_master_live_exec(
     check_output_file_not_symlink(audio_qa_path) catch {
         e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
     }
-    let audio_qa = EmittedAudioQaSidecar {
-        standard: spec.standard.clone(),
-        ebu_r128_compliant: spec.ebu_r128_compliant,
-        resampler: spec.resampler.clone(),
-        resampler_precision: spec.resampler_precision,
-        target_platform: qa_plat,
-        integrated_lufs: qa_post.integrated_lufs,
-        true_peak_dbtp: qa_post.true_peak_dbtp,
-        aac_headroom_dbtp: m_master.true_peak_dbtp,
-        pre_aac_headroom_measured: true,
-        codec: probed.codec,
-        profile: probed.profile,
-        sample_rate_hz: probed.sample_rate_hz,
-        channels: probed.channels,
-        bitrate_kbps: probed.bitrate_kbps,
-        target_bitrate_kbps: qa_target_kbps,
-        language: probed.language,
-        speech_separation_db: sep_rep.speech_separation_db,
-        stem_codec: "pcm_s24le",
-        stem_sample_rate_hz: 48000u64,
-        stem_bit_depth: 24u64,
-        stem_channels: 2u64,
-        has_adm_metadata: false,
-        source_media_path: qa_m4a_rel,
-        source_sha256: m4a_sha,
+    let audio_qa = build_emitted_audio_qa_sidecar(
+        spec,
+        qa_plat,
+        m_master.true_peak_dbtp,
+        sep_rep.speech_separation_db,
         measured_at,
-        measurement_tool: "bs.audio_master",
+        platform_tracks,
+    ) catch {
+        e => { std.sys.Stdio.eprintln("FAIL [${e.code}]: ${e.message}"); return 1u8 }
     }
     std.sys.write_text(audio_qa_path, std.json.encode(audio_qa)) catch {
         std.sys.IoError { .. } => { std.sys.Stdio.eprintln("FAIL [AUDIO_QA_WRITE]: unable to write $audio_qa_path"); return 1u8 }

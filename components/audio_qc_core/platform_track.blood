@@ -1,0 +1,216 @@
+/// Tier-0 zero-capability (`caps: []`) per-platform audio track QA schema and Q7 stream
+/// validation helpers shared across `bs.audio_master` and `bs.standards_qc`.
+namespace bs.audio_qc_core
+
+/// Per-platform verified AAC-LC deliverable entry stored inside `audio_qa.json` (`platform_tracks`).
+@derive(std.Json)
+pub struct PlatformAudioTrackQa {
+    pub target_platform: str
+    pub integrated_lufs: f64
+    pub true_peak_dbtp: f64
+    pub codec: str
+    pub profile: str
+    pub sample_rate_hz: u64
+    pub channels: u64
+    pub bitrate_kbps: u64
+    pub target_bitrate_kbps: Option<u64> = .None
+    pub language: str = ""
+    pub source_media_path: str = ""
+    pub source_sha256: str = ""
+    pub disk_hash_verified: bool = true
+}
+
+/// Normalizes `"AAC-LC"` / `"aac_lc"` codec aliases and defaults empty `profile` to `"LC"`.
+pub fn normalize_platform_track_codec(mut track: PlatformAudioTrackQa) {
+    if track.codec == "AAC-LC" || track.codec == "aac_lc" {
+        track.codec = "aac"
+        if track.profile.is_empty() {
+            track.profile = "LC"
+        }
+    }
+}
+
+/// Returns the canonical episode-relative `.m4a` deliverable path for a mastering platform tier,
+/// or `.None` if `platform` is unrecognized.
+pub fn canonical_platform_m4a_rel_path(platform: str) -> Option<str> {
+    match normalize_audio_platform(platform) {
+        .Some("youtube") => .Some("stems/audio_youtube_384k.m4a")
+        .Some("facebook") => .Some("stems/audio_facebook_256k.m4a")
+        .Some("mla") => .Some("stems/audio_mla_256k.m4a")
+        .Some("mobile") => .Some("stems/audio_mobile_192k.m4a")
+        .Some("preview") => .Some("stems/audio_preview_128k.m4a")
+        _ => .None
+    }
+}
+
+/// Validates a probed `FfprobeAudioStream` for `platform` fail-closed against Q7 stream rules:
+/// AAC-LC (`aac` / `aac_low` or `LC`), 48000 Hz stereo, platform bitrate floor, and ISO 639-2
+/// language (`ara` or `eng`).
+pub fn validate_probed_audio_stream(
+    platform: str,
+    stream: FfprobeAudioStream,
+    target_bitrate_kbps: Option<u64>,
+) fails { AudioQcError } {
+    let .Some(norm_plat) = normalize_audio_platform(platform) else {
+        let allowed = std.text.join(allowed_audio_platforms(), ", ")
+        fail AudioQcError {
+            code: "Q7_PLATFORM",
+            message: "unrecognized audio platform '$platform' (expected one of: $allowed)",
+        }
+    }
+    let norm_codec = if stream.codec == "AAC-LC" || stream.codec == "aac_lc" {
+        "aac"
+    } else {
+        stream.codec.clone()
+    }
+    let norm_profile = if (stream.codec == "AAC-LC" || stream.codec == "aac_lc") && stream.profile.is_empty() {
+        "LC"
+    } else {
+        stream.profile.clone()
+    }
+    let profile_ok = norm_profile == "aac_low" || norm_profile == "LC"
+    if norm_codec != "aac" || !profile_ok || stream.sample_rate_hz != 48000u64 || stream.channels != 2u64 {
+        fail AudioQcError {
+            code: "Q7_CODEC_FORMAT",
+            message: "platform '$norm_plat' requires AAC-LC (aac_low/LC) 48000 Hz stereo, got ${stream.codec}/${stream.profile} ${stream.sample_rate_hz} Hz ${stream.channels}ch",
+        }
+    }
+    if stream.language != "ara" && stream.language != "eng" {
+        fail AudioQcError {
+            code: "Q7_LANGUAGE",
+            message: "platform '$norm_plat' audio stream language '${stream.language}' must be ISO 639-2 'ara' or 'eng'",
+        }
+    }
+    let expected_kbps = audio_nominal_bitrate_kbps(norm_plat) ?? 0u64
+    let min_kbps = audio_min_bitrate_kbps(norm_plat) ?? 0u64
+    match target_bitrate_kbps {
+        .Some(req_kbps) => {
+            if req_kbps != expected_kbps {
+                fail AudioQcError {
+                    code: "Q7_BITRATE",
+                    message: "platform '$norm_plat' target_bitrate_kbps ${req_kbps}k does not match canonical ${expected_kbps}k",
+                }
+            }
+            if stream.bitrate_kbps < min_kbps {
+                fail AudioQcError {
+                    code: "Q7_BITRATE",
+                    message: "platform '$norm_plat' AAC-LC bitrate ${stream.bitrate_kbps}k is below calibrated ABR floor ${min_kbps}k (nominal ${expected_kbps}k)",
+                }
+            }
+        }
+        .None => {
+            let strict_min_kbps = (expected_kbps * 95u64) / 100u64
+            if stream.bitrate_kbps < strict_min_kbps {
+                fail AudioQcError {
+                    code: "Q7_BITRATE",
+                    message: "platform '$norm_plat' AAC-LC bitrate ${stream.bitrate_kbps}k is below ${strict_min_kbps}k",
+                }
+            }
+        }
+    }
+}
+
+/// Validates a single `PlatformAudioTrackQa` entry against Q7 compliance (loudness, true peak,
+/// AAC-LC 48 kHz stereo, platform bitrate floor, ISO 639-2 language, and provenance/SHA-256).
+/// Every returned diagnostic explicitly names the failing platform.
+pub fn validate_platform_track_qa(
+    track: PlatformAudioTrackQa,
+    require_provenance: bool,
+) -> Vec<str> {
+    let errs: Vec<str> = []
+    let plat_label = if track.target_platform.trim().is_empty() {
+        "<empty>"
+    } else {
+        track.target_platform.trim()
+    }
+    let norm_plat_opt = normalize_audio_platform(track.target_platform)
+    if norm_plat_opt.is_none() {
+        errs.push("platform=$plat_label: unrecognized target_platform")
+    }
+    if !std.f64.is_finite(track.integrated_lufs) {
+        errs.push("platform=$plat_label: non-finite integrated_lufs")
+    } else {
+        let diff = if track.integrated_lufs > -14.0 {
+            track.integrated_lufs - (-14.0)
+        } else {
+            (-14.0) - track.integrated_lufs
+        }
+        if !std.f64.is_finite(diff) || diff > 0.5 {
+            errs.push("platform=$plat_label: integrated_lufs=${track.integrated_lufs} exceeds -14.0+/-0.5LUFS")
+        }
+    }
+    if !std.f64.is_finite(track.true_peak_dbtp) || track.true_peak_dbtp > -1.0 {
+        errs.push("platform=$plat_label: true_peak_dbtp=${track.true_peak_dbtp} exceeds -1.0dBTP")
+    }
+    let norm_codec = if track.codec == "AAC-LC" || track.codec == "aac_lc" {
+        "aac"
+    } else {
+        track.codec.clone()
+    }
+    let norm_profile = if (track.codec == "AAC-LC" || track.codec == "aac_lc") && track.profile.is_empty() {
+        "LC"
+    } else {
+        track.profile.clone()
+    }
+    let profile_ok = norm_profile == "aac_low" || norm_profile == "LC"
+    if norm_codec != "aac" || !profile_ok || track.sample_rate_hz != 48000u64 || track.channels != 2u64 {
+        errs.push("platform=$plat_label: invalid codec/format ${track.codec}/${track.profile} ${track.sample_rate_hz}Hz ${track.channels}ch (expected aac/LC 48000Hz 2ch)")
+    }
+    if track.language != "ara" && track.language != "eng" {
+        errs.push("platform=$plat_label: invalid language '${track.language}' (expected ara or eng)")
+    }
+    if norm_plat_opt is .Some(norm_plat) {
+        let expected_kbps = audio_nominal_bitrate_kbps(norm_plat) ?? 0u64
+        let min_kbps = audio_min_bitrate_kbps(norm_plat) ?? 0u64
+        let strict_min_kbps = (expected_kbps * 95u64) / 100u64
+        match track.target_bitrate_kbps {
+            .Some(req_kbps) => {
+                if req_kbps != expected_kbps {
+                    errs.push("platform=$plat_label: target_bitrate_kbps=${req_kbps}k != canonical ${expected_kbps}k")
+                }
+                if track.bitrate_kbps < min_kbps {
+                    errs.push("platform=$plat_label: bitrate_kbps=${track.bitrate_kbps}k < floor ${min_kbps}k")
+                }
+            }
+            .None => {
+                if track.bitrate_kbps < strict_min_kbps {
+                    errs.push("platform=$plat_label: bitrate_kbps=${track.bitrate_kbps}k < strict floor ${strict_min_kbps}k")
+                }
+            }
+        }
+    }
+    if require_provenance {
+        if !is_allowed_audio_media_path(track.source_media_path) {
+            errs.push("platform=$plat_label: invalid source_media_path '${track.source_media_path}'")
+        }
+        if !is_hex_sha256(track.source_sha256) {
+            errs.push("platform=$plat_label: invalid source_sha256")
+        }
+        if !track.disk_hash_verified {
+            errs.push("platform=$plat_label: disk_hash_verified=false for '${track.source_media_path}'")
+        }
+    }
+    errs
+}
+
+/// Validates every entry in `tracks` and rejects duplicate normalized platform entries.
+pub fn validate_platform_tracks_list(
+    tracks: Vec<PlatformAudioTrackQa>,
+    require_provenance: bool,
+) -> Vec<str> {
+    let errs: Vec<str> = []
+    let seen: Vec<str> = []
+    for t in tracks {
+        if normalize_audio_platform(t.target_platform) is .Some(norm_plat) {
+            if seen.contains(norm_plat) {
+                errs.push("platform=$norm_plat: duplicate platform_tracks entry")
+            } else {
+                seen.push(norm_plat)
+            }
+        }
+        for e in validate_platform_track_qa(t, require_provenance) {
+            errs.push(e.clone())
+        }
+    }
+    errs
+}

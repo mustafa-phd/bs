@@ -1,0 +1,206 @@
+/// Wave 8A regression tests for `bs.standards_qc` multi-platform `platform_tracks`
+/// Q7 validation, per-track on-disk SHA-256 / path containment / symlink checks,
+/// unrecorded `stems/audio_*.m4a` fail-closed detection, and single-track backward compatibility.
+namespace bs.standards_qc
+
+priv fn w8a_make_track(
+    plat: str,
+    br: u64,
+    target_br: u64,
+    rel_path: str,
+    sha: str,
+) -> bs.audio_qc_core.PlatformAudioTrackQa {
+    bs.audio_qc_core.PlatformAudioTrackQa {
+        target_platform: plat.clone(),
+        integrated_lufs: -14.1,
+        true_peak_dbtp: -1.3,
+        codec: "aac",
+        profile: "LC",
+        sample_rate_hz: 48000u64,
+        channels: 2u64,
+        bitrate_kbps: br,
+        target_bitrate_kbps: .Some(target_br),
+        language: "ara",
+        source_media_path: rel_path.clone(),
+        source_sha256: sha.clone(),
+        disk_hash_verified: true,
+    }
+}
+
+priv fn w8a_make_audio_input(
+    yt_sha: str,
+    tracks: Vec<bs.audio_qc_core.PlatformAudioTrackQa>,
+) -> AudioQcInput {
+    AudioQcInput {
+        standard: "ITU-R BS.1770-6",
+        ebu_r128_compliant: true,
+        resampler: "soxr",
+        resampler_precision: 28u64,
+        target_platform: "youtube",
+        integrated_lufs: -14.1,
+        true_peak_dbtp: -1.4,
+        aac_headroom_dbtp: -1.6,
+        pre_aac_headroom_measured: true,
+        codec: "aac",
+        profile: "LC",
+        sample_rate_hz: 48000u64,
+        channels: 2u64,
+        bitrate_kbps: 382u64,
+        target_bitrate_kbps: .Some(384u64),
+        speech_separation_db: 22.5,
+        stem_codec: "pcm_s24le",
+        stem_sample_rate_hz: 48000u64,
+        stem_bit_depth: 24u64,
+        stem_channels: 2u64,
+        has_adm_metadata: false,
+        language: "ara",
+        source_media_path: "stems/audio_youtube_384k.m4a",
+        source_sha256: yt_sha.clone(),
+        measured_at: "2027-01-02T03:00:00Z",
+        measurement_tool: "bs.audio_master",
+        require_provenance: true,
+        disk_hash_verified: true,
+        platform_tracks: tracks.clone(),
+    }
+}
+
+test "Wave 8A standards_qc: multi-platform Q7 passes all 5 tracks and fails naming facebook on bad bitrate, profile, language, bytes, or traversal" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_std_w8a_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let ep = td.path()
+        let stems_dir = "$ep/stems"
+        std.sys.Fs.make_dir_all(stems_dir)?
+
+        let yt_body = "M4A_YOUTUBE_384K"
+        let fb_body = "M4A_FACEBOOK_256K"
+        let mla_body = "M4A_MLA_256K"
+        let mob_body = "M4A_MOBILE_192K"
+        let prev_body = "M4A_PREVIEW_128K"
+        std.sys.write_text("$stems_dir/audio_youtube_384k.m4a", yt_body)?
+        std.sys.write_text("$stems_dir/audio_facebook_256k.m4a", fb_body)?
+        std.sys.write_text("$stems_dir/audio_mla_256k.m4a", mla_body)?
+        std.sys.write_text("$stems_dir/audio_mobile_192k.m4a", mob_body)?
+        std.sys.write_text("$stems_dir/audio_preview_128k.m4a", prev_body)?
+
+        let yt_sha = bs.security.sha256_bytes(std.bytes.of_str(yt_body).view_of())
+        let fb_sha = bs.security.sha256_bytes(std.bytes.of_str(fb_body).view_of())
+        let mla_sha = bs.security.sha256_bytes(std.bytes.of_str(mla_body).view_of())
+        let mob_sha = bs.security.sha256_bytes(std.bytes.of_str(mob_body).view_of())
+        let prev_sha = bs.security.sha256_bytes(std.bytes.of_str(prev_body).view_of())
+
+        let tracks: Vec<bs.audio_qc_core.PlatformAudioTrackQa> = [
+            w8a_make_track("youtube", 382u64, 384u64, "stems/audio_youtube_384k.m4a", yt_sha),
+            w8a_make_track("facebook", 254u64, 256u64, "stems/audio_facebook_256k.m4a", fb_sha),
+            w8a_make_track("mla", 253u64, 256u64, "stems/audio_mla_256k.m4a", mla_sha),
+            w8a_make_track("mobile", 191u64, 192u64, "stems/audio_mobile_192k.m4a", mob_sha),
+            w8a_make_track("preview", 127u64, 128u64, "stems/audio_preview_128k.m4a", prev_sha),
+        ]
+        let ok_inp = w8a_make_audio_input(yt_sha, tracks)
+        let qa_path = "$ep/audio_qa.json"
+        std.sys.write_text(qa_path, std.json.encode(ok_inp))?
+
+        // (a) Valid 5-platform sidecar passes gate Q7, validate_audio_qa_json_str, and check-audio-qa
+        let ok_q7 = run_episode_standards_gate(EpisodeStandardsGateArgs {
+            ep_dir: ep.clone(),
+            repo_root: ".",
+            gate_filter: "Q7",
+            contract_version: "1.0.0",
+        })
+        assert(ok_q7.report.passed && ok_q7.report.gates[0].passed)
+        assert(run_check_audio_qa(["check-audio-qa", qa_path.clone()]) == 0u8)
+        let mem_ok = validate_audio_qa_json_str(qa_path, std.json.encode(ok_inp))?
+        assert(mem_ok.passed && mem_ok.q7.passed)
+
+        // (b1) Corrupt facebook bitrate -> fails Q7, validate_audio_qa_json_str, and check-audio-qa naming facebook
+        let bad_br_tracks = ok_inp.platform_tracks.clone()
+        bad_br_tracks[1].bitrate_kbps = 96u64
+        let bad_br_inp = w8a_make_audio_input(yt_sha, bad_br_tracks)
+        std.sys.write_text(qa_path, std.json.encode(bad_br_inp))?
+        let br_q7 = run_episode_standards_gate(EpisodeStandardsGateArgs {
+            ep_dir: ep.clone(), repo_root: ".", gate_filter: "Q7", contract_version: "1.0.0",
+        })
+        assert(!br_q7.report.gates[0].passed && br_q7.report.gates[0].measured.contains("facebook"))
+        assert(run_check_audio_qa(["check-audio-qa", qa_path.clone()]) == 1u8)
+        let br_mem = validate_audio_qa_json_str(qa_path, std.json.encode(bad_br_inp))?
+        assert(!br_mem.passed && !br_mem.q7.passed && br_mem.q7.measured.contains("facebook"))
+
+        // (b2) Corrupt facebook codec profile -> fails Q7 and check-audio-qa naming facebook
+        let bad_prof_tracks = ok_inp.platform_tracks.clone()
+        bad_prof_tracks[1].profile = "HE-AAC"
+        let bad_prof_inp = w8a_make_audio_input(yt_sha, bad_prof_tracks)
+        std.sys.write_text(qa_path, std.json.encode(bad_prof_inp))?
+        let prof_q7 = run_episode_standards_gate(EpisodeStandardsGateArgs {
+            ep_dir: ep.clone(), repo_root: ".", gate_filter: "Q7", contract_version: "1.0.0",
+        })
+        assert(!prof_q7.report.gates[0].passed && prof_q7.report.gates[0].measured.contains("facebook"))
+        assert(run_check_audio_qa(["check-audio-qa", qa_path.clone()]) == 1u8)
+
+        // (b3) Corrupt facebook language -> fails Q7 and check-audio-qa naming facebook
+        let bad_lang_tracks = ok_inp.platform_tracks.clone()
+        bad_lang_tracks[1].language = "und"
+        let bad_lang_inp = w8a_make_audio_input(yt_sha, bad_lang_tracks)
+        std.sys.write_text(qa_path, std.json.encode(bad_lang_inp))?
+        let lang_q7 = run_episode_standards_gate(EpisodeStandardsGateArgs {
+            ep_dir: ep.clone(), repo_root: ".", gate_filter: "Q7", contract_version: "1.0.0",
+        })
+        assert(!lang_q7.report.gates[0].passed && lang_q7.report.gates[0].measured.contains("facebook"))
+        assert(run_check_audio_qa(["check-audio-qa", qa_path.clone()]) == 1u8)
+
+        // (b4) Path traversal in facebook source_media_path -> fails Q7 naming facebook
+        let trav_tracks = ok_inp.platform_tracks.clone()
+        trav_tracks[1].source_media_path = "../outside.m4a"
+        let trav_inp = w8a_make_audio_input(yt_sha, trav_tracks)
+        std.sys.write_text(qa_path, std.json.encode(trav_inp))?
+        let trav_q7 = run_episode_standards_gate(EpisodeStandardsGateArgs {
+            ep_dir: ep.clone(), repo_root: ".", gate_filter: "Q7", contract_version: "1.0.0",
+        })
+        assert(!trav_q7.report.gates[0].passed && trav_q7.report.gates[0].measured.contains("facebook"))
+        assert(run_check_audio_qa(["check-audio-qa", qa_path.clone()]) == 1u8)
+
+        // (b5) Corrupt on-disk bytes of stems/audio_facebook_256k.m4a -> fails Q7 and check-audio-qa naming facebook
+        std.sys.write_text(qa_path, std.json.encode(ok_inp))?
+        std.sys.write_text("$stems_dir/audio_facebook_256k.m4a", "CORRUPTED_FACEBOOK_BYTES")?
+        let bytes_q7 = run_episode_standards_gate(EpisodeStandardsGateArgs {
+            ep_dir: ep.clone(), repo_root: ".", gate_filter: "Q7", contract_version: "1.0.0",
+        })
+        assert(!bytes_q7.report.gates[0].passed && bytes_q7.report.gates[0].measured.contains("facebook"))
+        assert(bytes_q7.report.gates[0].measured.contains("disk_hash_verified=false"))
+        assert(run_check_audio_qa(["check-audio-qa", qa_path]) == 1u8)
+    }
+}
+
+test "Wave 8A standards_qc: single-track YouTube audio_qa.json passes alone and fails closed when unrecorded stems/audio_facebook_256k.m4a exists" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_std_w8a_compat_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let ep = td.path()
+        let stems_dir = "$ep/stems"
+        std.sys.Fs.make_dir_all(stems_dir)?
+
+        let yt_body = "M4A_YOUTUBE_ONLY"
+        std.sys.write_text("$stems_dir/audio_youtube_384k.m4a", yt_body)?
+        let yt_sha = bs.security.sha256_bytes(std.bytes.of_str(yt_body).view_of())
+
+        // Legacy YouTube-only audio_qa.json without platform_tracks
+        let legacy_json = "{\"standard\":\"ITU-R BS.1770-6\",\"ebu_r128_compliant\":true,\"resampler\":\"soxr\",\"resampler_precision\":28,\"target_platform\":\"youtube\",\"integrated_lufs\":-14.0,\"true_peak_dbtp\":-1.5,\"aac_headroom_dbtp\":-1.5,\"pre_aac_headroom_measured\":true,\"codec\":\"AAC-LC\",\"profile\":\"LC\",\"sample_rate_hz\":48000,\"channels\":2,\"bitrate_kbps\":384,\"target_bitrate_kbps\":384,\"language\":\"ara\",\"speech_separation_db\":22.0,\"stem_codec\":\"pcm_s24le\",\"stem_sample_rate_hz\":48000,\"stem_bit_depth\":24,\"stem_channels\":2,\"has_adm_metadata\":false,\"source_media_path\":\"stems/audio_youtube_384k.m4a\",\"source_sha256\":\"$yt_sha\",\"measured_at\":\"2027-01-02T03:00:00Z\",\"measurement_tool\":\"bs.audio_master\"}"
+        let qa_path = "$ep/audio_qa.json"
+        std.sys.write_text(qa_path, legacy_json)?
+
+        // (d) Single-track backward compatibility passes when no extra unrecorded .m4a exists
+        let compat_q7 = run_episode_standards_gate(EpisodeStandardsGateArgs {
+            ep_dir: ep.clone(), repo_root: ".", gate_filter: "Q7", contract_version: "1.0.0",
+        })
+        assert(compat_q7.report.passed && compat_q7.report.gates[0].passed)
+        assert(run_check_audio_qa(["check-audio-qa", qa_path.clone()]) == 0u8)
+
+        // (c) Adding an unrecorded stems/audio_facebook_256k.m4a fails Q7 and check-audio-qa closed
+        std.sys.write_text("$stems_dir/audio_facebook_256k.m4a", "UNRECORDED_FACEBOOK_TRACK")?
+        let unrec_q7 = run_episode_standards_gate(EpisodeStandardsGateArgs {
+            ep_dir: ep, repo_root: ".", gate_filter: "Q7", contract_version: "1.0.0",
+        })
+        assert(!unrec_q7.report.gates[0].passed)
+        assert(unrec_q7.report.gates[0].measured.contains("audio_facebook_256k.m4a"))
+        assert(run_check_audio_qa(["check-audio-qa", qa_path]) == 1u8)
+    }
+}
