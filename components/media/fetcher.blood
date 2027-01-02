@@ -56,35 +56,36 @@ priv struct FetchUrlCacheFile {
 
 priv fn load_fetch_url_cache(repo_root: str) -> Map<str, MediaCandidate> needs { std.sys.Fs } {
     let out = Map.new<str, MediaCandidate>()
-    let cache_path = std.path.join(repo_root, ".blood-cache/fetch_url_cache.json")
-    if !(std.sys.Fs.exists(cache_path) ?? false) {
-        return out
-    }
-    let raw = bs.security.read_text_guarded(cache_path) catch {
-        bs.security.GuardedReadError { .. } => return out
-    }
+    let cache_path = bs.security.check_contained_path(repo_root, ".blood-cache/fetch_url_cache.json") catch { bs.security.SecurityError { .. } => return out }
+    if !(std.sys.Fs.exists(cache_path) ?? false) { return out }
+    bs.security.check_symlink_target(repo_root, cache_path) catch { bs.security.SecurityError { .. } => return out }
+    let raw = bs.security.read_text_guarded(cache_path) catch { bs.security.GuardedReadError { .. } => return out }
     let parsed = std.json.decode<FetchUrlCacheFile>(raw) catch { std.json.Bad { .. } => return out }
-    for e in parsed.entries {
-        out.insert(e.url.clone(), e.candidate.clone())
-    }
+    for e in parsed.entries { out.insert(e.url.clone(), e.candidate.clone()) }
     out
 }
 
 priv fn save_fetch_url_cache(repo_root: str, cache: Map<str, MediaCandidate>) needs { std.sys.Fs, std.sys.Stdio } {
-    let cache_dir = std.path.join(repo_root, ".blood-cache")
+    let cache_dir = bs.security.check_contained_path(repo_root, ".blood-cache") catch { bs.security.SecurityError { .. } => return }
+    let cache_path = bs.security.check_contained_path(repo_root, ".blood-cache/fetch_url_cache.json") catch { bs.security.SecurityError { .. } => return }
     if (try std.sys.Fs.make_dir_all(cache_dir)) is .Err(std.sys.IoError { .. }) {
         std.sys.Stdio.eprintln("WARN: unable to create fetch URL cache dir $cache_dir")
         return
     }
+    if (try bs.security.check_symlink_target(repo_root, cache_dir)) is .Err(e) {
+        std.sys.Stdio.eprintln("WARN: [${e.code}] ${e.message}")
+        return
+    }
+    if (std.sys.Fs.exists(cache_path) ?? false) && (try bs.security.check_symlink_target(repo_root, cache_path)) is .Err(e) {
+        std.sys.Stdio.eprintln("WARN: [${e.code}] ${e.message}")
+        return
+    }
     let entries: Vec<FetchUrlCacheEntry> = []
     for k in cache.keys_view() {
-        if cache.lookup(k) is .Some(v) {
-            entries.push(FetchUrlCacheEntry { url: k.clone(), candidate: v })
-        }
+        if cache.lookup(k) is .Some(v) { entries.push(FetchUrlCacheEntry { url: k.clone(), candidate: v }) }
     }
-    let cache_path = std.path.join(cache_dir, "fetch_url_cache.json")
-    if (try std.sys.write_text(cache_path, std.json.encode(FetchUrlCacheFile { entries }))) is .Err(std.sys.IoError { .. }) {
-        std.sys.Stdio.eprintln("WARN: unable to write fetch URL cache at $cache_path")
+    if (try bs.security.write_text_guarded_atomic(cache_path, std.json.encode(FetchUrlCacheFile { entries }))) is .Err(e) {
+        std.sys.Stdio.eprintln("WARN: unable to write fetch URL cache at $cache_path: [${e.code}] ${e.message}")
     }
 }
 
@@ -125,14 +126,13 @@ pub fn try_reuse_cached_plate(
     list: bs.security.HostAllowlist,
     mut seen_source_urls: Set<str>,
 ) -> Option<MediaCandidate> needs { std.sys.Fs } {
-    if seen_source_urls.contains(prev_cached.source_url) {
-        return .None
-    }
+    if seen_source_urls.contains(prev_cached.source_url) { return .None }
+    if !is_safe_cache_segment(prev_cached.provider) || !is_valid_sha256_hex(prev_cached.sha256) { return .None }
     let rel_p = cache_path_for_candidate(prev_cached)
-    let abs_p = std.path.join(repo_root, rel_p)
-    if !(std.sys.Fs.exists(abs_p) ?? false) {
-        return .None
-    }
+    let abs_p = bs.security.check_contained_path(repo_root, rel_p) catch { bs.security.SecurityError { .. } => return .None }
+    if !(std.sys.Fs.exists(abs_p) ?? false) { return .None }
+    bs.security.check_symlink_target(repo_root, abs_p) catch { bs.security.SecurityError { .. } => return .None }
+    bs.security.verify_file_sha256(abs_p, prev_cached.sha256) catch { bs.security.SecurityError { .. } => return .None }
     if !is_cached_plate_policy_compliant(prev_cached) {
         return .None
     }
@@ -180,9 +180,11 @@ pub fn seed_verified_existing_plates(
         if is_forbidden_background_text(sm.asset_path) || is_forbidden_background_text(sm.source_url) { continue }
         if !is_allowed_open_license(sm.license) || !is_valid_sha256_hex(sm.sha256) { continue }
         if !is_aspect_16_9(sm.width, sm.height) || sm.width < 3840u64 || sm.height < 2160u64 { continue }
-        let abs_p = std.path.join(repo_root, sm.asset_path)
+        let abs_p = bs.security.check_contained_path(repo_root, sm.asset_path) catch { bs.security.SecurityError { .. } => continue }
+        bs.security.check_symlink_target(repo_root, abs_p) catch { bs.security.SecurityError { .. } => continue }
         let st = std.sys.Fs.stat(abs_p) catch { std.sys.IoError { .. } => continue }
         if st.len == 0u64 || st.len > bs.security.DEFAULT_MAX_PLATE_BYTES { continue }
+        bs.security.verify_file_sha256(abs_p, sm.sha256) catch { bs.security.SecurityError { .. } => continue }
         let cand = build_plate_candidate(PlateCandidateSpec {
             candidate_id: "seed_${sm.shot_id}",
             provider: sm.provider.clone(),

@@ -77,22 +77,17 @@ pub fn run_build_manifest_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.
     } else {
         allowlist_flag
     }
-    let filtered_candidates: Vec<MediaCandidate> = if (std.sys.Fs.exists(allowlist_path) ?? false) || !allowlist_flag.is_empty() {
-        let list = load_media_allowlist(allowlist_path) catch {
-            e => {
-                std.sys.Stdio.eprintln("FAIL: [${e.code}] ${e.message}")
-                return 1u8
-            }
+    let list = load_media_allowlist(allowlist_path) catch {
+        e => {
+            std.sys.Stdio.eprintln("FAIL: [${e.code}] ${e.message}")
+            return 1u8
         }
-        let kept: Vec<MediaCandidate> = []
-        for c in b.candidates {
-            if filter_candidate_with_allowlist(c, list, c.redirect_hops, c.byte_size) is .None {
-                kept.push(c.clone())
-            }
+    }
+    let filtered_candidates: Vec<MediaCandidate> = []
+    for c in b.candidates {
+        if filter_candidate_with_allowlist(c, list, c.redirect_hops, c.byte_size) is .None {
+            filtered_candidates.push(c.clone())
         }
-        kept
-    } else {
-        b.candidates
     }
     let vlm_scores = score_candidate_pool_vlm(b.plan, filtered_candidates, repo_root, vlm_bin) catch {
         bs.security.SecurityError { code, message } => {
@@ -115,21 +110,40 @@ pub fn run_build_manifest_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.
     if m.resolution_compliance_pct == 100.0 && m.provenance_coverage_pct == 100.0 { 0u8 } else { 1u8 }
 }
 
-/// Loads an optional `ShotPlan` from `--shot-plan` or sibling `shot_plan.json` next to `manifest_path`.
-pub fn load_optional_shot_plan_for_manifest(manifest_path: str, explicit_flag: str) -> Option<ShotPlan> needs { std.sys.Fs } {
-    let plan_path = if !explicit_flag.is_empty() {
+/// Loads a `ShotPlan` from explicit `--shot-plan` or sibling `shot_plan.json` next to `manifest_path`.
+/// Fails closed when an explicit `--shot-plan` is missing, or when any located shot-plan file is unreadable or malformed.
+pub fn load_optional_shot_plan_for_manifest(
+    manifest_path: str,
+    explicit_flag: str,
+) -> Option<ShotPlan> needs { std.sys.Fs } fails { bs.security.SecurityError } {
+    let has_explicit = !explicit_flag.is_empty()
+    let plan_path = if has_explicit {
         explicit_flag.clone()
     } else {
         let parent = std.path.parent(manifest_path) catch { NotFound => "." }
         std.path.join(parent, "shot_plan.json")
     }
     if !(std.sys.Fs.exists(plan_path) ?? false) {
+        if has_explicit {
+            fail bs.security.SecurityError {
+                code: "SHOT_PLAN_MISSING",
+                message: "explicit --shot-plan file does not exist: $plan_path",
+            }
+        }
         return .None
     }
     let raw = bs.security.read_text_guarded(plan_path) catch {
-        bs.security.GuardedReadError { .. } => return .None
+        bs.security.GuardedReadError { message, .. } => fail bs.security.SecurityError {
+            code: "SHOT_PLAN_UNREADABLE",
+            message: "unable to read shot plan '$plan_path': $message",
+        }
     }
-    let plan = std.json.decode<ShotPlan>(raw) catch { std.json.Bad { .. } => return .None }
+    let plan = std.json.decode<ShotPlan>(raw) catch {
+        std.json.Bad { .. } => fail bs.security.SecurityError {
+            code: "SHOT_PLAN_INVALID",
+            message: "malformed ShotPlan JSON at '$plan_path'",
+        }
+    }
     .Some(plan)
 }
 
@@ -274,10 +288,37 @@ pub fn verify_media_manifest_vlm(
                 continue
             }
         }
-        let st_opt: Option<std.sys.Stat> = try std.sys.Fs.stat(abs_p)
-        if st_opt is .Some(st) {
-            if st.len > bs.security.DEFAULT_MAX_PLATE_BYTES { continue }
-        } else {
+        if (try std.sys.Fs.lstat(abs_p)) is .Ok(_) {
+            bs.security.check_symlink_target(repo_root, abs_p) catch {
+                e => {
+                    diags.push(PreflightDiagnostic {
+                        code: "PATH_SECURITY_FAIL",
+                        asset_id: sm.shot_id.clone(),
+                        message: "[${e.code}] ${e.message}",
+                        remediation: "Replace symlinked or escaping plate '${sm.asset_path}' with a regular file inside '$repo_root'",
+                    })
+                    continue
+                }
+            }
+        }
+        let st = std.sys.Fs.stat(abs_p) catch {
+            std.sys.IoError { .. } => {
+                diags.push(PreflightDiagnostic {
+                    code: "PLATE_STAT_FAIL",
+                    asset_id: sm.shot_id.clone(),
+                    message: "unable to stat plate '${sm.asset_path}' for VLM verification",
+                    remediation: "Ensure plate '${sm.asset_path}' exists and is readable inside '$repo_root'",
+                })
+                continue
+            }
+        }
+        if st.len > bs.security.DEFAULT_MAX_PLATE_BYTES {
+            diags.push(PreflightDiagnostic {
+                code: "PLATE_OVERSIZE",
+                asset_id: sm.shot_id.clone(),
+                message: "plate '${sm.asset_path}' (${st.len} bytes) exceeds max ${bs.security.DEFAULT_MAX_PLATE_BYTES} bytes",
+                remediation: "Re-encode or replace '${sm.asset_path}' within the ${bs.security.DEFAULT_MAX_PLATE_BYTES}-byte cap",
+            })
             continue
         }
         checked_mappings.push(sm.clone())
@@ -286,7 +327,15 @@ pub fn verify_media_manifest_vlm(
         seen_pairs.insert(pair_key.clone())
         let (prompt, extra_negs): (str, Vec<str>) = match shot_by_id.lookup(sm.shot_id) {
             .Some(req) => (req.prompt.clone(), req.negative_tags.clone())
-            .None => ("clean neutral architectural institutional documentary background", [])
+            .None => {
+                diags.push(PreflightDiagnostic {
+                    code: "VLM_SHOT_PLAN_MISSING",
+                    asset_id: sm.shot_id.clone(),
+                    message: "shot '${sm.shot_id}' is missing from the required shot plan; cannot verify VLM prompt alignment",
+                    remediation: "Provide a complete shot_plan.json via --shot-plan containing '${sm.shot_id}'",
+                })
+                ("clean neutral architectural institutional documentary background", [])
+            }
         }
         items.push(VerifyVlmBatchItem {
             shot_id: pair_key,
@@ -318,7 +367,7 @@ pub fn verify_media_manifest_vlm(
                         message: "VLM visual policy violation on '${sm.asset_path}': negative_hit='${vs.negative_hit}' (similarity=${vs.similarity})",
                         remediation: "Replace '${sm.asset_path}' with a policy-compliant plate via bs.media fetch-media",
                     })
-                } else if shot_by_id.contains(sm.shot_id) && vs.similarity < VLM_RERANK_MIN_SIMILARITY {
+                } else if vs.similarity < VLM_RERANK_MIN_SIMILARITY {
                     diags.push(PreflightDiagnostic {
                         code: "VLM_BELOW_THRESHOLD",
                         asset_id: sm.shot_id.clone(),
