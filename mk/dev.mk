@@ -12,8 +12,10 @@ PREVIEW_SET ?=
 PREVIEW_PARAMS_JSON ?=
 TARGETED_EXTRA_FLAGS := $(if $(PREVIEW_CROP),--crop $(PREVIEW_CROP),) $(if $(PREVIEW_PICK),--pick $(PREVIEW_PICK),) $(if $(PREVIEW_PARAMS_JSON),--params-json $(PREVIEW_PARAMS_JSON),) $(if $(PREVIEW_SET),--set $(PREVIEW_SET),)
 
+.PHONY: sync-plates
+
 help:
-	@printf '%s\n' "Targets: setup pkg-fetch build-release standards check test gate install-hooks" "  geom-qa glb-export preflight qc shot-gate-report update-golden sheet flash-limit smoke preview project-preview tune cache-prune bench profile"
+	@printf '%s\n' "Targets: setup sync-plates pkg-fetch build-release standards check test gate install-hooks" "  geom-qa glb-export preflight qc shot-gate-report update-golden sheet flash-limit smoke preview project-preview tune cache-prune bench profile"
 
 setup:
 	@command -v clang >/dev/null || { echo "ERROR: clang not found"; exit 1; }
@@ -29,6 +31,10 @@ setup:
 	@$(PYTHON) -c "import onnxruntime, numpy, tokenizers, PIL" >/dev/null 2>&1 || $(PYTHON) -m pip install --quiet onnxruntime numpy tokenizers Pillow
 	@$(PYTHON) scripts/vlm_onnx_backend.py --setup
 	@for t in $(BLOODSHOT) glslc ffmpeg ffprobe check-jsonschema; do command -v $$t >/dev/null 2>&1 && echo "  [OK] $$t" || echo "  [MISSING] $$t"; done
+	@$(MAKE) --no-print-directory sync-plates
+
+sync-plates: $(BMD)
+	@"$(BMD)" materialize-plates . $(if $(PLATE_CACHE_DIR),--cache-dir "$(PLATE_CACHE_DIR)",) $(if $(filter 1,$(OFFLINE_PLATES)),--offline,)
 
 pkg-fetch:
 	@[ ! -f package.lock ] || $(BLOOD) pkg fetch

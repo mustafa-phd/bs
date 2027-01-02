@@ -1,0 +1,262 @@
+/// Tracked Git binary/blob size guard (5 MiB cap) for `bs.standards_qc check-git-blobs`.
+/// Fails closed before `git push` if a branch introduces any tracked blob exceeding 5 MiB.
+namespace bs.standards_qc
+
+/// Canonical 5 MiB cap for tracked Git blobs introduced on a branch.
+pub const MAX_GIT_TRACKED_BLOB_BYTES: u64 = 5242880u64
+
+priv const ZERO_GIT_SHA: str = "0000000000000000000000000000000000000000"
+
+/// Single tracked Git blob inspected by `check-git-blobs`.
+@derive(std.Json)
+pub struct GitBlobEntry {
+    pub sha: str
+    pub path: str
+    pub byte_size: u64
+}
+
+/// Violation emitted when a tracked Git blob exceeds `max_bytes`.
+@derive(std.Json)
+pub struct GitBlobViolation {
+    pub code: str
+    pub sha: str
+    pub path: str
+    pub byte_size: u64
+    pub max_bytes: u64
+    pub message: str
+    pub remediation: str
+}
+
+/// Aggregated report returned by `bs.standards_qc check-git-blobs`.
+@derive(std.Json)
+pub struct GitBlobGuardReport {
+    pub passed: bool
+    pub base_ref: str
+    pub max_bytes: u64
+    pub blobs_checked: u64
+    pub violations: Vec<GitBlobViolation>
+    pub error: str = ""
+}
+
+/// Parses `git log --raw --no-renames --no-abbrev --format=` or `git diff --cached --raw --no-renames --no-abbrev`
+/// output into unique `(blob_sha, path)` pairs, skipping deletions and zero SHAs.
+pub fn parse_git_raw_blob_entries(raw_out: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let seen = Set.new<str>()
+    for raw_line in raw_out.lines() {
+        let line = raw_line.trim()
+        if !line.starts_with(":") { continue }
+        let tab_idx = line.find("\t") catch { NotFound => continue }
+        let meta = line[1u64..tab_idx].trim()
+        let path = line[(tab_idx + 1u64)..line.len()].trim()
+        if path.is_empty() { continue }
+        let toks = meta.split(" ")
+        if toks.len() < 5u64 { continue }
+        let new_sha = toks[3].trim()
+        let status = toks[4].trim()
+        if new_sha.is_empty() || new_sha == ZERO_GIT_SHA || status.starts_with("D") { continue }
+        let key = "${new_sha}|${path}"
+        if !seen.contains(key) {
+            seen.insert(key)
+            out.push((new_sha.clone(), path.clone()))
+        }
+    }
+    out
+}
+
+/// Pure evaluator for tracked Git blobs against `max_bytes`.
+pub fn evaluate_git_blob_entries(
+    base_ref: str,
+    entries: Vec<GitBlobEntry>,
+    max_bytes: u64,
+) -> GitBlobGuardReport {
+    let eff_max = if max_bytes > 0u64 { max_bytes } else { MAX_GIT_TRACKED_BLOB_BYTES }
+    let violations: Vec<GitBlobViolation> = []
+    for e in entries {
+        if e.byte_size > eff_max {
+            violations.push(GitBlobViolation {
+                code: "GIT_BLOB_TOO_LARGE",
+                sha: e.sha.clone(),
+                path: e.path.clone(),
+                byte_size: e.byte_size,
+                max_bytes: eff_max,
+                message: "tracked blob '${e.path}' (${e.byte_size} bytes) exceeds ${eff_max}-byte (5 MiB) Git cap",
+                remediation: "Keep 4K/8K plates out of Git (assets/plates/*.png is gitignored) and hydrate locally via `make sync-plates` from videos/*/media_manifest.json",
+            })
+        }
+    }
+    GitBlobGuardReport {
+        passed: violations.is_empty(),
+        base_ref: base_ref.clone(),
+        max_bytes: eff_max,
+        blobs_checked: entries.len(),
+        violations,
+        error: "",
+    }
+}
+
+priv fn run_git_cmd(repo_root: str, git_args: Vec<str>) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.args.push("-C")
+    cmd.args.push(repo_root.clone())
+    for a in git_args { cmd.args.push(a.clone()) }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return .Err("failed to execute git")
+        std.sys.Nonzero { .. } => return .Err("git command exited non-zero")
+    }
+    .Ok(out.stdout)
+}
+
+priv fn resolve_git_base(repo_root: str, base_override: str) -> str needs { std.sys.Process } {
+    if !base_override.trim().is_empty() {
+        let cand = base_override.trim().clone()
+        match run_git_cmd(repo_root, ["merge-base", "HEAD", cand.clone()]) {
+            .Ok(mb) => {
+                let t = mb.trim()
+                if !t.is_empty() { return t.clone() }
+            }
+            .Err(_) => {}
+        }
+        return cand
+    }
+    let defaults: Vec<str> = ["origin/main", "main"]
+    for ref_name in defaults {
+        match run_git_cmd(repo_root, ["rev-parse", "--verify", "-q", ref_name.clone()]) {
+            .Ok(_) => {
+                match run_git_cmd(repo_root, ["merge-base", "HEAD", ref_name.clone()]) {
+                    .Ok(mb) => {
+                        let t = mb.trim()
+                        if !t.is_empty() { return t.clone() }
+                    }
+                    .Err(_) => {}
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    ""
+}
+
+/// Inspects all Git blobs introduced by commits since `base_ref` (or `origin/main`/`main`)
+/// plus staged index blobs under `repo_root`, failing closed if any blob exceeds `max_bytes`.
+pub fn check_git_tracked_blobs(
+    repo_root: str,
+    base_override: str,
+    max_bytes: u64,
+) -> GitBlobGuardReport needs { std.sys.Process } {
+    let eff_max = if max_bytes > 0u64 { max_bytes } else { MAX_GIT_TRACKED_BLOB_BYTES }
+    if run_git_cmd(repo_root, ["rev-parse", "--is-inside-work-tree"]) is .Err(msg) {
+        return GitBlobGuardReport {
+            passed: false, base_ref: base_override.clone(), max_bytes: eff_max,
+            blobs_checked: 0u64, violations: [],
+            error: "GIT_REPO_CHECK_FAIL: $msg ($repo_root)",
+        }
+    }
+    let base = resolve_git_base(repo_root, base_override)
+    let pairs: Vec<(str, str)> = []
+    let seen = Set.new<str>()
+
+    let log_args: Vec<str> = if !base.is_empty() {
+        ["log", "--raw", "--no-renames", "--no-abbrev", "--format=", "${base}..HEAD"]
+    } else {
+        ["log", "--raw", "--no-renames", "--no-abbrev", "--format=", "--root", "HEAD"]
+    }
+    let log_out = match run_git_cmd(repo_root, log_args) {
+        .Ok(s) => s
+        .Err(msg) => {
+            return GitBlobGuardReport {
+                passed: false, base_ref: base, max_bytes: eff_max,
+                blobs_checked: 0u64, violations: [],
+                error: "GIT_LOG_FAIL: $msg",
+            }
+        }
+    }
+    for pair in parse_git_raw_blob_entries(log_out) {
+        let key = "${pair.0}|${pair.1}"
+        if !seen.contains(key) { seen.insert(key); pairs.push((pair.0.clone(), pair.1.clone())) }
+    }
+
+    if run_git_cmd(repo_root, ["diff", "--cached", "--raw", "--no-renames", "--no-abbrev"]) is .Ok(staged_out) {
+        for pair in parse_git_raw_blob_entries(staged_out) {
+            let key = "${pair.0}|${pair.1}"
+            if !seen.contains(key) { seen.insert(key); pairs.push((pair.0.clone(), pair.1.clone())) }
+        }
+    }
+
+    let entries: Vec<GitBlobEntry> = []
+    for pair in pairs {
+        let size_out = match run_git_cmd(repo_root, ["cat-file", "-s", pair.0.clone()]) {
+            .Ok(s) => s
+            .Err(msg) => {
+                return GitBlobGuardReport {
+                    passed: false, base_ref: base, max_bytes: eff_max,
+                    blobs_checked: entries.len(), violations: [],
+                    error: "GIT_CAT_FILE_FAIL: unable to inspect blob ${pair.0} (${pair.1}): $msg",
+                }
+            }
+        }
+        let sz = std.num.parse_u64(size_out.trim()) catch {
+            std.Malformed { .. } | std.Overflow { .. } => {
+                return GitBlobGuardReport {
+                    passed: false, base_ref: base, max_bytes: eff_max,
+                    blobs_checked: entries.len(), violations: [],
+                    error: "GIT_SIZE_PARSE_FAIL: invalid blob size '${size_out.trim()}' for ${pair.1}",
+                }
+            }
+        }
+        entries.push(GitBlobEntry { sha: pair.0.clone(), path: pair.1.clone(), byte_size: sz })
+    }
+    evaluate_git_blob_entries(base, entries, eff_max)
+}
+
+/// CLI handler for `bs.standards_qc check-git-blobs [repo_root] [--base <ref>] [--max-bytes <u64>] [--json]`.
+pub fn run_check_git_blobs(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Process } {
+    let repo_root = "."
+    let has_root = false
+    let base_ref = ""
+    let max_bytes = MAX_GIT_TRACKED_BLOB_BYTES
+    let as_json = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            as_json = true
+        } else if a == "--base" && i + 1u64 < args.len() {
+            base_ref = args[i + 1u64].clone()
+            i += 1u64
+        } else if a == "--max-bytes" && i + 1u64 < args.len() {
+            let parsed = std.num.parse_u64(args[i + 1u64].trim()) catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    std.sys.Stdio.eprintln("FAIL: invalid --max-bytes value '${args[i + 1u64]}'")
+                    return 2u8
+                }
+            }
+            max_bytes = parsed
+            i += 1u64
+        } else if bs.cli_runtime.is_flag_token(a) {
+            std.sys.Stdio.eprintln("FAIL: unknown or incomplete flag for check-git-blobs: $a")
+            return 2u8
+        } else if has_root {
+            std.sys.Stdio.eprintln("Usage: bs.standards_qc check-git-blobs [repo_root] [--base <ref>] [--max-bytes <u64>] [--json]")
+            return 2u8
+        } else {
+            repo_root = a.clone()
+            has_root = true
+        }
+        i += 1u64
+    }
+    let rep = check_git_tracked_blobs(repo_root, base_ref, max_bytes)
+    if as_json {
+        bs.cli_runtime.write_line(std.json.encode(rep))
+    } else if !rep.error.is_empty() {
+        std.sys.Stdio.eprintln("FAIL: ${rep.error}")
+    } else if rep.passed {
+        bs.cli_runtime.write_line("CLEAN: git tracked-blob guard verified (${rep.blobs_checked} blobs <= ${rep.max_bytes} bytes)")
+    } else {
+        std.sys.Stdio.eprintln("FAIL: ${rep.violations.len()} tracked Git blob(s) exceed ${rep.max_bytes}-byte (5 MiB) cap:")
+        for v in rep.violations {
+            std.sys.Stdio.eprintln("  [${v.code}] ${v.path} (${v.byte_size} bytes) -> ${v.remediation}")
+        }
+    }
+    if rep.passed && rep.error.is_empty() { 0u8 } else { 1u8 }
+}

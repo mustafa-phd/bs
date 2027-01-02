@@ -1,0 +1,77 @@
+/// Unit and integration tests for the 5 MiB tracked Git blob size guard (`check-git-blobs`).
+namespace bs.standards_qc
+
+test "evaluate_git_blob_entries enforces exact 5 MiB boundary fail-closed" {
+    assert(MAX_GIT_TRACKED_BLOB_BYTES == 5242880u64)
+    let ok_entries: Vec<GitBlobEntry> = [
+        GitBlobEntry { sha: "1111111111111111111111111111111111111111", path: "assets/brand/logo.png", byte_size: 5242880u64 },
+        GitBlobEntry { sha: "2222222222222222222222222222222222222222", path: "README.md", byte_size: 4096u64 },
+    ]
+    let rep_ok = evaluate_git_blob_entries("main", ok_entries, MAX_GIT_TRACKED_BLOB_BYTES)
+    assert(rep_ok.passed)
+    assert(rep_ok.blobs_checked == 2u64)
+    assert(rep_ok.violations.is_empty())
+
+    let bad_entries: Vec<GitBlobEntry> = [
+        GitBlobEntry { sha: "3333333333333333333333333333333333333333", path: "assets/plates/big_8k.png", byte_size: 5242881u64 },
+    ]
+    let rep_bad = evaluate_git_blob_entries("main", bad_entries, MAX_GIT_TRACKED_BLOB_BYTES)
+    assert(!rep_bad.passed)
+    assert(rep_bad.violations.len() == 1u64)
+    assert(rep_bad.violations[0].code == "GIT_BLOB_TOO_LARGE")
+    assert(rep_bad.violations[0].path == "assets/plates/big_8k.png")
+}
+
+test "parse_git_raw_blob_entries extracts added/modified blobs and skips deletions" {
+    let raw = ":000000 100644 0000000000000000000000000000000000000000 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa A\tassets/plates/new.png\n:100644 000000 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb 0000000000000000000000000000000000000000 D\tassets/plates/old.png\n"
+    let parsed = parse_git_raw_blob_entries(raw)
+    assert(parsed.len() == 1u64)
+    assert(parsed[0].0 == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert(parsed[0].1 == "assets/plates/new.png")
+}
+
+priv fn run_test_git(repo_dir: str, git_args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    cmd.args.push("-C")
+    cmd.args.push(repo_dir.clone())
+    for a in git_args { cmd.args.push(a.clone()) }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+test "check-git-blobs fails closed when a branch commits a binary blob exceeding cap" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_git_blob_guard_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let repo = tmp.join("repo")?
+        std.sys.Fs.make_dir_all(repo)?
+        run_test_git(repo, ["init", "-b", "main"])?
+        run_test_git(repo, ["config", "user.email", "test@example.com"])?
+        run_test_git(repo, ["config", "user.name", "Test User"])?
+
+        std.sys.write_text(std.path.join(repo, "small.txt"), "hello\n")?
+        run_test_git(repo, ["add", "small.txt"])?
+        run_test_git(repo, ["commit", "-m", "initial"])?
+
+        // Create feature branch with a small commit -> passes
+        run_test_git(repo, ["checkout", "-b", "feature/test"])?
+        std.sys.write_text(std.path.join(repo, "ok.bin"), "within-limit")?
+        run_test_git(repo, ["add", "ok.bin"])?
+        run_test_git(repo, ["commit", "-m", "add small file"])?
+
+        assert(run_check_git_blobs(["check-git-blobs", repo.clone(), "--base", "main", "--max-bytes", "1024"]) == 0u8)
+
+        // Commit a binary blob exceeding the 1024-byte test cap -> fails closed with exit 1
+        let big_bytes = Vec.filled(2048u64, 0xABu8)
+        std.sys.Fs.write(std.path.join(repo, "oversized.png"), big_bytes)?
+        run_test_git(repo, ["add", "oversized.png"])?
+        run_test_git(repo, ["commit", "-m", "accidentally commit large plate"])?
+
+        let rep = check_git_tracked_blobs(repo, "main", 1024u64)
+        assert(!rep.passed)
+        assert(rep.violations.len() == 1u64)
+        assert(rep.violations[0].path == "oversized.png")
+        assert(rep.violations[0].byte_size == 2048u64)
+        assert(run_check_git_blobs(["check-git-blobs", repo.clone(), "--base", "main", "--max-bytes", "1024"]) == 1u8)
+    }
+}
