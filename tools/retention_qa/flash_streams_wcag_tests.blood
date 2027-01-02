@@ -1,0 +1,218 @@
+/// Unit tests for separated pixel flash streams, WCAG 2.3.1 25% saturated-red threshold,
+/// duration-scaled cue validation, flash_samples.json composited/missing fail-closed loading,
+/// and beat_grid_bpm / chapters live cross-checks.
+namespace bs.retention_qa
+
+test "separated flash streams eliminate phantom 2/s spikes while catching real intra-stream flashes" {
+    let sec = bs.timing.NS_PER_SEC
+    // Reproduces the phantom spike pattern at 6.5s (0.4229 -> 0.2589 -> 0.4251) and
+    // 57.5s (0.4266 -> 0.3029 -> 0.4299) when uncomposited frame_samples and composited
+    // timeline.events were previously interleaved into one px_samples vector.
+    let events: Vec<DumpLayoutEvent> = [
+        DumpLayoutEvent {
+            id: "cut_S01Hook_b2",
+            source: "Scene.cuts",
+            kind: "interrupt_4_8s",
+            t_ns: 6500000000u64,
+            duration_ns: 500000000u64,
+            causes_flash: false,
+            mean_luminance: 0.2589,
+            red_ratio: 0.01,
+        },
+        DumpLayoutEvent {
+            id: "cut_S02NoLaw_b2",
+            source: "Scene.cuts",
+            kind: "interrupt_4_8s",
+            t_ns: 57500000000u64,
+            duration_ns: 500000000u64,
+            causes_flash: false,
+            mean_luminance: 0.3029,
+            red_ratio: 0.01,
+        },
+    ]
+    let frame_samples: Vec<PixelFlashSample> = [
+        PixelFlashSample { t_ns: 6433333333u64, mean_luminance: 0.4229, red_ratio: 0.01 },
+        PixelFlashSample { t_ns: 6566666666u64, mean_luminance: 0.4251, red_ratio: 0.01 },
+        PixelFlashSample { t_ns: 57433333333u64, mean_luminance: 0.4266, red_ratio: 0.01 },
+        PixelFlashSample { t_ns: 57566666666u64, mean_luminance: 0.4299, red_ratio: 0.01 },
+    ]
+    let clean_rep = analyze_flash_safety_streams(events, frame_samples)
+    assert(clean_rep.passed)
+    assert(clean_rep.max_flashes_per_sec == 0u64)
+
+    // Real intra-stream violation in frame_samples still fails closed and reports worst-case rate
+    let bad_frames: Vec<PixelFlashSample> = [
+        PixelFlashSample { t_ns: 10u64 * sec, mean_luminance: 0.10, red_ratio: 0.0 },
+        PixelFlashSample { t_ns: 10u64 * sec + 150000000u64, mean_luminance: 0.85, red_ratio: 0.0 },
+        PixelFlashSample { t_ns: 10u64 * sec + 300000000u64, mean_luminance: 0.10, red_ratio: 0.0 },
+        PixelFlashSample { t_ns: 10u64 * sec + 450000000u64, mean_luminance: 0.85, red_ratio: 0.0 },
+        PixelFlashSample { t_ns: 10u64 * sec + 600000000u64, mean_luminance: 0.10, red_ratio: 0.0 },
+    ]
+    let bad_rep = analyze_flash_safety_streams(events, bad_frames)
+    assert(!bad_rep.passed)
+    assert(bad_rep.max_flashes_per_sec >= 3u64)
+
+    // Real iraq-digital-govt episode has zero phantom 2/s spikes at 6.5s/57.5s
+    provide { std.sys.Host } {
+        let ep_bundle = load_episode_bundle("videos/iraq-digital-govt")?
+        let ep_rep = run_retention_qa_gate(ep_bundle)
+        assert(ep_rep.flash_safety.passed)
+        assert(ep_rep.flash_safety.max_flashes_per_sec <= 1u64)
+        assert(!ep_rep.flash_safety.approaching_limit)
+    }
+}
+
+test "WCAG 2.3.1 saturated-red threshold triggers at max_red >= 0.25 && dr >= 0.20" {
+    // 30% saturated-red area oscillation (max_red=0.30 >= 0.25, dr=0.28 >= 0.20) with constant luminance
+    // must fail WCAG 2.3.1 (old 0.80 double-counted threshold missed this completely).
+    let red_hit: Vec<PixelFlashSample> = [
+        PixelFlashSample { t_ns: 0u64, mean_luminance: 0.25, red_ratio: 0.02 },
+        PixelFlashSample { t_ns: 150000000u64, mean_luminance: 0.25, red_ratio: 0.30 },
+        PixelFlashSample { t_ns: 300000000u64, mean_luminance: 0.25, red_ratio: 0.02 },
+        PixelFlashSample { t_ns: 450000000u64, mean_luminance: 0.25, red_ratio: 0.30 },
+        PixelFlashSample { t_ns: 600000000u64, mean_luminance: 0.25, red_ratio: 0.02 },
+    ]
+    let hit_rep = analyze_pixel_luminance_flashes(red_hit)
+    assert(!hit_rep.passed)
+    assert(hit_rep.max_flashes_per_sec >= 3u64)
+
+    // Below 25% area threshold (max_red=0.24 < 0.25, even with dr=0.22 >= 0.20) must NOT trigger
+    let below_area: Vec<PixelFlashSample> = [
+        PixelFlashSample { t_ns: 0u64, mean_luminance: 0.25, red_ratio: 0.02 },
+        PixelFlashSample { t_ns: 150000000u64, mean_luminance: 0.25, red_ratio: 0.24 },
+        PixelFlashSample { t_ns: 300000000u64, mean_luminance: 0.25, red_ratio: 0.02 },
+        PixelFlashSample { t_ns: 450000000u64, mean_luminance: 0.25, red_ratio: 0.24 },
+        PixelFlashSample { t_ns: 600000000u64, mean_luminance: 0.25, red_ratio: 0.02 },
+    ]
+    let area_rep = analyze_pixel_luminance_flashes(below_area)
+    assert(area_rep.passed && area_rep.max_flashes_per_sec == 0u64)
+
+    // Below 0.20 delta threshold (max_red=0.35 >= 0.25, dr=0.15 < 0.20) must NOT trigger
+    let below_delta: Vec<PixelFlashSample> = [
+        PixelFlashSample { t_ns: 0u64, mean_luminance: 0.25, red_ratio: 0.20 },
+        PixelFlashSample { t_ns: 150000000u64, mean_luminance: 0.25, red_ratio: 0.35 },
+        PixelFlashSample { t_ns: 300000000u64, mean_luminance: 0.25, red_ratio: 0.20 },
+        PixelFlashSample { t_ns: 450000000u64, mean_luminance: 0.25, red_ratio: 0.35 },
+        PixelFlashSample { t_ns: 600000000u64, mean_luminance: 0.25, red_ratio: 0.20 },
+    ]
+    let delta_rep = analyze_pixel_luminance_flashes(below_delta)
+    assert(delta_rep.passed && delta_rep.max_flashes_per_sec == 0u64)
+}
+
+test "duration-scaled cue coverage rejects sparse long episodes and passes iraq-digital-govt" {
+    let sec = bs.timing.NS_PER_SEC
+    // 600s (10 min) episode with only 1 motion cue, 1 camera shift, and 1 open loop must fail all three
+    let sparse_long = make_compliant_bundle()
+    sparse_long.timeline.duration_ns = 600u64 * sec
+    let errs_long = validate_bundle_cues(sparse_long)
+    assert(has_error_containing(errs_long, "MISSING_MOTION_CUES"))
+    assert(has_error_containing(errs_long, "MISSING_CAMERA_LIGHTING_SHIFTS"))
+    assert(has_error_containing(errs_long, "MISSING_OPEN_LOOPS"))
+
+    // Multi-chapter (4 chapters) episode with only 1 cue of each must fail all three
+    let sparse_ch = make_compliant_bundle()
+    sparse_ch.timeline.chapters = [
+        bs.retention.ChapterSpan { id: "ch-01", start_ns: 0u64, duration_ns: 45u64 * sec },
+        bs.retention.ChapterSpan { id: "ch-02", start_ns: 45u64 * sec, duration_ns: 45u64 * sec },
+        bs.retention.ChapterSpan { id: "ch-03", start_ns: 90u64 * sec, duration_ns: 45u64 * sec },
+        bs.retention.ChapterSpan { id: "ch-04", start_ns: 135u64 * sec, duration_ns: 45u64 * sec },
+    ]
+    let errs_ch = validate_bundle_cues(sparse_ch)
+    assert(has_error_containing(errs_ch, "MISSING_MOTION_CUES"))
+    assert(has_error_containing(errs_ch, "MISSING_CAMERA_LIGHTING_SHIFTS"))
+    assert(has_error_containing(errs_ch, "MISSING_OPEN_LOOPS"))
+
+    // Real iraq-digital-govt episode (1766s, 14 chapters) satisfies duration-scaled cue coverage
+    provide { std.sys.Host } {
+        let real_bundle = load_episode_bundle("videos/iraq-digital-govt")?
+        let real_errs = validate_bundle_cues(real_bundle)
+        assert(!has_error_containing(real_errs, "MISSING_MOTION_CUES"))
+        assert(!has_error_containing(real_errs, "MISSING_CAMERA_LIGHTING_SHIFTS"))
+        assert(!has_error_containing(real_errs, "MISSING_OPEN_LOOPS"))
+    }
+}
+
+test "sidecar_loader fails closed on composited=false and missing flash_samples.json when ch01 clips exist" {
+    let d_true = parse_flash_samples_doc("{\"schema_version\":\"2.0.0\",\"composited\":true,\"frame_samples\":[{\"t_ns\":0,\"mean_luminance\":0.2,\"red_ratio\":0.0}]}")?
+    assert(d_true.schema_version == "2.0.0")
+    assert(d_true.composited is .Some(true))
+    assert(d_true.frame_samples.len() == 1u64)
+
+    let d_none = parse_flash_samples_doc("{\"frame_samples\":[{\"t_ns\":0,\"mean_luminance\":0.2,\"red_ratio\":0.0}]}")?
+    assert(d_none.composited is .None)
+
+    provide { std.sys.MemFs } {
+        // Case 1: flash_samples.json with composited: false -> fail closed
+        std.sys.Fs.make_dir_all("/ep_uncomp")?
+        std.sys.write_text("/ep_uncomp/retention_cadence.json", make_minimal_cadence_json("ep_uncomp"))?
+        std.sys.write_text("/ep_uncomp/flash_samples.json", "{\"schema_version\":\"2.0.0\",\"composited\":false,\"frame_samples\":[{\"t_ns\":0,\"mean_luminance\":0.2,\"red_ratio\":0.0}]}")?
+        let r_uncomp = try load_episode_bundle("/ep_uncomp")
+        assert(r_uncomp.is_err())
+        if r_uncomp is .Err(e) {
+            assert(e.message.contains("UNCOMPOSITED_FLASH_SAMPLES"))
+        }
+
+        // Case 2: flash_samples.json with composited: true -> passes
+        std.sys.Fs.make_dir_all("/ep_comp/clips")?
+        std.sys.write_text("/ep_comp/retention_cadence.json", make_minimal_cadence_json("ep_comp"))?
+        std.sys.write_text("/ep_comp/clips/ch01_s01_hook.png", "png")?
+        std.sys.write_text("/ep_comp/flash_samples.json", "{\"schema_version\":\"2.0.0\",\"composited\":true,\"frame_samples\":[{\"t_ns\":0,\"mean_luminance\":0.2,\"red_ratio\":0.0}]}")?
+        let b_comp = load_episode_bundle("/ep_comp")?
+        assert(b_comp.timeline.frame_samples.len() == 1u64)
+
+        // Case 3: clips/ch01_*.png exists and flash_samples.json is missing -> fail closed
+        std.sys.Fs.make_dir_all("/ep_missing_fs/clips")?
+        std.sys.write_text("/ep_missing_fs/retention_cadence.json", make_minimal_cadence_json("ep_missing_fs"))?
+        std.sys.write_text("/ep_missing_fs/clips/ch01_s01_hook.png", "png")?
+        let r_missing = try load_episode_bundle("/ep_missing_fs")
+        assert(r_missing.is_err())
+        if r_missing is .Err(e) {
+            assert(e.message.contains("MISSING_FLASH_SAMPLES"))
+        }
+    }
+}
+
+test "live cross-check detects beat_grid_bpm and chapters count/id/start/duration drift" {
+    let sec = bs.timing.NS_PER_SEC
+    let b = make_selftest_bundle()
+    b.timeline.chapters = [
+        bs.retention.ChapterSpan { id: "ch-01", start_ns: 0u64, duration_ns: 90u64 * sec },
+        bs.retention.ChapterSpan { id: "ch-02", start_ns: 90u64 * sec, duration_ns: 90u64 * sec },
+    ]
+    let lint_ok = std.json.encode(b.lint)
+    let layout_ok = "[{\"frame\":0,\"frame_w\":1920.0,\"frame_h\":1080.0,\"elements\":[{\"id\":\"t\",\"role\":\"title\",\"x\":100.0,\"y\":60.0,\"w\":600.0,\"h\":60.0}]}]"
+
+    // Baseline matching live timeline passes
+    let ok_tl = b.timeline.clone()
+    assert(cross_check_live_strings(b, lint_ok, layout_ok, make_live_cadence_json(b, ok_tl)).is_empty())
+
+    // Drift in beat_grid_bpm
+    let bpm_tl = b.timeline.clone()
+    bpm_tl.beat_grid_bpm = 128.0
+    let bpm_errs = cross_check_live_strings(b, lint_ok, layout_ok, make_live_cadence_json(b, bpm_tl))
+    assert(has_error_containing(bpm_errs, "beat_grid_bpm mismatch"))
+
+    // Drift in chapters count
+    let cnt_tl = b.timeline.clone()
+    cnt_tl.chapters = [bs.retention.ChapterSpan { id: "ch-01", start_ns: 0u64, duration_ns: 90u64 * sec }]
+    let cnt_errs = cross_check_live_strings(b, lint_ok, layout_ok, make_live_cadence_json(b, cnt_tl))
+    assert(has_error_containing(cnt_errs, "chapters count mismatch"))
+
+    // Drift in chapter ID
+    let id_tl = b.timeline.clone()
+    id_tl.chapters[1].id = "ch-02-renamed"
+    let id_errs = cross_check_live_strings(b, lint_ok, layout_ok, make_live_cadence_json(b, id_tl))
+    assert(has_error_containing(id_errs, "chapters[1] mismatch"))
+
+    // Drift in chapter start_ns
+    let start_tl = b.timeline.clone()
+    start_tl.chapters[1].start_ns = 92u64 * sec
+    let start_errs = cross_check_live_strings(b, lint_ok, layout_ok, make_live_cadence_json(b, start_tl))
+    assert(has_error_containing(start_errs, "chapters[1] mismatch"))
+
+    // Drift in chapter duration_ns
+    let dur_tl = b.timeline.clone()
+    dur_tl.chapters[0].duration_ns = 88u64 * sec
+    let dur_errs = cross_check_live_strings(b, lint_ok, layout_ok, make_live_cadence_json(b, dur_tl))
+    assert(has_error_containing(dur_errs, "chapters[0] mismatch"))
+}

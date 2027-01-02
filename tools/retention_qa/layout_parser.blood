@@ -93,24 +93,45 @@ pub fn parse_dump_layout_json(raw: str) -> DumpLayoutTimeline fails { std.json.B
     std.json.decode<DumpLayoutTimeline>(raw)?
 }
 
-/// Analyzes all flash-producing timestamps in a sliding 1-second window (`1_000_000_000 ns`).
+/// Analyzes flash safety across separated streams in a sliding 1-second window (`1_000_000_000 ns`):
+///   1. Declared flash cues (`ev.causes_flash == true`)
+///   2. Discrete event luminance stream (`ev.mean_luminance >= 0.0` when `ev.frame_samples.is_empty()`)
+///   3. Per-event multi-frame `ev.frame_samples` streams (each analyzed independently)
+///   4. Top-level multi-frame `frame_samples` stream (analyzed independently, never interleaved with events)
+/// Reports the worst-case `max_flashes_per_sec` across streams.
 /// Enforces WCAG 2.3.1: `<= 2` flashes/s (strictly never `> 3`).
 /// Flags `./scripts/bloodshot image flash-limit --mode contrast` remediation when approaching or exceeding limit.
-pub fn analyze_flash_safety(events: Vec<DumpLayoutEvent>) -> FlashSafetyReport {
+pub fn analyze_flash_safety_streams(
+    events: Vec<DumpLayoutEvent>,
+    frame_samples: Vec<PixelFlashSample>,
+) -> FlashSafetyReport {
     let flash_ts: Vec<u64> = []
-    let px_samples: Vec<PixelFlashSample> = []
+    let event_px_samples: Vec<PixelFlashSample> = []
+    let max_c: u64 = 0u64
+    let peak_ns: u64 = 0u64
+    let has_any_px_samples = false
+
     for ev in events {
         if ev.causes_flash {
             flash_ts.push(ev.t_ns)
         }
         if !ev.frame_samples.is_empty() {
+            let ev_stream: Vec<PixelFlashSample> = []
             for fs in ev.frame_samples {
                 if fs.mean_luminance >= 0.0 {
-                    px_samples.push(fs)
+                    ev_stream.push(fs)
+                }
+            }
+            if !ev_stream.is_empty() {
+                has_any_px_samples = true
+                let ev_rep = analyze_pixel_luminance_flashes(ev_stream)
+                if ev_rep.max_flashes_per_sec > max_c {
+                    max_c = ev_rep.max_flashes_per_sec
+                    peak_ns = ev_rep.peak_window_start_ns
                 }
             }
         } else if ev.mean_luminance >= 0.0 {
-            px_samples.push(PixelFlashSample {
+            event_px_samples.push(PixelFlashSample {
                 t_ns: ev.t_ns,
                 mean_luminance: ev.mean_luminance,
                 red_ratio: ev.red_ratio,
@@ -118,8 +139,6 @@ pub fn analyze_flash_safety(events: Vec<DumpLayoutEvent>) -> FlashSafetyReport {
         }
     }
 
-    let max_c: u64 = 0u64
-    let peak_ns: u64 = 0u64
     for i in 0..flash_ts.len() {
         let start = flash_ts[i]
         let count: u64 = 0u64
@@ -133,7 +152,32 @@ pub fn analyze_flash_safety(events: Vec<DumpLayoutEvent>) -> FlashSafetyReport {
             peak_ns = start
         }
     }
-    if px_samples.is_empty() {
+
+    if !event_px_samples.is_empty() {
+        has_any_px_samples = true
+        let ev_px_rep = analyze_pixel_luminance_flashes(event_px_samples)
+        if ev_px_rep.max_flashes_per_sec > max_c {
+            max_c = ev_px_rep.max_flashes_per_sec
+            peak_ns = ev_px_rep.peak_window_start_ns
+        }
+    }
+
+    let top_frame_stream: Vec<PixelFlashSample> = []
+    for fs in frame_samples {
+        if fs.mean_luminance >= 0.0 {
+            top_frame_stream.push(fs)
+        }
+    }
+    if !top_frame_stream.is_empty() {
+        has_any_px_samples = true
+        let frame_rep = analyze_pixel_luminance_flashes(top_frame_stream)
+        if frame_rep.max_flashes_per_sec > max_c {
+            max_c = frame_rep.max_flashes_per_sec
+            peak_ns = frame_rep.peak_window_start_ns
+        }
+    }
+
+    if !has_any_px_samples {
         return FlashSafetyReport {
             max_flashes_per_sec: max_c,
             peak_window_start_ns: peak_ns,
@@ -141,11 +185,6 @@ pub fn analyze_flash_safety(events: Vec<DumpLayoutEvent>) -> FlashSafetyReport {
             approaching_limit: false,
             remediation: "MISSING_LUMINANCE_SAMPLES: 0 timeline events provide mean_luminance >= 0.0; sample real PNG luminance from clips/*.png before running retention QA",
         }
-    }
-    let px_rep = analyze_pixel_luminance_flashes(px_samples)
-    if px_rep.max_flashes_per_sec > max_c {
-        max_c = px_rep.max_flashes_per_sec
-        peak_ns = px_rep.peak_window_start_ns
     }
 
     let passed = max_c <= 2u64
@@ -166,6 +205,12 @@ pub fn analyze_flash_safety(events: Vec<DumpLayoutEvent>) -> FlashSafetyReport {
         approaching_limit: approaching,
         remediation,
     }
+}
+
+/// Analyzes flash-producing timestamps and pixel luminance streams across `events`
+/// (evaluating discrete event luminances and per-event `frame_samples` independently).
+pub fn analyze_flash_safety(events: Vec<DumpLayoutEvent>) -> FlashSafetyReport {
+    analyze_flash_safety_streams(events, [])
 }
 
 /// Per-frame pixel luminance & saturated-red sample for WCAG 2.3.1 pixel-level flash analysis.
@@ -192,8 +237,8 @@ pub fn build_bloodshot_flash_limit_cmd(in_dir: str, out_dir: str) -> Vec<str> {
 }
 
 /// Analyzes pixel-level frame luminance and saturated-red transitions against WCAG 2.3.1:
-/// flags transitions with `|dL| >= 0.10` (when darker frame `< 0.80`) or saturated-red delta `>= 0.20`
-/// across a sliding 1-second window (`<= 2` flashes/s, never `> 3`).
+/// flags transitions with `|dL| >= 0.10` (when darker frame `< 0.80`) or saturated-red area
+/// transition `max_red >= 0.25 && |dR| >= 0.20` across a sliding 1-second window (`<= 2` flashes/s, never `> 3`).
 pub fn analyze_pixel_luminance_flashes(samples: Vec<PixelFlashSample>) -> FlashSafetyReport {
     let ordered: Vec<PixelFlashSample> = samples.clone()
     let n = ordered.len()
@@ -228,7 +273,7 @@ pub fn analyze_pixel_luminance_flashes(samples: Vec<PixelFlashSample>) -> FlashS
             prev.red_ratio - cur.red_ratio
         }
         let max_red = if cur.red_ratio > prev.red_ratio { cur.red_ratio } else { prev.red_ratio }
-        let red_flash = dr >= 0.20 && max_red >= 0.80
+        let red_flash = max_red >= 0.25 && dr >= 0.20
 
         if general_flash || red_flash {
             flash_ts.push(cur.t_ns)
