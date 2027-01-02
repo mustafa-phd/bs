@@ -71,7 +71,7 @@ priv fn glyph_data_range_checked(font: TtfFont, gid: u64) -> (u64, u64) fails { 
     (o0, o1)
 }
 
-priv fn decode_simple_glyph(b: [u8], pos: u64, end_limit: u64, n_contours: u64) -> Vec<Vec<GlyphPoint>> fails { TtfGlyfError } {
+priv fn decode_simple_glyph(font: TtfFont, gid: u64, b: [u8], pos: u64, end_limit: u64, n_contours: u64) -> Vec<Vec<GlyphPoint>> fails { TtfGlyfError } {
     if n_contours == 0u64 || n_contours > 4096u64 {
         fail TtfGlyfError { code: "GLYF_BAD_CONTOURS", message: "invalid simple glyph contour count $n_contours" }
     }
@@ -144,13 +144,14 @@ priv fn decode_simple_glyph(b: [u8], pos: u64, end_limit: u64, n_contours: u64) 
         }
         ys.push(y_acc.to_f64())
     }
+    let (dxs, dys) = ttf_gvar_glyph_deltas(font, gid, n_pts, xs, ys, ends)
     let contours: Vec<Vec<GlyphPoint>> = Vec.with_capacity(n_contours)
     let start = 0u64
     for end_pt in ends {
         let pts: Vec<GlyphPoint> = []
         for pi in start..=end_pt {
             if pi < n_pts {
-                pts.push(GlyphPoint { x: xs[pi], y: ys[pi], on_curve: (flags[pi] % 2u8) == 1u8 })
+                pts.push(GlyphPoint { x: xs[pi] + dxs[pi], y: ys[pi] + dys[pi], on_curve: (flags[pi] % 2u8) == 1u8 })
             }
         }
         contours.push(pts)
@@ -159,11 +160,23 @@ priv fn decode_simple_glyph(b: [u8], pos: u64, end_limit: u64, n_contours: u64) 
     contours
 }
 
-priv fn decode_composite_glyph(font: TtfFont, b: [u8], pos: u64, end_limit: u64, depth: u64) -> Vec<Vec<GlyphPoint>> fails { TtfGlyfError } {
+@derive(Copy)
+priv struct CompRecord {
+    sub_gid: u64
+    args_xy: bool
+    dx: f64
+    dy: f64
+    m00: f64
+    m01: f64
+    m10: f64
+    m11: f64
+}
+
+priv fn decode_composite_glyph(font: TtfFont, gid: u64, b: [u8], pos: u64, end_limit: u64, depth: u64) -> Vec<Vec<GlyphPoint>> fails { TtfGlyfError } {
     if pos > end_limit || end_limit - pos < 10u64 {
         fail TtfGlyfError { code: "GLYF_TRUNCATED_COMPOSITE_HEADER", message: "composite glyph header truncated" }
     }
-    let contours: Vec<Vec<GlyphPoint>> = []
+    let comps: Vec<CompRecord> = []
     let cur = pos + 10u64
     let more = true
     while more {
@@ -212,13 +225,21 @@ priv fn decode_composite_glyph(font: TtfFont, b: [u8], pos: u64, end_limit: u64,
             m11 = read_i16_in(b, cur + 6u64, end_limit)?.to_f64() / 16384.0
             cur += 8u64
         }
-        let sub = ttf_decode_glyph_checked(font, sub_gid, depth + 1u64)?
+        comps.push(CompRecord { sub_gid, args_xy, dx, dy, m00, m01, m10, m11 })
+    }
+    let (cdx, cdy) = ttf_gvar_glyph_deltas(font, gid, comps.len(), [], [], [])
+    let contours: Vec<Vec<GlyphPoint>> = []
+    for ci in 0u64..comps.len() {
+        let cr = comps[ci]
+        let tdx = if cr.args_xy { cr.dx + cdx[ci] } else { cr.dx }
+        let tdy = if cr.args_xy { cr.dy + cdy[ci] } else { cr.dy }
+        let sub = ttf_decode_glyph_checked(font, cr.sub_gid, depth + 1u64)?
         for c in sub.contours {
             let tc: Vec<GlyphPoint> = Vec.with_capacity(c.len())
             for pt in c {
                 tc.push(GlyphPoint {
-                    x: pt.x * m00 + pt.y * m10 + dx,
-                    y: pt.x * m01 + pt.y * m11 + dy,
+                    x: pt.x * cr.m00 + pt.y * cr.m10 + tdx,
+                    y: pt.x * cr.m01 + pt.y * cr.m11 + tdy,
                     on_curve: pt.on_curve,
                 })
             }
@@ -242,12 +263,12 @@ pub fn ttf_decode_glyph_checked(font: TtfFont, gid: u64, depth: u64) -> GlyphOut
     }
     let nc = read_i16_in(b, pos, end_limit)?
     if nc > 0i64 {
-        return GlyphOutline { contours: decode_simple_glyph(b, pos, end_limit, nc.to_u64())?, advance: adv }
+        return GlyphOutline { contours: decode_simple_glyph(font, gid, b, pos, end_limit, nc.to_u64())?, advance: adv }
     }
     if nc >= 0i64 {
         return GlyphOutline { contours: [], advance: adv }
     }
-    GlyphOutline { contours: decode_composite_glyph(font, b, pos, end_limit, depth)?, advance: adv }
+    GlyphOutline { contours: decode_composite_glyph(font, gid, b, pos, end_limit, depth)?, advance: adv }
 }
 
 /// Decodes a TrueType glyph (both simple and composite) into font-unit quadratic Bezier contours.

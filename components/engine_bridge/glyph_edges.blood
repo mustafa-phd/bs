@@ -125,21 +125,40 @@ priv fn flatten_outline_edges(
     edges
 }
 
-priv fn map_spec_to_gid(font: TtfFont, item: ShapedGlyphSpec, mirror_punct: bool) -> u64 {
+priv fn map_spec_to_gids(font: TtfFont, item: ShapedGlyphSpec, mirror_punct: bool) -> Vec<u64> {
     let cp = if mirror_punct { mirror_rtl_punct(item.cp) } else { item.cp }
     let bg = ttf_cmap_lookup(font, cp)
+    if bg == 0u64 { return [0u64] }
     match item.form {
-        .Init => ttf_gsub_single(font, font.init_lookup_off, bg)
-        .Medi => ttf_gsub_single(font, font.medi_lookup_off, bg)
-        .Fina => ttf_gsub_single(font, font.fina_lookup_off, bg)
-        .Isol => bg
+        .Init => {
+            if !font.init_lookup_offs.is_empty() {
+                ttf_apply_gsub_lookups(font, font.init_lookup_offs, [bg])
+            } else {
+                [ttf_gsub_single(font, font.init_lookup_off, bg)]
+            }
+        }
+        .Medi => {
+            if !font.medi_lookup_offs.is_empty() {
+                ttf_apply_gsub_lookups(font, font.medi_lookup_offs, [bg])
+            } else {
+                [ttf_gsub_single(font, font.medi_lookup_off, bg)]
+            }
+        }
+        .Fina => {
+            if !font.fina_lookup_offs.is_empty() {
+                ttf_apply_gsub_lookups(font, font.fina_lookup_offs, [bg])
+            } else {
+                [ttf_gsub_single(font, font.fina_lookup_off, bg)]
+            }
+        }
+        .Isol => [bg]
     }
 }
 
 /// Shapes a UTF-8 Arabic/mixed RTL line into visual left-to-right glyph IDs.
-/// Applies `ttf_apply_rlig` (e.g. Lam-Alef ligatures) strictly inside RTL runs while
+/// Applies all ordered `init`/`medi`/`fina` and `rlig` lookups strictly inside RTL runs while
 /// keeping embedded LTR digits, signed numbers, ranges, and multi-word Latin phrases
-/// strictly left-to-right and mirroring brackets in RTL runs.
+/// strictly left-to-right and mirroring brackets/guillemets in RTL runs.
 pub fn shape_text_to_visual_gids(font: TtfFont, text: str) -> Vec<u64> {
     let logical = shape_arabic_logical(text)
     if logical.is_empty() { return [] }
@@ -148,12 +167,16 @@ pub fn shape_text_to_visual_gids(font: TtfFont, text: str) -> Vec<u64> {
     for run in runs {
         if run.dir == .Ltr {
             for spec in run.specs {
-                out.push(map_spec_to_gid(font, spec, false))
+                for g in map_spec_to_gids(font, spec, false) {
+                    out.push(g)
+                }
             }
         } else {
             let rtl_log: Vec<u64> = Vec.with_capacity(run.specs.len())
             for spec in run.specs {
-                rtl_log.push(map_spec_to_gid(font, spec, true))
+                for g in map_spec_to_gids(font, spec, true) {
+                    rtl_log.push(g)
+                }
             }
             let lig = ttf_apply_rlig(font, rtl_log)
             let m = lig.len()
@@ -172,7 +195,6 @@ priv fn rasterize_edges_mask(
     y0: u64,
     x1: u64,
     y1: u64,
-    bold: bool,
 ) -> Vec<f64> {
     let bw = x1 - x0
     let bh = y1 - y0
@@ -211,8 +233,8 @@ priv fn rasterize_edges_mask(
             for i in 0u64..nc {
                 wind += dirs[i]
                 if wind != 0i64 && i + 1u64 < nc {
-                    let sx0 = xs[i] - (if bold { 0.85 } else { 0.0 })
-                    let sx1 = xs[i + 1u64] + (if bold { 0.85 } else { 0.0 })
+                    let sx0 = xs[i]
+                    let sx1 = xs[i + 1u64]
                     let ix0 = std.num.max(x0, std.f64.floor(std.num.max(0.0, sx0)).to_u64())
                     let ix1 = std.num.min(x1, std.f64.ceil(std.num.max(0.0, sx1)).to_u64())
                     for px in ix0..ix1 {
@@ -260,8 +282,37 @@ priv fn measure_gids_width(font: TtfFont, gids: Vec<u64>, scale: f64) -> f64 {
     w
 }
 
+priv fn update_isolate_stack(mut stack: Vec<u32>, s: str) {
+    for ch in s.chars() {
+        let cp: u32 = ch
+        if cp == SHAPER_LRI || cp == SHAPER_RLI || cp == SHAPER_FSI {
+            stack.push(cp)
+        } else if cp == SHAPER_PDI && !stack.is_empty() {
+            let _ = stack.pop() catch { NotFound => 0u32 }
+        }
+    }
+}
+
+priv fn close_isolates(s: str, depth: u64) -> str {
+    if depth == 0u64 { return s.clone() }
+    let out = s.clone()
+    for _ in 0u64..depth {
+        std.text.push_scalar(mut out, SHAPER_PDI)
+    }
+    out
+}
+
+priv fn reopen_isolates(stack: Vec<u32>) -> str {
+    let out = ""
+    for cp in stack {
+        std.text.push_scalar(mut out, cp)
+    }
+    out
+}
+
 /// Wraps UTF-8 text at word boundaries so each line fits within `max_text_w` at `scale`,
-/// keeping rendered glyphs at `>= MIN_SAFE_TEXT_PT`.
+/// keeping rendered glyphs at `>= MIN_SAFE_TEXT_PT` and closing/reopening active
+/// `LRI`, `RLI`, and `FSI` BiDi isolate spans cleanly across wrapped lines.
 priv fn wrap_text_lines(font: TtfFont, text: str, scale: f64, max_text_w: f64) -> Vec<str> {
     let trimmed = text.trim()
     if trimmed.is_empty() { return [] }
@@ -270,24 +321,32 @@ priv fn wrap_text_lines(font: TtfFont, text: str, scale: f64, max_text_w: f64) -
     for raw_line in raw_lines {
         let words = raw_line.trim().split(" ")
         let cur = ""
+        let cur_stack: Vec<u32> = []
         for w in words {
             let wt = w.trim()
             if wt.is_empty() { continue }
             if cur.is_empty() {
                 cur = wt.clone()
+                update_isolate_stack(mut cur_stack, wt)
             } else {
                 let cand = "$cur $wt"
-                let cw = measure_gids_width(font, shape_text_to_visual_gids(font, cand), scale)
+                let cand_stack = cur_stack.clone()
+                update_isolate_stack(mut cand_stack, wt)
+                let cand_closed = close_isolates(cand, cand_stack.len())
+                let cw = measure_gids_width(font, shape_text_to_visual_gids(font, cand_closed), scale)
                 if cw <= max_text_w {
                     cur = cand
+                    cur_stack = cand_stack
                 } else {
-                    out.push(cur)
-                    cur = wt.clone()
+                    out.push(close_isolates(cur, cur_stack.len()))
+                    let prefix = reopen_isolates(cur_stack)
+                    cur = "$prefix$wt"
+                    update_isolate_stack(mut cur_stack, wt)
                 }
             }
         }
         if !cur.is_empty() {
-            out.push(cur)
+            out.push(close_isolates(cur, cur_stack.len()))
         }
     }
     if out.is_empty() { out.push(trimmed) }
