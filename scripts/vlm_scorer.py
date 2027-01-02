@@ -258,7 +258,8 @@ def run_single(args: argparse.Namespace) -> int:
             image_path, "", cache_dir, mv, mem_cache, repo_root=repo_root
         )
         sim, neg_hit = score_features_against_prompt(
-            rec, image_path, args.prompt, negatives, args.seed, repo_root=repo_root
+            rec, image_path, args.prompt, negatives, args.seed,
+            repo_root=repo_root, scoring_mode=getattr(args, "mode", "plate"),
         )
     except _SCORER_ERRORS as exc:
         sys.stderr.write(f"vlm_scorer error: {exc}\n")
@@ -310,9 +311,13 @@ def run_batch(args: argparse.Namespace) -> int:
         sys.stderr.write(f"vlm_scorer batch error: {exc}\n")
         return 1
 
+    default_mode = str(payload.get("mode") or getattr(args, "mode", "plate"))
+    if default_mode not in ("plate", "clip"):
+        sys.stderr.write(f"vlm_scorer batch error: unsupported mode {default_mode!r}\n")
+        return 1
     mem_cache: dict[tuple[str, str], dict[str, Any]] = {}
     sha_cache: dict[str, str] = {}
-    prepared: list[tuple[str, str, str, str, str, list[str], bool]] = []
+    prepared: list[tuple[str, str, str, str, str, list[str], bool, str]] = []
     uncached_unique: list[tuple[str, str]] = []
     queued_shas: set[str] = set()
     unique_encoded = cache_hits = 0
@@ -359,9 +364,13 @@ def run_batch(args: argparse.Namespace) -> int:
                     was_cached = True
             cache_hits += int(was_cached)
             unique_encoded += int(not was_cached)
-            prepared.append(
-                (sid, raw_img, res_img, sha, prompt, list(raw_negs), was_cached)
-            )
+            item_mode = str(item.get("mode") or default_mode)
+            if item_mode not in ("plate", "clip"):
+                raise ValueError(f"unsupported mode {item_mode!r}")
+            prepared.append((
+                sid, raw_img, res_img, sha, prompt,
+                list(raw_negs), was_cached, item_mode,
+            ))
         except _SCORER_ERRORS as exc:
             sys.stderr.write(f"vlm_scorer error on '{sid}' ({raw_img}): {exc}\n")
             return 1
@@ -377,9 +386,15 @@ def run_batch(args: argparse.Namespace) -> int:
             rt = get_runtime(repo_root)
             prev_defer = rt._defer_text_cache_flush
             rt._defer_text_cache_flush = True
-        for sid, img_p, res_img, sha, prompt, negs, was_cached in prepared:
+        for sid, img_p, res_img, sha, prompt, negs, was_cached, item_mode in prepared:
             sim, neg_hit = score_features_against_prompt(
-                mem_cache[(mv, sha)], res_img, prompt, negs, seed, repo_root=repo_root
+                mem_cache[(mv, sha)],
+                res_img,
+                prompt,
+                negs,
+                seed,
+                repo_root=repo_root,
+                scoring_mode=item_mode,
             )
             results.append({
                 "shot_id": sid, "image": img_p, "similarity": sim,
@@ -411,6 +426,12 @@ def main() -> int:
     ):
         p.add_argument(flag, default="", help=h)
     p.add_argument("--seed", type=int, default=DEFAULT_SEED, help="Deterministic seed")
+    p.add_argument(
+        "--mode",
+        choices=("plate", "clip"),
+        default="plate",
+        help="Scoring mode: plate (default) or clip (rendered stylized clips)",
+    )
     p.add_argument("--json", action="store_true", help="Emit JSON output")
     args = p.parse_args()
     if args.manifest_batch:

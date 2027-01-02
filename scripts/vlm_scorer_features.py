@@ -272,6 +272,7 @@ def score_features_against_prompt(
     negatives: list[str],
     seed: int,
     repo_root: str | None = None,
+    scoring_mode: str = "plate",
 ) -> tuple[float, str]:
     del seed  # ONNX CPU inference is strictly deterministic
     if not is_real_vlm_record(rec):
@@ -300,5 +301,5 @@ def score_features_against_prompt(
 
     embedding = rec["embedding"]
     return score_embedding_against_prompt(
-        embedding, prompt, negatives, repo_root=repo_root
+        embedding, prompt, negatives, repo_root=repo_root, scoring_mode=scoring_mode
     )
