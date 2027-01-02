@@ -219,7 +219,7 @@ videos/<video-name>/
   - **Subtitles**: `3.0%–3.5%` of `H` (bold `700`/`800`).
   - **Body & Bullets**: `2.5%–2.9%` of `H` (`<= 2/3` of title size, single-line bullets).
   - **Micro-labels / Ticks Floor**: `>= 2.1%` of `H`.
-  - **Repository Point-Grid Mappings**: `standards/contract.v1.json#i3_mobile_preview`, `components/tokens/tokens.blood`, `components/rtl_qc/typography_profile.blood`, and `tools/standards_qc/image_validator.blood` enforce the unified documentary typography scale (`22.5–26.25pt` titles and `>= 11.25pt` minimum text on the `1080p` / `960x540` logical point grid; `1px = 0.75pt` at `720p`, with explicit documentary vs. thumbnail layout profiles in `components/rtl_qc/typography_profile.blood`).
+  - **Repository Point-Grid Mappings**: `standards/contract.v1.json#i3_mobile_preview`, `components/tokens/tokens.blood`, `components/rtl_qc/typography_profile.blood`, and `tools/standards_qc/image_validator.blood` enforce the unified documentary typography scale (`22.5–26.25pt` titles and `>= 11.25pt` minimum text on the `1080p` / `960x540` logical point grid; `1px = 0.75pt` at `720p`, with explicit `Documentary` and `Legacy` profiles in `components/rtl_qc/typography_profile.blood`).
   - **Anti-Squish Rule**: No horizontal squishing (`scaleX` strictly audited with `>= 0.90` floor in `components/layout/overlay_audit.blood`).
 - **Bundled Variable Arabic Fonts (`assets/fonts/`, `components/typography/fonts.blood`)**:
   - **Default across workspace**: `Noto Kufi Arabic` (`assets/fonts/NotoKufiArabic[wght].ttf`, weights `100..900`).
