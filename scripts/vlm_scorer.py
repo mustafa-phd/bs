@@ -16,6 +16,11 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
+from vlm_io import (  # noqa: E402
+    read_bounded_json_file as _read_bounded_json_file,
+    resolve_contained_path as _resolve_contained_path,
+    validate_cache_file_path as _validate_cache_file_path,
+)
 from vlm_onnx_backend import ONNX_MODEL_VERSION, VlmUnavailableError, get_runtime  # noqa: E402
 from vlm_scorer_features import (  # noqa: E402
     DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_PLATE_BYTES, GRID_H, GRID_W,
@@ -43,73 +48,6 @@ _SCORER_ERRORS = (
     OSError, ValueError, TypeError, KeyError,
     VlmUnavailableError, Image.DecompressionBombError, UnidentifiedImageError,
 )
-
-
-def _read_bounded_json_file(path: str, max_bytes: int, *, label: str) -> Any:
-    st = os.stat(path)
-    if not stat.S_ISREG(st.st_mode):
-        raise ValueError(f"{label} is not a regular file: {path}")
-    if st.st_size > max_bytes:
-        raise ValueError(f"{label} ({st.st_size} B) exceeds byte cap ({max_bytes} B)")
-    with open(path, encoding="utf-8") as f:
-        return json.load(f)
-
-
-def _canonical_repo_root(repo_root: str | None) -> tuple[str, str]:
-    raw_root = repo_root if repo_root else os.getcwd()
-    abs_root = os.path.abspath(raw_root)
-    real_root = os.path.realpath(abs_root)
-    if not os.path.isdir(real_root):
-        raise ValueError(f"repo-root is not an existing directory: {raw_root}")
-    return abs_root, real_root
-
-
-def _resolve_contained_path(raw_path: str, repo_root: str | None, *, label: str) -> str:
-    if not isinstance(raw_path, str) or not raw_path.strip():
-        raise ValueError(f"invalid {label} path")
-    abs_root, real_root = _canonical_repo_root(repo_root)
-    is_abs = os.path.isabs(raw_path)
-    candidate = raw_path if is_abs else os.path.join(real_root, raw_path)
-    real_path = os.path.realpath(candidate)
-    try:
-        common = os.path.commonpath([real_root, real_path])
-    except ValueError as exc:
-        raise ValueError(f"{label} escapes repo-root: {raw_path}") from exc
-    if common != real_root:
-        raise ValueError(f"{label} escapes repo-root: {raw_path}")
-    if is_abs:
-        if candidate == abs_root or candidate.startswith(abs_root + os.sep):
-            rel_part = candidate[len(abs_root) :].lstrip(os.sep)
-        elif candidate == real_root or candidate.startswith(real_root + os.sep):
-            rel_part = candidate[len(real_root) :].lstrip(os.sep)
-        else:
-            raise ValueError(f"{label} traverses symlink or escapes root: {raw_path}")
-    else:
-        rel_part = raw_path
-    cur = real_root
-    for part in rel_part.split(os.sep):
-        if not part or part == ".":
-            continue
-        if part == "..":
-            cur = os.path.dirname(cur)
-            try:
-                if os.path.commonpath([real_root, cur]) != real_root:
-                    raise ValueError(f"{label} escapes repo-root: {raw_path}")
-            except ValueError as exc:
-                raise ValueError(f"{label} escapes repo-root: {raw_path}") from exc
-            continue
-        cur = os.path.join(cur, part)
-        if os.path.islink(cur):
-            raise ValueError(f"symlink not allowed for {label}: {raw_path}")
-    return real_path
-
-
-def _validate_cache_file_path(path: str, repo_root: str | None) -> str:
-    if repo_root is not None:
-        return _resolve_contained_path(path, repo_root, label="cache file")
-    if os.path.islink(path):
-        raise ValueError(f"symlink not allowed for cache file: {path}")
-    return path
 
 
 def _safe_key(s: str) -> str:

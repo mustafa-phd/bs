@@ -1,0 +1,186 @@
+/// Unit tests for Wave 3B retention QA features: stills-only deferral, decoupled luminance
+/// live cross-check, `flash_samples.json` WCAG 2.3.1 violation detection, and SRT cue alignment.
+namespace bs.retention_qa
+
+priv fn make_live_cadence_json(b: RetentionQaBundle, live_tl: DumpLayoutTimeline) -> str {
+    let cad = RetentionCadenceFile {
+        schema_version: "1.0.0",
+        video_slug: b.video_slug.clone(),
+        duration_ns: live_tl.duration_ns,
+        fps: live_tl.fps,
+        beat_grid_bpm: live_tl.beat_grid_bpm,
+        timeline: .Some(live_tl.clone()),
+        open_loops: b.open_loops.clone(),
+        motion_cues: b.motion_cues.clone(),
+        camera_lighting_shifts: b.camera_lighting_shifts.clone(),
+        ending_guard_s: b.ending_guard_s,
+        r5_exempt_cues: b.r5_exempt_cues.clone(),
+        r5_editorial_waivers: b.timeline.r5_editorial_waivers.clone(),
+    }
+    std.json.encode(cad)
+}
+
+test "stills_only_audio_deferral_and_fail_closed_media_detection" {
+    provide { std.sys.Host } {
+        let base = "/tmp/bs_wave3b_stills_test"
+        let clips = std.path.join(base, "clips")
+        let stems = std.path.join(base, "stems")
+        let exports = std.path.join(base, "exports")
+        std.sys.Fs.make_dir_all(clips)?
+        std.sys.Fs.make_dir_all(stems)?
+        std.sys.Fs.make_dir_all(exports)?
+        let png_path = std.path.join(clips, "ch01_s01.png")
+        let mp4_path = std.path.join(exports, "preview.mp4")
+        let wav_path = std.path.join(stems, "narration.wav")
+        let m4a_path = std.path.join(clips, "mix.m4a")
+        if (std.sys.Fs.exists(mp4_path) ?? false) { std.sys.Fs.remove(mp4_path)? }
+        if (std.sys.Fs.exists(wav_path) ?? false) { std.sys.Fs.remove(wav_path)? }
+        if (std.sys.Fs.exists(m4a_path) ?? false) { std.sys.Fs.remove(m4a_path)? }
+        std.sys.Fs.write(png_path, std.bytes.of_str("png"))?
+
+        // Default (flag false) is always fail-closed.
+        assert(!is_episode_stills_only_audio_deferrable(base, false))
+        // Flag true + stills only -> deferrable.
+        assert(is_episode_stills_only_audio_deferrable(base, true))
+
+        // Any .mp4 in exports/ disables deferral.
+        std.sys.Fs.write(mp4_path, std.bytes.of_str("mp4"))?
+        assert(!is_episode_stills_only_audio_deferrable(base, true))
+        std.sys.Fs.remove(mp4_path)?
+
+        // Any .wav in stems/ disables deferral.
+        std.sys.Fs.write(wav_path, std.bytes.of_str("wav"))?
+        assert(!is_episode_stills_only_audio_deferrable(base, true))
+        std.sys.Fs.remove(wav_path)?
+
+        // Any .m4a in clips/ disables deferral.
+        std.sys.Fs.write(m4a_path, std.bytes.of_str("m4a"))?
+        assert(!is_episode_stills_only_audio_deferrable(base, true))
+        std.sys.Fs.remove(m4a_path)?
+
+        // Gate fails closed without deferral when provenance is empty, passes with audio_deferred=true.
+        let b_strict = make_selftest_bundle()
+        b_strict.audio.source_media_path = ""
+        b_strict.audio.source_sha256 = ""
+        b_strict.audio.measured_at = ""
+        b_strict.audio.measurement_tool = ""
+        let r_strict = run_retention_qa_gate(b_strict)
+        assert(!r_strict.passed)
+
+        let b_def = make_selftest_bundle()
+        b_def.audio.source_media_path = ""
+        b_def.audio.source_sha256 = ""
+        b_def.audio.measured_at = ""
+        b_def.audio.measurement_tool = ""
+        b_def.audio_deferred = true
+        let r_def = run_retention_qa_gate(b_def)
+        assert(r_def.passed)
+        let has_warn = false
+        for w in r_def.warnings {
+            if w.contains("NON-RELEASE STILLS-ONLY AUDIO DEFERRAL") {
+                has_warn = true
+            }
+        }
+        assert(has_warn)
+    }
+}
+
+test "decoupled_luminance_live_crosscheck" {
+    let b = make_selftest_bundle()
+    assert(!b.timeline.events.is_empty())
+    let first_id = b.timeline.events[0].id.clone()
+    b.timeline.events[0].mean_luminance = 0.42
+    b.hydrated_luminance_event_ids = [first_id]
+
+    let live_tl = b.timeline.clone()
+    live_tl.events[0].mean_luminance = -1.0
+    let live_json = make_live_cadence_json(b, live_tl)
+
+    // Hydrated event ID is tolerated without calling shot_gate hydration in live_crosscheck.
+    let ok_errs: Vec<str> = []
+    check_live_timeline_str(b, "live", live_json, mut ok_errs)
+    assert(ok_errs.is_empty())
+
+    // Without hydrated_luminance_event_ids, a real luminance mismatch is still rejected.
+    let b_unhydrated = make_selftest_bundle()
+    b_unhydrated.timeline.events[0].mean_luminance = 0.42
+    let bad_errs: Vec<str> = []
+    check_live_timeline_str(b_unhydrated, "live", live_json, mut bad_errs)
+    assert(!bad_errs.is_empty())
+}
+
+test "flash_samples_json_detects_intra_shot_wcag_violation" {
+    let raw = """
+{"frame_samples":[{"t_ns":0,"mean_luminance":0.05,"red_ratio":0.0},{"t_ns":100000000,"mean_luminance":0.85,"red_ratio":0.0},{"t_ns":200000000,"mean_luminance":0.05,"red_ratio":0.0},{"t_ns":300000000,"mean_luminance":0.85,"red_ratio":0.0},{"t_ns":400000000,"mean_luminance":0.05,"red_ratio":0.0},{"t_ns":500000000,"mean_luminance":0.85,"red_ratio":0.0},{"t_ns":600000000,"mean_luminance":0.05,"red_ratio":0.0}]}
+"""
+    let samples = parse_flash_samples_json(raw) catch { std.json.Bad { .. } => [] }
+    assert(samples.len() == 7u64)
+
+    let b = make_selftest_bundle()
+    b.timeline.frame_samples = samples
+    let r = run_retention_qa_gate(b)
+    assert(!r.passed)
+    let found_wcag = false
+    for e in r.safety_errors {
+        if e.contains("WCAG 2.3.1 flash safety failed") {
+            found_wcag = true
+        }
+    }
+    assert(found_wcag)
+}
+
+test "srt_cue_alignment_rejects_drift_over_1_5s" {
+    let dur = 10u64 * bs.timing.NS_PER_SEC
+    let chapters: Vec<bs.retention.ChapterSpan> = [bs.retention.ChapterSpan {
+        id: "ch01",
+        start_ns: 0u64,
+        duration_ns: dur,
+    }]
+
+    // Within 1.5s drift -> passes.
+    let ok_cues: Vec<ScriptNarrationCue> = [ScriptNarrationCue {
+        segment_id: "s01",
+        t_ns: 1000000000u64,
+        text_ar: "نص تجريبي",
+        chapter: 1u64,
+        end_ns: 9000000000u64,
+        srt_matched: true,
+    }]
+    assert(validate_srt_cue_alignment_against(ok_cues, dur, chapters).is_empty())
+
+    // 2.0s drift past episode duration -> fails with SRT_CUE_ALIGNMENT_DRIFT.
+    let drifted_cues: Vec<ScriptNarrationCue> = [ScriptNarrationCue {
+        segment_id: "s02",
+        t_ns: 8000000000u64,
+        text_ar: "نص متأخر",
+        chapter: 1u64,
+        end_ns: 12000000000u64,
+        srt_matched: true,
+    }]
+    let drift_errs = validate_srt_cue_alignment_against(drifted_cues, dur, chapters)
+    assert(!drift_errs.is_empty())
+    assert(drift_errs[0].contains("SRT_CUE_ALIGNMENT_DRIFT"))
+
+    // Live cross-check also catches SRT cue alignment drift against live timeline duration.
+    let b = make_selftest_bundle()
+    let live_dur = b.timeline.duration_ns
+    b.timeline.script_cues = [ScriptNarrationCue {
+        segment_id: "s_late",
+        t_ns: live_dur,
+        text_ar: "نص متأخر",
+        chapter: 1u64,
+        end_ns: live_dur + 3u64 * bs.timing.NS_PER_SEC,
+        srt_matched: true,
+    }]
+    let live_tl = b.timeline.clone()
+    let live_json = make_live_cadence_json(b, live_tl)
+    let live_errs: Vec<str> = []
+    check_live_timeline_str(b, "live", live_json, mut live_errs)
+    let found_live_srt = false
+    for e in live_errs {
+        if e.contains("SRT_CUE_ALIGNMENT_DRIFT") {
+            found_live_srt = true
+        }
+    }
+    assert(found_live_srt)
+}

@@ -98,12 +98,12 @@ build-release:
 BLOOD_MANIFEST_SRCS := workspace.blood $(wildcard package.lock)
 pkg_blood_srcs = $(filter-out %_tests.blood,$(wildcard $(addsuffix /*.blood,$(1)) $(addsuffix /*/*.blood,$(1)) $(addsuffix /*/*/*.blood,$(1))))
 
-BS_PREFLIGHT_PKGS := components/audio_qc_core components/cli_guard components/cli_runtime components/editorial_core components/engine_bridge components/layout components/motion components/params components/png components/rtl_qc components/scene components/security components/timing components/tokens components/typography components/visuals pipeline standards tools/preflight
+BS_PREFLIGHT_PKGS := components/audio_qc_core components/cli_guard components/cli_runtime components/editorial_core components/engine_bridge components/layout components/motion components/params components/png components/retention components/rtl_qc components/scene components/security components/timing components/tokens components/typography components/visuals pipeline standards tools/preflight
 BS_STANDARDS_QC_PKGS := components/audio_qc_core components/cli_guard components/cli_runtime components/editorial components/editorial_core components/layout components/motion components/params components/png components/rtl_qc components/scene components/security components/seo components/timing components/tokens components/typography components/visuals standards tools/standards_qc
-BS_LOOKDEV_PKGS := components/cli_guard components/cli_runtime components/editorial_core components/engine_bridge components/layout components/motion components/params components/png components/scene components/security components/timing components/tokens components/typography components/visuals tools/lookdev
+BS_LOOKDEV_PKGS := components/cli_guard components/cli_runtime components/editorial_core components/engine_bridge components/layout components/motion components/params components/png components/retention components/scene components/security components/timing components/tokens components/typography components/visuals tools/lookdev
 BS_SHOT_QC_PKGS := components/audio_qc_core components/cli_guard components/cli_runtime components/editorial_core components/layout components/motion components/params components/png components/rtl_qc components/scene components/security components/timing components/tokens components/typography components/visuals standards tools/shot_qc
 BS_EXPORT_PKGS := components/audio_qc_core components/cli_guard components/cli_runtime components/export components/params components/png components/scene components/security components/timing components/tokens standards
-BS_AUDIO_MASTER_PKGS := components/audio_master components/audio_qc_core components/cli_runtime components/params components/png components/scene components/security components/timing components/tokens standards
+BS_AUDIO_MASTER_PKGS := components/audio_master components/audio_qc_core components/cli_runtime components/editorial_core components/params components/png components/retention components/scene components/security components/timing components/tokens standards
 BS_MEDIA_PKGS := components/cli_runtime components/editorial_core components/media components/png components/security components/tokens
 BS_SEO_QC_PKGS := components/cli_runtime components/editorial components/editorial_core components/params components/png components/rtl_qc components/security components/seo components/timing components/tokens tools/seo_qc
 BS_BRAND_QC_PKGS := components/cli_runtime components/editorial_core components/png components/security components/tokens tools/brand_qc
@@ -128,7 +128,7 @@ endef
 CH01_DIR := videos/iraq-digital-govt/chapters
 CH01_PINNED_WAIVER_FLAGS := $(addprefix --allow-waived $(CH01_DIR)/,ch01_ishtar_reliefs_tex.blood:file_size_25kb ch01_ishtar_reliefs_tex.blood:line_count_450 ch01_overlays.blood:file_size_25kb ch01_props3d.blood:file_size_25kb ch01_render.blood:line_count_450 ch01_scene3d.blood:line_count_450 ch01_tests.blood:file_size_25kb ch01_tests.blood:line_count_450)
 # Genuinely active temporary non-Ch01 waivers (outside this disjoint slice)
-TEMP_PINNED_WAIVER_FLAGS := $(addprefix --allow-waived ,tools/seo_qc/thumbnail_checks.blood:line_count_450 tools/standards_qc/svg_validator.blood:line_count_450 scripts/vlm_scorer.py:line_count_450 tests/test_vlm_scorer_core.py:line_count_450 tests/test_vlm_scorer_security.py:line_count_450)
+TEMP_PINNED_WAIVER_FLAGS := $(addprefix --allow-waived ,tools/seo_qc/thumbnail_checks.blood:line_count_450 tools/standards_qc/svg_validator.blood:line_count_450 tests/test_vlm_scorer_core.py:line_count_450 tests/test_vlm_scorer_security.py:line_count_450)
 
 PREFLIGHT_BIN_FILES := $(addprefix $(QC_BIN_DIR)/,bs_preflight bs_standards_qc bs_lookdev bs_shot_qc bs_export bs_audio_master bs_retention_qa)
 QC_BIN_FILES := $(addprefix $(QC_BIN_DIR)/,bs_media bs_seo_qc bs_brand_qc)
@@ -225,7 +225,14 @@ preflight: standards test geom-qa
 	          [ -s "$$live_beat_grid" ] || { echo "ERROR: empty beat-grid" >&2; exit 1; }; \
 	          "$(QC_BIN_DIR)/bs_audio_master" beat-grid --manifest "$$live_beat_grid" >/dev/null; \
 	          for f in "$$ll" "$$ly" "$$lt"; do [ -s "$$f" ] || { echo "ERROR: empty $$f" >&2; exit 1; }; done; \
-	          "$(QC_BIN_DIR)/bs_retention_qa" audit --episode "$$ep_dir" --live-lint "$$ll" --live-layout "$$ly" --live-timeline "$$lt"; \
+	          ret_flags=(); \
+	          if [ "$${STRICT_MEDIA:-0}" != "1" ]; then \
+	            has_media=0; \
+	            for md in "$$ep_dir/clips" "$$ep_dir/exports"; do [ -d "$$md" ] && find "$$md" -maxdepth 1 -type f -name '*.mp4' -print -quit | grep -q . && has_media=1; done; \
+	            for ad in "$$ep_dir/stems" "$$ep_dir/clips" "$$ep_dir/exports"; do [ -d "$$ad" ] && find "$$ad" -maxdepth 1 -type f \( -name '*.wav' -o -name '*.m4a' \) -print -quit | grep -q . && has_media=1; done; \
+	            [ "$$has_media" -eq 0 ] && ret_flags+=(--allow-stills-only); \
+	          fi; \
+	          "$(QC_BIN_DIR)/bs_retention_qa" audit --episode "$$ep_dir" --live-lint "$$ll" --live-layout "$$ly" --live-timeline "$$lt" $${ret_flags[@]+"$${ret_flags[@]}"}; \
 	          if [ -z "$${FILM:-}" ]; then \
 	            "$(QC_BIN_DIR)/bs_preflight" preflight "$$ep_bin" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)" --lint-file "$$ll" --skip-dump-layout --report-out "$$pf_stage" $${sb[@]+"$${sb[@]}"}; \
 	          else \

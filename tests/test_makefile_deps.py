@@ -347,3 +347,94 @@ def test_makefile_enforces_fail_closed_qc_gates_and_real_scorers() -> None:
     assert '"$(QC_BIN_DIR)/bs_preflight" qa "$$ep_media"' in qc_recipe
 
 
+def test_makefile_wave3b_waiver_stills_only_and_bloodshot_cli(
+    tmp_path: pathlib.Path,
+) -> None:
+    makefile_text = MAKEFILE_PATH.read_text(encoding="utf-8")
+    assert "scripts/vlm_scorer.py:line_count_450" not in makefile_text
+
+    _, pf = _extract_target_recipe(makefile_text, "preflight")
+    for tok in ("--allow-stills-only", "STRICT_MEDIA", "*.mp4", "*.wav", "*.m4a"):
+        assert tok in pf
+    assert '"$(BLOODSHOT)" measure "$$ep_bin" --at' not in pf
+    assert "bloodshot measure" not in pf
+    assert '"$(QC_BIN_DIR)/bs_preflight" preflight' in pf
+
+    # Exercise stills-only media detection logic against a synthetic episode dir.
+    ep_dir = tmp_path / "ep"
+    for sub in ("clips", "stems", "exports"):
+        (ep_dir / sub).mkdir(parents=True)
+    (ep_dir / "clips" / "ch01_s01.png").write_bytes(b"png")
+
+    probe_sh = (
+        'set -euo pipefail; ep="$1"; f=(); '
+        'if [ "${STRICT_MEDIA:-0}" != "1" ]; then m=0; '
+        'for d in "$ep/clips" "$ep/exports"; do '
+        '[ -d "$d" ] && find "$d" -maxdepth 1 -type f -name "*.mp4" '
+        '-print -quit | grep -q . && m=1; done; '
+        'for d in "$ep/stems" "$ep/clips" "$ep/exports"; do '
+        '[ -d "$d" ] && find "$d" -maxdepth 1 -type f '
+        '\\( -name "*.wav" -o -name "*.m4a" \\) '
+        '-print -quit | grep -q . && m=1; done; '
+        '[ "$m" -eq 0 ] && f+=(--allow-stills-only); '
+        'fi; printf "%s" "${f[*]:-}"'
+    )
+
+    def _run_probe(env: dict[str, str] | None = None) -> str:
+        return subprocess.run(  # noqa: S603
+            ["/bin/bash", "-c", probe_sh, "_", str(ep_dir)],
+            env=env, capture_output=True, text=True, check=True,
+        ).stdout
+
+    assert _run_probe() == "--allow-stills-only"
+    assert _run_probe({"PATH": "/usr/bin:/bin", "STRICT_MEDIA": "1"}) == ""
+    (ep_dir / "exports" / "preview.mp4").write_bytes(b"mp4")
+    assert _run_probe() == ""
+    (ep_dir / "exports" / "preview.mp4").unlink()
+    (ep_dir / "stems" / "voice.wav").write_bytes(b"wav")
+    assert _run_probe() == ""
+
+    # Mock BLOODSHOT binary: rejects --at on measure, accepts `verify -- <bin>`.
+    log_file = tmp_path / "bloodshot_args.log"
+    mock_bs = tmp_path / "bloodshot"
+    mock_bs.write_text(
+        "#!/usr/bin/env bash\nset -euo pipefail\n"
+        f'printf "%s\\n" "$*" >> "{log_file}"\n'
+        'if [ "${1:-}" = "measure" ]; then\n'
+        '  for a in "$@"; do [ "$a" = "--at" ] && exit 64; done\n'
+        '  printf \'{"ssim":1.0,"psnr":99.0,"delta_e":0.0}\\n\'; exit 0\nfi\n'
+        'if [ "${1:-}" = "verify" ] && [ "${2:-}" = "--" ]; then\n'
+        '  printf \'{"status":"CLEAN","defects":[]}\\n\'; exit 0\nfi\nexit 65\n',
+        encoding="utf-8",
+    )
+    mock_bs.chmod(0o755)
+    assert subprocess.run(  # noqa: S603
+        [str(mock_bs), "measure", "ep_bin", "--at", "f0"],
+        capture_output=True, text=True, check=False,
+    ).returncode == 64
+
+    bs_preflight = REPO_ROOT / "target" / "qc-bins" / "bs_preflight"
+    if bs_preflight.is_file():
+        dummy_ep = tmp_path / "dummy_ep"
+        dummy_ep.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        dummy_ep.chmod(0o755)
+        lint_file = tmp_path / "lint.json"
+        lint_file.write_text('{"status":"CLEAN","defects":[]}\n', encoding="utf-8")
+        log_file.unlink(missing_ok=True)
+        cmd = [
+            str(bs_preflight), "preflight", str(dummy_ep), "f0", "0s", "1s",
+            "--lint-file", str(lint_file), "--skip-dump-layout",
+            "--report-out", str(tmp_path / "pf.json"),
+        ]
+        res = subprocess.run(  # noqa: S603
+            cmd,
+            env={"PATH": f"{tmp_path}:/usr/bin:/bin", "BLOODSHOT": str(mock_bs)},
+            capture_output=True, text=True, check=False,
+        )
+        assert res.returncode == 0, f"bs_preflight failed: {res.stdout}\n{res.stderr}"
+        recorded = log_file.read_text(encoding="utf-8")
+        assert f"verify -- {dummy_ep}" in recorded and "--at" not in recorded
+
+
+
+

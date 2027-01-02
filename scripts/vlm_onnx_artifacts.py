@@ -5,11 +5,16 @@ from __future__ import annotations
 
 import hashlib
 import os
-import stat
 import sys
 from pathlib import Path
 from urllib import parse as _urlparse
 from urllib import request as _urlreq
+
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from vlm_io import open_regular_nofollow_bytes, sha256_file_chunked  # noqa: E402
 
 MODEL_SUBDIR = "siglip-base-patch16-224-int8"
 HF_COMMIT = "4649052661e53c7000355844105f8a1792088239"
@@ -72,24 +77,9 @@ class _SafeRedirectHandler(_urlreq.HTTPRedirectHandler):
 
 def _open_regular_nofollow(path: Path, max_bytes: int) -> bytes:
     try:
-        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-    except OSError as exc:
-        raise VlmUnavailableError(f"vlm_unavailable: open {path}: {exc}") from exc
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise VlmUnavailableError(f"vlm_unavailable: not a regular file: {path}")
-        if st.st_size > max_bytes:
-            raise VlmUnavailableError(f"vlm_unavailable: {path} exceeds {max_bytes}")
-        chunks, total = [], 0
-        with os.fdopen(fd, "rb", closefd=False) as f:
-            while chunk := f.read(1024 * 1024):
-                if (total := total + len(chunk)) > max_bytes:
-                    raise VlmUnavailableError(f"vlm_unavailable: {path} exceeded cap")
-                chunks.append(chunk)
-        return b"".join(chunks)
-    finally:
-        os.close(fd)
+        return open_regular_nofollow_bytes(path, max_bytes, label=str(path))
+    except (OSError, ValueError) as exc:
+        raise VlmUnavailableError(f"vlm_unavailable: {exc}") from exc
 
 
 def _read_verified_artifact_bytes(
@@ -114,11 +104,7 @@ def _read_verified_artifact_bytes(
 
 
 def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        while chunk := f.read(1024 * 1024):
-            h.update(chunk)
-    return h.hexdigest()
+    return sha256_file_chunked(path)
 
 
 def _validate_model_dir_path(model_dir: Path, repo_root: str | None = None) -> Path:

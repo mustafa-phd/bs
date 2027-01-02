@@ -68,84 +68,6 @@ priv fn abs_f64(x: f64) -> f64 {
     if x < 0.0 { -x } else { x }
 }
 
-priv struct SrtCue { pub start_ns: u64, pub norm_text: str }
-
-priv fn parse_u64_opt(s: str) -> Option<u64> {
-    try { .Some(std.num.parse_u64(s.trim())?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
-}
-
-priv fn parse_srt_ts_ns(raw: str) -> Option<u64> {
-    let parts = raw.trim().split(":")
-    if parts.len() != 3u64 { return .None }
-    let .Some(hh) = parse_u64_opt(parts[0]) else { return .None }
-    let .Some(mm) = parse_u64_opt(parts[1]) else { return .None }
-    let sec_part = parts[2].trim().replace(".", ",")
-    let sm = sec_part.split(",")
-    if sm.len() != 2u64 { return .None }
-    let .Some(ss) = parse_u64_opt(sm[0]) else { return .None }
-    let .Some(ms) = parse_u64_opt(sm[1]) else { return .None }
-    .Some((((hh * 3600u64 + mm * 60u64 + ss) * 1000u64) + ms) * 1000000u64)
-}
-
-priv fn normalize_srt_text(raw: str) -> str {
-    let s = raw.replace("\u{2066}", "").replace("\u{2067}", "").replace("\u{2068}", "").replace("\u{2069}", "").replace("\u{200e}", "").replace("\u{200f}", "").replace("\u{feff}", "").replace("\r", " ").replace("\n", " ")
-    let out: Vec<str> = []
-    for tok in s.split(" ") {
-        let t = tok.trim()
-        if !t.is_empty() { out.push(t) }
-    }
-    let joined = std.text.join(out, " ")
-    while joined.ends_with("،") || joined.ends_with(".") || joined.ends_with(",") || joined.ends_with("؛") || joined.ends_with(":") {
-        let cut = if joined.ends_with("،") || joined.ends_with("؛") { 2u64 } else { 1u64 }
-        joined = joined[0..joined.len() - cut].trim()
-    }
-    joined
-}
-
-priv fn parse_srt_cues(raw: str) -> Vec<SrtCue> {
-    let cues: Vec<SrtCue> = []
-    let has_ts = false
-    let cur_ns = 0u64
-    let cur_lines: Vec<str> = []
-    for line in raw.lines() {
-        let t = line.trim().replace("\u{feff}", "")
-        if t.is_empty() {
-            if has_ts {
-                cues.push(SrtCue { start_ns: cur_ns, norm_text: normalize_srt_text(std.text.join(cur_lines, " ")) })
-                has_ts = false
-                cur_lines = []
-            }
-        } else if t.contains("-->") {
-            let lr = t.split("-->")
-            if lr.len() >= 2u64 {
-                if parse_srt_ts_ns(lr[0]) is .Some(ns) {
-                    cur_ns = ns
-                    has_ts = true
-                    cur_lines = []
-                }
-            }
-        } else if has_ts {
-            cur_lines.push(t)
-        }
-    }
-    if has_ts {
-        cues.push(SrtCue { start_ns: cur_ns, norm_text: normalize_srt_text(std.text.join(cur_lines, " ")) })
-    }
-    cues
-}
-
-priv fn match_srt_start_ns(seg_idx: u64, seg_text: str, srt_cues: Vec<SrtCue>) -> Option<u64> {
-    let needle = normalize_srt_text(seg_text)
-    if needle.is_empty() { return .None }
-    if seg_idx < srt_cues.len() && srt_cues[seg_idx].norm_text == needle {
-        return .Some(srt_cues[seg_idx].start_ns)
-    }
-    for c in srt_cues {
-        if c.norm_text == needle { return .Some(c.start_ns) }
-    }
-    .None
-}
-
 priv fn count_episode_clip_pngs(episode_dir: str) -> u64 needs { std.sys.Fs } {
     let clips_dir = std.path.join(episode_dir, "clips")
     if !(std.sys.Fs.exists(clips_dir) ?? false) { return 0u64 }
@@ -203,9 +125,18 @@ priv fn parse_shot_gate_contrast(raw: str) -> (Option<ContrastQaMetrics>, u64) f
 }
 
 /// Loads a real episode directory (`retention_cadence.json` + optional sidecars + `episode.json`
-/// + `script_segments.json`) into a `RetentionQaBundle`. Fails closed (never injects passing
-/// synthetic defaults) when `lint`, `audio`, or `contrast` measurements are absent.
+/// + `script_segments.json`) into a `RetentionQaBundle` with strict fail-closed defaults.
 pub fn load_episode_bundle(episode_dir: str) -> RetentionQaBundle needs { std.sys.Fs } fails { EpisodeLoadError } {
+    load_episode_bundle_with_options(episode_dir, false)?
+}
+
+/// Loads a real episode directory into a `RetentionQaBundle`, optionally deferring audio provenance
+/// and loudness checks ONLY when `allow_stills_only` is `true` and zero `.mp4`/`.wav`/`.m4a`
+/// files exist on disk under `stems/`, `clips/`, or `exports/`.
+pub fn load_episode_bundle_with_options(
+    episode_dir: str,
+    allow_stills_only: bool,
+) -> RetentionQaBundle needs { std.sys.Fs } fails { EpisodeLoadError } {
     let cadence_path = std.path.join(episode_dir, "retention_cadence.json")
     let cadence_raw = read_guarded_or_fail(cadence_path)?
 
@@ -245,11 +176,12 @@ pub fn load_episode_bundle(episode_dir: str) -> RetentionQaBundle needs { std.sy
 
     let audio = AudioQaMetrics { integrated_lufs: 0.0, true_peak_dbtp: 0.0, sample_rate_hz: 0u64, codec: "" }
     let audio_present = false
+    let audio_deferred = is_episode_stills_only_audio_deferrable(episode_dir, allow_stills_only)
     if cad.audio is .Some(_) {
         fail EpisodeLoadError { message: "INLINE_AUDIO_FORBIDDEN: $cadence_path must not embed inline audio self-attestation; provide external audio_qa.json" }
     }
     let audio_sidecar = std.path.join(episode_dir, "audio_qa.json")
-    if (std.sys.Fs.exists(audio_sidecar) ?? false) {
+    if !audio_deferred && (std.sys.Fs.exists(audio_sidecar) ?? false) {
         let a_raw = read_guarded_or_fail(audio_sidecar)?
         audio = std.json.decode<AudioQaMetrics>(a_raw) catch {
             std.json.Bad { .. } => {
@@ -266,6 +198,7 @@ pub fn load_episode_bundle(episode_dir: str) -> RetentionQaBundle needs { std.sy
 
     let contrast = ContrastQaMetrics { min_wcag22_ratio: 0.0, min_apca_abs_lc: 0.0, require_aaa: true }
     let contrast_present = false
+    let hydrated_ids: Vec<str> = []
     if cad.contrast is .Some(_) {
         fail EpisodeLoadError { message: "INLINE_CONTRAST_FORBIDDEN: $cadence_path must not embed inline contrast self-attestation; provide external shot_gate_report.json or contrast_qa.json" }
     }
@@ -281,12 +214,12 @@ pub fn load_episode_bundle(episode_dir: str) -> RetentionQaBundle needs { std.sy
         contrast_present = true
         if (std.sys.Fs.exists(shot_gate_sidecar) ?? false) {
             if (try read_guarded_or_fail(shot_gate_sidecar)) is .Ok(sg_raw) {
-                let _ = hydrate_timeline_luminance_from_shot_gate(mut tl, sg_raw)
+                hydrated_ids = hydrate_timeline_luminance_from_shot_gate_ids(mut tl, sg_raw)
             }
         }
     } else if (std.sys.Fs.exists(shot_gate_sidecar) ?? false) {
         let sg_raw = read_guarded_or_fail(shot_gate_sidecar)?
-        let _ = hydrate_timeline_luminance_from_shot_gate(mut tl, sg_raw)
+        hydrated_ids = hydrate_timeline_luminance_from_shot_gate_ids(mut tl, sg_raw)
         let (parsed_sg, measured_shots) = parse_shot_gate_contrast(sg_raw) catch {
             std.json.Bad { .. } => {
                 fail EpisodeLoadError { message: "invalid JSON in $shot_gate_sidecar" }
@@ -301,6 +234,22 @@ pub fn load_episode_bundle(episode_dir: str) -> RetentionQaBundle needs { std.sy
         if parsed_sg is .Some(cm) {
             contrast = cm
             contrast_present = true
+        }
+    }
+
+    let flash_sidecar = std.path.join(episode_dir, "flash_samples.json")
+    if (std.sys.Fs.exists(flash_sidecar) ?? false) {
+        let fs_raw = read_guarded_or_fail(flash_sidecar)?
+        let parsed_samples = parse_flash_samples_json(fs_raw) catch {
+            std.json.Bad { .. } => {
+                fail EpisodeLoadError { message: "invalid JSON in $flash_sidecar" }
+            }
+        }
+        for s in parsed_samples {
+            if !std.f64.is_finite(s.mean_luminance) || s.mean_luminance < 0.0 || !std.f64.is_finite(s.red_ratio) || s.red_ratio < 0.0 {
+                fail EpisodeLoadError { message: "INVALID_FLASH_SAMPLE: $flash_sidecar contains non-finite or negative sample at t=${s.t_ns}" }
+            }
+            tl.frame_samples.push(s)
         }
     }
 
@@ -388,16 +337,19 @@ pub fn load_episode_bundle(episode_dir: str) -> RetentionQaBundle needs { std.sy
                     interp_ns = if tot > 0u64 { ch.start_ns + (ch.duration_ns * k) / tot } else { ch.start_ns }
                     per_ch_idx[seg.chapter] += 1u64
                 }
-                let cue_ns = if !srt_cues.is_empty() {
-                    if match_srt_start_ns(seg_idx, seg.ar, srt_cues) is .Some(ns) {
-                        ns
+                let cue_ns = interp_ns
+                let cue_end_ns = 0u64
+                let cue_matched = false
+                if !srt_cues.is_empty() {
+                    if match_srt_cue(seg_idx, seg.ar, srt_cues) is .Some(matched_cue) {
+                        cue_ns = matched_cue.start_ns
+                        cue_end_ns = matched_cue.end_ns
+                        cue_matched = true
                     } else {
                         fallback_count += 1u64
-                        interp_ns
                     }
                 } else {
                     fallback_count += 1u64
-                    interp_ns
                 }
                 let exempt = seg.r5_exempt
                 let cta_kind = seg.cta_kind.clone()
@@ -413,6 +365,9 @@ pub fn load_episode_bundle(episode_dir: str) -> RetentionQaBundle needs { std.sy
                     text_ar: seg.ar.clone(),
                     r5_exempt: exempt,
                     cta_kind,
+                    chapter: seg.chapter,
+                    end_ns: cue_end_ns,
+                    srt_matched: cue_matched,
                 })
             }
         }
@@ -441,5 +396,7 @@ pub fn load_episode_bundle(episode_dir: str) -> RetentionQaBundle needs { std.sy
         camera_lighting_shifts: cad.camera_lighting_shifts,
         r5_exempt_cues: cad.r5_exempt_cues,
         warnings,
+        audio_deferred,
+        hydrated_luminance_event_ids: hydrated_ids,
     }
 }

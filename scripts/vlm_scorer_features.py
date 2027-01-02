@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import hashlib
 import math
 import os
 from typing import Any
 
 from PIL import Image
+from vlm_io import l2_normalize, sha256_file_chunked
 from vlm_onnx_backend import (
     VlmUnavailableError,
     get_runtime,
@@ -65,21 +65,11 @@ def _check_image_file_size(image_path: str) -> None:
 
 def compute_file_sha256(path: str) -> str:
     _check_image_file_size(path)
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        while True:
-            chunk = f.read(1024 * 1024)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
+    return sha256_file_chunked(path)
 
 
 def _l2_normalize(vec: list[float]) -> list[float]:
-    norm = math.sqrt(sum(v * v for v in vec))
-    if norm <= 1e-12:
-        return [0.0 for _ in vec]
-    return [round(v / norm, 6) for v in vec]
+    return l2_normalize(vec)
 
 
 def _extract_png_text_meta(im: Image.Image) -> str:
