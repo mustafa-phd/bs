@@ -27,6 +27,7 @@ pub struct LookdevCliArgs {
     pub pick_spec: str
     pub golden_dir: str
     pub episode_dir: str
+    pub lint_file: str = ""
     pub report_out: str = ""
     pub require_bloodshot_cli: bool
     pub allow_stills_only: bool = false
@@ -45,7 +46,7 @@ priv fn allowed_value_flags_for(sub: str) -> Vec<str> {
         "preflight" => ["--set", "--params-json", "--at", "--episode"]
         "lookdev" | "preview-hd" => ["--set", "--params-json", "--at", "--out", "--crop", "--pick"]
         "measure" => ["--set", "--params-json"]
-        "gate" => ["--set", "--params-json", "--at", "--out", "--golden-dir", "--episode", "--report-out"]
+        "gate" => ["--set", "--params-json", "--at", "--out", "--golden-dir", "--episode", "--lint-file", "--report-out"]
         _ => []
     }
 }
@@ -79,6 +80,7 @@ pub fn parse_lookdev_cli_args(args: Vec<str>) -> LookdevCliArgs fails { LookdevC
     let pick_spec = ""
     let golden_dir = ""
     let episode_dir = ""
+    let lint_file = ""
     let report_out = ""
     let require_bloodshot_cli = false
     let allow_stills_only = false
@@ -113,6 +115,7 @@ pub fn parse_lookdev_cli_args(args: Vec<str>) -> LookdevCliArgs fails { LookdevC
                 "--pick" => { pick_spec = val }
                 "--golden-dir" => { golden_dir = val }
                 "--episode" => { episode_dir = val }
+                "--lint-file" => { lint_file = val }
                 "--report-out" => { report_out = val }
                 _ => {}
             }
@@ -133,6 +136,7 @@ pub fn parse_lookdev_cli_args(args: Vec<str>) -> LookdevCliArgs fails { LookdevC
         pick_spec,
         golden_dir,
         episode_dir,
+        lint_file,
         report_out,
         require_bloodshot_cli,
         allow_stills_only,
@@ -345,11 +349,39 @@ pub fn main() -> u8 {
                 }
                 let ep_dir = parsed.episode_dir
                 let golden_dir = parsed.golden_dir
-                let card = if !ep_dir.is_empty() {
-                    evaluate_visual_gate_for_episode(params, ts, 640u64, 360u64, ep_dir, golden_dir)
-                } else {
-                    evaluate_visual_gate(params, ts, 640u64, 360u64)
+                if !ep_dir.is_empty() {
+                    let strict_media = (std.sys.Env.var_non_empty("STRICT_MEDIA") ?? "0") == "1"
+                    let sandbox_env = (std.sys.Env.var_non_empty("ALLOW_INCOMPLETE_SANDBOX") ?? "0") == "1"
+                    let require_bs_cli = parsed.require_bloodshot_cli || strict_media
+                    let allow_sandbox = (parsed.allow_incomplete_sandbox || sandbox_env) && !require_bs_cli
+                    let allow_stills = parsed.allow_stills_only && !strict_media
+                    let use_cache = !parsed.no_cache && !strict_media
+                    let req = EpisodeVisualGateRequest {
+                        episode_dir: ep_dir.clone(),
+                        golden_dir,
+                        lint_file: parsed.lint_file,
+                        gate_opts: EpisodeGateOptions { require_bloodshot_cli: require_bs_cli, allow_stills_only: allow_stills, use_cache },
+                        allow_incomplete_sandbox: allow_sandbox,
+                    }
+                    let (card, ep_audit) = evaluate_visual_gate_for_episode(req)
+                    for w in ep_audit.warnings { std.sys.Stdio.eprintln("WARN [lookdev gate] $w") }
+                    if ep_audit.status == "INCOMPLETE" && allow_sandbox && ep_audit.defects.is_empty() {
+                        std.sys.Stdio.eprintln("NON-RELEASE SANDBOX BYPASS [ALLOW_INCOMPLETE_SANDBOX=1]: bloodshot missing; lookdev flash gate incomplete for $ep_dir (NOT valid for release)")
+                    }
+                    bs.cli_runtime.write_line(std.json.encode(card))
+                    bs.cli_runtime.write_line(std.json.encode(ep_audit))
+                    let ep_rc = if allow_sandbox {
+                        resolve_episode_gate_exit_code_opts(ep_audit, EpisodeGateExitOpts { require_bloodshot_cli: require_bs_cli, allow_incomplete_sandbox: true })
+                    } else {
+                        resolve_episode_gate_exit_code(ep_audit, require_bs_cli)
+                    }
+                    let measure_ok = card.passed && card.measure.pass && ep_rc == 0u8
+                    if !parsed.report_out.is_empty() {
+                        write_lookdev_stage_telemetry(parsed.report_out, LookdevStageTelemetry { measure_ran: true, measure_ok, ssim: card.measure.ssim, delta_e: card.measure.delta_e })
+                    }
+                    return if card.passed && ep_rc == 0u8 { 0u8 } else { 1u8 }
                 }
+                let card = evaluate_visual_gate(params, ts, 640u64, 360u64)
                 bs.cli_runtime.write_line(std.json.encode(card))
                 let measure_ok = card.passed && card.measure.pass
                 if !parsed.report_out.is_empty() {
@@ -360,7 +392,7 @@ pub fn main() -> u8 {
                         delta_e: card.measure.delta_e,
                     })
                 }
-                if ep_dir.is_empty() && !golden_dir.is_empty() {
+                if !golden_dir.is_empty() {
                     let g_path = std.path.join(golden_dir, "still_0.png")
                     if !(std.sys.Fs.exists(g_path) ?? false) {
                         g_path = std.path.join(golden_dir, "golden.png")
@@ -392,38 +424,6 @@ pub fn main() -> u8 {
                     let g_rep = measure_frames(g_frame, c_frame)
                     bs.cli_runtime.write_line(std.json.encode(g_rep))
                     if !g_rep.pass { return 1u8 }
-                }
-                if !ep_dir.is_empty() {
-                    let strict_media = (std.sys.Env.var_non_empty("STRICT_MEDIA") ?? "0") == "1"
-                    let sandbox_env = (std.sys.Env.var_non_empty("ALLOW_INCOMPLETE_SANDBOX") ?? "0") == "1"
-                    let require_bs_cli = parsed.require_bloodshot_cli || strict_media
-                    let allow_sandbox = (parsed.allow_incomplete_sandbox || sandbox_env) && !require_bs_cli
-                    let allow_stills = parsed.allow_stills_only && !strict_media
-                    let use_cache = !parsed.no_cache && !strict_media
-                    let ep_audit = if allow_stills || !use_cache {
-                        audit_episode_clips_for_lookdev_with_mode(
-                            ep_dir,
-                            EpisodeGateOptions { require_bloodshot_cli: require_bs_cli, allow_stills_only: allow_stills, use_cache },
-                        )
-                    } else {
-                        audit_episode_clips_for_lookdev_with_opts(ep_dir, require_bs_cli)
-                    }
-                    for w in ep_audit.warnings {
-                        std.sys.Stdio.eprintln("WARN [lookdev gate] $w")
-                    }
-                    if ep_audit.status == "INCOMPLETE" && allow_sandbox && ep_audit.defects.is_empty() {
-                        std.sys.Stdio.eprintln("NON-RELEASE SANDBOX BYPASS [ALLOW_INCOMPLETE_SANDBOX=1]: bloodshot missing; lookdev flash gate incomplete for $ep_dir (NOT valid for release)")
-                    }
-                    bs.cli_runtime.write_line(std.json.encode(ep_audit))
-                    let ep_rc = if allow_sandbox {
-                        resolve_episode_gate_exit_code_opts(
-                            ep_audit,
-                            EpisodeGateExitOpts { require_bloodshot_cli: require_bs_cli, allow_incomplete_sandbox: true },
-                        )
-                    } else {
-                        resolve_episode_gate_exit_code(ep_audit, require_bs_cli)
-                    }
-                    if ep_rc != 0u8 { return ep_rc }
                 }
                 if card.passed { 0u8 } else { 1u8 }
             }
