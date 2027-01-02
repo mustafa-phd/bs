@@ -26,6 +26,7 @@ standards: preflight-bins $(CONTRACT_SCHEMA_STAMP)
 	@"$(BPF)" standards-check .
 	@for ep in videos/*/episode.json; do if [ -f "$$ep" ]; then ep_dir="$$(dirname "$$ep")"; "$(BPF)" standards-check . "$$ep_dir" || exit 1; "$(BMD)" verify-provenance . "$$ep_dir/asset_manifest.json" || exit 1; fi; done
 	@"$(SQC)" check-contract .
+	@"$(SQC)" check-git-blobs .
 	@for p in youtube_8k60 facebook_1080p60 mobile_preview_720p preview_360p15; do "$(QC_BIN_DIR)/bs_export" validate-profile "$$p"; done
 	@"$(QC_BIN_DIR)/bs_audio_master" validate-spec
 	@if [ "$${STRICT_ENV:-0}" = "1" ]; then "$(BPF)" check-env --strict; \

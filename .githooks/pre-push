@@ -3,4 +3,68 @@ set -euo pipefail
 
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
+
+MAX_BLOB_BYTES="${BS_MAX_GIT_BLOB_BYTES:-5242880}"
+ZERO_SHA="0000000000000000000000000000000000000000"
+
+check_blob_range() {
+  local range="$1"
+  local failed=0
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    local obj_type obj_size obj_sha obj_path
+    read -r obj_type obj_size obj_sha obj_path <<< "$line"
+    [ "$obj_type" = "blob" ] || continue
+    if [ "$obj_size" -gt "$MAX_BLOB_BYTES" ]; then
+      printf 'FAIL [GIT_BLOB_TOO_LARGE]: %s (%s bytes, sha %s) exceeds %s-byte (5 MiB) Git tracked-blob cap\n' \
+        "${obj_path:-<unknown>}" "$obj_size" "${obj_sha:0:12}" "$MAX_BLOB_BYTES" >&2
+      failed=1
+    fi
+  done < <(git rev-list --objects "$range" | git cat-file --batch-check='%(objecttype) %(objectsize) %(objectname) %(rest)')
+  if [ "$failed" -ne 0 ]; then
+    printf 'Remediation: Keep 4K/8K plates out of Git (assets/plates/*.png is gitignored) and hydrate locally via `make sync-plates` from videos/*/media_manifest.json.\n' >&2
+    return 1
+  fi
+}
+
+resolve_base_ref() {
+  local head_sha="$1"
+  local base=""
+  if git rev-parse --verify -q origin/main >/dev/null 2>&1; then
+    base="$(git merge-base "$head_sha" origin/main 2>/dev/null || true)"
+  elif git rev-parse --verify -q main >/dev/null 2>&1; then
+    base="$(git merge-base "$head_sha" main 2>/dev/null || true)"
+  fi
+  printf '%s' "$base"
+}
+
+checked_any=0
+if [ ! -t 0 ]; then
+  while read -r local_ref local_sha remote_ref remote_sha; do
+    [ -n "${local_ref:-}" ] || continue
+    checked_any=1
+    [ "$local_sha" != "$ZERO_SHA" ] || continue
+    if [ "${remote_sha:-$ZERO_SHA}" = "$ZERO_SHA" ]; then
+      base="$(resolve_base_ref "$local_sha")"
+      if [ -n "$base" ]; then
+        check_blob_range "${base}..${local_sha}"
+      else
+        check_blob_range "$local_sha"
+      fi
+    else
+      check_blob_range "${remote_sha}..${local_sha}"
+    fi
+  done
+fi
+
+if [ "$checked_any" -eq 0 ]; then
+  head_sha="$(git rev-parse HEAD)"
+  base="$(resolve_base_ref "$head_sha")"
+  if [ -n "$base" ]; then
+    check_blob_range "${base}..${head_sha}"
+  else
+    check_blob_range "$head_sha"
+  fi
+fi
+
 exec make gate

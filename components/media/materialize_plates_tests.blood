@@ -1,0 +1,110 @@
+/// Tests for external 4K/8K plate materialization (`bs.media materialize-plates`).
+namespace bs.media
+
+priv fn make_test_media_manifest(asset_path: str, sha256: str, w: u64, h: u64) -> MediaManifest {
+    MediaManifest {
+        schema_version: "1.0.0",
+        video_slug: "ep-test",
+        mappings: [
+            ShotMapping {
+                shot_id: "s01",
+                asset_path: asset_path.clone(),
+                bloodshot_interface: "Tex2D",
+                provider: "wikimedia_commons",
+                source_url: "https://upload.wikimedia.org/wikipedia/commons/a/a8/Antar_square.jpg",
+                creator: "Test Creator",
+                license: "CC-BY-SA-4.0",
+                sha256: sha256.clone(),
+                width: w,
+                height: h,
+                color_space: "ITU-R BT.709",
+                is_8k: w >= 7680u64 && h >= 4320u64,
+            },
+        ],
+        resolution_compliance_pct: 100.0,
+        provenance_coverage_pct: 100.0,
+    }
+}
+
+test "extract_unique_plate_targets deduplicates identical entries and flags conflicting digests" {
+    let sha_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let sha_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let m1 = make_test_media_manifest("assets/plates/wikimedia_commons_aaaaaaaaaaaa.png", sha_a, 3840u64, 2160u64)
+    let m2 = make_test_media_manifest("assets/plates/wikimedia_commons_aaaaaaaaaaaa.png", sha_a, 3840u64, 2160u64)
+    let (targets_ok, diags_ok) = extract_unique_plate_targets([m1, m2])
+    assert(diags_ok.is_empty())
+    assert(targets_ok.len() == 1u64)
+
+    let m3 = make_test_media_manifest("assets/plates/wikimedia_commons_aaaaaaaaaaaa.png", sha_a, 3840u64, 2160u64)
+    let m4 = make_test_media_manifest("assets/plates/wikimedia_commons_aaaaaaaaaaaa.png", sha_b, 3840u64, 2160u64)
+    let (_, diags_conflict) = extract_unique_plate_targets([m3, m4])
+    assert(diags_conflict.len() == 1u64)
+    assert(diags_conflict[0].code == "LOCKFILE_CONFLICT")
+}
+
+test "materialize_plates_for_repo hydrates from local cache dir, skips verified plates, and fails closed offline" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bs_mat_plates_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let repo_root = tmp.join("repo")?
+        let cache_dir = tmp.join("mirror")?
+        let ep_dir = std.path.join(repo_root, "videos/ep-test")
+        std.sys.Fs.make_dir_all(ep_dir)?
+        std.sys.Fs.make_dir_all(cache_dir)?
+
+        // Use a valid 4K W3C-tagged PNG (solid RGB compresses to ~50 KB, fast to encode/verify).
+        let plate_bytes = make_test_srgb_png(3840u64, 2160u64)
+        assert(!plate_bytes.is_empty())
+        let digest = bs.security.sha256_bytes(plate_bytes.view_of())
+        let rel_path = "assets/plates/wikimedia_commons_${digest[0..12]}.png"
+
+        let manifest = make_test_media_manifest(rel_path, digest, 3840u64, 2160u64)
+        std.sys.write_text(std.path.join(ep_dir, "media_manifest.json"), "${std.json.encode(manifest)}\n")?
+        let list = load_media_allowlist(DEFAULT_ALLOWLIST_PATH)?
+
+        // 1. Offline with empty cache -> fails closed with PLATE_OFFLINE_MISSING
+        let rep_miss = materialize_plates_for_repo(repo_root, list, MaterializePlatesConfig {
+            cache_dir: cache_dir.clone(),
+            offline: true,
+            manifest_override: "",
+        })
+        assert(!rep_miss.passed)
+        assert(rep_miss.failed == 1u64)
+        assert(rep_miss.diagnostics[0].code == "PLATE_OFFLINE_MISSING")
+
+        // 2. Populate content-addressed `<sha256>.png` in cache_dir -> hydrates cleanly offline
+        std.sys.Fs.write(std.path.join(cache_dir, "${digest}.png"), plate_bytes)?
+        let rep_hyd = materialize_plates_for_repo(repo_root, list, MaterializePlatesConfig {
+            cache_dir: cache_dir.clone(),
+            offline: true,
+            manifest_override: "",
+        })
+        assert(rep_hyd.passed)
+        assert(rep_hyd.hydrated_from_cache == 1u64)
+        assert(rep_hyd.skipped_verified == 0u64)
+        assert(std.sys.Fs.exists(std.path.join(repo_root, rel_path)) ?? false)
+
+        // 3. Re-run -> fast-path skips already-verified plate
+        let rep_skip = materialize_plates_for_repo(repo_root, list, MaterializePlatesConfig {
+            cache_dir: cache_dir.clone(),
+            offline: true,
+            manifest_override: "",
+        })
+        assert(rep_skip.passed)
+        assert(rep_skip.skipped_verified == 1u64)
+        assert(rep_skip.hydrated_from_cache == 0u64)
+
+        // 4. Corrupt cached copy and remove repo plate -> fails closed on SHA-256 mismatch
+        std.sys.Fs.remove(std.path.join(repo_root, rel_path))?
+        std.sys.Fs.write(std.path.join(cache_dir, "${digest}.png"), std.bytes.of_str("corrupted"))?
+        let rep_bad = materialize_plates_for_repo(repo_root, list, MaterializePlatesConfig {
+            cache_dir: cache_dir.clone(),
+            offline: true,
+            manifest_override: "",
+        })
+        assert(!rep_bad.passed)
+        assert(rep_bad.failed == 1u64)
+        assert(rep_bad.diagnostics[0].code == "PLATE_CACHE_HYDRATE_FAIL")
+    }
+}
