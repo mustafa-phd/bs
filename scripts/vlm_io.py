@@ -3,14 +3,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import hashlib
 import json
 import math
 import os
 import stat
-from collections.abc import Iterable
-from typing import Any
+import tempfile
+from collections.abc import Iterable, Iterator
+from typing import IO, Any
 
 CHUNK_SIZE_BYTES = 1024 * 1024
 
@@ -21,8 +23,12 @@ def open_regular_nofollow_bytes(
     *,
     label: str = "file",
 ) -> bytes:
-    """Read a regular file safely via O_NOFOLLOW, os.fstat, and bounded chunks."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    """Read a regular file via O_NOFOLLOW|O_NONBLOCK, os.fstat, and bounded chunks."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
         fd = os.open(os.fspath(path), flags)
     except OSError as exc:
@@ -132,13 +138,89 @@ def sha256_file_chunked(
     path: str | os.PathLike[str],
     *,
     chunk_size: int = CHUNK_SIZE_BYTES,
+    max_bytes: int | None = None,
+    label: str = "file",
 ) -> str:
-    """Compute lowercase hex SHA-256 of a file using streaming 1 MiB chunks."""
-    hasher = hashlib.sha256()
-    with open(path, "rb") as f:
-        while chunk := f.read(chunk_size):
-            hasher.update(chunk)
-    return hasher.hexdigest()
+    """Compute lowercase hex SHA-256 of a regular file via O_NOFOLLOW|O_NONBLOCK."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(os.fspath(path), flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"symlink not allowed for {label}: {path}") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{label} is not a regular file: {path}")
+        if max_bytes is not None and st.st_size > max_bytes:
+            raise ValueError(
+                f"{label} ({st.st_size} B) exceeds byte cap ({max_bytes} B): {path}"
+            )
+        hasher = hashlib.sha256()
+        total = 0
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            while chunk := f.read(chunk_size):
+                total += len(chunk)
+                if max_bytes is not None and total > max_bytes:
+                    raise ValueError(
+                        f"{label} exceeded byte cap ({max_bytes} B): {path}"
+                    )
+                hasher.update(chunk)
+        return hasher.hexdigest()
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def open_atomic_temp_writer(
+    dst: str | os.PathLike[str],
+    *,
+    prefix: str = ".atomic_",
+) -> Iterator[tuple[IO[bytes], str]]:
+    """Open an unpredictable temp file in dst's dir and unlink it on exit if unused."""
+    dst_path = os.fspath(dst)
+    parent = os.path.dirname(dst_path) or "."
+    tmp_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb", dir=parent, prefix=prefix, delete=False
+        ) as tmp_f:
+            tmp_path = tmp_f.name
+            yield tmp_f, tmp_path
+    finally:
+        if tmp_path:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp_path)
+
+
+def atomic_write_bytes(
+    dst: str | os.PathLike[str],
+    data: bytes,
+    *,
+    prefix: str = ".atomic_",
+) -> None:
+    """Atomically write bytes to dst using an unpredictable temporary file."""
+    dst_path = os.fspath(dst)
+    with open_atomic_temp_writer(dst_path, prefix=prefix) as (tmp_f, tmp_path):
+        tmp_f.write(data)
+        tmp_f.flush()
+        os.replace(tmp_path, dst_path)
+
+
+def atomic_write_text(
+    dst: str | os.PathLike[str],
+    text: str,
+    *,
+    encoding: str = "utf-8",
+    prefix: str = ".atomic_",
+) -> None:
+    """Atomically write UTF-8 text to dst using an unpredictable temporary file."""
+    atomic_write_bytes(dst, text.encode(encoding), prefix=prefix)
 
 
 def l2_normalize(vec: Iterable[float]) -> list[float]:

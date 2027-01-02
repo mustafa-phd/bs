@@ -428,3 +428,21 @@ def test_rejects_unsafe_manifest_batch_and_oversized_cache_record(
         )
         is None
     )
+
+
+def test_model_dir_rejects_absolute_escape_via_helper_and_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import sys
+    from vlm_test_helpers import load_vlm_onnx
+
+    vlm_onnx = load_vlm_onnx()
+    ws, outside = tmp_path / "ws", tmp_path / "outside_models"
+    for d in (ws, outside):
+        d.mkdir()
+    with pytest.raises(vlm_onnx.VlmUnavailableError, match="escapes repo_root"):
+        vlm_onnx._validate_model_dir_path(outside, repo_root=str(ws))
+    monkeypatch.chdir(ws)
+    argv = ["vlm_onnx_backend.py", "--verify", "--model-dir", str(outside)]
+    monkeypatch.setattr(sys, "argv", argv)
+    assert vlm_onnx.main() == 1 and "escapes repo_root" in capsys.readouterr().err

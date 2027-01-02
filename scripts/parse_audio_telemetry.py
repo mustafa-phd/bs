@@ -4,9 +4,18 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
+
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from vlm_io import read_bounded_json_file  # noqa: E402
+
+MAX_TELEMETRY_JSON_BYTES = 1 * 1024 * 1024
 
 REQUIRED_FIELDS: tuple[str, ...] = (
     "standard",
@@ -91,9 +100,10 @@ def main(argv: list[str] | None = None) -> int:
 
     json_path, platform = Path(args[0]), args[1]
     try:
-        raw = json_path.read_text(encoding="utf-8")
-        data = json.loads(raw)
-    except (OSError, json.JSONDecodeError) as exc:
+        data = read_bounded_json_file(
+            json_path, MAX_TELEMETRY_JSON_BYTES, label="audio telemetry"
+        )
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
         print(f"ERROR [AUDIO_TELEMETRY_JSON]: {exc}", file=sys.stderr)
         return 2
 

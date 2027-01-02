@@ -64,8 +64,9 @@ def _check_image_file_size(image_path: str) -> None:
 
 
 def compute_file_sha256(path: str) -> str:
-    _check_image_file_size(path)
-    return sha256_file_chunked(path)
+    return sha256_file_chunked(
+        path, max_bytes=MAX_IMAGE_FILE_BYTES, label="image"
+    )
 
 
 def _l2_normalize(vec: list[float]) -> list[float]:
