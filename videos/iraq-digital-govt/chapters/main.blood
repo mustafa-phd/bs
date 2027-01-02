@@ -15,7 +15,7 @@ pub fn parse_backend_arg(args: Vec<str>) -> bs.scene.RenderBackend {
     }
 }
 
-/// Loads `bs.params.FilmParams` from `BLOODSHOT_PARAMS`, optional `--params-json`, and `--set k=v`.
+/// Loads `bs.params.FilmParams` from `BLOODSHOT_PARAMS`, optional `--params-json`, `--set k=v`, and `--seed N`.
 pub fn load_episode_params(args: Vec<str>) -> bs.params.FilmParams needs { std.sys.Env } fails { bs.params.ParamError } {
     let sets = collect_flag_values(args, "--set")
     let p = bs.params.FilmParams.from_env_and_sets([])?
@@ -25,6 +25,10 @@ pub fn load_episode_params(args: Vec<str>) -> bs.params.FilmParams needs { std.s
     }
     for s in sets {
         p.apply_set(s)?
+    }
+    let seed_arg = bs.cli_runtime.flag_value(args, "--seed")
+    if !seed_arg.is_empty() {
+        p.apply_set("seed=$seed_arg")?
     }
     p
 }
@@ -92,11 +96,6 @@ pub fn main() -> u8 {
                 bs.cli_runtime.write_line(std.json.encode(rep))
                 return if rep.status == "CLEAN" { 0u8 } else { 1u8 }
             }
-            if chapter_arg == "ch-01" {
-                let rep = lint_ch01_all(controls)
-                bs.cli_runtime.write_line(std.json.encode(rep))
-                return if rep.status == "CLEAN" { 0u8 } else { 1u8 }
-            }
             if find_chapter_spec(chapter_arg) is .Some(ch) {
                 let rep = lint_chapter(ch, controls, backend)
                 bs.cli_runtime.write_line(std.json.encode(rep))
@@ -124,11 +123,18 @@ pub fn main() -> u8 {
             let py = coord.y
             let shot_idx = parse_shot_idx(args, 1u64)
             let at_arg = bs.cli_runtime.flag_value(args, "--at")
+            let pick_fps = parse_render_fps(args)
             if chapter_arg.is_empty() || chapter_arg == "ch-01" {
                 let specs = ch01_shot_specs()
                 let idx = if shot_idx >= 1u64 && shot_idx <= specs.len() { shot_idx - 1u64 } else { 0u64 }
-                let t_s = if at_arg.is_empty() { specs[idx].hero_t_s } else { parse_frame_arg(at_arg).to_f64() / RENDER_FPS.to_f64() }
-                let p = pick_ch01_pixel_at(specs[idx], px, py, t_s, controls) catch {
+                let t_s = if at_arg.is_empty() { specs[idx].hero_t_s } else { parse_frame_arg(at_arg).to_f64() / pick_fps.to_f64() }
+                let p = try {
+                    if backend == .BloodshotNative {
+                        pick_ch01_native_pixel_at(specs[idx], px, py, t_s, controls)?
+                    } else {
+                        pick_ch01_pixel_at(specs[idx], px, py, t_s, controls)?
+                    }
+                } catch {
                     std.sys.IoError { .. } | bs.security.GuardedReadError { .. } | bs.png.PngDecodeError { .. } | bs.visuals.AssetLayoutError { .. } => {
                         std.sys.Stdio.eprintln("pick FAIL on ${specs[idx].shot_id}"); return 1u8
                     }
@@ -139,7 +145,7 @@ pub fn main() -> u8 {
             if find_chapter_spec(chapter_arg) is .Some(ch) {
                 let idx = if shot_idx >= 1u64 && shot_idx <= ch.shots.len() { shot_idx - 1u64 } else { 0u64 }
                 let spec = ch.shots[idx]
-                let t_s = if at_arg.is_empty() { spec.hero_t_s } else { parse_frame_arg(at_arg).to_f64() / RENDER_FPS.to_f64() }
+                let t_s = if at_arg.is_empty() { spec.hero_t_s } else { parse_frame_arg(at_arg).to_f64() / pick_fps.to_f64() }
                 let p = pick_chapter_pixel_at(spec, px, py, t_s, controls, backend) catch {
                     e => { std.sys.Stdio.eprintln("pick FAIL on ${spec.shot_id}: [${e.code}] ${e.message}"); return 1u8 }
                 }
@@ -151,11 +157,30 @@ pub fn main() -> u8 {
         }
 
         if args.contains("--dump-ch01-flash-samples") {
+            let _ = load_episode_media_resolver() catch {
+                bs.visuals.AssetLayoutError { code, message } => {
+                    std.sys.Stdio.eprintln("dump-ch01-flash-samples FAIL [$code]: $message")
+                    return 1u8
+                }
+            }
             let fps_v = std.num.parse_u64(bs.cli_runtime.flag_value(args, "--fps")) catch { std.Malformed { .. } | std.Overflow { .. } => PREVIEW_VIDEO_FPS }
             let w_v = std.num.parse_u64(bs.cli_runtime.flag_value(args, "--w")) catch { std.Malformed { .. } | std.Overflow { .. } => PREVIEW_VIDEO_W }
             let h_v = std.num.parse_u64(bs.cli_runtime.flag_value(args, "--h")) catch { std.Malformed { .. } | std.Overflow { .. } => PREVIEW_VIDEO_H }
-            bs.cli_runtime.write_line(std.json.encode(sample_ch01_flash_frames(fps_v, w_v, h_v, controls)))
-            return 0u8
+            let doc = sample_ch01_flash_frames(fps_v, w_v, h_v, controls)
+            let payload = std.json.encode(doc)
+            let out_path = bs.cli_runtime.flag_value(args, "--out")
+            if !out_path.is_empty() {
+                std.sys.write_text(out_path, payload) catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("dump-ch01-flash-samples FAIL: could not write $out_path")
+                        return 1u8
+                    }
+                }
+                bs.cli_runtime.write_line("WROTE: $out_path")
+            } else {
+                bs.cli_runtime.write_line(payload)
+            }
+            return if doc.frame_samples.is_empty() { 1u8 } else { 0u8 }
         }
 
         let dump_all_arg = bs.cli_runtime.flag_value(args, "--dump-all-layouts")
@@ -174,11 +199,20 @@ pub fn main() -> u8 {
         if !dump_arg.is_empty() {
             let frame_idx = parse_frame_arg(dump_arg)
             let shot_idx = parse_shot_idx(args, 1u64)
-            let t_ns = (frame_idx * bs.timing.NS_PER_SEC) / RENDER_FPS
+            let dump_fps = parse_render_fps(args)
+            let t_ns = (frame_idx * bs.timing.NS_PER_SEC) / dump_fps
             if chapter_arg.is_empty() || chapter_arg == "ch-01" {
                 let fr = eval_ch01_shot(shot_idx, t_ns, controls)
+                let native_ok = if backend == .BloodshotNative {
+                    let specs = ch01_shot_specs()
+                    let s_idx = if shot_idx >= 1u64 && shot_idx <= specs.len() { shot_idx - 1u64 } else { 0u64 }
+                    let nd = build_ch01_native_descriptor_at(specs[s_idx], t_ns.to_f64() / bs.timing.NS_PER_SEC.to_f64(), controls)
+                    !nd.show_channel_brand && nd.diegetic_mounts.is_empty()
+                } else {
+                    true
+                }
                 bs.cli_runtime.write_line(std.json.encode(fr.layout))
-                return if fr.status == "CLEAN" { 0u8 } else { 1u8 }
+                return if fr.status == "CLEAN" && native_ok { 0u8 } else { 1u8 }
             }
             let found = find_chapter_spec(chapter_arg)
             if found is .Some(ch) {
@@ -207,7 +241,9 @@ pub fn main() -> u8 {
             let start_f = if start_s.is_empty() { 0u64 } else { std.num.parse_u64(start_s) catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 } }
             let end_f = if end_s.is_empty() { default_end } else { std.num.parse_u64(end_s) catch { std.Malformed { .. } | std.Overflow { .. } => default_end } }
             let rendered = try {
-                if args[0] == "render-s01-frames" {
+                if backend == .BloodshotNative {
+                    render_ch01_shot_native_frame_range(shot_idx, out_dir, start_f, end_f, fps_v, controls)?
+                } else if args[0] == "render-s01-frames" {
                     render_s01_frame_range(out_dir, start_f, end_f, fps_v, controls)?
                 } else if args[0] == "render-s02-frames" {
                     render_s02_frame_range(out_dir, start_f, end_f, fps_v, controls)?
@@ -340,17 +376,28 @@ priv fn run_render_ch01_cmd(
     }
     let shot_filter = parse_shot_idx(args, 0u64)
     let crop_arg = bs.cli_runtime.flag_value(args, "--crop")
-    let use_native = args.contains("--backend") && backend == .BloodshotNative
+    let use_native = backend == .BloodshotNative
     let frames = resolve_episode_frame_list(args) catch {
         e => { std.sys.Stdio.eprintln("render-ch01 BLOCKED: ${e.message}"); return 2u8 }
     }
     let render_fps = parse_render_fps(args)
+    let native_root = if use_native { resolve_episode_repo_root() } else { "" }
+    let native_resolver: Option<bs.visuals.MediaResolver> = if use_native {
+        .Some(load_episode_media_resolver() catch {
+            bs.visuals.AssetLayoutError { code, message } => {
+                std.sys.Stdio.eprintln("render-ch01 native MEDIA FAIL [$code]: $message")
+                return 1u8
+            }
+        })
+    } else {
+        .None
+    }
     for spec in ch01_shot_specs() {
         if shot_filter != 0u64 && spec.index != shot_filter { continue }
         if frames.is_empty() {
             let path = try {
-                if use_native {
-                    render_ch01_shot_native_png_at(spec, out_dir, spec.clip_filename, spec.hero_t_s, controls)?
+                if native_resolver is .Some(res) {
+                    render_ch01_shot_native_png_with_resolver(res, native_root, spec, out_dir, spec.clip_filename, spec.hero_t_s, controls)?
                 } else {
                     render_ch01_shot_png_at(spec, out_dir, spec.clip_filename, spec.hero_t_s, controls)?
                 }
@@ -368,8 +415,8 @@ priv fn run_render_ch01_cmd(
                 let t_s = f_idx.to_f64() / render_fps.to_f64()
                 let fname = "${spec.shot_id}_f${f_idx}.png"
                 let path = try {
-                    if use_native {
-                        render_ch01_shot_native_png_at(spec, out_dir, fname, t_s, controls)?
+                    if native_resolver is .Some(res) {
+                        render_ch01_shot_native_png_with_resolver(res, native_root, spec, out_dir, fname, t_s, controls)?
                     } else {
                         render_ch01_shot_png_at(spec, out_dir, fname, t_s, controls)?
                     }

@@ -54,7 +54,7 @@ pub fn shade_scene_hit(
     seed: u32,
 ) -> bs.visuals.V3 {
     let cached_lights = cache_scene_lights(lights, scene_exposure)
-    let (surf, ao) = eval_unified_hit_surface(
+    let (surf, _, ao) = eval_unified_hit_surface(
         h, mats, [], bs.visuals.DiegeticMountTextures {
             emblem: bs.visuals.empty_texture_2d(),
             screen: bs.visuals.empty_texture_2d(),
@@ -62,13 +62,14 @@ pub fn shade_scene_hit(
             brand: bs.visuals.empty_texture_2d(),
             paper: bs.visuals.empty_texture_2d(),
         },
-        bs.visuals.v3(0.96, 0.77, 0.32), 1.0, seed, 1.5, 720u64,
+        bs.visuals.v3(0.96, 0.77, 0.32), 1.0, seed, 1.5, 720u64, .None, 0.0,
+        { _, _, _, _, _, _ => .None },
     )
     shade_direct_lights_surface(h, rd, surf, ao, cached_lights, studio_hdri, has_hdri)
 }
 
 /// Evaluates ANY `SceneHit` (scene mesh, SDF, architectural facility, or diegetic mount)
-/// through one unified `eval_native_material` path with zero modulo material indexing.
+/// through one unified `eval_native_material` path with optional custom PBR callback dispatch.
 priv fn eval_unified_hit_surface(
     h: SceneHit,
     mats: Vec<bs.scene.Material3D>,
@@ -79,7 +80,23 @@ priv fn eval_unified_hit_surface(
     seed: u32,
     focal: f64,
     img_h: u64,
-) -> (bs.visuals.PbrSurface, f64) {
+    custom_sdf: Option<CustomSdfHook>,
+    t_s: f64,
+    custom_pbr: (u64, u64, bs.visuals.V3, bs.visuals.V3, f64, bs.visuals.V3) -> Option<(bs.visuals.PbrSurface, bs.visuals.V3, f64)>,
+) -> (bs.visuals.PbrSurface, bs.visuals.V3, f64) {
+    if !h.is_glb && h.is_arch_mat {
+        if custom_sdf is .Some(hook) {
+            let eff_t = match hook.t_s_override { .Some(ov) => ov, .None => t_s }
+            if custom_pbr(h.mat_idx, hook.shot_idx, h.p, h.n, eff_t, acc) is .Some(res) {
+                return res
+            }
+            if hook.eval_surface is .Some(sf) {
+                if sf(h.mat_idx, hook.shot_idx, h.p, h.n, eff_t, acc) is .Some(res) {
+                    return res
+                }
+            }
+        }
+    }
     if h.is_diegetic {
         let ds = bs.visuals.eval_diegetic_mount_pbr_filtered(
             h.mat_idx, diegetic_mounts, h.p, dieg_tex, acc, h.t, focal, img_h,
@@ -90,7 +107,7 @@ priv fn eval_unified_hit_surface(
             roughness: ds.roughness,
             emissive: bs.visuals.v3_scale(ds.emissive, accent_emissive_gain),
             coat: ds.coat,
-        }, 1.0)
+        }, h.n, 1.0)
     }
 
     if h.is_arch_mat {
@@ -103,7 +120,7 @@ priv fn eval_unified_hit_surface(
             metallic: arch_s.metallic,
             coat: arch_s.coat,
             emissive: bs.visuals.v3_scale(arch_s.emissive, accent_emissive_gain),
-        }, w.crevice_darkening)
+        }, h.n, w.crevice_darkening)
     }
 
     let mat = if h.mat_idx < mats.len() {
@@ -138,7 +155,7 @@ priv fn eval_unified_hit_surface(
         metallic: metal,
         coat: if h.is_floor { 0.45 } else { mat.coat_weight },
         emissive: bs.visuals.v3(0.0, 0.0, 0.0),
-    }, ao)
+    }, h.n, ao)
 }
 
 priv fn shade_direct_lights_surface(
@@ -210,15 +227,15 @@ priv fn add_linear_dust_motes(
 }
 
 /// Renders a deterministic PNG still (`width x height`) directly from `NativeFilmDescriptor`
-/// with optional compiled `bs.retention.PacingPlan` and optional `CustomSdfHook` (for bespoke
-/// chapter SDF worlds such as Chapter 1's 10 `scene_map` worlds).
-pub fn render_native_still_png_with_custom_sdf(
+/// with optional `PacingPlan`, `CustomSdfHook`, and a zero-copy custom PBR surface closure.
+pub fn render_native_still_png_with_custom_pbr(
     desc: NativeFilmDescriptor,
     t_ns: u64,
     width: u64,
     height: u64,
     plan: Option<bs.retention.PacingPlan>,
     custom_sdf: Option<CustomSdfHook>,
+    custom_pbr: (u64, u64, bs.visuals.V3, bs.visuals.V3, f64, bs.visuals.V3) -> Option<(bs.visuals.PbrSurface, bs.visuals.V3, f64)>,
 ) -> Vec<u8> {
     let w = if width > 0u64 { width } else { 1u64 }
     let h = if height > 0u64 { height } else { 1u64 }
@@ -263,15 +280,19 @@ pub fn render_native_still_png_with_custom_sdf(
                 let u = (2.0 * ((x.to_f64() + ss_ox[si]) / w.to_f64()) - 1.0) * aspect
                 let v = 1.0 - 2.0 * ((y.to_f64() + ss_oy[si]) / h.to_f64())
                 let rd = bs.visuals.camera_ray_dir(basis, u, v)
-                let active_glb = if desc.use_glb_two_tap && (si % 2u64) == 1u64 && !desc.glb_scene_close.instances.is_empty() {
-                    desc.glb_scene_close
-                } else {
-                    desc.glb_scene
-                }
+                let use_close = desc.use_glb_two_tap && (si % 2u64) == 1u64 && !desc.glb_scene_close.instances.is_empty()
                 let hit = match custom_sdf {
-                    .Some(hook) => trace_custom_sdf_descriptor_scene(hook, desc.diegetic_mounts, active_glb, desc.scene, bounds, basis.eye, rd, frame.t_s, far_clip)
+                    .Some(hook) => if use_close {
+                        trace_custom_sdf_descriptor_scene(hook, desc.diegetic_mounts, desc.glb_scene_close, desc.scene, bounds, basis.eye, rd, frame.t_s, far_clip)
+                    } else {
+                        trace_custom_sdf_descriptor_scene(hook, desc.diegetic_mounts, desc.glb_scene, desc.scene, bounds, basis.eye, rd, frame.t_s, far_clip)
+                    }
                     .None => match anim_fac {
-                        .Some(fac) => trace_facility_descriptor_scene_dist(fac, desc.diegetic_mounts, active_glb, desc.scene, bounds, basis.eye, rd, far_clip)
+                        .Some(fac) => if use_close {
+                            trace_facility_descriptor_scene_dist(fac, desc.diegetic_mounts, desc.glb_scene_close, desc.scene, bounds, basis.eye, rd, far_clip)
+                        } else {
+                            trace_facility_descriptor_scene_dist(fac, desc.diegetic_mounts, desc.glb_scene, desc.scene, bounds, basis.eye, rd, far_clip)
+                        }
                         .None => trace_descriptor_scene(desc.scene, bounds, basis.eye, rd, floor_mat_idx, far_clip)
                     }
                 }
@@ -280,23 +301,24 @@ pub fn render_native_still_png_with_custom_sdf(
                     if has_plate && hit.is_arch_mat && hit.mat_idx == bs.visuals.arch_material_id(.CurtainWallGlass) {
                         sub_pw = 0.35
                     }
-                    let (surf, ao_factor) = eval_unified_hit_surface(
+                    let (surf, hit_n, ao_factor) = eval_unified_hit_surface(
                         hit, desc.materials, desc.diegetic_mounts, dieg_tex, acc,
                         frame.accent_emissive_gain, seed_u32, focal, h,
+                        custom_sdf, frame.t_s, custom_pbr,
                     )
                     if hit.is_arch_mat {
                         match custom_sdf {
-                            .Some(hook) => shade_custom_sdf_pbr_surface(
-                                hit.p, hit.n, hit.t, rd, surf, hit.is_diegetic, ao_factor,
-                                lighting_rig, hook, desc.diegetic_mounts, active_glb, frame.t_s,
-                                env_preset, acc, desc.studio_hdri, ev_sky,
-                            )
+                            .Some(hook) => if use_close {
+                                shade_custom_sdf_pbr_surface(hit.p, hit_n, hit.t, rd, surf, hit.is_diegetic, ao_factor, lighting_rig, hook, desc.diegetic_mounts, desc.glb_scene_close, frame.t_s, env_preset, acc, desc.studio_hdri, ev_sky)
+                            } else {
+                                shade_custom_sdf_pbr_surface(hit.p, hit_n, hit.t, rd, surf, hit.is_diegetic, ao_factor, lighting_rig, hook, desc.diegetic_mounts, desc.glb_scene, frame.t_s, env_preset, acc, desc.studio_hdri, ev_sky)
+                            }
                             .None => match anim_fac {
-                                .Some(fac) => shade_facility_pbr_surface(
-                                    hit.p, hit.n, hit.t, rd, surf, hit.is_diegetic, ao_factor,
-                                    lighting_rig, fac, desc.diegetic_mounts, active_glb, env_preset,
-                                    acc, desc.studio_hdri, ev_sky,
-                                )
+                                .Some(fac) => if use_close {
+                                    shade_facility_pbr_surface(hit.p, hit_n, hit.t, rd, surf, hit.is_diegetic, ao_factor, lighting_rig, fac, desc.diegetic_mounts, desc.glb_scene_close, env_preset, acc, desc.studio_hdri, ev_sky)
+                                } else {
+                                    shade_facility_pbr_surface(hit.p, hit_n, hit.t, rd, surf, hit.is_diegetic, ao_factor, lighting_rig, fac, desc.diegetic_mounts, desc.glb_scene, env_preset, acc, desc.studio_hdri, ev_sky)
+                                }
                                 .None => shade_direct_lights_surface(hit, rd, surf, ao_factor, cached_lights, desc.studio_hdri, has_hdri)
                             }
                         }
@@ -384,6 +406,19 @@ pub fn render_native_still_png_with_custom_sdf(
     }
     let _ = composite_native_overlays_rgb8(mut rgb, w, h, desc, t_ns)
     bs.png.encode_rgb_png(w, h, rgb)
+}
+
+/// Renders a deterministic PNG still (`width x height`) directly from `NativeFilmDescriptor`
+/// with optional `PacingPlan` and optional `CustomSdfHook`.
+pub fn render_native_still_png_with_custom_sdf(
+    desc: NativeFilmDescriptor,
+    t_ns: u64,
+    width: u64,
+    height: u64,
+    plan: Option<bs.retention.PacingPlan>,
+    custom_sdf: Option<CustomSdfHook>,
+) -> Vec<u8> {
+    render_native_still_png_with_custom_pbr(desc, t_ns, width, height, plan, custom_sdf, { _, _, _, _, _, _ => .None })
 }
 
 /// Renders a deterministic PNG still (`width x height`) directly from `NativeFilmDescriptor`
