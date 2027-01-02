@@ -1,0 +1,124 @@
+/// Wave 1B QC parity unit tests for `bs.shot_qc`:
+/// - `verify_mobile_preview_png` rejects PNGs with both `iCCP` and `sRGB` chunks
+/// - `audit_episode_live` discovers uppercase `.PNG` stills
+/// - `assemble_episode_shot_qc_inputs` resolves `BLOODSHOT_BIN` / `BLOODSHOT` via `bs.cli_runtime.resolve_binary`.
+namespace bs.shot_qc
+
+priv fn inject_srgb_chunk_after_ihdr(png: Vec<u8>) -> Vec<u8> {
+    // PNG signature (8 bytes) + IHDR chunk (4 len + 4 type + 13 data + 4 crc = 25 bytes) = 33 bytes.
+    let out = std.bytes.Bytes.with_capacity(png.len() + 13u64)
+    for i in 0u64..33u64 {
+        out.push_byte(png[i])
+    }
+    // Valid sRGB chunk (length=1, type="sRGB", data=0x00 perceptual, CRC32=0xAECE1CE9)
+    let srgb_chunk: Vec<u8> = [
+        0u8, 0u8, 0u8, 1u8,
+        115u8, 82u8, 71u8, 66u8,
+        0u8,
+        0xAEu8, 0xCEu8, 0x1Cu8, 0xE9u8,
+    ]
+    out.push_bytes(srgb_chunk.view_of())
+    for i in 33u64..png.len() {
+        out.push_byte(png[i])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "wave1b: verify_mobile_preview_png rejects PNG containing both iCCP and sRGB chunks" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_w1b_png_chunks_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let p = td.path()
+
+        let clean_png = bs.visuals.encode_rgb_png(1280u64, 720u64, Vec.filled(1280u64 * 720u64 * 3u64, 180u8))
+        let dual_png = inject_srgb_chunk_after_ihdr(clean_png)
+        let dual_info = bs.png.inspect_png_color_chunks(dual_png.view_of())
+        assert dual_info.has_iccp && dual_info.has_srgb && dual_info.has_cicp
+
+        std.sys.Fs.write("$p/clean.png", clean_png)?
+        std.sys.Fs.write("$p/both_iccp_srgb.png", dual_png)?
+
+        let rec_clean = verify_mobile_preview_png("$p/clean.png")
+        assert rec_clean.verified
+
+        let rec_dual = verify_mobile_preview_png("$p/both_iccp_srgb.png")
+        assert !rec_dual.verified
+        assert rec_dual.stills_generated == 0u64
+    }
+}
+
+test "wave1b: audit_episode_live discovers uppercase .PNG clips" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_w1b_upper_png_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let ep = td.path()
+        std.sys.Fs.make_dir_all("$ep/clips")?
+
+        let clean_png = bs.visuals.encode_rgb_png(1280u64, 720u64, Vec.filled(1280u64 * 720u64 * 3u64, 180u8))
+        std.sys.Fs.write("$ep/clips/CH01_S01.PNG", clean_png)?
+        std.sys.write_text("$ep/episode.json", "{\"slug\":\"demo\"}\n")?
+
+        let rep = audit_episode_live(ep, true)
+        assert rep.clips_checked == 1u64
+        assert rep.clips.len() == 1u64
+        assert rep.clips[0u64].filename == "CH01_S01.PNG"
+        assert rep.cicp_tagged == 1u64
+        assert rep.srgb_tagged == 1u64
+    }
+}
+
+test "wave1b: assemble_episode_shot_qc_inputs resolves BLOODSHOT_BIN and BLOODSHOT overrides" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_w1b_bs_bin_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let ep = td.path()
+        std.sys.Fs.make_dir_all("$ep/clips")?
+        std.sys.Fs.make_dir_all("$ep/exports")?
+        std.sys.write_text("$ep/audio_qa.json", "{\"integrated_lufs\":-14.0,\"true_peak_dbtp\":-1.2,\"speech_separation_db\":24.0}")?
+        let png = bs.visuals.encode_rgb_png(16u64, 16u64, Vec.filled(16u64 * 16u64 * 3u64, 120u8))
+        std.sys.Fs.write("$ep/clips/ch01_s01.png", png)?
+        std.sys.Fs.write("$ep/exports/master.mp4", [0u8, 0u8, 0u8, 8u8])?
+
+        let seen_file = "$ep/seen_bs.txt"
+        let mock_sh = "$ep/mock_bloodshot.sh"
+        let sh_body = "#!/bin/sh\nif [ \"$1\" = \"qa\" ]; then\n  printf '%s\\n' \"$2\" >> \"$seen_file\"\n  printf '{\"video_ok\":true,\"audio_lufs\":-14.0,\"audio_true_peak_dbtp\":-1.2,\"flashes_per_sec\":1.5,\"saturated_red_flashes\":0,\"speech_bg_separation_db\":24.0}'\n  exit 0\nfi\nexit 0\n"
+        std.sys.Fs.write(mock_sh, std.bytes.of_str(sh_body))?
+        let ch = std.sys.command("chmod")
+        ch.args.push("+x")
+        ch.args.push(mock_sh.clone())
+        let _ = std.sys.Process.run(ch)?
+
+        let patch_primary = std.sys.EnvPatch.new().set("BLOODSHOT_BIN", mock_sh)?
+        provide { std.sys.Env.Overlay(move patch_primary) } {
+            let b = assemble_episode_shot_qc_inputs(ep, ep, "", false, "")
+            assert !b.incomplete_bypass
+            assert b.inputs.len() == 1u64
+            assert b.inputs[0u64].qa.video_ok
+            assert b.inputs[0u64].qa.flashes_per_sec == 1.5
+        }
+        let logged = bs.security.read_text_guarded(seen_file)?
+        assert logged.contains("master.mp4")
+
+        // Secondary BLOODSHOT env var also resolves when BLOODSHOT_BIN is unset
+        let patch_secondary = std.sys.EnvPatch.new().unset("BLOODSHOT_BIN").set("BLOODSHOT", mock_sh)?
+        provide { std.sys.Env.Overlay(move patch_secondary) } {
+            let b2 = assemble_episode_shot_qc_inputs(ep, ep, "", false, "")
+            assert !b2.incomplete_bypass
+            assert b2.inputs.len() == 1u64
+            assert b2.inputs[0u64].qa.video_ok
+            assert b2.inputs[0u64].qa.flashes_per_sec == 1.5
+        }
+
+        // Missing BLOODSHOT_BIN fails closed when allow_incomplete_sandbox is false
+        let patch_missing = std.sys.EnvPatch.new().set("BLOODSHOT_BIN", "/nonexistent/bloodshot-wave1b-missing")?
+        provide { std.sys.Env.Overlay(move patch_missing) } {
+            let strict_b = assemble_episode_shot_qc_inputs(ep, ep, "", false, "")
+            assert !strict_b.incomplete_bypass
+            assert strict_b.inputs.len() == 1u64
+            assert !strict_b.inputs[0u64].qa.video_ok
+
+            let sb_b = assemble_episode_shot_qc_inputs(ep, ep, "", true, "")
+            assert sb_b.incomplete_bypass
+        }
+    }
+}
