@@ -1,0 +1,153 @@
+/// Pure, zero-capability Unicode BiDi LTR span predicates and range-bridging scanner (`bs.tokens`).
+/// Shared across native Arabic RTL shaping (`bs.engine_bridge`), diegetic HTML (`bs.visuals`),
+/// and RTL QC/captions (`bs.rtl_qc`) to prevent span-splitting drift.
+namespace bs.tokens
+
+/// UAX #9 Bidirectional Isolate control scalar values and NBSP.
+pub const BIDI_LRI_CP: u32 = 8294u32  // U+2066 LEFT-TO-RIGHT ISOLATE
+pub const BIDI_RLI_CP: u32 = 8295u32  // U+2067 RIGHT-TO-LEFT ISOLATE
+pub const BIDI_FSI_CP: u32 = 8296u32  // U+2068 FIRST STRONG ISOLATE
+pub const BIDI_PDI_CP: u32 = 8297u32  // U+2069 POP DIRECTIONAL ISOLATE
+pub const BIDI_NBSP_CP: u32 = 160u32  // U+00A0 NO-BREAK SPACE
+
+/// Returns true if `cp` is a UAX #9 BiDi isolate control (`U+2066..U+2069`).
+pub fn is_bidi_isolate_cp(cp: u32) -> bool {
+    cp == BIDI_LRI_CP || cp == BIDI_RLI_CP || cp == BIDI_FSI_CP || cp == BIDI_PDI_CP
+}
+
+/// Returns true if `cp` is an ASCII space (`U+0020`) or non-breaking space (`U+00A0`).
+pub fn is_bidi_space_cp(cp: u32) -> bool {
+    cp == 32u32 || cp == BIDI_NBSP_CP
+}
+
+/// Returns true if `cp` is an ASCII Latin letter (`A`..`Z` or `a`..`z`).
+pub fn is_ascii_latin_cp(cp: u32) -> bool {
+    (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32)
+}
+
+/// Returns true if `cp` is an ASCII digit (`0`..`9`).
+pub fn is_ascii_digit_cp(cp: u32) -> bool {
+    cp >= 48u32 && cp <= 57u32
+}
+
+/// Returns true for common currency symbols (`$`, `£`, `¥`, `€`) that lead or trail LTR numeric spans.
+pub fn is_ltr_currency_cp(cp: u32) -> bool {
+    cp == 36u32      // '$'
+        || cp == 163u32  // '£'
+        || cp == 165u32  // '¥'
+        || cp == 8364u32 // '€' (U+20AC)
+}
+
+/// Returns true for leading arithmetic signs (`+`, `-`, Unicode minus `U+2212`).
+pub fn is_ltr_sign_cp(cp: u32) -> bool {
+    cp == 43u32 || cp == 45u32 || cp == 8722u32
+}
+
+/// Returns true for range dashes (`-`, Unicode minus `U+2212`, en-dash `U+2013`).
+pub fn is_ltr_range_dash_cp(cp: u32) -> bool {
+    cp == 45u32 || cp == 8722u32 || cp == 8211u32
+}
+
+/// Returns true for valid trailing LTR numeric/value signs (`+`, `%`, and currency symbols).
+pub fn is_ltr_trailing_sign_cp(cp: u32) -> bool {
+    cp == 43u32 || cp == 37u32 || is_ltr_currency_cp(cp)
+}
+
+/// Returns true if `cp` can continue an embedded LTR numeric/Latin/currency/range span.
+pub fn is_ltr_run_cont_cp(cp: u32) -> bool {
+    is_ascii_latin_cp(cp)
+        || is_ascii_digit_cp(cp)
+        || is_ltr_currency_cp(cp)
+        || is_ltr_sign_cp(cp)
+        || is_ltr_range_dash_cp(cp)
+        || cp == 46u32 // '.'
+        || cp == 44u32 // ','
+        || cp == 37u32 // '%'
+        || cp == 47u32 // '/'
+        || cp == 58u32 // ':'
+        || cp == 95u32 // '_'
+}
+
+/// Returns true when `cp` begins an LTR run given the optional immediately following scalar.
+pub fn is_ltr_run_start_pair(cp: u32, next_cp: Option<u32>) -> bool {
+    if is_ascii_latin_cp(cp) || is_ascii_digit_cp(cp) {
+        return true
+    }
+    if is_ltr_sign_cp(cp) || is_ltr_currency_cp(cp) {
+        if next_cp is .Some(nxt) {
+            return is_ascii_digit_cp(nxt) || is_ascii_latin_cp(nxt) || is_ltr_currency_cp(nxt)
+        }
+    }
+    false
+}
+
+/// Returns true when `cps[pos]` starts an LTR run.
+pub fn is_ltr_run_start_at(cps: Vec<u32>, pos: u64) -> bool {
+    if pos >= cps.len() {
+        return false
+    }
+    let next_cp: Option<u32> = if pos + 1u64 < cps.len() { .Some(cps[pos + 1u64]) } else { .None }
+    is_ltr_run_start_pair(cps[pos], next_cp)
+}
+
+/// Returns true for trailing punctuation, spaces, or standalone dashes that must be trimmed
+/// off the end of an LTR run. Trailing `+`, `%`, and currency symbols are intentionally preserved.
+pub fn is_ltr_run_trim_cp(cp: u32) -> bool {
+    cp == 46u32
+        || cp == 44u32
+        || cp == 58u32
+        || is_bidi_space_cp(cp)
+        || is_ltr_range_dash_cp(cp)
+}
+
+/// Scans an LTR span starting at `start` in `cps` and returns its trimmed exclusive end index.
+/// Keeps trailing `+`, `%`, and currency signs attached (`100+`, `50$`, `88%`), bridges internal
+/// spaces before subsequent LTR tokens (`Iraq Pass 2027`, `+10 -5`, `60\u{00A0}fps`), and bridges
+/// spaced numeric/date ranges (`2022 – 2025`, `2022 - 2025`, `2022 − 2025`) without absorbing
+/// standalone trailing dashes (`2022 - عربي`, `2022 –`).
+pub fn find_ltr_span_end_cps(cps: Vec<u32>, start: u64) -> u64 {
+    let n = cps.len()
+    if start >= n || !is_ltr_run_start_at(cps, start) {
+        return start
+    }
+    let i = start + 1u64
+    while i < n {
+        let cp = cps[i]
+        if is_bidi_isolate_cp(cp) {
+            break
+        }
+        if is_ltr_run_cont_cp(cp) {
+            i += 1u64
+        } else if is_bidi_space_cp(cp) {
+            if i > start && cps[i - 1u64] == 58u32 {
+                break
+            }
+            let k = i + 1u64
+            while k < n && is_bidi_space_cp(cps[k]) {
+                k += 1u64
+            }
+            if k < n && is_ltr_run_start_at(cps, k) {
+                i = k
+            } else if k < n && is_ltr_range_dash_cp(cps[k]) {
+                let m = k + 1u64
+                while m < n && is_bidi_space_cp(cps[m]) {
+                    m += 1u64
+                }
+                if m < n && is_ltr_run_start_at(cps, m) {
+                    i = m
+                } else {
+                    break
+                }
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    let end = i
+    while end > start && is_ltr_run_trim_cp(cps[end - 1u64]) {
+        end -= 1u64
+    }
+    end
+}

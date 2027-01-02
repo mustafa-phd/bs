@@ -28,6 +28,17 @@ pub struct ShapedGlyphSpec {
     pub is_arabic: bool
 }
 
+@derive(Copy, Eq)
+pub enum VisualRunDir {
+    Rtl
+    Ltr
+}
+
+pub struct VisualRun {
+    pub dir: VisualRunDir
+    pub specs: Vec<ShapedGlyphSpec>
+}
+
 priv fn is_arabic_letter_or_mark(cp: u32) -> bool {
     (cp >= 1536u32 && cp <= 1791u32)
         || (cp >= 1872u32 && cp <= 1919u32)
@@ -39,27 +50,19 @@ priv const SHAPER_RLI: u32 = 8295u32
 priv const SHAPER_FSI: u32 = 8296u32
 priv const SHAPER_PDI: u32 = 8297u32
 
-priv fn is_bidi_isolate_ctrl(cp: u32) -> bool {
-    cp == SHAPER_LRI || cp == SHAPER_RLI || cp == SHAPER_FSI || cp == SHAPER_PDI
-}
-
 priv fn is_dropped_bidi_control(cp: u32) -> bool {
     cp == 8206u32      // LRM
         || cp == 8207u32 // RLM
         || (cp >= 8234u32 && cp <= 8238u32) // LRE..RLO
 }
 
-priv fn is_ltr_char(cp: u32) -> bool {
-    bs.visuals.is_ascii_digit_cp(cp) || bs.visuals.is_ascii_latin_cp(cp)
-}
-
-priv fn is_ltr_cont(cp: u32) -> bool {
-    bs.visuals.is_ltr_run_cont_cp(cp)
-}
-
 priv fn arabic_join_class(cp: u32) -> JoinClass {
-    // Transparent Arabic diacritics / harakat and BiDi isolate controls
-    if (cp >= 1611u32 && cp <= 1631u32) || cp == 1648u32 || is_bidi_isolate_ctrl(cp) {
+    // BiDi isolate controls (U+2066..U+2069) are UAX #9 joining type U (Non-Joining)
+    if bs.tokens.is_bidi_isolate_cp(cp) {
+        return .NonJoin
+    }
+    // Transparent Arabic diacritics / harakat
+    if (cp >= 1611u32 && cp <= 1631u32) || cp == 1648u32 {
         return .Transparent
     }
     // Right-joining Arabic letters (Alef variants, Teh Marbuta, Dal, Thal, Reh, Zain, Waw, Alef Maksura)
@@ -187,105 +190,190 @@ pub fn shape_arabic_logical(raw: str) -> Vec<ShapedGlyphSpec> {
     out
 }
 
+priv fn specs_to_cps(logical: Vec<ShapedGlyphSpec>) -> Vec<u32> {
+    let cps: Vec<u32> = Vec.with_capacity(logical.len())
+    for item in logical {
+        cps.push(item.cp)
+    }
+    cps
+}
+
 /// Returns true when `logical[idx]` begins an LTR run: an ASCII digit/Latin letter,
 /// or a leading sign/currency (`+`, `-`, `−`, `$`, `€`, `£`, `¥`) immediately followed by an LTR char.
 pub fn is_ltr_span_start(logical: Vec<ShapedGlyphSpec>, idx: u64) -> bool {
     if idx >= logical.len() { return false }
     let next_cp: Option<u32> = if idx + 1u64 < logical.len() { .Some(logical[idx + 1u64].cp) } else { .None }
-    bs.visuals.is_ltr_run_start_pair(logical[idx].cp, next_cp)
+    bs.tokens.is_ltr_run_start_pair(logical[idx].cp, next_cp)
 }
 
 /// Finds the exclusive end index of an LTR span starting at `start` (where `is_ltr_span_start(logical, start)`),
-/// keeping leading signs/currency attached to numbers and multi-word LTR phrases in left-to-right order across spaces.
+/// keeping leading/trailing signs and currency attached to numbers, multi-word LTR phrases, and spaced ranges intact.
 pub fn find_ltr_span_end(logical: Vec<ShapedGlyphSpec>, start: u64) -> u64 {
-    let n = logical.len()
-    let i = start + 1u64
-    let last_ltr_end = i
-    while i < n {
-        let cp = logical[i].cp
-        if is_bidi_isolate_ctrl(cp) { break }
-        if is_ltr_char(cp) {
-            i += 1u64
-            last_ltr_end = i
-        } else if is_ltr_cont(cp) {
-            i += 1u64
-            if cp == 37u32 {
-                last_ltr_end = i
-            }
-        } else if cp == 32u32 {
-            // Peek past spaces to see if another LTR token (or signed number) follows before any Arabic char
-            let k = i + 1u64
-            while k < n && logical[k].cp == 32u32 {
-                k += 1u64
-            }
-            if k < n && is_ltr_span_start(logical, k) {
-                i = k
-            } else {
-                break
-            }
-        } else {
-            break
+    let cps = specs_to_cps(logical)
+    bs.tokens.find_ltr_span_end_cps(cps, start)
+}
+
+priv fn is_strong_rtl_cp(cp: u32) -> bool {
+    (cp >= 1568u32 && cp <= 1610u32)       // U+0620..U+064A Arabic letters
+        || (cp >= 1646u32 && cp <= 1749u32) // U+066E..U+06D5 Arabic letters
+        || (cp >= 1872u32 && cp <= 1919u32) // U+0750..U+077F Arabic Supplement
+        || (cp >= 2208u32 && cp <= 2303u32) // U+08A0..U+08FF Arabic Extended-A
+        || (cp >= 64336u32 && cp <= 65023u32) // U+FB50..U+FDFF Presentation Forms-A
+        || (cp >= 65136u32 && cp <= 65279u32) // U+FE70..U+FEFF Presentation Forms-B
+        || (cp >= 1424u32 && cp <= 1535u32) // U+0590..U+05FF Hebrew
+}
+
+priv fn is_strong_ltr_cp(cp: u32) -> bool {
+    bs.tokens.is_ascii_latin_cp(cp)
+        || (cp >= 192u32 && cp <= 591u32 && cp != 215u32 && cp != 247u32)
+}
+
+priv fn find_matching_pdi(cps: Vec<u32>, open_idx: u64, end_idx: u64) -> u64 {
+    let depth = 1u64
+    let j = open_idx + 1u64
+    while j < end_idx && depth > 0u64 {
+        let c = cps[j]
+        if c == SHAPER_LRI || c == SHAPER_RLI || c == SHAPER_FSI {
+            depth += 1u64
+        } else if c == SHAPER_PDI {
+            depth -= 1u64
+            if depth == 0u64 { return j }
+        }
+        j += 1u64
+    }
+    end_idx
+}
+
+priv fn resolve_fsi_direction(cps: Vec<u32>, start: u64, end: u64) -> VisualRunDir {
+    let depth = 0u64
+    let i = start
+    while i < end {
+        let c = cps[i]
+        if c == SHAPER_LRI || c == SHAPER_RLI || c == SHAPER_FSI {
+            depth += 1u64
+        } else if c == SHAPER_PDI {
+            if depth > 0u64 { depth -= 1u64 }
+        } else if depth == 0u64 {
+            if is_strong_rtl_cp(c) { return .Rtl }
+            if is_strong_ltr_cp(c) { return .Ltr }
+        }
+        i += 1u64
+    }
+    .Ltr
+}
+
+priv fn collect_ltr_isolate_specs(logical: Vec<ShapedGlyphSpec>, cps: Vec<u32>, start: u64, end: u64) -> Vec<ShapedGlyphSpec> {
+    let out: Vec<ShapedGlyphSpec> = Vec.with_capacity(end - start)
+    for k in start..end {
+        if !bs.tokens.is_bidi_isolate_cp(cps[k]) {
+            out.push(logical[k])
         }
     }
-    last_ltr_end
+    out
+}
+
+priv fn collect_logical_rtl_runs(
+    logical: Vec<ShapedGlyphSpec>,
+    cps: Vec<u32>,
+    start: u64,
+    end: u64,
+    mut runs: Vec<VisualRun>,
+) {
+    let i = start
+    while i < end {
+        let cp = cps[i]
+        if cp == SHAPER_LRI {
+            let pdi = find_matching_pdi(cps, i, end)
+            let ltr_specs = collect_ltr_isolate_specs(logical, cps, i + 1u64, pdi)
+            if !ltr_specs.is_empty() {
+                runs.push(VisualRun { dir: .Ltr, specs: ltr_specs })
+            }
+            i = if pdi < end { pdi + 1u64 } else { end }
+        } else if cp == SHAPER_RLI {
+            let pdi = find_matching_pdi(cps, i, end)
+            collect_logical_rtl_runs(logical, cps, i + 1u64, pdi, mut runs)
+            i = if pdi < end { pdi + 1u64 } else { end }
+        } else if cp == SHAPER_FSI {
+            let pdi = find_matching_pdi(cps, i, end)
+            let dir = resolve_fsi_direction(cps, i + 1u64, pdi)
+            if dir == .Ltr {
+                let ltr_specs = collect_ltr_isolate_specs(logical, cps, i + 1u64, pdi)
+                if !ltr_specs.is_empty() {
+                    runs.push(VisualRun { dir: .Ltr, specs: ltr_specs })
+                }
+            } else {
+                collect_logical_rtl_runs(logical, cps, i + 1u64, pdi, mut runs)
+            }
+            i = if pdi < end { pdi + 1u64 } else { end }
+        } else if cp == SHAPER_PDI {
+            i += 1u64
+        } else if bs.tokens.is_ltr_run_start_at(cps, i) {
+            let span_end = std.num.min(end, bs.tokens.find_ltr_span_end_cps(cps, i))
+            let ltr_specs: Vec<ShapedGlyphSpec> = Vec.with_capacity(span_end - i)
+            for k in i..span_end {
+                ltr_specs.push(logical[k])
+            }
+            if !ltr_specs.is_empty() {
+                runs.push(VisualRun { dir: .Ltr, specs: ltr_specs })
+            }
+            i = span_end
+        } else {
+            let rtl_start = i
+            while i < end && !bs.tokens.is_bidi_isolate_cp(cps[i]) && !bs.tokens.is_ltr_run_start_at(cps, i) {
+                i += 1u64
+            }
+            let rtl_specs: Vec<ShapedGlyphSpec> = Vec.with_capacity(i - rtl_start)
+            for k in rtl_start..i {
+                rtl_specs.push(logical[k])
+            }
+            if !rtl_specs.is_empty() {
+                runs.push(VisualRun { dir: .Rtl, specs: rtl_specs })
+            }
+        }
+    }
+}
+
+/// Segments shaped logical items into visual left-to-right `VisualRun` entries for an RTL line.
+/// Consumes `LRI`, `RLI`, `FSI`, and `PDI` controls (never emitting `U+2066..U+2069`), resolves
+/// `FSI` by first-strong direction, and tags each run as `.Rtl` (logical order, ready for `rlig`
+/// before reversal) or `.Ltr` (visual left-to-right order).
+pub fn segment_visual_rtl_runs(logical: Vec<ShapedGlyphSpec>) -> Vec<VisualRun> {
+    if logical.is_empty() { return [] }
+    let cps = specs_to_cps(logical)
+    let logical_runs: Vec<VisualRun> = []
+    collect_logical_rtl_runs(logical, cps, 0u64, logical.len(), mut logical_runs)
+    let visual_runs: Vec<VisualRun> = Vec.with_capacity(logical_runs.len())
+    while !logical_runs.is_empty() {
+        let run = logical_runs.pop() catch { NotFound => break }
+        visual_runs.push(move run)
+    }
+    visual_runs
 }
 
 /// Reorders shaped logical items into visual left-to-right drawing order for an RTL line,
-/// preserving explicit caller `LRI..PDI` isolates as LTR spans, reversing Arabic runs, and
-/// keeping embedded LTR numeric/signed/currency/Latin spans left-to-right.
+/// preserving explicit caller `LRI`/`RLI`/`FSI`/`PDI` isolates, reversing Arabic runs, and
+/// keeping embedded LTR numeric/signed/currency/range/Latin spans left-to-right.
 pub fn reorder_visual_rtl(logical: Vec<ShapedGlyphSpec>) -> Vec<ShapedGlyphSpec> {
-    let n = logical.len()
-    if n == 0u64 { return [] }
-    // Group into segments: LTR runs (and explicit LRI..PDI isolates) stay forward, everything else is reversed within RTL line
-    let rev: Vec<ShapedGlyphSpec> = Vec.with_capacity(n)
-    let i = 0u64
-    while i < n {
-        let item = logical[i]
-        if item.cp == SHAPER_LRI {
-            // Preserve explicit caller LRI..PDI isolate as an intact LTR run (stripping control scalars)
-            let depth = 1u64
-            let j = i + 1u64
-            while j < n && depth > 0u64 {
-                if logical[j].cp == SHAPER_LRI || logical[j].cp == SHAPER_RLI || logical[j].cp == SHAPER_FSI {
-                    depth += 1u64
-                } else if logical[j].cp == SHAPER_PDI {
-                    depth -= 1u64
-                }
-                if depth > 0u64 { j += 1u64 }
+    if logical.is_empty() { return [] }
+    let runs = segment_visual_rtl_runs(logical)
+    let visual: Vec<ShapedGlyphSpec> = Vec.with_capacity(logical.len())
+    for run in runs {
+        if run.dir == .Ltr {
+            for spec in run.specs {
+                visual.push(spec)
             }
-            let k = j
-            while k > i + 1u64 {
-                k -= 1u64
-                if !is_bidi_isolate_ctrl(logical[k].cp) {
-                    rev.push(logical[k])
-                }
-            }
-            i = if j < n && logical[j].cp == SHAPER_PDI { j + 1u64 } else { j }
-        } else if is_bidi_isolate_ctrl(item.cp) {
-            i += 1u64
-        } else if is_ltr_span_start(logical, i) {
-            let end = find_ltr_span_end(logical, i)
-            // Push LTR run in reversed order so final full-line reverse restores LTR order!
-            let k = end
-            while k > i {
-                k -= 1u64
-                rev.push(logical[k])
-            }
-            i = end
         } else {
-            rev.push(ShapedGlyphSpec {
-                cp: mirror_rtl_punct(item.cp),
-                form: item.form,
-                is_arabic: item.is_arabic,
-            })
-            i += 1u64
+            let m = run.specs.len()
+            while m > 0u64 {
+                m -= 1u64
+                let item = run.specs[m]
+                visual.push(ShapedGlyphSpec {
+                    cp: mirror_rtl_punct(item.cp),
+                    form: item.form,
+                    is_arabic: item.is_arabic,
+                })
+            }
         }
-    }
-    let visual: Vec<ShapedGlyphSpec> = Vec.with_capacity(rev.len())
-    let j = rev.len()
-    while j > 0u64 {
-        j -= 1u64
-        visual.push(rev[j])
     }
     visual
 }
