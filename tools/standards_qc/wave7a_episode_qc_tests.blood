@@ -1,0 +1,175 @@
+/// Wave 7A unit tests for `active_chapters` scoping in Q9 (`episode_layout_q9.blood`)
+/// and partial perceptual modes (`--video-only` / `--stills-only`) in `episode_bundle.blood`.
+namespace bs.standards_qc
+
+priv fn make_w7a_mp4_bytes() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(12u32); b.push_str("ftyp"); b.push_str("isom")
+    b.push_u32_be(8u32); b.push_str("moov")
+    b.push_u32_be(8u32); b.push_str("mdat")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "Wave 7A: eval_episode_gate_q9 scopes clip_text_boxes, clips/*.png, and shot_gate_report contrast by active_chapters" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_q9_active_ch_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let p = td.path()
+        std.sys.Fs.make_dir_all("$p/clips")?
+        std.sys.Fs.write("$p/clips/ch01_s01_hook.png", [0u8])?
+        std.sys.Fs.write("$p/clips/ch02_s01_frozen.png", [0u8])?
+
+        // Active ch01 passes; frozen ch02 fails both layout box geometry and contrast
+        let layout_json = "{\"frame_w\":960,\"frame_h\":540,\"is_rtl\":true,\"title_pt\":25.5,\"min_text_pt\":15.0,\"max_bullet_lines\":1,\"text_overflow\":false,\"text_boxes\":[],\"clip_text_boxes\":[{\"clip_name\":\"ch01_s01_hook.png\",\"text_boxes\":[{\"label\":\"t0\",\"x\":96,\"y\":100,\"w\":600,\"h\":60}]},{\"clip_name\":\"ch02_s01_frozen.png\",\"text_boxes\":[{\"label\":\"bad\",\"x\":5,\"y\":5,\"w\":900,\"h\":60}]}]}"
+        let sgr_json = "{\"shots\":[{\"shot_id\":\"ch01_s01_hook\",\"categories\":[{\"category\":\"accessibility_contrast\",\"measured\":\"wcag=12.0 apca_lc=88.0\"}]},{\"shot_id\":\"ch02_s01_frozen\",\"categories\":[{\"category\":\"accessibility_contrast\",\"measured\":\"wcag=2.1 apca_lc=25.0\"}]}]}"
+        std.sys.write_text("$p/layout.json", layout_json)?
+        std.sys.write_text("$p/shot_gate_report.json", sgr_json)?
+
+        // 1. With active_chapters=["ch01"], frozen ch02 failures are ignored and Q9 passes
+        std.sys.write_text("$p/episode.json", "{\"slug\":\"demo\",\"active_chapters\":[\"ch01\"]}")?
+        let r_ch01 = eval_episode_gate_q9(p)
+        assert(r_ch01.passed)
+
+        // 2. With active_chapters=[], full episode is audited and ch02 failures fail closed
+        std.sys.write_text("$p/episode.json", "{\"slug\":\"demo\",\"active_chapters\":[]}")?
+        let r_all = eval_episode_gate_q9(p)
+        assert(!r_all.passed)
+
+        // 3. With active_chapters=["ch01"] but missing contrast telemetry for ch01 clip -> fails closed
+        std.sys.write_text("$p/episode.json", "{\"slug\":\"demo\",\"active_chapters\":[\"ch01\"]}")?
+        std.sys.write_text("$p/shot_gate_report.json", "{\"shots\":[{\"shot_id\":\"ch02_s01_frozen\",\"categories\":[{\"category\":\"accessibility_contrast\",\"measured\":\"wcag=12.0 apca_lc=88.0\"}]}]}")?
+        assert(!eval_episode_gate_q9(p).passed)
+
+        // 4. With active_chapters=["ch99"] matching zero layout boxes -> fails closed
+        std.sys.write_text("$p/episode.json", "{\"slug\":\"demo\",\"active_chapters\":[\"ch99\"]}")?
+        std.sys.write_text("$p/shot_gate_report.json", sgr_json)?
+        assert(!eval_episode_gate_q9(p).passed)
+    }
+}
+
+test "Wave 7A: run_episode_standards_gate resolves PERCEPTUAL_VIDEO and PERCEPTUAL_STILLS on MP4 episodes and fails closed on missing/mismatched JSON" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_ep_partial_perc_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let p = td.path()
+        std.sys.Fs.make_dir_all("$p/exports")?
+        std.sys.Fs.write("$p/exports/demo.mp4", make_w7a_mp4_bytes())?
+
+        let video_json = "$p/video_perc.json"
+        let stills_json = "$p/stills_perc.json"
+        std.sys.write_text(video_json, "{\"vmaf_score\":96.5,\"xpsnr_db\":45.2}")?
+        std.sys.write_text(stills_json, "{\"ssimulacra2_score\":86.0,\"ocr_legibility_pct\":98.0}")?
+
+        // 1. Video-only mode with empty gate_filter evaluates PERCEPTUAL_VIDEO and passes it
+        let res_vid = run_episode_standards_gate(EpisodeStandardsGateArgs {
+            ep_dir: p.clone(),
+            repo_root: ".",
+            gate_filter: "",
+            contract_version: "1.0.0",
+            perceptual_json: video_json.clone(),
+            perceptual_video_only: true,
+        })
+        let found_vid = false
+        for g in res_vid.report.gates {
+            if g.gate_id == "PERCEPTUAL_VIDEO" {
+                assert(g.passed)
+                found_vid = true
+            }
+            assert(g.gate_id != "PERCEPTUAL" && g.gate_id != "PERCEPTUAL_STILLS")
+        }
+        assert(found_vid)
+
+        // 2. Stills-only mode with empty gate_filter evaluates PERCEPTUAL_STILLS and passes it
+        let res_stills = run_episode_standards_gate(EpisodeStandardsGateArgs {
+            ep_dir: p.clone(),
+            repo_root: ".",
+            gate_filter: "",
+            contract_version: "1.0.0",
+            perceptual_json: stills_json.clone(),
+            perceptual_stills_only: true,
+        })
+        let found_stills = false
+        for g in res_stills.report.gates {
+            if g.gate_id == "PERCEPTUAL_STILLS" {
+                assert(g.passed)
+                found_stills = true
+            }
+            assert(g.gate_id != "PERCEPTUAL" && g.gate_id != "PERCEPTUAL_VIDEO")
+        }
+        assert(found_stills)
+
+        // 3. Mismatched JSON payload (stills JSON passed to --video-only) fails closed
+        let res_mismatch = run_episode_standards_gate(EpisodeStandardsGateArgs {
+            ep_dir: p.clone(),
+            repo_root: ".",
+            gate_filter: "",
+            contract_version: "1.0.0",
+            perceptual_json: stills_json.clone(),
+            perceptual_video_only: true,
+        })
+        let mismatch_failed = false
+        for g in res_mismatch.report.gates {
+            if g.gate_id == "PERCEPTUAL_VIDEO" {
+                assert(!g.passed)
+                mismatch_failed = true
+            }
+        }
+        assert(mismatch_failed)
+
+        // 4. Missing default perceptual_report.json when --video-only is set without --perceptual-json fails closed
+        let res_missing = run_episode_standards_gate(EpisodeStandardsGateArgs {
+            ep_dir: p.clone(),
+            repo_root: ".",
+            gate_filter: "",
+            contract_version: "1.0.0",
+            perceptual_video_only: true,
+        })
+        let missing_failed = false
+        for g in res_missing.report.gates {
+            if g.gate_id == "PERCEPTUAL_VIDEO" {
+                assert(!g.passed)
+                missing_failed = true
+            }
+        }
+        assert(missing_failed)
+    }
+}
+
+test "Wave 7A: run_episode_gate_cli rejects conflicting partial perceptual flags with exit code 2" {
+    provide { std.sys.Host } {
+        let rc_both = run_episode_gate_cli([
+            "gate",
+            "--episode",
+            "videos/iraq-digital-govt",
+            "--repo",
+            ".",
+            "--video-only",
+            "--stills-only",
+        ])
+        assert(rc_both == 2u8)
+
+        let rc_vid_vs_stills = run_episode_gate_cli([
+            "gate",
+            "--episode",
+            "videos/iraq-digital-govt",
+            "--repo",
+            ".",
+            "--video-only",
+            "--gate",
+            "PERCEPTUAL_STILLS",
+        ])
+        assert(rc_vid_vs_stills == 2u8)
+
+        let rc_stills_vs_vid = run_episode_gate_cli([
+            "gate",
+            "--episode",
+            "videos/iraq-digital-govt",
+            "--repo",
+            ".",
+            "--stills-only",
+            "--gate",
+            "PERCEPTUAL_VIDEO",
+        ])
+        assert(rc_stills_vs_vid == 2u8)
+    }
+}

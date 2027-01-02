@@ -32,11 +32,12 @@ PREVIEW_TO ?= f60
 FROZEN_FLAG := $(if $(wildcard package.lock),--frozen,)
 DB_FLAGS := --db $(BLOOD_DB) $(FROZEN_FLAG)
 SQC := $(QC_BIN_DIR)/bs_standards_qc
+BSQ := $(QC_BIN_DIR)/bs_shot_qc
 BMD := $(QC_BIN_DIR)/bs_media
 BPF := $(QC_BIN_DIR)/bs_preflight
 
 define RUN_WITH_DB_LOCK
-mkdir -p "$(BLOOD_DB)"; if command -v flock >/dev/null 2>&1; then flock "$(BLOOD_DB_LOCK)" bash -euo pipefail -c '$(1)'; else echo "WARN: flock not found; running without $(BLOOD_DB_LOCK)" >&2; bash -euo pipefail -c '$(1)'; fi
+mkdir -p "$(BLOOD_DB)"; if command -v flock >/dev/null 2>&1; then flock "$(BLOOD_DB_LOCK)" bash -euo pipefail -c '$(1)'; else echo "WARN: flock missing" >&2; bash -euo pipefail -c '$(1)'; fi
 endef
 
 define _LOCKED_BLOOD_BUILD
@@ -76,7 +77,7 @@ $(QC_BIN_DIR)/$(1): $(BLOOD_MANIFEST_SRCS) $(call pkg_blood_srcs,$($(3))) | $(BL
 	@set -euo pipefail; tmp="$$@.tmp.$$$$"; trap 'rm -f "$$tmp"' EXIT; $$(call _LOCKED_BLOOD_BUILD,$(BLOOD_BIN_JOBS),$(2),$$tmp); mv -f "$$tmp" "$$@"; touch "$$@"
 endef
 
-# Genuinely active temporary non-Ch01 waivers (outside this disjoint slice)
+# Temporary non-Ch01 waivers
 TEMP_PINNED_WAIVER_FLAGS := $(addprefix --allow-waived ,tools/seo_qc/thumbnail_checks.blood:line_count_450 tools/standards_qc/svg_validator.blood:line_count_450 tests/test_vlm_scorer_core.py:line_count_450)
 
 PREFLIGHT_BIN_FILES := $(addprefix $(QC_BIN_DIR)/,bs_preflight bs_standards_qc bs_lookdev bs_shot_qc bs_export bs_audio_master bs_retention_qa bs_media)
@@ -182,10 +183,10 @@ preflight: standards test geom-qa
 	            printf '{"verify_ran":false,"verify_clean":false,"sandbox_bypass":false,"lint_defects":%s}\n' "$$ld" >"$$pf_stage"; \
 	          fi; \
 	          "$(QC_BIN_DIR)/bs_lookdev" preflight --at "$(PREVIEW_STILLS)" --episode "$$ep_dir"; \
-	          $(PYTHON) -c 'import json,sys; p=json.load(open(sys.argv[1])); out={"verify_ran":bool(p.get("verify_ran",False)),"verify_clean":bool(p.get("verify_clean",False)),"sandbox_bypass":bool(p.get("sandbox_bypass",False)),"lint_defects":int(p.get("lint_defects",1)),"measure_ran":False,"measure_ok":False,"qa_ran":False,"qa_clean":False,"qa_mode":""}; open(sys.argv[2],"w").write(json.dumps(out)+"\n")' "$$pf_stage" "$$pf_tmp"; \
+	          $(PYTHON) -c 'import json,sys; p=json.load(open(sys.argv[1])); B=lambda k:bool(p.get(k,False)); out={"verify_ran":B("verify_ran"),"verify_clean":B("verify_clean"),"sandbox_bypass":B("sandbox_bypass"),"lint_defects":int(p.get("lint_defects",1)),"measure_ran":False,"measure_ok":False,"qa_ran":False,"qa_clean":False,"qa_mode":""}; open(sys.argv[2],"w").write(json.dumps(out)+"\n")' "$$pf_stage" "$$pf_tmp"; \
 	          mv -f "$$pf_tmp" "$$ep_dir/preflight_report.json"; ); fi; fi; \
-	    "$(SQC)" check-episode-pngs "$$ep_dir"; "$(QC_BIN_DIR)/bs_shot_qc" episode-live "$$ep_dir" --strict-cicp; done; \
-	  "$(QC_BIN_DIR)/bs_shot_qc" audit-workspace . --qc-bin-dir "$(QC_BIN_DIR)" "$${ocr_flags[@]}"; \
+	    "$(SQC)" check-episode-pngs "$$ep_dir"; "$(BSQ)" episode-live "$$ep_dir" --strict-cicp; done; \
+	  "$(BSQ)" audit-workspace . --qc-bin-dir "$(QC_BIN_DIR)" "$${ocr_flags[@]}"; \
 	  [ -z "$${FILM:-}" ] || "$(BPF)" preflight "$$FILM" "$${AT_FRAME:-f0}" "$(PREVIEW_FROM)" "$(PREVIEW_TO)" $${sb[@]+"$${sb[@]}"}
 
 qc: qc-bins preflight
@@ -209,29 +210,33 @@ qc: qc-bins preflight
 	    else \
 	      printf '{"qa_ran":false,"qa_clean":false,"qa_mode":"media","sandbox_bypass":false}\n' >"$$qa_rep"; \
 	    fi; \
-	    $(PYTHON) -c 'import json,pathlib,sys; pf_p,ld_p,qa_p,out_p=sys.argv[1:5]; pf=json.loads(pathlib.Path(pf_p).read_text()) if pathlib.Path(pf_p).is_file() else {}; ld=json.loads(pathlib.Path(ld_p).read_text()) if pathlib.Path(ld_p).is_file() and pathlib.Path(ld_p).stat().st_size else {}; qa=json.loads(pathlib.Path(qa_p).read_text()) if pathlib.Path(qa_p).is_file() and pathlib.Path(qa_p).stat().st_size else {}; merged={"verify_ran":bool(pf.get("verify_ran",False)),"verify_clean":bool(pf.get("verify_clean",False)),"sandbox_bypass":bool(pf.get("sandbox_bypass",False)) or bool(qa.get("sandbox_bypass",False)),"lint_defects":int(pf.get("lint_defects",1)),"measure_ran":bool(ld.get("measure_ran",False)),"measure_ok":bool(ld.get("measure_ok",False)),"qa_ran":bool(qa.get("qa_ran",False)),"qa_clean":bool(qa.get("qa_clean",False)),"qa_mode":str(qa.get("qa_mode",""))}; pathlib.Path(out_p).write_text(json.dumps(merged)+"\n")' "$$ep_dir/preflight_report.json" "$$ld_rep" "$$qa_rep" "$$pf_tmp"; \
+	    $(PYTHON) -c 'import json,pathlib as P,sys; L=lambda s:json.loads(P.Path(s).read_text()) if P.Path(s).is_file() and P.Path(s).stat().st_size else {}; B=lambda d,k:bool(d.get(k,False)); pf,ld,qa=[L(a) for a in sys.argv[1:4]]; m={"verify_ran":B(pf,"verify_ran"),"verify_clean":B(pf,"verify_clean"),"sandbox_bypass":B(pf,"sandbox_bypass") or B(qa,"sandbox_bypass"),"lint_defects":int(pf.get("lint_defects",1)),"measure_ran":B(ld,"measure_ran"),"measure_ok":B(ld,"measure_ok"),"qa_ran":B(qa,"qa_ran"),"qa_clean":B(qa,"qa_clean"),"qa_mode":str(qa.get("qa_mode",""))}; P.Path(sys.argv[4]).write_text(json.dumps(m)+"\n")' "$$ep_dir/preflight_report.json" "$$ld_rep" "$$qa_rep" "$$pf_tmp"; \
 	    mv -f "$$pf_tmp" "$$ep_dir/preflight_report.json"; \
 	    "$(QC_BIN_DIR)/bs_shot_qc" episode-gate --episode "$$ep_dir" --repo-root . --qc-bin-dir "$(QC_BIN_DIR)" $${GOLDEN_DIR:+--golden-dir "$$GOLDEN_DIR"} $${sb[@]+"$${sb[@]}"} $${audio_f[@]+"$${audio_f[@]}"}; \
-	    eff_perc_json="$${PERCEPTUAL_JSON:-}"; \
+	    eff_perc_json="$${PERCEPTUAL_JSON:-}"; perc_mode_f=(); \
 	    if [ -n "$${PERCEPTUAL_JSON:-}" ] && [ -n "$${VMAF_JSON:-}$${XPSNR_LOG:-}$${SSIMULACRA2_OUT:-}$${OCR_LEGIBILITY:-}" ]; then \
 	      echo "ERROR [PERCEPTUAL_CONFLICT]" >&2; exit 2; \
 	    elif [ -z "$$eff_perc_json" ] && [ -n "$${VMAF_JSON:-}$${XPSNR_LOG:-}$${SSIMULACRA2_OUT:-}$${OCR_LEGIBILITY:-}" ]; then \
 	      if [ -n "$${VMAF_JSON:-}" ] && [ -n "$${XPSNR_LOG:-}" ] && [ -n "$${SSIMULACRA2_OUT:-}" ] && [ -n "$${OCR_LEGIBILITY:-}" ]; then \
-	        "$(QC_BIN_DIR)/bs_shot_qc" generate-perceptual-report --vmaf-json "$$VMAF_JSON" --xpsnr-log "$$XPSNR_LOG" --ssimulacra2-out "$$SSIMULACRA2_OUT" --ocr-legibility "$$OCR_LEGIBILITY" --out "$$perc_tmp" >/dev/null; \
+	        "$(BSQ)" generate-perceptual-report --vmaf-json "$$VMAF_JSON" --xpsnr-log "$$XPSNR_LOG" --ssimulacra2-out "$$SSIMULACRA2_OUT" --ocr-legibility "$$OCR_LEGIBILITY" --out "$$perc_tmp" >/dev/null; \
 	        eff_perc_json="$$perc_tmp"; \
 	      elif [ -n "$${VMAF_JSON:-}$${XPSNR_LOG:-}" ] && [ -z "$${SSIMULACRA2_OUT:-}$${OCR_LEGIBILITY:-}" ]; then \
 	        [ -n "$${VMAF_JSON:-}" ] && [ -n "$${XPSNR_LOG:-}" ] || { echo "ERROR [PERCEPTUAL_VIDEO_ARGS]" >&2; exit 2; }; \
+	        "$(BSQ)" generate-perceptual-report --video-only --vmaf-json "$$VMAF_JSON" --xpsnr-log "$$XPSNR_LOG" --out "$$perc_tmp" >/dev/null; \
+	        eff_perc_json="$$perc_tmp"; perc_mode_f+=(--video-only); \
 	      elif [ -n "$${SSIMULACRA2_OUT:-}$${OCR_LEGIBILITY:-}" ] && [ -z "$${VMAF_JSON:-}$${XPSNR_LOG:-}" ]; then \
 	        [ -n "$${SSIMULACRA2_OUT:-}" ] && [ -n "$${OCR_LEGIBILITY:-}" ] || { echo "ERROR [PERCEPTUAL_STILLS_ARGS]" >&2; exit 2; }; \
+	        "$(BSQ)" generate-perceptual-report --stills-only --ssimulacra2-out "$$SSIMULACRA2_OUT" --ocr-legibility "$$OCR_LEGIBILITY" --out "$$perc_tmp" >/dev/null; \
+	        eff_perc_json="$$perc_tmp"; perc_mode_f+=(--stills-only); \
 	      else echo "ERROR [PERCEPTUAL_ARGS]" >&2; exit 2; fi; \
 	    fi; \
-	    "$(QC_BIN_DIR)/bs_standards_qc" gate --episode "$$ep_dir" --repo . $${eff_perc_json:+--perceptual-json "$$eff_perc_json"} $${sb[@]+"$${sb[@]}"} $${std_f[@]+"$${std_f[@]}"}; \
-	    "$(QC_BIN_DIR)/bs_shot_qc" editorial "$$ep_dir/metadata_seo.md"; \
+	    "$(QC_BIN_DIR)/bs_standards_qc" gate --episode "$$ep_dir" --repo . $${eff_perc_json:+--perceptual-json "$$eff_perc_json"} $${perc_mode_f[@]+"$${perc_mode_f[@]}"} $${sb[@]+"$${sb[@]}"} $${std_f[@]+"$${std_f[@]}"}; \
+	    "$(BSQ)" editorial "$$ep_dir/metadata_seo.md"; \
 	    for r in asset_manifest.json media_manifest.json media_themes.json; do [ -f "$$ep_dir/$$r" ] || { echo "ERROR: missing $$ep_dir/$$r" >&2; exit 1; }; done; \
 	    "$(BMD)" verify-episode-bundle "$$ep_dir" --repo-root . --plates-dir assets/plates --strict-allowlist --write-plate-digests "$$dig" --json; \
 	    "$(BMD)" verify-provenance . "$$ep_dir/asset_manifest.json"; \
 	    msha=$$(sha256sum "$$ep_dir/asset_manifest.json" | awk '{print $$1}'); "$(BMD)" verify-render-guard "$$ep_dir/shot_gate_report.json" "$$msha"; \
-	    "$(QC_BIN_DIR)/bs_shot_qc" verify-manifest "$$ep_dir" --repo-root . --require-vlm --plate-digests "$$dig"; \
+	    "$(BSQ)" verify-manifest "$$ep_dir" --repo-root . --require-vlm --plate-digests "$$dig"; \
 	    "$(BMD)" validate-themes "$$ep_dir/media_themes.json"; "$(SQC)" check-episode-mp4s "$$ep_dir" $${mp4_f[@]+"$${mp4_f[@]}"}; "$(SQC)" check-captions "$$ep_dir/captions"; "$(SQC)" check-audio-qa "$$ep_dir/audio_qa.json" $${audio_f[@]+"$${audio_f[@]}"}; ); done
 	@for d in assets/brand assets/icons assets/products; do if [ -d "$$d" ]; then "$(SQC)" check-svg "$$d" || exit 1; fi; done
 	@for j in assets/products/*.jpg assets/products/*.jpeg assets/emblems/*.jpg assets/emblems/*.jpeg videos/*/exports/*.jpg videos/*/exports/*.jpeg; do if [ -f "$$j" ]; then "$(SQC)" check-jpeg "$$j" || exit 1; fi; done
