@@ -180,3 +180,177 @@ test "wave5b: generate-perceptual-report executes live subprocesses and fails cl
         assert(!(std.sys.Fs.exists(out_low) ?? false))
     }
 }
+
+test "wave9c: live generate-perceptual-report fails closed (exit 2) when OCR reference is missing or blank" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_pr_w9c_ocr_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let p = td.path()
+
+        let mock_ssim2 = "$p/mock_ssim2.sh"
+        let mock_tess = "$p/mock_tess.sh"
+        make_exec_script(mock_ssim2, "#!/bin/sh\necho '85.25'\nexit 0\n")?
+        make_exec_script(mock_tess, "#!/bin/sh\necho 'Baghdad 2026'\nexit 0\n")?
+        let bins = PerceptualToolBins {
+            ffmpeg_bin: "ffmpeg",
+            ssimulacra2_bin: mock_ssim2.clone(),
+            tesseract_bin: mock_tess.clone(),
+        }
+
+        // 1. Live full run omitting --ocr-expected and --ocr-expected-file exits with code 2 and writes no file
+        let out_missing = "$p/no_ocr_full.json"
+        let rc_full = run_generate_perceptual_report_cli([
+            "generate-perceptual-report",
+            "--out", out_missing.clone(),
+            "--ref-video", "ref.mp4",
+            "--cand-video", "cand.mp4",
+            "--ref-still", "ref.png",
+            "--cand-still", "cand.png",
+        ])
+        assert(rc_full == 2u8)
+        assert(!(std.sys.Fs.exists(out_missing) ?? false))
+
+        // 2. Live --stills-only with whitespace-only --ocr-expected exits with code 2 and writes no file
+        let out_blank = "$p/blank_ocr_stills.json"
+        let rc_blank = run_generate_perceptual_report_cli([
+            "generate-perceptual-report",
+            "--out", out_blank.clone(),
+            "--stills-only",
+            "--ref-still", "ref.png",
+            "--cand-still", "cand.png",
+            "--ocr-expected", "   \t  ",
+        ])
+        assert(rc_blank == 2u8)
+        assert(!(std.sys.Fs.exists(out_blank) ?? false))
+
+        // 3. Direct execute_generate_perceptual_report with blank --ocr-expected-file returns exit 2 and writes no file
+        let blank_file = "$p/blank_expected.txt"
+        std.sys.write_text(blank_file, "   \n\t  \n")?
+        let out_blank_file = "$p/blank_file_out.json"
+        let cfg_blank_file = parse_generate_perceptual_report_args([
+            "generate-perceptual-report",
+            "--out", out_blank_file.clone(),
+            "--stills-only",
+            "--ref-still", "ref.png",
+            "--cand-still", "cand.png",
+            "--ocr-expected-file", blank_file.clone(),
+        ])?
+        match execute_generate_perceptual_report(cfg_blank_file, bins) {
+            .Err((code, _)) => assert(code == 2u8)
+            .Ok(_) => assert(false)
+        }
+        assert(!(std.sys.Fs.exists(out_blank_file) ?? false))
+
+        // 4. Valid --ocr-expected-file succeeds when OCR output matches expected text
+        let exp_file = "$p/expected.txt"
+        std.sys.write_text(exp_file, "Baghdad 2026\n")?
+        let out_exp_ok = "$p/expected_ok.json"
+        let cfg_exp_ok = parse_generate_perceptual_report_args([
+            "generate-perceptual-report",
+            "--out", out_exp_ok.clone(),
+            "--stills-only",
+            "--ref-still", "ref.png",
+            "--cand-still", "cand.png",
+            "--ocr-expected-file", exp_file.clone(),
+        ])?
+        assert(execute_generate_perceptual_report(cfg_exp_ok, bins).is_ok())
+        let dec = std.json.decode<PerceptualStillsReport>(bs.security.read_text_guarded(out_exp_ok)?)?
+        assert(dec.ssimulacra2_score > 85.2 && dec.ocr_legibility_pct >= 99.0)
+
+        // 5. Mismatched --ocr-expected-file fails closed and writes no output file
+        let mismatch_file = "$p/mismatch.txt"
+        std.sys.write_text(mismatch_file, "Completely Different Text\n")?
+        let out_mismatch = "$p/mismatch_out.json"
+        let cfg_mismatch = parse_generate_perceptual_report_args([
+            "generate-perceptual-report",
+            "--out", out_mismatch.clone(),
+            "--stills-only",
+            "--ref-still", "ref.png",
+            "--cand-still", "cand.png",
+            "--ocr-expected-file", mismatch_file.clone(),
+        ])?
+        assert(execute_generate_perceptual_report(cfg_mismatch, bins).is_err())
+        assert(!(std.sys.Fs.exists(out_mismatch) ?? false))
+    }
+}
+
+test "wave9c: generate-perceptual-report guards --out against symlinks and forbidden paths and writes atomically" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.new_in("/tmp", "bs_pr_w9c_out_")?
+        defer { let _ = try std.r#test.TempDir.close(move td) }
+        let p = td.path()
+
+        std.sys.write_text("$p/ssim2.txt", "86.4\n")?
+
+        // 1. Forbidden lexical paths rejected with exit 2
+        let forbidden_paths = [
+            "dist/report.json",
+            "IMAGE-SOURCES.md",
+            "assets/brand/report.json",
+            "assets/icons/report.json",
+        ]
+        for bad_out in forbidden_paths {
+            let rc = run_generate_perceptual_report_cli([
+                "generate-perceptual-report",
+                "--out", bad_out.clone(),
+                "--stills-only",
+                "--ssimulacra2-out", "$p/ssim2.txt",
+                "--ocr-legibility", "98.0",
+            ])
+            assert(rc == 2u8)
+        }
+
+        // 2. Symlink target and symlink parent directory rejected leaving targets untouched
+        let real_dir = "$p/real_dir"
+        std.sys.Fs.make_dir_all(real_dir)?
+        let victim = "$real_dir/victim.json"
+        std.sys.write_text(victim, "{\"untouched\":true}\n")?
+
+        let sym_out = "$p/sym_report.json"
+        std.sys.Fs.symlink(victim, sym_out)?
+        let rc_sym = run_generate_perceptual_report_cli([
+            "generate-perceptual-report",
+            "--out", sym_out.clone(),
+            "--stills-only",
+            "--ssimulacra2-out", "$p/ssim2.txt",
+            "--ocr-legibility", "98.0",
+        ])
+        assert(rc_sym != 0u8)
+        assert(bs.security.read_text_guarded(victim)? == "{\"untouched\":true}\n")
+
+        let sym_parent = "$p/sym_parent"
+        std.sys.Fs.symlink(real_dir, sym_parent)?
+        let rc_parent = run_generate_perceptual_report_cli([
+            "generate-perceptual-report",
+            "--out", "$sym_parent/new_report.json",
+            "--stills-only",
+            "--ssimulacra2-out", "$p/ssim2.txt",
+            "--ocr-legibility", "98.0",
+        ])
+        assert(rc_parent != 0u8)
+        assert(!(std.sys.Fs.exists("$real_dir/new_report.json") ?? false))
+
+        // 3. Atomic overwrite leaves no temporary sibling files behind
+        let clean_dir = "$p/atomic_out"
+        let out_file = "$clean_dir/stills.json"
+        assert(run_generate_perceptual_report_cli([
+            "generate-perceptual-report",
+            "--out", out_file.clone(),
+            "--stills-only",
+            "--ssimulacra2-out", "$p/ssim2.txt",
+            "--ocr-legibility", "97.5",
+        ]) == 0u8)
+        assert(run_generate_perceptual_report_cli([
+            "generate-perceptual-report",
+            "--out", out_file.clone(),
+            "--stills-only",
+            "--ssimulacra2-out", "$p/ssim2.txt",
+            "--ocr-legibility", "99.5",
+        ]) == 0u8)
+        let dec2 = std.json.decode<PerceptualStillsReport>(bs.security.read_text_guarded(out_file)?)?
+        assert(dec2.ocr_legibility_pct > 99.4)
+        let entries = std.sys.Fs.list(clean_dir)?
+        assert(entries.len() == 1u64 && entries[0].name == "stills.json")
+    }
+}
+

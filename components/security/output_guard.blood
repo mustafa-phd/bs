@@ -1,0 +1,232 @@
+/// Shared guarded output-path validator and exclusive atomic file writer for `bs.security`.
+/// Rejects symlink components via component-wise `std.sys.Fs.lstat`, rejects non-regular
+/// targets, forbids `assets/brand/`, `assets/icons/`, `dist/`, and `IMAGE-SOURCES.md`,
+/// and writes atomically via `temp_seed`, `OpenHow.CreateNew`, `rename`, and `errdefer`.
+namespace bs.security
+
+priv const OUTPUT_MAX_TEMP_CREATE_ATTEMPTS: u64 = 16u64
+
+priv fn is_forbidden_output_segment(lower: str) -> Option<(str, str)> {
+    if lower == "dist" || lower.starts_with("dist/") || lower.contains("/dist/") || lower.ends_with("/dist") {
+        return .Some(("FORBIDDEN_DIST", "root dist/ output path is forbidden"))
+    }
+    if lower == "image-sources.md" || lower.ends_with("/image-sources.md") {
+        return .Some(("PROTECTED_PATH", "writing to IMAGE-SOURCES.md is forbidden"))
+    }
+    if lower == "assets/brand"
+        || lower.starts_with("assets/brand/")
+        || lower.contains("/assets/brand/")
+        || lower.ends_with("/assets/brand")
+    {
+        return .Some(("PROTECTED_PATH", "writing into read-only assets/brand/ is forbidden"))
+    }
+    if lower == "assets/icons"
+        || lower.starts_with("assets/icons/")
+        || lower.contains("/assets/icons/")
+        || lower.ends_with("/assets/icons")
+    {
+        return .Some(("PROTECTED_PATH", "writing into read-only assets/icons/ is forbidden"))
+    }
+    .None
+}
+
+/// Validates an output file path lexically without touching the filesystem:
+/// - rejects NUL bytes, empty paths, leading `-`, backslashes `\`, `://` URLs, and `..`
+/// - rejects workspace hygiene / read-only targets (`dist/`, `IMAGE-SOURCES.md`,
+///   `assets/brand/`, `assets/icons/`)
+/// - supports both relative workspace paths and absolute paths (e.g. `/tmp/...`)
+pub fn validate_output_path_lexical(path: str) -> str fails { SecurityError } {
+    for i in 0u64..path.len() {
+        if path.byte(i) == 0u8 {
+            fail SecurityError {
+                code: "PATH_NUL",
+                message: "output path contains NUL byte",
+            }
+        }
+    }
+    let trimmed = path.trim()
+    if trimmed.is_empty() {
+        fail SecurityError {
+            code: "PATH_EMPTY",
+            message: "output path cannot be empty",
+        }
+    }
+    if trimmed.starts_with("-") {
+        fail SecurityError {
+            code: "PATH_LEADING_DASH",
+            message: "output path must not start with '-': '$path'",
+        }
+    }
+    if trimmed.contains("\\") {
+        fail SecurityError {
+            code: "PATH_BACKSLASH",
+            message: "output path must not contain backslash separator: '$path'",
+        }
+    }
+    if trimmed.contains("://") {
+        fail SecurityError {
+            code: "PATH_PROTOCOL",
+            message: "output path must not use protocol URL: '$path'",
+        }
+    }
+    let raw_segs = trimmed.split("/")
+    for seg in raw_segs {
+        if seg == ".." {
+            fail SecurityError {
+                code: "PATH_TRAVERSAL",
+                message: "output path must not contain '..' traversal: '$path'",
+            }
+        }
+    }
+    let norm = std.path.normalize(trimmed)
+    if norm.is_empty() || norm == "." || norm == "/" {
+        fail SecurityError {
+            code: "OUTPUT_NON_REGULAR",
+            message: "output path must reference a regular file: '$path'",
+        }
+    }
+    let lower = std.text.ascii_lower_str(norm)
+    if is_forbidden_output_segment(lower) is .Some((code, reason)) {
+        fail SecurityError {
+            code,
+            message: "$reason: '$path'",
+        }
+    }
+    norm
+}
+
+/// Validates an output path both lexically and against the filesystem via component-wise
+/// `std.sys.Fs.lstat`, rejecting any symlink component (parent or target), non-directory
+/// parent, or existing non-regular target file.
+pub fn validate_output_path_fs(path: str) -> str needs { std.sys.Fs } fails { SecurityError } {
+    let norm = validate_output_path_lexical(path)?
+    let is_abs = norm.starts_with("/")
+    let raw_segs = norm.split("/")
+    let segs: Vec<str> = []
+    for s in raw_segs {
+        if !s.is_empty() && s != "." {
+            segs.push(s.clone())
+        }
+    }
+    if segs.is_empty() {
+        fail SecurityError {
+            code: "OUTPUT_NON_REGULAR",
+            message: "output path must reference a regular file: '$path'",
+        }
+    }
+    let cur = if is_abs { "/" } else { "" }
+    for i in 0u64..segs.len() {
+        let seg = segs[i]
+        cur = if cur.is_empty() {
+            seg.clone()
+        } else if cur == "/" {
+            "/$seg"
+        } else {
+            "$cur/$seg"
+        }
+        let st_res = try std.sys.Fs.lstat(cur)
+        match st_res {
+            .Ok(st) => {
+                if st.kind is .Symlink {
+                    fail SecurityError {
+                        code: "SYMLINK_FORBIDDEN",
+                        message: "refusing symlink in output path: '$cur'",
+                    }
+                }
+                let is_last = i + 1u64 == segs.len()
+                if !is_last && !(st.kind is .Dir) {
+                    fail SecurityError {
+                        code: "OUTPUT_PARENT_NOT_DIR",
+                        message: "output parent '$cur' is not a directory",
+                    }
+                }
+                if is_last && !(st.kind is .File) {
+                    fail SecurityError {
+                        code: "OUTPUT_NON_REGULAR",
+                        message: "output target '$cur' is not a regular file",
+                    }
+                }
+            }
+            .Err(std.sys.IoError { kind: std.sys.IoKind.NotFound, .. }) => break
+            .Err(std.sys.IoError { .. }) => fail SecurityError {
+                code: "OUTPUT_STAT_FAILED",
+                message: "unable to inspect output path component: '$cur'",
+            }
+        }
+    }
+    norm
+}
+
+priv fn write_and_rename_output_temp(
+    move out_fd: std.os.Fd,
+    bytes: [u8],
+    tmp_path: str,
+    target_path: str,
+) needs { std.sys.Fs } fails { SecurityError } {
+    errdefer { let _ = try std.sys.Fs.remove(tmp_path) }
+    {
+        defer { std.sys.Fs.close_quiet(move out_fd) }
+        std.sys.Fs.write_all(out_fd, bytes) catch {
+            std.sys.IoError { .. } => fail SecurityError {
+                code: "OUTPUT_WRITE_FAILED",
+                message: "cannot write temp file: '$tmp_path'",
+            }
+        }
+    }
+    std.sys.Fs.rename(tmp_path, target_path) catch {
+        std.sys.IoError { .. } => fail SecurityError {
+            code: "OUTPUT_RENAME_FAILED",
+            message: "cannot atomically rename temp file '$tmp_path' to '$target_path'",
+        }
+    }
+}
+
+/// Validates `path` with `validate_output_path_fs`, creates missing parent directories,
+/// re-validates symlink safety, and atomically writes `bytes` via a unique sibling temp
+/// file (`std.sys.Fs.temp_seed` + `OpenHow.CreateNew` + `rename` + `errdefer` cleanup).
+pub fn write_bytes_guarded_atomic(
+    path: str,
+    bytes: [u8],
+) needs { std.sys.Fs } fails { SecurityError } {
+    let norm = validate_output_path_fs(path)?
+    if (try std.path.parent(norm)) is .Ok(parent) {
+        if !parent.is_empty() && parent != "." && parent != "/" {
+            std.sys.Fs.make_dir_all(parent) catch {
+                std.sys.IoError { .. } => fail SecurityError {
+                    code: "OUTPUT_MKDIR_FAILED",
+                    message: "failed to create output parent directory '$parent'",
+                }
+            }
+            let _ = validate_output_path_fs(norm)?
+        }
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed(norm)
+    for attempt in 0u64..OUTPUT_MAX_TEMP_CREATE_ATTEMPTS {
+        let tmp_path = "${norm}.${pid}.${nonce}.${attempt}.tmp"
+        let fd_res = try std.sys.Fs.open(tmp_path, std.sys.OpenHow.CreateNew)
+        match fd_res {
+            .Ok(out_fd) => {
+                write_and_rename_output_temp(move out_fd, bytes, tmp_path, norm)?
+                return
+            }
+            .Err(std.sys.IoError { kind: std.sys.IoKind.Exists, .. }) => continue
+            .Err(std.sys.IoError { .. }) => fail SecurityError {
+                code: "OUTPUT_TEMP_CREATE_FAILED",
+                message: "cannot exclusively create temp file: '$tmp_path'",
+            }
+        }
+    }
+    fail SecurityError {
+        code: "OUTPUT_TEMP_EXHAUSTED",
+        message: "exhausted exclusive temp file attempts for: '$norm'",
+    }
+}
+
+/// Validates `path` with `validate_output_path_fs` and atomically writes UTF-8 `content`.
+pub fn write_text_guarded_atomic(
+    path: str,
+    content: str,
+) needs { std.sys.Fs } fails { SecurityError } {
+    let raw = std.bytes.of_str(content)
+    write_bytes_guarded_atomic(path, raw.view_of())?
+}
