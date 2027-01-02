@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pinned offline ONNX Runtime SigLIP v6 backend for scripts/vlm_scorer.py."""
+"""Pinned offline ONNX Runtime SigLIP v7 backend for scripts/vlm_scorer.py."""
 
 from __future__ import annotations
 
@@ -54,7 +54,7 @@ __all__ = [
     "setup_pinned_models", "verify_pinned_artifacts",
 ]
 
-ONNX_MODEL_VERSION = "bs-vlm-siglip-base-patch16-224-int8-v6"
+ONNX_MODEL_VERSION = "bs-vlm-siglip-base-patch16-224-int8-v7"
 SIGLIP_IMAGE_SIZE, SIGLIP_MAX_TOKENS = 224, 64
 SIGLIP_EOS_PAD_ID, SIGLIP_EMBED_DIM = 1, 768
 
@@ -88,7 +88,7 @@ HARD_EXCLUSION_PROMPTS: tuple[str, ...] = (
     "a synthetic 3D CGI render or glossy computer-generated 3D graphic",
     "a railway or port freight container gantry crane with branded shipping containers",
     "foreign officials signing a document at a table with foreign national flags",
-    "a foreign parliament legislative chamber with tiered red or blue seating",
+    "a foreign parliament legislative chamber with rows of red or blue tiered seats",
     "a neoclassical American marble or brick federal courthouse exterior with columns",
     "a retro wood-paneled Cold War museum conference room with vintage chairs",
     "a close-up of a rapid medical antigen diagnostic test kit with printed text",
@@ -242,26 +242,19 @@ class _SiglipRuntime:
     def encode_images_pil(
         self, rgb_images: list[Image.Image], batch_size: int = 8
     ) -> list[list[float]]:
+        del batch_size  # DynamicQuantizeLinear requires B=1 for determinism
         if not rgb_images:
             return []
-        np, sess, res, step = (
-            self.np,
-            self._get_vis_sess(),
-            [],
-            max(1, int(batch_size)),
-        )
+        np, sess, res = self.np, self._get_vis_sess(), []
         sz, bicubic = (SIGLIP_IMAGE_SIZE, SIGLIP_IMAGE_SIZE), Image.Resampling.BICUBIC
-        for i in range(0, len(rgb_images), step):
-            batch = [
-                np.transpose(
-                    (np.asarray(im.resize(sz, bicubic), dtype=np.float32) / 127.5) - 1,
-                    (2, 0, 1),
-                )
-                for im in rgb_images[i : i + step]
-            ]
-            pv = np.stack(batch, axis=0)
-            outs = sess.run(["pooler_output"], {"pixel_values": pv})[0]
-            res.extend(_norm_vec(np, out) for out in outs)
+        for im in rgb_images:
+            arr = np.transpose(
+                (np.asarray(im.resize(sz, bicubic), dtype=np.float32) / 127.5) - 1,
+                (2, 0, 1),
+            )
+            pv = np.stack([arr], axis=0)
+            out = sess.run(["pooler_output"], {"pixel_values": pv})[0][0]
+            res.append(_norm_vec(np, out))
         return res
 
     def encode_image_pil(self, rgb_im: Image.Image) -> list[float]:
@@ -271,17 +264,14 @@ class _SiglipRuntime:
         keys = [t.lower().strip() for t in texts]
         missing = list(dict.fromkeys(k for k in keys if k not in self._text_cache))
         if missing:
-            np, rows = self.np, []
+            np, sess = self.np, self._get_txt_sess()
             for k in missing:
                 ids = list(self.tokenizer.encode(k).ids[: SIGLIP_MAX_TOKENS - 1])
                 if not ids or ids[-1] != SIGLIP_EOS_PAD_ID:
                     ids.append(SIGLIP_EOS_PAD_ID)
                 ids.extend([SIGLIP_EOS_PAD_ID] * max(0, SIGLIP_MAX_TOKENS - len(ids)))
-                rows.append(ids[:SIGLIP_MAX_TOKENS])
-            outs = self._get_txt_sess().run(
-                ["pooler_output"], {"input_ids": np.array(rows, dtype=np.int64)}
-            )[0]
-            for k, out in zip(missing, outs, strict=True):
+                row = np.array([ids[:SIGLIP_MAX_TOKENS]], dtype=np.int64)
+                out = sess.run(["pooler_output"], {"input_ids": row})[0][0]
                 self._text_cache[k] = _norm_vec(np, out)
             self._text_cache_dirty = True
             if not self._defer_text_cache_flush:

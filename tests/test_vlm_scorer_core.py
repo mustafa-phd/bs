@@ -269,3 +269,70 @@ def test_adversarial_rubber_duck_prompt_fails_all_unique_plates(
     finally:
         batch_path.unlink(missing_ok=True)
         digests_path.unlink(missing_ok=True)
+
+
+def test_onnx_b1_batch_invariance_images_and_texts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vlm_onnx_backend
+
+    rt = vlm_onnx_backend.get_runtime(str(REPO_ROOT))
+    vis_batches: list[int] = []
+    txt_batches: list[int] = []
+    vis_sess = rt._get_vis_sess()
+    txt_sess = rt._get_txt_sess()
+    orig_vis_run = vis_sess.run
+    orig_txt_run = txt_sess.run
+
+    def _spy_vis_run(output_names, input_feed, *args, **kwargs):
+        vis_batches.append(int(input_feed["pixel_values"].shape[0]))
+        return orig_vis_run(output_names, input_feed, *args, **kwargs)
+
+    def _spy_txt_run(output_names, input_feed, *args, **kwargs):
+        txt_batches.append(int(input_feed["input_ids"].shape[0]))
+        return orig_txt_run(output_names, input_feed, *args, **kwargs)
+
+    monkeypatch.setattr(vis_sess, "run", _spy_vis_run)
+    monkeypatch.setattr(txt_sess, "run", _spy_txt_run)
+
+    # Diverse images: textured, bright warm, dark cool
+    p1 = _make_textured_image(tmp_path / "img_textured.png")
+    p2 = _make_solid_image(tmp_path / "img_bright.png", (240, 210, 40))
+    p3 = _make_solid_image(tmp_path / "img_dark.png", (15, 30, 85))
+    with Image.open(p1) as i1, Image.open(p2) as i2, Image.open(p3) as i3:
+        imgs = [i1.convert("RGB"), i2.convert("RGB"), i3.convert("RGB")]
+
+    single_embs = [rt.encode_images_pil([im], batch_size=1)[0] for im in imgs]
+    fwd_b8 = rt.encode_images_pil(imgs, batch_size=8)
+    rev_b8 = rt.encode_images_pil(list(reversed(imgs)), batch_size=8)
+    assert fwd_b8 == single_embs
+    assert list(reversed(rev_b8)) == single_embs
+    assert vis_batches and all(b == 1 for b in vis_batches)
+
+    # Diverse prompts with isolated in-memory text cache
+    prompts = [
+        "split desert oilfield with pumpjacks and glass server hall",
+        "map of iraq",
+        "ancient babylonian glazed brick archway in desert courtyard",
+    ]
+    orig_cache = rt._text_cache
+    orig_defer = rt._defer_text_cache_flush
+    try:
+        rt._defer_text_cache_flush = True
+        rt._text_cache = {}
+        single_txts = [rt.encode_texts([p])[0] for p in prompts]
+
+        rt._text_cache = {}
+        fwd_txts = rt.encode_texts(prompts)
+
+        rt._text_cache = {}
+        rev_txts = rt.encode_texts(list(reversed(prompts)))
+    finally:
+        rt._text_cache = orig_cache
+        rt._defer_text_cache_flush = orig_defer
+
+    assert fwd_txts == single_txts
+    assert list(reversed(rev_txts)) == single_txts
+    assert txt_batches and all(b == 1 for b in txt_batches)
+

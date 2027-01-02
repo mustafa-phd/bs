@@ -174,36 +174,32 @@ def _encode_uncached_batch(
     mv: str,
     mem_cache: dict[tuple[str, str], dict[str, Any]],
     repo_root: str | None = None,
-    batch_size: int = 8,
+    batch_size: int = 1,
 ) -> None:
+    del batch_size  # DynamicQuantizeLinear requires B=1; stream one image at a time
     if not uncached:
         return
-    rt, step = get_runtime(repo_root), max(1, int(batch_size))
-    for start in range(0, len(uncached), step):
-        chunk, rgbs, stats_list = uncached[start : start + step], [], []
-        for img_path, _sha in chunk:
-            _check_image_file_size(img_path)
-            with Image.open(img_path) as raw_im:
-                w, h = raw_im.size
-                if w <= 0 or h <= 0:
-                    raise ValueError(f"invalid image dimensions: {w}x{h}")
-                limit = Image.MAX_IMAGE_PIXELS
-                if limit is not None and w * h > limit:
-                    raise Image.DecompressionBombError(
-                        f"image size ({w * h} px) exceeds {limit}"
-                    )
-                rgb = raw_im.convert("RGB")
-                meta = _extract_png_text_meta(raw_im)
-                stats_list.append(_compute_basic_pixel_stats(rgb, w, h, meta))
-                rgbs.append(rgb)
-        embs = rt.encode_images_pil(rgbs, batch_size=step)
-        for (_p, sha), emb, st in zip(chunk, embs, stats_list, strict=True):
-            rec = {
-                "model_version": mv, "image_sha256": sha,
-                "embedding": emb, "stats": st,
-            }
-            _save_cached_record(cache_dir, mv, sha, rec, repo_root=repo_root)
-            mem_cache[(mv, sha)] = rec
+    rt = get_runtime(repo_root)
+    for img_path, sha in uncached:
+        _check_image_file_size(img_path)
+        with Image.open(img_path) as raw_im:
+            w, h = raw_im.size
+            if w <= 0 or h <= 0:
+                raise ValueError(f"invalid image dimensions: {w}x{h}")
+            limit = Image.MAX_IMAGE_PIXELS
+            if limit is not None and w * h > limit:
+                raise Image.DecompressionBombError(
+                    f"image size ({w * h} px) exceeds {limit}"
+                )
+            rgb = raw_im.convert("RGB")
+            meta = _extract_png_text_meta(raw_im)
+            st = _compute_basic_pixel_stats(rgb, w, h, meta)
+        rec = {
+            "model_version": mv, "image_sha256": sha,
+            "embedding": rt.encode_image_pil(rgb), "stats": st,
+        }
+        _save_cached_record(cache_dir, mv, sha, rec, repo_root=repo_root)
+        mem_cache[(mv, sha)] = rec
 
 
 def get_or_encode(

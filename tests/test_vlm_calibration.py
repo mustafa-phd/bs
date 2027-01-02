@@ -1,4 +1,4 @@
-"""Offline ONNX SigLIP v6 calibration and audited off-topic plate regression tests."""
+"""Offline ONNX SigLIP v7 calibration and audited off-topic plate regression tests."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ def _load_default_vlm_negatives() -> list[str]:
 
 
 def test_siglip_v6_model_version_and_generalized_exclusion_taxonomy() -> None:
-    assert vlm_onnx.ONNX_MODEL_VERSION == "bs-vlm-siglip-base-patch16-224-int8-v6"
+    assert vlm_onnx.ONNX_MODEL_VERSION == "bs-vlm-siglip-base-patch16-224-int8-v7"
     assert len(vlm_onnx.ADVERSARIAL_DISTRACTORS) >= 18
     assert len(vlm_onnx.HARD_EXCLUSION_PROMPTS) >= 15
     joined_dist = " ".join(vlm_onnx.ADVERSARIAL_DISTRACTORS).lower()
