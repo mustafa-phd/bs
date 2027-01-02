@@ -1,0 +1,196 @@
+/// Per-frame animated GLB transforms and glTF 2.0 UV PBR material evaluator for Chapter 1.
+/// Keeps `ch01_glb_assets.blood` and `ch01_scene3d.blood` compact (< 450 lines / < 25 KB).
+namespace bs.iraq_digital_govt
+
+/// Returns a per-frame animated copy of `base` for Chapter 1 `shot_idx` at timestamp `t_s`,
+/// applying smooth deterministic kinematic yaw/oscillation transforms while preserving
+/// floor-seated `y` bounds (`min_y >= floor_y`).
+pub fn animate_ch01_glb_scene(
+    shot_idx: u64,
+    base: bs.visuals.GlbScene,
+    t_s: f64,
+) -> bs.visuals.GlbScene {
+    if base.instances.is_empty() {
+        return bs.visuals.GlbScene { meshes: base.meshes.clone(), instances: [] }
+    }
+    let key = ch01_scene_key_for_shot(shot_idx)
+    let out_instances: Vec<bs.visuals.GlbInstance> = []
+    for idx in 0u64..base.instances.len() {
+        let inst = base.instances[idx]
+        if inst.mesh_idx >= base.meshes.len() {
+            out_instances.push(inst)
+            continue
+        }
+        let mesh = base.meshes[inst.mesh_idx]
+        let base_yaw = std.f64.atan2(inst.sin_y, inst.cos_y)
+        let phase = idx.to_f64() * 1.15
+        let (dyaw, dx, dz): (f64, f64, f64) = match key {
+            .S04OilToServer => (
+                0.08 * std.f64.sin(t_s * 1.8 + phase),
+                0.015 * std.f64.sin(t_s * 2.2 + phase),
+                0.0,
+            ),
+            .S03Datacenter | .S05GtmiObservatory => (
+                0.06 * std.f64.sin(t_s * 1.2 + phase),
+                0.0,
+                0.010 * std.f64.cos(t_s * 1.1 + phase),
+            ),
+            .S07CompressionHall => (
+                0.10 * std.f64.sin(t_s * 1.05 + phase),
+                0.0,
+                0.0,
+            ),
+            _ => (
+                0.035 * std.f64.sin(t_s * 0.85 + phase),
+                0.0,
+                0.0,
+            ),
+        }
+        let pos = bs.visuals.v3(inst.pos.x + dx, inst.pos.y, inst.pos.z + dz)
+        out_instances.push(bs.visuals.make_glb_instance(
+            inst.mesh_idx,
+            mesh,
+            pos,
+            inst.scale,
+            base_yaw + dyaw,
+            inst.mat,
+        ))
+    }
+    bs.visuals.GlbScene { meshes: base.meshes.clone(), instances: out_instances }
+}
+
+/// Evaluates OpenPBR surface properties for a `GlbHit` by sampling retained glTF 2.0
+/// `pbrMetallicRoughness` (`baseColorTexture` via `sample_glb_pbr_base_color` +
+/// `metallic_factor` / `roughness_factor`) using interpolated `(u, v)` and `gltf_mat_idx`,
+/// falling back cleanly to architectural PBR when a mesh lacks embedded glTF PBR factors.
+pub fn eval_glb_hit_pbr(
+    glb_scene: bs.visuals.GlbScene,
+    glb_hit: bs.visuals.GlbHit,
+    p: bs.visuals.V3,
+    accent_lin: bs.visuals.V3,
+) -> bs.visuals.PbrSurface {
+    if glb_hit.gltf_mat_idx >= 0i32 {
+        let mi = glb_hit.gltf_mat_idx.to_u64()
+        let found_idx: i64 = -1i64
+        for idx in 0u64..glb_scene.meshes.len() {
+            let mesh = glb_scene.meshes[idx]
+            if mi < mesh.pbr_materials.len() {
+                let cand = mesh.pbr_materials[mi]
+                if cand.has_pbr_factors && (cand.resolved_mat_id == glb_hit.mat || found_idx < 0i64) {
+                    found_idx = idx.to_i64()
+                    if cand.resolved_mat_id == glb_hit.mat {
+                        break
+                    }
+                }
+            }
+        }
+        if found_idx >= 0i64 {
+            let pbr_mat = glb_scene.meshes[found_idx.to_u64()].pbr_materials[mi]
+            let albedo = bs.visuals.sample_glb_pbr_base_color(pbr_mat, glb_hit.u, glb_hit.v)
+            let coat = if pbr_mat.roughness_factor < 0.35 && pbr_mat.metallic_factor < 0.30 {
+                0.28
+            } else {
+                0.04
+            }
+            return bs.visuals.PbrSurface {
+                albedo,
+                metallic: std.num.clamp(pbr_mat.metallic_factor, 0.0, 1.0),
+                roughness: std.num.clamp(pbr_mat.roughness_factor, 0.04, 1.0),
+                emissive: bs.visuals.v3(0.0, 0.0, 0.0),
+                coat,
+            }
+        }
+    }
+    bs.visuals.eval_arch_material_surface(
+        bs.visuals.arch_material_key_from_id(glb_hit.mat),
+        p,
+        accent_lin,
+        1337u32,
+    )
+}
+
+/// Evaluates physical 3D paper sheet OpenPBR material (`mat 131`, `132`, `133`).
+priv fn eval_paper_pbr(
+    mat_id: u64,
+    shot_idx: u64,
+    p: bs.visuals.V3,
+    textures: Ch01PaperTextureSet,
+) -> bs.visuals.PbrSurface {
+    let uv = eval_ch01_paper_uv(shot_idx, mat_id, p)
+    let du = 0.0015
+    let dv = 0.0011
+    let albedo = if uv.on_face {
+        if mat_id == 131u64 {
+            sample_paper_texture_ssaa(textures.paper_590, uv.u, uv.v, du, dv)
+        } else if mat_id == 132u64 {
+            sample_paper_texture_ssaa(textures.paper_76, uv.u, uv.v, du, dv)
+        } else if ch01_scene_key_for_shot(shot_idx) == .S02Courthouse {
+            sample_paper_texture_ssaa(textures.paper_void, uv.u, uv.v, du, dv)
+        } else {
+            sample_paper_texture_ssaa(textures.paper_leg, uv.u, uv.v, du, dv)
+        }
+    } else {
+        bs.visuals.v3(0.74, 0.68, 0.56)
+    }
+    bs.visuals.PbrSurface {
+        albedo,
+        metallic: 0.0,
+        roughness: 0.92,
+        emissive: bs.visuals.v3(0.0, 0.0, 0.0),
+        coat: 0.0,
+    }
+}
+
+priv fn soft_clamp_hdri(c: bs.visuals.V3) -> bs.visuals.V3 {
+    bs.visuals.v3(
+        c.x / (1.0 + c.x * 0.35),
+        c.y / (1.0 + c.y * 0.35),
+        c.z / (1.0 + c.z * 0.35),
+    )
+}
+
+/// Subtle per-composition edge vignette preserving WCAG AAA + APCA contrast in safe zones.
+priv fn composition_scrim(kind: str, uy: f64) -> f64 {
+    match kind {
+        "babylon_ishtar_gate_card" => {
+            let top = std.num.clamp((0.14 - uy) / 0.14, 0.0, 1.0)
+            let bot = std.num.clamp((uy - 0.72) / 0.24, 0.0, 1.0)
+            1.04 - 0.16 * top * top - 0.36 * bot * bot
+        }
+        "telemetry_command_room" => {
+            let top = std.num.clamp((0.22 - uy) / 0.16, 0.0, 1.0)
+            let bot = std.num.clamp((uy - 0.80) / 0.16, 0.0, 1.0)
+            0.94 - 0.16 * top * top - 0.16 * bot * bot
+        }
+        "clay_archive_to_datacenter" => {
+            let top = std.num.clamp((0.20 - uy) / 0.14, 0.0, 1.0)
+            let bot = std.num.clamp((uy - 0.64) / 0.22, 0.0, 1.0)
+            1.0 - 0.46 * bot * bot - 0.24 * top
+        }
+        "courthouse_exterior_entry" | "courtroom_decision_590_76" | "legislation_chamber_pan" => {
+            let top = std.num.clamp((0.18 - uy) / 0.18, 0.0, 1.0)
+            let bot = std.num.clamp((uy - 0.84) / 0.16, 0.0, 1.0)
+            1.02 - 0.16 * top * top - 0.12 * bot * bot
+        }
+        _ => {
+            let top = std.num.clamp((0.25 - uy) / 0.18, 0.0, 1.0)
+            let bot = std.num.clamp((uy - 0.74) / 0.20, 0.0, 1.0)
+            1.0 - 0.40 * top * top - 0.44 * bot * bot
+        }
+    }
+}
+
+/// Builds a shot-tuned `bs.visuals.RaymarchConfig` derived from `RaymarchConfig.studio_default()`.
+priv fn ch01_raymarch_config(shot_idx: u64, full_ssaa: bool) -> bs.visuals.RaymarchConfig {
+    let base = bs.visuals.RaymarchConfig.studio_default()
+    let key = ch01_scene_key_for_shot(shot_idx)
+    bs.visuals.RaymarchConfig {
+        max_steps: if key == .S01Ishtar { if full_ssaa { 140u64 } else { 128u64 } } else if key == .S02Courthouse && !full_ssaa { 64u64 } else { 90u64 },
+        max_dist: if key == .S01Ishtar { 340.0 } else if key == .S04OilToServer { 58.0 } else { 44.0 },
+        hit_eps: if key == .S01Ishtar { 0.0018 } else { 0.0028 },
+        normal_eps: if key == .S01Ishtar { 0.0022 } else { 0.0032 },
+        shadow_steps: if key == .S01Ishtar { 16u64 } else if key == .S02Courthouse { 14u64 } else { 20u64 },
+        shadow_k: if key == .S01Ishtar { 10.5 } else { 8.0 },
+        ao_steps: base.ao_steps,
+    }
+}

@@ -35,13 +35,27 @@ pub fn calc_normal(p: bs.visuals.V3, shot_idx: u64, t_s: f64) -> bs.visuals.V3 {
     bs.visuals.v3_norm(bs.visuals.v3(d1 - d2 - d3 + d4, -d1 - d2 + d3 + d4, -d1 + d2 - d3 + d4))
 }
 
-/// Raymarched soft architectural shadows.
-priv fn calc_soft_shadow(ro: bs.visuals.V3, rd: bs.visuals.V3, shot_idx: u64, t_s: f64, max_t: f64, k: f64) -> f64 {
+/// Raymarched soft architectural shadows across both SDFs and placed GLB meshes.
+priv fn calc_soft_shadow(
+    ro: bs.visuals.V3,
+    rd: bs.visuals.V3,
+    shot_idx: u64,
+    t_s: f64,
+    max_t: f64,
+    k: f64,
+    glb_scene: bs.visuals.GlbScene,
+) -> f64 {
     let res = 1.0
     let t = 0.06
     let key = ch01_scene_key_for_shot(shot_idx)
     let steps = if key == .S01Ishtar { 16u64 } else if key == .S02Courthouse { 14u64 } else { 20u64 }
     let floor_sh = if key == .S01Ishtar { 0.04 } else { 0.10 }
+    if !glb_scene.instances.is_empty() {
+        let gh = bs.visuals.ray_intersect_glb_scene(glb_scene, ro, rd, max_t)
+        if gh.hit {
+            return std.num.clamp(floor_sh + 0.12 * (gh.d / max_t), floor_sh, 0.32)
+        }
+    }
     for _ in 0..steps {
         let h = scene_map(bs.visuals.v3_add(ro, bs.visuals.v3_scale(rd, t)), shot_idx, t_s).d
         if h < 0.002 { return floor_sh }
@@ -52,8 +66,14 @@ priv fn calc_soft_shadow(ro: bs.visuals.V3, rd: bs.visuals.V3, shot_idx: u64, t_
     std.num.clamp(res, floor_sh, 1.0)
 }
 
-/// 4-step architectural SDF ambient occlusion.
-priv fn calc_ao(p: bs.visuals.V3, n: bs.visuals.V3, shot_idx: u64, t_s: f64) -> f64 {
+/// 4-step architectural SDF + short-range GLB ambient occlusion.
+priv fn calc_ao(
+    p: bs.visuals.V3,
+    n: bs.visuals.V3,
+    shot_idx: u64,
+    t_s: f64,
+    glb_scene: bs.visuals.GlbScene,
+) -> f64 {
     let occ = 0.0
     let sca = 1.0
     for i in 1..=4u64 {
@@ -62,51 +82,16 @@ priv fn calc_ao(p: bs.visuals.V3, n: bs.visuals.V3, shot_idx: u64, t_s: f64) -> 
         occ += (h - d) * sca
         sca *= 0.62
     }
+    if !glb_scene.instances.is_empty() {
+        let gh = bs.visuals.ray_intersect_glb_scene(glb_scene, bs.visuals.v3_add(p, bs.visuals.v3_scale(n, 0.03)), n, 0.85)
+        if gh.hit {
+            occ += (0.85 - gh.d) * 0.45
+        }
+    }
     std.num.clamp(1.0 - 1.35 * occ, 0.18, 1.0)
 }
 
-/// Evaluates physical 3D paper sheet OpenPBR material (`mat 131`, `132`, `133`) by 4-tap
-/// rotated-grid supersampled bilinear sampling of the high-resolution `Kufam` Arabic paper texture.
-priv fn eval_paper_pbr(
-    mat_id: u64,
-    shot_idx: u64,
-    p: bs.visuals.V3,
-    textures: Ch01PaperTextureSet,
-) -> bs.visuals.PbrSurface {
-    let uv = eval_ch01_paper_uv(shot_idx, mat_id, p)
-    let du = 0.0015
-    let dv = 0.0011
-    let albedo = if uv.on_face {
-        if mat_id == 131u64 {
-            sample_paper_texture_ssaa(textures.paper_590, uv.u, uv.v, du, dv)
-        } else if mat_id == 132u64 {
-            sample_paper_texture_ssaa(textures.paper_76, uv.u, uv.v, du, dv)
-        } else if ch01_scene_key_for_shot(shot_idx) == .S02Courthouse {
-            sample_paper_texture_ssaa(textures.paper_void, uv.u, uv.v, du, dv)
-        } else {
-            sample_paper_texture_ssaa(textures.paper_leg, uv.u, uv.v, du, dv)
-        }
-    } else {
-        bs.visuals.v3(0.74, 0.68, 0.56)
-    }
-    bs.visuals.PbrSurface {
-        albedo,
-        metallic: 0.0,
-        roughness: 0.92,
-        emissive: bs.visuals.v3(0.0, 0.0, 0.0),
-        coat: 0.0,
-    }
-}
-
-priv fn soft_clamp_hdri(c: bs.visuals.V3) -> bs.visuals.V3 {
-    bs.visuals.v3(
-        c.x / (1.0 + c.x * 0.35),
-        c.y / (1.0 + c.y * 0.35),
-        c.z / (1.0 + c.z * 0.35),
-    )
-}
-
-/// Shades a 3D architectural surface hit with time-varying lighting transitions, AO, shadows,
+/// Shades a 3D surface hit (SDF or GLB) with UV PBR, 5-layer FBM weathering, GLB/SDF AO & shadows,
 /// 1-bounce reflections, and optional decoded studio HDRI IBL fill.
 priv fn shade_hit(
     p: bs.visuals.V3,
@@ -119,24 +104,36 @@ priv fn shade_hit(
     accent_lin: bs.visuals.V3,
     shade_anim: bs.motion.ShadingTransitionSample,
     textures: Ch01PaperTextureSet,
+    glb_scene: bs.visuals.GlbScene,
+    use_glb: bool,
+    glb_hit: bs.visuals.GlbHit,
     studio_hdri: bs.visuals.HdriEnvMap,
     backdrop_mode: BackdropMode,
     allow_bounce: bool,
 ) -> bs.visuals.V3 {
     let key = ch01_scene_key_for_shot(shot_idx)
     let is_ishtar = key == .S01Ishtar
-    let is_paper = mat_id >= 131u64 && mat_id <= 133u64
-    let is_diegetic = mat_id >= 135u64 && mat_id <= 137u64
-    let (surf, n) = if is_ishtar {
+    let is_paper = !use_glb && mat_id >= 131u64 && mat_id <= 133u64
+    let is_diegetic = !use_glb && mat_id >= 135u64 && mat_id <= 137u64
+    let (surf, n) = if use_glb {
+        (eval_glb_hit_pbr(glb_scene, glb_hit, p, accent_lin), n_in)
+    } else if is_ishtar {
         eval_ishtar_surface(mat_id, p, n_in, textures)
     } else if is_paper {
         (eval_paper_pbr(mat_id, shot_idx, p, textures), n_in)
     } else if is_diegetic {
         (eval_diegetic_pbr(mat_id, shot_idx, p, t_s, textures), n_in)
     } else {
-        (bs.visuals.eval_arch_material_surface(bs.visuals.arch_material_key_from_id(mat_id), p, accent_lin, 1337u32), bs.visuals.eval_branch_edu_normal(mat_id, p, n_in))
+        let base_n = bs.visuals.eval_branch_edu_normal(mat_id, p, n_in)
+        bs.visuals.eval_arch_material_surface_with_normal(
+            bs.visuals.arch_material_key_from_id(mat_id),
+            p,
+            base_n,
+            accent_lin,
+            1337u32,
+        )
     }
-    let ao = calc_ao(p, n_in, shot_idx, t_s)
+    let ao = calc_ao(p, n_in, shot_idx, t_s, glb_scene)
 
     let az = shade_anim.key_azimuth_rad
     let key_dir = if is_ishtar {
@@ -159,7 +156,7 @@ priv fn shade_hit(
     let sh_key = if allow_bounce {
         let sh_max = if is_ishtar { 22.0 } else { 14.0 }
         let sh_k = if is_ishtar { 10.5 } else { 8.0 }
-        calc_soft_shadow(bs.visuals.v3_add(p, bs.visuals.v3_scale(n_in, 0.025)), key_dir, shot_idx, t_s, sh_max, sh_k)
+        calc_soft_shadow(bs.visuals.v3_add(p, bs.visuals.v3_scale(n_in, 0.025)), key_dir, shot_idx, t_s, sh_max, sh_k, glb_scene)
     } else {
         0.85
     }
@@ -241,7 +238,7 @@ priv fn shade_hit(
         if bh.mat != 0u64 {
             let bp = bs.visuals.v3_add(bounce_ro, bs.visuals.v3_scale(r_dir, bh.d))
             let bn = calc_normal(bp, shot_idx, t_s)
-            let bcol = shade_hit(bp, bn, bs.visuals.v3_scale(r_dir, -1.0), bh.mat, shot_idx, env_preset, t_s, accent_lin, shade_anim, textures, studio_hdri, backdrop_mode, false)
+            let bcol = shade_hit(bp, bn, bs.visuals.v3_scale(r_dir, -1.0), bh.mat, shot_idx, env_preset, t_s, accent_lin, shade_anim, textures, bs.visuals.empty_glb_scene(), false, glb_hit, studio_hdri, backdrop_mode, false)
             let dist_fade = std.f64.exp(-bh.d * 0.10)
             let gloss = std.num.clamp((1.0 - surf.roughness * 1.25) * dist_fade, 0.08, 0.72)
             env_spec = bs.visuals.v3_mix(env_spec, bcol, gloss)
@@ -267,52 +264,6 @@ priv fn shade_hit(
 /// Delegates AgX tone mapping to shared `bs.visuals.agx_tonemap_to_srgb`.
 pub fn agx_tonemap_to_srgb(lin: bs.visuals.V3) -> bs.tokens.Srgb {
     bs.visuals.agx_tonemap_to_srgb(lin)
-}
-
-/// Subtle per-composition edge vignette preserving WCAG AAA + APCA contrast in safe zones.
-priv fn composition_scrim(kind: str, uy: f64) -> f64 {
-    match kind {
-        "babylon_ishtar_gate_card" => {
-            let top = std.num.clamp((0.14 - uy) / 0.14, 0.0, 1.0)
-            let bot = std.num.clamp((uy - 0.72) / 0.24, 0.0, 1.0)
-            1.04 - 0.16 * top * top - 0.36 * bot * bot
-        }
-        "telemetry_command_room" => {
-            let top = std.num.clamp((0.22 - uy) / 0.16, 0.0, 1.0)
-            let bot = std.num.clamp((uy - 0.80) / 0.16, 0.0, 1.0)
-            0.94 - 0.16 * top * top - 0.16 * bot * bot
-        }
-        "clay_archive_to_datacenter" => {
-            let top = std.num.clamp((0.20 - uy) / 0.14, 0.0, 1.0)
-            let bot = std.num.clamp((uy - 0.64) / 0.22, 0.0, 1.0)
-            1.0 - 0.46 * bot * bot - 0.24 * top
-        }
-        "courthouse_exterior_entry" | "courtroom_decision_590_76" | "legislation_chamber_pan" => {
-            let top = std.num.clamp((0.18 - uy) / 0.18, 0.0, 1.0)
-            let bot = std.num.clamp((uy - 0.84) / 0.16, 0.0, 1.0)
-            1.02 - 0.16 * top * top - 0.12 * bot * bot
-        }
-        _ => {
-            let top = std.num.clamp((0.25 - uy) / 0.18, 0.0, 1.0)
-            let bot = std.num.clamp((uy - 0.74) / 0.20, 0.0, 1.0)
-            1.0 - 0.40 * top * top - 0.44 * bot * bot
-        }
-    }
-}
-
-/// Builds a shot-tuned `bs.visuals.RaymarchConfig` derived from `RaymarchConfig.studio_default()`.
-priv fn ch01_raymarch_config(shot_idx: u64, full_ssaa: bool) -> bs.visuals.RaymarchConfig {
-    let base = bs.visuals.RaymarchConfig.studio_default()
-    let key = ch01_scene_key_for_shot(shot_idx)
-    bs.visuals.RaymarchConfig {
-        max_steps: if key == .S01Ishtar { if full_ssaa { 140u64 } else { 128u64 } } else if key == .S02Courthouse && !full_ssaa { 64u64 } else { 90u64 },
-        max_dist: if key == .S01Ishtar { 340.0 } else if key == .S04OilToServer { 58.0 } else { 44.0 },
-        hit_eps: if key == .S01Ishtar { 0.0018 } else { 0.0028 },
-        normal_eps: if key == .S01Ishtar { 0.0022 } else { 0.0032 },
-        shadow_steps: if key == .S01Ishtar { 16u64 } else if key == .S02Courthouse { 14u64 } else { 20u64 },
-        shadow_k: if key == .S01Ishtar { 10.5 } else { 8.0 },
-        ao_steps: base.ao_steps,
-    }
 }
 
 /// Evaluates one camera ray `(eye, rd)` including SDF raymarch, imported CC0 GLB meshes,
@@ -343,13 +294,12 @@ priv fn eval_ch01_camera_ray(
         let p = bs.visuals.v3_add(eye, bs.visuals.v3_scale(rd, hit_d))
         let n = if use_glb { glb_hit.n } else { calc_normal(p, shot_idx, t_s) }
         let v = bs.visuals.v3_scale(rd, -1.0)
-        let shaded = shade_hit(p, n, v, hit_mat, shot_idx, cam.env_preset, t_s, accent_lin, shade_anim, textures, media.hdri, backdrop_mode, cfg.max_steps >= 90u64)
+        let shaded = shade_hit(p, n, v, hit_mat, shot_idx, cam.env_preset, t_s, accent_lin, shade_anim, textures, glb_scene, use_glb, glb_hit, media.hdri, backdrop_mode, cfg.max_steps >= 90u64)
         let fog = 1.0 - std.f64.exp(-hit_d * hit_d * cam.fog_density)
         bs.visuals.v3_mix(shaded, cam.fog_col, std.num.clamp(fog, 0.0, 0.82))
     } else if backdrop_mode == .HybridPlateAndHdri && media.plate_width > 0u64 && media.plate_height > 0u64 && media.plate_rgb.len() >= media.plate_width * media.plate_height * 3u64 {
         let is_oil = ch01_scene_key_for_shot(shot_idx) == .S04OilToServer
-        let pu = if is_oil { std.num.clamp(screen_u + 0.14, 0.0, 1.0) } else { screen_u }
-        let pv = if is_oil { std.num.clamp(0.34 + screen_v * 1.25, 0.0, 0.96) } else { screen_v }
+        let (pu, pv) = eval_ch01_cylindrical_parallax_uv(rd, is_oil)
         let plate_lin = bs.visuals.sample_plate_rgb_bilinear(media.plate_rgb.view_of(), media.plate_width, media.plate_height, pu, pv)
         let proc_sky = bs.visuals.eval_arch_env(rd, cam.env_preset, accent_lin)
         let sky_base = if media.hdri.is_valid() {
@@ -389,10 +339,9 @@ priv fn eval_ch01_camera_ray(
     (lin2, hit_mat)
 }
 
-/// Renders a full `width x height` architectural 3D OpenPBR/SDF + imported GLB plate with live `t_s`
-/// camera/lighting motion, `ShotControls`, loaded 3D textures, imported CC0 GLB scene,
-/// pre-loaded `LoadedShotMedia` (resolved plate + decoded studio HDRI), and explicit 2x2 SSAA control.
-pub fn render_ch01_3d_plate_with_media_glb_ssaa(
+/// Renders a linear `f64` RGB 3D plate (`width x height`) with per-frame animated GLBs,
+/// cylindrical parallax, GLB UV PBR, 5-layer FBM weathering, and GLB/SDF shadows & AO.
+pub fn render_ch01_3d_linear_frame(
     spec: Ch01ShotSpec,
     width: u64,
     height: u64,
@@ -402,7 +351,7 @@ pub fn render_ch01_3d_plate_with_media_glb_ssaa(
     glb_scene: bs.visuals.GlbScene,
     media: LoadedShotMedia,
     enable_ssaa: bool,
-) -> Vec<u8> {
+) -> Vec<f64> {
     let lin_buf: Vec<f64> = Vec.filled(width * height * 3u64, 0.0)
     let cam = if std.f64.abs(controls.bpm - 120.0) < 0.0001 && std.f64.abs(controls.beat_offset_s) < 0.0001 {
         shot_camera_at(spec.index, t_s)
@@ -415,6 +364,7 @@ pub fn render_ch01_3d_plate_with_media_glb_ssaa(
     let shade_anim = bs.motion.eval_shot_motion_bundle(grid, ch01_shot_motion_bundle(spec.index, cam), t_ns).shading
     let exp_gain = std.f64.pow(2.0, std.num.clamp(controls.exposure_ev, -4.0, 4.0))
     let basis = bs.visuals.build_camera_basis(cam)
+    let anim_glb = animate_ch01_glb_scene(spec.index, glb_scene, t_s)
 
     let accent_srgb = shot_accent_color(spec.accent_kind)
     let accent_lin = bs.visuals.v3(
@@ -422,11 +372,9 @@ pub fn render_ch01_3d_plate_with_media_glb_ssaa(
         color.from_srgb_u8(accent_srgb.g).to_f64(),
         color.from_srgb_u8(accent_srgb.b).to_f64(),
     )
-
     let wf = width.to_f64()
     let hf = height.to_f64()
     let aspect = wf / hf
-
     let full_ssaa = enable_ssaa && width >= 640u64
     let cfg = ch01_raymarch_config(spec.index, full_ssaa)
     let (oxs, oys) = bs.visuals.ssaa_2x2_offsets(full_ssaa)
@@ -441,10 +389,8 @@ pub fn render_ch01_3d_plate_with_media_glb_ssaa(
             for si in 0..n_samples {
                 let su = (x.to_f64() + oxs[si]) / wf
                 let sv = (y.to_f64() + oys[si]) / hf
-                let ny = 1.0 - 2.0 * sv
-                let nx = (2.0 * su - 1.0) * aspect
-                let rd = bs.visuals.camera_ray_dir(basis, nx, ny)
-                let (lin_s, _) = eval_ch01_camera_ray(eye, rd, spec.index, cam, cfg, t_s, accent_lin, shade_anim, textures, glb_scene, spec.backdrop_mode, media, su, sv)
+                let rd = bs.visuals.camera_ray_dir(basis, (2.0 * su - 1.0) * aspect, 1.0 - 2.0 * sv)
+                let (lin_s, _) = eval_ch01_camera_ray(eye, rd, spec.index, cam, cfg, t_s, accent_lin, shade_anim, textures, anim_glb, spec.backdrop_mode, media, su, sv)
                 acc = math.DVec3.add(acc, math.DVec3.new(lin_s.x, lin_s.y, lin_s.z))
             }
             let sc_lin = math.DVec3.scale(acc, inv_samples * vig)
@@ -454,7 +400,26 @@ pub fn render_ch01_3d_plate_with_media_glb_ssaa(
             lin_buf[idx + 2u64] = sc_lin.z
         }
     }
+    lin_buf
+}
+
+/// Fast single-sample still 3D plate renderer with DustSim motes and CinemaGrade print.
+pub fn render_ch01_3d_plate_with_media_glb_ssaa(
+    spec: Ch01ShotSpec,
+    width: u64,
+    height: u64,
+    t_s: f64,
+    controls: bs.params.ShotControls,
+    textures: Ch01PaperTextureSet,
+    glb_scene: bs.visuals.GlbScene,
+    media: LoadedShotMedia,
+    enable_ssaa: bool,
+) -> Vec<u8> {
+    let lin_buf = render_ch01_3d_linear_frame(spec, width, height, t_s, controls, textures, glb_scene, media, enable_ssaa)
     let frame_seed = controls.seed + std.f64.round(std.num.max(0.0, t_s) * 60.0).to_u64() + spec.index * 131u64
+    let accent_srgb = shot_accent_color(spec.accent_kind)
+    let accent_lin = bs.visuals.v3(color.from_srgb_u8(accent_srgb.r).to_f64(), color.from_srgb_u8(accent_srgb.g).to_f64(), color.from_srgb_u8(accent_srgb.b).to_f64())
+    apply_ch01_dust_sim_linear(mut lin_buf, width, height, frame_seed, t_s, accent_lin)
     let timing_ev = bs.visuals.eval_cinema_grade_timing_ev(t_s, ch01_impact_times_s(spec), 0.14, 0.30)
     let print_spec = bs.visuals.CinemaPrintSpec.studio_arabic_editorial(frame_seed, timing_ev)
     bs.visuals.apply_cinema_grade_print_f64_rgb8(print_spec, lin_buf, width, height)

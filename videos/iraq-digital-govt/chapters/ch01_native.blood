@@ -1,6 +1,6 @@
 /// Native `bs.engine_bridge` Bloodshot rendering adapter for Chapter 1 (`S01Hook`..`S08FourGoals`).
-/// Builds populated `NativeFilmDescriptor` scenes for `--backend bloodshot` and renders
-/// `1280x720` HD PNG stills purely in-process with zero `.Process` / Chrome spawning.
+/// Routes through Wave 5D `render_native_still_png_with_custom_sdf` (`CustomSdfHook { eval_sdf: scene_map }`)
+/// with full portrait/logo/emblem/watermark decoding and zero `.Process` / Chrome spawning.
 namespace bs.iraq_digital_govt
 
 priv fn ch01_facility_kit_for_shot(shot_idx: u64) -> bs.visuals.FacilityKit {
@@ -11,6 +11,27 @@ priv fn ch01_facility_kit_for_shot(shot_idx: u64) -> bs.visuals.FacilityKit {
         .S04OilToServer => .OilBattery
         .S07CompressionHall | .S08Rotunda => .CivicRotunda
     }
+}
+
+priv fn ch01_native_max_trace_dist_m(key: Ch01SceneKey) -> f64 {
+    if key == .S01Ishtar {
+        340.0
+    } else if key == .S04OilToServer {
+        58.0
+    } else {
+        48.0
+    }
+}
+
+priv fn load_native_image_tex(root: str, rel_path: str, max_dim: u64) -> bs.visuals.Texture2D needs { std.sys.Fs } {
+    let abs_path = std.path.join(root, rel_path)
+    if !(std.sys.Fs.exists(abs_path) ?? false) {
+        return empty_paper_texture()
+    }
+    let raw = std.sys.Fs.read(abs_path) catch {
+        std.sys.IoError { .. } => return empty_paper_texture()
+    }
+    bs.engine_bridge.decode_native_image_bytes(rel_path, raw.view_of(), max_dim)
 }
 
 /// Builds a populated `bs.engine_bridge.NativeFilmDescriptor` for Chapter 1 shot `spec` at `t_s`.
@@ -32,7 +53,8 @@ pub fn build_ch01_native_descriptor_at(
     let grid = bs.timing.BeatGrid.from_controls(controls)
     let t_ns = ch01_t_ns(t_s)
     let cam = ch01_eval_camera_at(spec.index, shot_camera(spec.index), t_s, controls)
-    let bundle = bs.motion.eval_shot_motion_bundle(grid, ch01_shot_motion_bundle(spec.index, cam), t_ns)
+    let motion_bundle = ch01_shot_motion_bundle(spec.index, cam)
+    let bundle = bs.motion.eval_shot_motion_bundle(grid, motion_bundle, t_ns)
     let fac = bs.visuals.FacilitySpec {
         kit,
         origin: bs.visuals.v3(0.0, 0.0, 0.0),
@@ -49,6 +71,9 @@ pub fn build_ch01_native_descriptor_at(
     desc.facility = .Some(fac)
     desc.diegetic_mounts = mounts
     desc.glb_scene = bs.visuals.empty_glb_scene()
+    desc.bundle = motion_bundle
+    desc.choreography = ch01_camera_choreography_spec(spec.index, shot_camera(spec.index))
+    desc.max_trace_dist_m = ch01_native_max_trace_dist_m(spec.scene_key)
     desc.accent_kind = spec.accent_kind.clone()
     desc.grade = bs.scene.CinemaGrade.studio_neutral_bt709(controls.exposure_ev)
     let impact_ts = ch01_impact_times_s(spec)
@@ -65,8 +90,12 @@ pub fn build_ch01_native_descriptor_at(
     desc.metric_primary = spec.metric_primary_ar.clone()
     desc.metric_secondary = spec.metric_secondary_ar.clone()
     desc.composition_kind = spec.composition_kind.clone()
+    desc.has_iraqpass_question = spec.scene_key == .S07CompressionHall || spec.scene_key == .S08Rotunda
     desc.show_channel_brand = true
     desc.beat_progress = if spec.duration_s > 0.01 { std.num.clamp(t_s / spec.duration_s, 0.0, 1.0) } else { 0.0 }
+    desc.shutter_blur = eval_ch01_shutter_blur(spec.index, t_s, 30u64)
+    let cloth = eval_ch01_cloth_sample(spec.index, t_s, controls.seed)
+    desc.cloth_energy_gain = 1.0 + std.num.clamp(cloth.fold_energy * 0.05, 0.0, 0.25)
     desc.key_azimuth_rad = bundle.shading.key_azimuth_rad
     desc.key_intensity = bundle.shading.key_intensity
     desc.warmth = bundle.shading.warmth
@@ -77,8 +106,63 @@ pub fn build_ch01_native_descriptor_at(
     desc
 }
 
-/// Renders a Chapter 1 `1280x720` HD PNG still purely in-process through
-/// `bs.engine_bridge.render_native_still_png` (fail-closed `MediaResolver`, zero Chrome / `.Process`).
+priv fn populate_ch01_native_assets(
+    mut desc: bs.engine_bridge.NativeFilmDescriptor,
+    spec: Ch01ShotSpec,
+    root: str,
+    t_s: f64,
+) needs { std.sys.Fs } {
+    desc.font_ttf_bytes = load_kufam_font_bytes(root)
+    let base_glb = load_ch01_glb_scene(spec.index, root)
+    desc.glb_scene = animate_ch01_glb_scene(spec.index, base_glb, t_s)
+    desc.glb_scene_close = animate_ch01_glb_scene(spec.index, base_glb, t_s + 0.016)
+    desc.use_glb_two_tap = !base_glb.instances.is_empty()
+
+    let dieg = bs.visuals.empty_diegetic_mount_textures()
+    if spec.scene_key != .S06ClayArchive {
+        dieg.emblem = load_native_image_tex(root, "assets/emblems/modeg-icon.jpg", 256u64)
+    }
+    dieg.screen = bs.engine_bridge.rasterize_diegetic_screen_tex(spec.title_ar, spec.subtitle_ar, spec.accent_kind, desc.font_ttf_bytes)
+    dieg.plaque = bs.engine_bridge.rasterize_diegetic_plaque_tex(spec.title_ar, spec.metric_primary_ar, spec.accent_kind, desc.font_ttf_bytes)
+    desc.diegetic_textures = dieg
+
+    let wm = load_native_image_tex(root, "assets/brand/logo_final.svg", 128u64)
+    if wm.width > 0u64 && wm.height > 0u64 {
+        desc.watermark_rgb = wm.rgb
+        desc.watermark_w = wm.width
+        desc.watermark_h = wm.height
+    }
+    let portrait_rel = if spec.scene_key == .S03Datacenter {
+        "assets/people/هيام الياسري.png"
+    } else if spec.scene_key == .S04OilToServer {
+        "assets/people/محمد صاحب الدراجي.png"
+    } else {
+        ""
+    }
+    if !portrait_rel.is_empty() {
+        let ptex = load_native_image_tex(root, portrait_rel, 256u64)
+        if ptex.width > 0u64 && ptex.height > 0u64 {
+            desc.portrait_rgb = ptex.rgb
+            desc.portrait_w = ptex.width
+            desc.portrait_h = ptex.height
+        }
+    }
+    if spec.scene_key == .S07CompressionHall || spec.scene_key == .S08Rotunda {
+        let logos: Vec<bs.visuals.Texture2D> = []
+        let labels: Vec<str> = []
+        let ur = load_native_image_tex(root, "assets/products/ur_portal.png", 128u64)
+        if ur.width > 0u64 { logos.push(ur); labels.push("بوابة أور") }
+        let qi = load_native_image_tex(root, "assets/products/qi.svg", 128u64)
+        if qi.width > 0u64 { logos.push(qi); labels.push("كي كارد") }
+        let dinar = load_native_image_tex(root, "assets/products/iraqi_dinar_banknote.jpg", 128u64)
+        if dinar.width > 0u64 { logos.push(dinar); labels.push("الدينار الرقمي") }
+        desc.product_logo_rgbs = logos
+        desc.product_logo_labels = labels
+    }
+}
+
+/// Renders a Chapter 1 `1280x720` HD PNG still purely in-process through Wave 5D's
+/// `bs.engine_bridge.render_native_still_png_with_custom_sdf` (`scene_map` hook, zero `.Process`).
 pub fn render_ch01_shot_native_png_with_resolver(
     resolver: bs.visuals.MediaResolver,
     root: str,
@@ -95,14 +179,14 @@ pub fn render_ch01_shot_native_png_with_resolver(
     desc.plate_width = media.plate_width
     desc.plate_height = media.plate_height
     desc.studio_hdri = media.hdri
-    desc.font_ttf_bytes = load_kufam_font_bytes(root)
-    desc.glb_scene = load_ch01_glb_scene(spec.index, root)
-    let dieg = bs.visuals.empty_diegetic_mount_textures()
-    dieg.screen = bs.engine_bridge.rasterize_diegetic_screen_tex(spec.title_ar, spec.subtitle_ar, spec.accent_kind, desc.font_ttf_bytes)
-    dieg.plaque = bs.engine_bridge.rasterize_diegetic_plaque_tex(spec.title_ar, spec.metric_primary_ar, spec.accent_kind, desc.font_ttf_bytes)
-    desc.diegetic_textures = dieg
+    populate_ch01_native_assets(mut desc, spec, root, t_s)
     let t_ns = ch01_t_ns(t_s)
-    let png_bytes = bs.engine_bridge.render_native_still_png(desc, t_ns, RENDER_W, RENDER_H)
+    let hook = bs.engine_bridge.CustomSdfHook {
+        eval_sdf: scene_map,
+        shot_idx: spec.index,
+        t_s_override: .None,
+    }
+    let png_bytes = bs.engine_bridge.render_native_still_png_with_custom_sdf(desc, t_ns, RENDER_W, RENDER_H, .None, .Some(hook))
     let out_path = std.path.join(out_dir, filename)
     std.sys.Fs.write(out_path, png_bytes)?
     out_path

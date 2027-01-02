@@ -1,0 +1,172 @@
+/// Chapter 1 Motion Passes: 180° shutter blur (`Shutter2DConfig`/`plan_2d_shutter_blur`),
+/// deterministic `DustSim` & `XpbdWorld` cloth evaluation, cylindrical 8K backdrop parallax,
+/// and multi-sample motion frame accumulation.
+namespace bs.iraq_digital_govt
+
+/// Maps a 3D camera ray direction `rd` onto cylindrical `(u, v)` coordinates for 8K backdrop
+/// parallax so background horizons pan naturally with camera rotation instead of screen-locking.
+pub fn eval_ch01_cylindrical_parallax_uv(rd: bs.visuals.V3, is_oil: bool) -> (f64, f64) {
+    let az = std.f64.atan2(rd.x, -rd.z)
+    let el = std.f64.asin(std.num.clamp(rd.y, -1.0, 1.0))
+    let u_shift = if is_oil { 0.08 } else { 0.0 }
+    let cyl_u = std.num.clamp(0.5 + az / 2.20 + u_shift, 0.0, 1.0)
+    let cyl_v = if is_oil {
+        std.num.clamp(0.58 - el / 1.05, 0.02, 0.96)
+    } else {
+        std.num.clamp(0.50 - el / 1.15, 0.02, 0.98)
+    }
+    (cyl_u, cyl_v)
+}
+
+/// Evaluates `Shutter2DConfig.cinema_180()` directional motion blur from real Chapter 1 camera velocity.
+pub fn eval_ch01_shutter_blur(shot_idx: u64, t_s: f64, fps: u64) -> bs.motion.DirectionalBlur {
+    let eff_fps = if fps == 0u64 { 30u64 } else { fps }
+    let dt = 0.05
+    let t0 = std.num.max(0.0, t_s - dt * 0.5)
+    let t1 = t0 + dt
+    let c0 = shot_camera_at(shot_idx, t0)
+    let c1 = shot_camera_at(shot_idx, t1)
+    let vx_px_s = ((c1.eye.x - c0.eye.x) + (c1.target.x - c0.target.x) * 0.5) / dt * 180.0
+    let vy_px_s = ((c1.eye.y - c0.eye.y) + (c1.target.y - c0.target.y) * 0.5) / dt * 180.0
+    bs.motion.plan_2d_shutter_blur(bs.motion.Shutter2DConfig.cinema_180(), vx_px_s, vy_px_s, eff_fps)
+}
+
+/// Evaluates deterministic `Take<XpbdWorld>` secondary cloth energy for Chapter 1 shot `shot_idx` at `t_s`.
+pub fn eval_ch01_cloth_sample(shot_idx: u64, t_s: f64, seed: u64) -> bs.motion.ClothSample {
+    let world = bs.motion.XpbdWorld.new(bs.motion.XpbdConfig.hero_drape())
+    world.add_woven_mesh(bs.motion.WovenMeshSpec {
+        id: "ch01_s${shot_idx}_banner",
+        cols: 32u64,
+        rows: 32u64,
+        width_m: 1.6,
+        height_m: 1.2,
+        hem_weight_kg: 0.28,
+    })
+    let cloth_take = bs.motion.Take<bs.motion.XpbdWorld> {
+        label: "ch01_cloth_s${shot_idx}",
+        solver: bs.motion.Solver<bs.motion.XpbdWorld> {
+            name: "xpbd_60hz",
+            seed: seed + shot_idx * 17u64,
+            dt_hz: 60u64,
+            initial_state: world,
+        },
+        time_map: bs.motion.TimeMap.realtime(),
+    }
+    bs.motion.eval_cloth_take(cloth_take, ch01_t_ns(t_s))
+}
+
+/// Composites deterministic `bs.motion.DustSim` atmospheric motes into a linear `f64` RGB buffer.
+pub fn apply_ch01_dust_sim_linear(
+    mut lin_buf: Vec<f64>,
+    width: u64,
+    height: u64,
+    seed: u64,
+    t_s: f64,
+    accent_lin: bs.visuals.V3,
+) {
+    if width == 0u64 || height == 0u64 || lin_buf.len() < width * height * 3u64 {
+        return
+    }
+    let sim = bs.motion.DustSim { seed, particle_count: 48u64 }
+    let particles = bs.motion.eval_dust_sim(sim, ch01_t_ns(t_s), 28u64)
+    let wm1 = (width - 1u64).to_f64()
+    let hm1 = (height - 1u64).to_f64()
+    for pt in particles {
+        let u = std.num.clamp(0.5 + pt.position.x * 0.28, 0.02, 0.98)
+        let v = std.num.clamp(0.5 - pt.position.y * 0.28, 0.02, 0.98)
+        let px = std.f64.round(u * wm1).to_u64()
+        let py = std.f64.round(v * hm1).to_u64()
+        let gain = std.num.clamp(pt.radius_m * 16.0, 0.015, 0.14)
+        let idx = (py * width + px) * 3u64
+        lin_buf[idx] += accent_lin.x * gain
+        lin_buf[idx + 1u64] += accent_lin.y * gain
+        lin_buf[idx + 2u64] += accent_lin.z * gain
+    }
+}
+
+/// Applies a directional 2D shutter blur kernel to a linear `f64` RGB frame when `blur.enabled`.
+pub fn apply_ch01_shutter_blur_linear(
+    lin_buf: Vec<f64>,
+    width: u64,
+    height: u64,
+    blur: bs.motion.DirectionalBlur,
+) -> Vec<f64> {
+    if !blur.enabled || blur.taps <= 1u64 || width == 0u64 || height == 0u64 {
+        return lin_buf.clone()
+    }
+    let taps = std.num.min(blur.taps, 5u64)
+    let out = Vec.filled(width * height * 3u64, 0.0)
+    let inv_t = 1.0 / taps.to_f64()
+    let half = (taps - 1u64).to_f64() * 0.5
+    let scale_x = width.to_f64() / 1280.0
+    let scale_y = height.to_f64() / 720.0
+    let step_x = blur.dx_px * scale_x / taps.to_f64()
+    let step_y = blur.dy_px * scale_y / taps.to_f64()
+    let max_x = (width - 1u64).to_f64()
+    let max_y = (height - 1u64).to_f64()
+
+    for y in 0u64..height {
+        let yf = y.to_f64()
+        for x in 0u64..width {
+            let xf = x.to_f64()
+            let r = 0.0
+            let g = 0.0
+            let b = 0.0
+            for ti in 0u64..taps {
+                let k = ti.to_f64() - half
+                let sx = std.f64.round(std.num.clamp(xf + k * step_x, 0.0, max_x)).to_u64()
+                let sy = std.f64.round(std.num.clamp(yf + k * step_y, 0.0, max_y)).to_u64()
+                let sidx = (sy * width + sx) * 3u64
+                r += lin_buf[sidx]
+                g += lin_buf[sidx + 1u64]
+                b += lin_buf[sidx + 2u64]
+            }
+            let didx = (y * width + x) * 3u64
+            out[didx] = r * inv_t
+            out[didx + 1u64] = g * inv_t
+            out[didx + 2u64] = b * inv_t
+        }
+    }
+    out
+}
+
+/// Renders a Chapter 1 motion frame with 180° multi-sample temporal shutter accumulation (2 taps),
+/// deterministic `DustSim` motes, optional directional 2D shutter blur, and CinemaGrade print.
+/// HD still renders continue to use single-sample `render_ch01_3d_plate_with_media_glb_ssaa`.
+pub fn render_ch01_3d_plate_motion_frame(
+    spec: Ch01ShotSpec,
+    width: u64,
+    height: u64,
+    t_s: f64,
+    fps: u64,
+    controls: bs.params.ShotControls,
+    textures: Ch01PaperTextureSet,
+    glb_scene: bs.visuals.GlbScene,
+    media: LoadedShotMedia,
+    enable_ssaa: bool,
+) -> Vec<u8> {
+    let eff_fps = if fps == 0u64 { 15u64 } else { fps }
+    let half_shutter = 0.25 / eff_fps.to_f64()
+    let t_open = std.num.max(0.0, t_s - half_shutter)
+    let t_close = t_s + half_shutter
+    let buf_a = render_ch01_3d_linear_frame(spec, width, height, t_open, controls, textures, glb_scene, media, enable_ssaa)
+    let buf_b = render_ch01_3d_linear_frame(spec, width, height, t_close, controls, textures, glb_scene, media, enable_ssaa)
+    let n = buf_a.len()
+    let accum: Vec<f64> = Vec.filled(n, 0.0)
+    for i in 0u64..n {
+        accum[i] = 0.5 * (buf_a[i] + buf_b[i])
+    }
+    let accent_srgb = shot_accent_color(spec.accent_kind)
+    let accent_lin = bs.visuals.v3(
+        color.from_srgb_u8(accent_srgb.r).to_f64(),
+        color.from_srgb_u8(accent_srgb.g).to_f64(),
+        color.from_srgb_u8(accent_srgb.b).to_f64(),
+    )
+    let frame_seed = controls.seed + std.f64.round(std.num.max(0.0, t_s) * 60.0).to_u64() + spec.index * 131u64
+    apply_ch01_dust_sim_linear(mut accum, width, height, frame_seed, t_s, accent_lin)
+    let blur = eval_ch01_shutter_blur(spec.index, t_s, eff_fps)
+    let blurred = apply_ch01_shutter_blur_linear(accum, width, height, blur)
+    let timing_ev = bs.visuals.eval_cinema_grade_timing_ev(t_s, ch01_impact_times_s(spec), 0.14, 0.30)
+    let print_spec = bs.visuals.CinemaPrintSpec.studio_arabic_editorial(frame_seed, timing_ev)
+    bs.visuals.apply_cinema_grade_print_f64_rgb8(print_spec, blurred, width, height)
+}
